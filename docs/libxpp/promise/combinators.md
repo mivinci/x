@@ -1,6 +1,6 @@
 # Combinators: all and race
 
-[← Promise](README.md)
+[← Promise](./)
 
 ## When to Use
 
@@ -8,56 +8,59 @@ You need to wait for multiple Promises concurrently (`all`) or take the first re
 
 ## `xpp::all(Promise<Ts>...)`
 
-Waits for all input promises, collecting results into a `std::tuple`.
+Waits for every input and collects the results in argument order. References stay references and owned values can be move-only. In C++11 use `std::get<I>()` to read a tuple. C++17 also supports structured bindings such as `auto [status, body] = response.await();`.
 
-- **Heterogeneous**: each promise may have a different type
-- **All-void**: returns `Promise<void>` (not `Promise<tuple<Void, Void, ...>>`)
-- **Zero arguments**: rejected by `static_assert`
+If every input has type `Promise<void>`, the result is a single `Promise<void>`. In a mixed tuple, each completion-only input contributes an `xpp::Void` element. Pass at least one promise.
 
 ```cpp
+#include <cassert>
+#include <string>
+#include <tuple>
 #include <xpp/promise_combinators.h>
 
-// Heterogeneous — returns tuple
-auto [status, body] = xpp::all(
-    fetch_status(url),   // Promise<int>
-    fetch_body(url)      // Promise<std::string>
-).await();
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto response = xpp::all(
+        xpp::after(1).then([] { return 200; }),
+        xpp::resolve(std::string("ok"))
+    );
+    auto parts = response.await();
+    assert(std::get<0>(parts) == 200 && std::get<1>(parts) == "ok");
 
-// All-void — returns void
-xpp::all(
-    prefetch(0),
-    prefetch(1),
-    prefetch(2)
-).then([] { start_playback(); }).await();
+    xpp::Promise<void> done = xpp::all(xpp::after(1), xpp::after(2));
+    done.await();
 
-// With void + value — Void in tuple, ignored
-auto [_, val] = xpp::all(
-    yield(),
-    resolve(42)
-).await();
-// val == 42
+    auto mixed = xpp::all(xpp::yield(), xpp::resolve(42)).await();
+    assert(std::get<1>(mixed) == 42);
+}
 ```
 
 ## `xpp::race(Promise<T> first, Promise<Rest>...)`
 
-Resolves with the first ready promise. All losing branches are destroyed.
+Each poll checks inputs in argument order and returns the first ready result. When several branches are ready on the same poll, the earliest argument wins even if a later argument finished first. The node releases losing branches before invoking a continuation.
 
-- **Homogeneous**: all promises must have the same type `T`
-- **Void support**: `race(Promise<void>...)` returns `Promise<void>`
+All inputs must have the same value type, which can be `void`. For a timeout, transform the timer's completion into a value of the operation's type.
 
 ```cpp
-// Timeout pattern
-auto result = xpp::race(
-    fetch_async(url),                                        // Promise<int>
-    xpp::after(5000).then([] { return -1; })  // timeout
-).await();
+#include <cassert>
+#include <utility>
+#include <xpp/promise_combinators.h>
 
-// N CDNs, take fastest
-auto fastest = xpp::race(fetch(cdn1), fetch(cdn2), fetch(cdn3)).await();
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto pending = xpp::async<int>();
+    int result = xpp::race(
+        std::move(pending.first),
+        xpp::after(5).then([] { return -1; })
+    ).await();
+    assert(result == -1);
 
-// Void race
-xpp::race(after(10), after(50)).await();
-// resolves at ~10ms
+    int first = xpp::race(xpp::resolve(10), xpp::resolve(20)).await();
+    assert(first == 10);
+    xpp::race(xpp::after(1), xpp::after(50)).await();
+}
 ```
 
 ## How Waker Sharing Works
@@ -69,22 +72,24 @@ Re-polling is safe because the parent tracks which children are done:
 - `AllTuplePromiseNode`: checks `Option::is_some()` per child
 - `RacePromiseNode`: returns on first `Some`, remaining children destroyed
 
-## `wait()` uses `X_RUN_ONCE`
+## Waiting for a winner
 
-`Promise::wait()` runs the event loop with `X_RUN_ONCE` (one iteration per call) rather than `X_RUN_DEFAULT`. This is critical for `race`: with two timers, the faster timer sets `woken = true`, but the slower timer keeps the loop alive. `X_RUN_ONCE` returns after each event, letting `wait()` re-check `woken` immediately.
+On an entered loop's main stack, `.await()` drives `X_RUN_WAIT` and checks its notification between steps. A shorter timer can wake the waiter while a longer timer is still registered. A waiting fiber switches back to its current resumer until the scheduler dispatches it.
 
-## Destruction Safety for `race`
+## Branch cleanup
 
-When `race` resolves, N-1 losing children are destroyed:
+When `race` resolves, it destroys the losing children before returning the winner. If a child throws in `all` or `race`, unwinding releases the remaining branches before the caller catches the exception at `.await()` or `co_await`. Both combinators treat a returned `Result<T, E>` as a normal completion, including when `is_err()` is true.
 
 | Node | Destructor behavior |
 | ------ | --------------------- |
-| `TimerAdapter` | Calls `xTimerStop` if not yet fired |
-| `AdapterPromiseNode` | Destroyed — `PromiseResolver::resolve()` safely drops via `ArcWeak` |
+| `TimerAdapter` | Requests a stop for the original timer ID |
+| `WorkAdapter` | Requests cancellation if the work handle is still live. Running work can finish |
+| `AdapterPromiseNode` | Releases its result state. A late resolver checks the weak reference |
+| Task join | Detaches the task. Keep the handle to request cancellation explicitly |
 | `ImmediatePromiseNode` | No cleanup needed |
 | `TransformPromiseNode` | Destroys dependency chain |
 
-With `ArcWeak`-based `PromiseResolver`, destroying an `AdapterPromiseNode` is safe — `resolve()` finds `upgrade() == None` and silently drops. No UAF.
+Keep callback arguments valid until their underlying operation releases them. See [Custom adapters](adapter.md) and [Join, detach and abort](executor.md#join-detach-and-abort).
 
 ## Comparison with Other Languages
 

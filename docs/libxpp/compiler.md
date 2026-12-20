@@ -39,7 +39,7 @@
 | Macro | Description |
 |---|---|
 | `XPP_DEBUG` | `1` in debug (`NDEBUG` off), `0` in release. Override with `-DXPP_DEBUG=`. |
-| `XPP_HAS_COROUTINES` | `1` if C++20 coroutines are available. Checks `__cplusplus >= 202002L` AND `__cpp_coroutines >= 201902L`. Override with `-DXPP_HAS_COROUTINES=0/1`. |
+| `XPP_HAS_COROUTINES` | `1` in C++20 or newer when either `__cpp_coroutines` or `__cpp_impl_coroutine` is at least `201902L`. Override with `-DXPP_HAS_COROUTINES=0/1`. |
 | `XPP_FIBER` | `1` when fiber support is enabled (`libxpp` CMake option). Enables `xpp::fiber()` and fiber-aware `.await()`. |
 
 ### Usage
@@ -51,11 +51,14 @@ if (XPP_UNLIKELY(!ptr)) {
 }
 
 // Intentional switch fallthrough
+switch (state) {
 case STATE_A:
     init_a();
     XPP_FALLTHROUGH;
 case STATE_B:
     process();
+    break;
+}
 
 // Feature-gated coroutine support
 #if XPP_HAS_COROUTINES

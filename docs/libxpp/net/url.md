@@ -5,15 +5,19 @@
 `xpp::net::Url` is an RAII wrapper around libx's `xUrl`. Parsing returns `Result<Url, UrlParseError>` — explicit error handling, no exceptions.
 
 ```cpp
+#include <cassert>
+#include <utility>
 #include <xpp/net/url.h>
 
-auto r = xpp::net::Url::parse("https://example.com:8080/path?q=1");
-if (r.is_ok()) {
+int main() {
+    auto r = xpp::net::Url::parse("https://example.com:8080/path?q=1");
+    if (r.is_err()) return 1;
     auto u = std::move(r).unwrap();
-    u.scheme();   // "https"
-    u.host();     // "example.com"
-    u.port_num(); // 8080
-    u.path();     // "/path"
+    assert(u.scheme() == "https");
+    assert(u.host() == "example.com");
+    assert(u.port_num() == 8080);
+    assert(u.path() == "/path");
+    assert(u.query() == "q=1");
 }
 ```
 
@@ -55,10 +59,10 @@ The error type is a dedicated enum (`UrlParseError`) rather than the generic `xE
 auto r = xpp::net::Url::parse("http://localhost:3000/api");
 if (r.is_ok()) {
     auto u = std::move(r).unwrap();
-    EXPECT_EQ(u.scheme(), "http");
-    EXPECT_EQ(u.host(), "localhost");
-    EXPECT_EQ(u.port_num(), 3000);
-    EXPECT_EQ(u.path(), "/api");
+    assert(u.scheme() == "http");
+    assert(u.host() == "localhost");
+    assert(u.port_num() == 3000);
+    assert(u.path() == "/api");
 }
 ```
 
@@ -67,8 +71,8 @@ if (r.is_ok()) {
 `port_num()` returns the explicit port if present, otherwise the scheme default:
 
 ```cpp
-xpp::net::Url::parse("http://localhost/api").unwrap().port_num();   // 80
-xpp::net::Url::parse("https://localhost/api").unwrap().port_num();  // 443
+assert(xpp::net::Url::parse("http://localhost/api").unwrap().port_num() == 80);
+assert(xpp::net::Url::parse("https://localhost/api").unwrap().port_num() == 443);
 ```
 
 ### Error handling

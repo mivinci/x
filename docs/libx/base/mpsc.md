@@ -102,7 +102,7 @@ int main(void) {
 
 ## Use Cases
 
-1. **Timer Poll Mode** — [`timer.h`](timer.md) uses the MPSC queue in poll mode to pass expired timer entries from the timer thread to the polling thread without locks.
+1. **Task scheduling** — Each [xpp executor](../../libxpp/promise/executor.md) publishes submissions and wakes to its loop's MPSC ready queue. The owner thread consumes the entries and polls the tasks.
 
 2. **Event Loop Offload** — The event loop's offload mechanism ([`event.h`](event.md)) uses an MPSC queue to deliver completed work items from worker threads to the event loop thread.
 

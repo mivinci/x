@@ -4,7 +4,7 @@
 
 `server.h` provides `xHttpServer`, an asynchronous, non-blocking HTTP server powered by xbase's event loop. The server supports both **HTTP/1.1** (llhttp) and **HTTP/2** (nghttp2, h2c Prior Knowledge) on the same port with automatic protocol detection. TLS/HTTPS listeners are supported via `xHttpServerListenTls()` with pluggable TLS backends (OpenSSL or Mbed TLS). All connection handling, request parsing, and response writing happen on a single thread — no locks or thread pools.
 
-Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver callback that maps each incoming request to a `xHttpRouteInfo` (a struct of `on_request` / `on_data` / `on_done` callbacks). The built-in `xHttpMux` provides pattern-based routing; custom resolvers can dispatch on any criterion.
+Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver callback that maps each incoming request to a `xHttpRouteInfo` (a struct of `on_request`, `on_data`, `on_done` and `on_close` callbacks). The built-in `xHttpMux` provides pattern-based routing; custom resolvers can dispatch on any criterion.
 
 ## Design Philosophy
 
@@ -16,9 +16,9 @@ Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver
 
 4. **Streaming Request Body** — Request body chunks arrive via `on_data`; the request is complete when `on_done` fires. There is no `body`/`body_len` field on `xHttpCtx` and no `max_body_size` limit — the application decides how much to buffer.
 
-5. **Response via `xHttpCtx*` functions** — `xHttpCtxSetStatus`, `xHttpCtxSetHeader`, `xHttpCtxSend` (one-shot), `xHttpCtxWrite` (streaming), `xHttpCtxYield` / `xHttpCtxResume` (async response), `xHttpCtxParam` (path parameters). No separate response writer handle.
+5. **Responses** — Call `xHttpCtxSend` once or use `xHttpCtxWrite` followed by `xHttpCtxEndStream`. An asynchronous handler can do this later on the same loop.
 
-6. **Defensive Limits** — Configurable limits on header size (default 8 KiB) and idle timeout (default 60 s) protect against slow clients. Violations produce appropriate 4xx error responses.
+6. **Request limits** — The default header budget is 8 KiB per request. An oversized request receives 431. An idle connection closes after 60 seconds by default.
 
 7. **Pluggable TLS** — TLS via `xHttpServerListenTls()` with `xTlsConf`. ALPN negotiation selects HTTP/1.1 or HTTP/2 over TLS. mTLS is supported when `ca` is set (verification enabled by default).
 
@@ -28,7 +28,7 @@ Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver
 graph TD
     subgraph "Application"
         APP["User Code"]
-        HANDLER["on_request / on_data / on_done"]
+        HANDLER["on_request / on_data / on_done / on_close"]
     end
 
     subgraph "xhttp Server"
@@ -51,8 +51,9 @@ graph TD
     end
 
     APP -->|"xHttpMuxHandle"| MUX
-    APP -->|"xHttpServerCreate + Listen"| SERVER
-    SERVER -->|"accept()"| CONN
+    APP -->|"Listen, ListenOn or ListenTls"| SERVER
+    SERVER --> LISTENER["xTcpListener"]
+    LISTENER -->|"accepted connection"| CONN
     SERVER -.->|"TLS handshake"| TLS
     TLS -.-> CONN
     CONN --> DETECT
@@ -92,9 +93,11 @@ graph TD
 | `xHttpDataFunc` | `int (*)(const char *data, size_t len, void *arg)` — `on_data`, request body chunks |
 | `xHttpDoneFunc` | `void (*)(xHttpCtx *ctx, void *arg)` — `on_done`, request complete |
 | `xHttpResolveFunc` | `const xHttpRouteInfo *(*)(void *router, xHttpCtx *ctx)` — maps a request to a route |
-| `xHttpRouteInfo` | Struct returned by the resolver: `on_request` / `on_data` / `on_done` / `arg` |
+| `xHttpCloseFunc` | `void (*)(xHttpCtx *ctx, void *arg)` runs when a request ends, including a disconnect |
+| `xHttpDrainedFunc` | `void (*)(void *arg)` runs when the last HTTP connection closes after shutdown |
+| `xHttpRouteInfo` | The four route callbacks and their shared argument |
 | `xHttpServerConf` | Server creation config: `resolve`, `router`, `idle_timeout_ms`, `max_header_size` |
-| `xHttpRouteConf` | Route registration for `xHttpMux`: `pattern` + the three callbacks + `arg` |
+| `xHttpRouteConf` | Route registration for `xHttpMux`: `pattern` + the four callbacks + `arg` |
 | `xTlsConf` | TLS configuration for HTTPS listeners |
 
 ### xHttpServerConf
@@ -118,7 +121,8 @@ XDEF_STRUCT(xHttpRouteConf) {
     xHttpInitFunc on_request; /* After headers (may be NULL)            */
     xHttpDataFunc on_data;    /* Per body chunk (may be NULL)           */
     xHttpDoneFunc on_done;    /* At request completion (may be NULL)    */
-    void         *arg;        /* Forwarded to all callbacks             */
+    xHttpCloseFunc on_close;  /* Before destruction or reuse           */
+    void         *arg;        /* Route argument                         */
 };
 ```
 
@@ -131,6 +135,7 @@ XDEF_STRUCT(xHttpRouteInfo) {
     xHttpInitFunc on_request;
     xHttpDataFunc on_data;
     xHttpDoneFunc on_done;
+    xHttpCloseFunc on_close;
     void         *arg;
 };
 ```
@@ -141,16 +146,25 @@ XDEF_STRUCT(xHttpRouteInfo) {
 | --- | --- | --- |
 | `xHttpServerCreate` | `xHttpServer xHttpServerCreate(const xHttpServerConf *conf)` | Create a server. `conf` may be NULL for defaults (no resolver → 404). |
 | `xHttpServerListen` | `xErrno xHttpServerListen(xHttpServer server, const char *host, uint16_t port)` | Start listening for HTTP (cleartext). |
+| `xHttpServerListenOn` | `xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener)` | Adopt a bound listener on the same event loop. |
+| `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the port bound via `Listen` or `ListenOn`, or zero when that listener is closed. |
+| `xHttpServerShutdown` | `xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Stop admission and drain existing HTTP requests. |
 | `xHttpServerListenTls` | `xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port, const xTlsConf *config)` | Start listening for HTTPS. ALPN selects H1/H2. Returns `xErrno_NotSupported` if no TLS backend was compiled. Can coexist with `Listen` on a different port. |
 | `xHttpServerDestroy` | `void xHttpServerDestroy(xHttpServer server)` | Destroy server, close all connections. Safe to call with NULL. |
+
+Call the listen and shutdown functions on the server loop. `xHttpServerListenOn` replaces the [TCP listener](../net/tcp.md)'s callback and takes ownership on success, including any pending TLS handshakes. On failure the caller keeps ownership. Choose one of `Listen` and `ListenOn` for the primary port. A separate `ListenTls` port can coexist with it.
+
+`xHttpServerShutdown` closes both listeners and idle connections. HTTP/1.1 finishes the admitted request with connection reuse disabled. HTTP/2 sends GOAWAY and finishes the admitted streams. The optional callback runs once after the remaining HTTP connections close and can run synchronously if the server is idle. It may destroy the server. A second shutdown or a new listen attempt returns `xErrno_InvalidState`. Destruction during the drain closes active connections and cancels the callback. Upgraded WebSockets live until they close or the server is destroyed.
+
+On both protocols, an admitted upload can finish during shutdown even if the handler has already replied. A successful upload reaches `on_done`, then `on_close`. The server calls `on_drained` after the last HTTP connection closes. An interrupted or rejected upload can skip `on_done`, so release request state in `on_close`.
 
 ### Configuration
 
 | Function | Description | Default |
 | --- | --- | --- |
-| `xHttpServerSetMaxHeaderSize(server, max_size)` | Set max header size. Exceeding → 431. Must be called before `Listen` / `ListenTls`. | 8192 bytes |
+| `xHttpServerSetMaxHeaderSize(server, max_size)` | Set the header budget before `Listen`, `ListenOn` or `ListenTls`. Exceeding it yields 431. | 8192 bytes |
 
-Idle timeout and max header size can also be set via `xHttpServerConf` at creation time.
+Set `idle_timeout_ms` and `max_header_size` in `xHttpServerConf` at creation time. HTTP/1.1 counts the request target, field names and values. HTTP/2 counts decoded names and values, including pseudo-headers, separately for each stream. Exceeding the limit on one HTTP/2 stream leaves the others available.
 
 ### Mux (built-in router)
 
@@ -175,10 +189,13 @@ Routes are matched in registration order (first match wins). Path segments suppo
 | `xHttpCtxSetStatus` | `void xHttpCtxSetStatus(xHttpCtx *ctx, int code)` | Set HTTP status (default 200). |
 | `xHttpCtxSetHeader` | `xErrno xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value)` | Add a response header. Call before `Send` or the first `Write`. |
 | `xHttpCtxSend` | `xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len)` | Send a complete response (status + headers + body). Mutually exclusive with `Write`. May only be called once. |
-| `xHttpCtxWrite` | `xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len)` | Write streaming response data (no Content-Length). First call flushes status + headers. Mutually exclusive with `Send`. Stream is auto-ended when `on_done` returns. |
-| `xHttpCtxYield` | `void xHttpCtxYield(xHttpCtx *ctx)` | Prevent the auto-200 sent when `on_done` returns without writing. Use when the response will be sent later from another callback. |
-| `xHttpCtxResume` | `void xHttpCtxResume(xHttpCtx *ctx)` | Resume a yielded connection after sending the response. |
+| `xHttpCtxWrite` | `xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len)` | Start or extend a streaming response. The first call writes the headers. |
+| `xHttpCtxEndStream` | `xErrno xHttpCtxEndStream(xHttpCtx *ctx)` | Finish a streaming response after the last write. |
+| `xHttpCtxSetUser` | `xErrno xHttpCtxSetUser(xHttpCtx *ctx, void *user)` | Set the per-request argument passed to `on_data` and `on_done`. |
+| `xHttpCtxUser` | `void *xHttpCtxUser(xHttpCtx *ctx)` | Retrieve the per-request argument. `on_close` receives the route argument. |
 | `xHttpCtxParam` | `const char *xHttpCtxParam(xHttpCtx *ctx, const char *name, size_t *len)` | Look up a path parameter by name. Returns a pointer (NOT NUL-terminated) and sets `*len`, or NULL if not found. |
+
+An accepted write may still be buffered. A permanent transport error during the call returns `xErrno_SysError` and closes the connection. A later write failure also closes it and releases the request through `on_close`. The drain callback reports that all HTTP connections have closed. It cannot confirm delivery to a peer that disconnected.
 
 ### TLS Configuration
 
@@ -189,55 +206,74 @@ Routes are matched in registration order (first match wins). Path segments suppo
 | `ca` | Path to CA cert file for client verification (optional — enables mTLS). |
 | `skip_verify` | Non-zero to skip peer verification. Default 0 (verify enabled). |
 
-When `ca` is set and `skip_verify` is 0, the server performs mTLS — clients must present a valid certificate signed by the specified CA.
+With the default `skip_verify = 0`, the server requires a client certificate. Set `ca` to the CA that issues those certificates. For one-way TLS set `skip_verify = 1` on the **server**. The client independently verifies the server certificate.
 
 ## Usage Examples
 
-### Minimal server
+### Minimal server with graceful shutdown
+
+The loop delivers SIGINT to `stop_accepting`. The callback asks the server to drain. The loop stops once the server reports completion.
 
 ```c
+#include <signal.h>
 #include <stdio.h>
+
 #include <x/base/event.h>
 #include <x/http/server.h>
 
-static int on_hello(xHttpCtx *ctx, void *arg) {
+static void on_hello(xHttpCtx *ctx, void *arg) {
     (void)arg;
     xHttpCtxSetHeader(ctx, "Content-Type", "text/plain");
     xHttpCtxSend(ctx, "Hello, World!\n", 14);
-    return 0;
+}
+
+static void drained(void *arg) {
+    xEventLoopStop(arg);
+}
+
+static void stop_accepting(int signo, void *arg) {
+    (void)signo;
+    xHttpServerShutdown(arg, drained, xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpMux mux = xHttpMuxCreate();
-    xHttpRouteConf route = {
-        .pattern    = "GET /hello",
-        .on_request = on_hello,
-    };
-    xHttpMuxHandle(mux, &route);
-
-    xHttpServerConf sconf = {0};
-    sconf.resolve = xHttpMuxResolve;
-    sconf.router  = mux;
-
-    xHttpServer server = xHttpServerCreate(&sconf);
-    xHttpServerListen(server, "0.0.0.0", 8080);
-
-    printf("Listening on :8080\n");
-    xEventLoopRun(loop);
-
+    xHttpRouteConf route = {.pattern = "GET /hello", .on_done = on_hello};
+    xHttpServerConf conf = {.resolve = xHttpMuxResolve, .router = mux};
+    xHttpServer server = xHttpServerCreate(&conf);
+    int ready = mux && server && xHttpMuxHandle(mux, &route) == xErrno_Ok &&
+                xHttpServerListen(server, "127.0.0.1", 8080) == xErrno_Ok &&
+                xSignal(SIGINT, stop_accepting, server) == xErrno_Ok;
+    if (ready) {
+        printf("Listening on 127.0.0.1:8080\n");
+        xEventLoopRun(loop, X_RUN_DEFAULT);
+        xSignal(SIGINT, NULL, NULL);
+    }
     xHttpServerDestroy(server);
     xHttpMuxDestroy(mux);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return ready ? 0 : 1;
+}
+```
+
+To use an existing listener, replace the listen call above with `xHttpServerListenOn(server, listener)`. Transfer ownership only after routing is ready. The following helper consumes a listener on either outcome.
+
+```c
+static xErrno serve_bound(xHttpServer server, xTcpListener listener) {
+    xErrno rc = xHttpServerListenOn(server, listener);
+    if (rc != xErrno_Ok) xTcpListenerDestroy(listener);
+    return rc;
 }
 ```
 
 ### Echo server with streaming upload
 
-`on_data` collects the request body; `on_done` sends the response once the body is fully received.
+Each request owns a separate buffer. This example accepts up to 1 MiB. `on_done` sends the response and `on_close` releases the buffer, including on interrupted uploads.
 
 ```c
 #include <stdio.h>
@@ -251,8 +287,17 @@ struct Echo {
     size_t len, cap;
 };
 
+static int on_request(xHttpCtx *ctx, void *arg) {
+    (void)arg;
+    struct Echo *e = calloc(1, sizeof(*e));
+    if (!e) return 1;
+    xHttpCtxSetUser(ctx, e);
+    return 0;
+}
+
 static int on_data(const char *data, size_t len, void *arg) {
     struct Echo *e = arg;
+    if (len > 1024 * 1024 - e->len) return 1;
     if (e->len + len > e->cap) {
         size_t ncap = e->cap ? e->cap * 2 : 1024;
         while (ncap < e->len + len) ncap *= 2;
@@ -271,43 +316,47 @@ static void on_done(xHttpCtx *ctx, void *arg) {
     xHttpCtxSetStatus(ctx, 200);
     xHttpCtxSetHeader(ctx, "Content-Type", "application/octet-stream");
     xHttpCtxSend(ctx, e->buf ? e->buf : "", e->len);
+}
+
+static void on_close(xHttpCtx *ctx, void *arg) {
+    (void)arg;
+    struct Echo *e = xHttpCtxUser(ctx);
+    if (!e) return;
+    xHttpCtxSetUser(ctx, NULL);
     free(e->buf);
     free(e);
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpMux mux = xHttpMuxCreate();
 
     xHttpRouteConf route = {
         .pattern = "POST /echo",
+        .on_request = on_request,
         .on_data = on_data,
         .on_done = on_done,
+        .on_close = on_close,
     };
-    xHttpMuxHandle(mux, &route);
-
-    xHttpServerConf sconf = {0};
-    sconf.resolve = xHttpMuxResolve;
-    sconf.router  = mux;
-
-    xHttpServer server = xHttpServerCreate(&sconf);
-    xHttpServerListen(server, "0.0.0.0", 9090);
-
-    printf("Echo on :9090\n");
-    xEventLoopRun(loop);
-
+    xHttpServerConf conf = {.resolve = xHttpMuxResolve, .router = mux};
+    xHttpServer server = xHttpServerCreate(&conf);
+    int ready = mux && server && xHttpMuxHandle(mux, &route) == xErrno_Ok &&
+                xHttpServerListen(server, "127.0.0.1", 9090) == xErrno_Ok;
+    if (ready) xEventLoopRun(loop, X_RUN_DEFAULT);
     xHttpServerDestroy(server);
     xHttpMuxDestroy(mux);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return ready ? 0 : 1;
 }
 ```
 
-> When `on_done` is called, the request body has been fully delivered via `on_data`. Allocate the per-request state in `on_request` (or lazily in `on_data`) and free it in `on_done`.
-
 ### Path parameters
+
+This route accepts a numeric user ID. The parameter is a byte range, so the handler checks its length and uses a precision when formatting it.
 
 ```c
 static int on_get_user(xHttpCtx *ctx, void *arg) {
@@ -315,11 +364,20 @@ static int on_get_user(xHttpCtx *ctx, void *arg) {
     size_t id_len = 0;
     const char *id = xHttpCtxParam(ctx, "id", &id_len);
 
+    int valid = id && id_len > 0 && id_len <= 100;
+    for (size_t i = 0; valid && i < id_len; ++i)
+        valid = id[i] >= '0' && id[i] <= '9';
+    if (!valid) {
+        xHttpCtxSetStatus(ctx, 400);
+        xHttpCtxSend(ctx, NULL, 0);
+        return 0;
+    }
     char body[128];
     int n = snprintf(body, sizeof(body),
                      "{\"user_id\": \"%.*s\"}\n", (int)id_len, id);
 
     xHttpCtxSetHeader(ctx, "Content-Type", "application/json");
+    if (n < 0 || (size_t)n >= sizeof(body)) return 1;
     xHttpCtxSend(ctx, body, (size_t)n);
     return 0;
 }
@@ -342,7 +400,7 @@ static int on_events(xHttpCtx *ctx, void *arg) {
 
     xHttpCtxWrite(ctx, "data: hello\n\n", 13);
     xHttpCtxWrite(ctx, "data: world\n\n", 13);
-    /* Stream auto-ends when on_request returns. */
+    xHttpCtxEndStream(ctx);
     return 0;
 }
 
@@ -353,25 +411,39 @@ xHttpRouteConf route = {
 xHttpMuxHandle(mux, &route);
 ```
 
-For long-lived streams driven by external events, call `xHttpCtxYield(ctx)` in `on_request`, write chunks from other callbacks with `xHttpCtxWrite`, and call `xHttpCtxResume(ctx)` when finished (see [Yielded responses](#yielded-responses) below).
+### Deferred responses
 
-### Yielded responses
-
-When the response cannot be sent synchronously from `on_request`/`on_done` — for example, it depends on another async operation (a database query, a sub-request via `xHttpClient`) — call `xHttpCtxYield(ctx)` to prevent the auto-200, then later call `xHttpCtxSend` (or `xHttpCtxWrite` + `xHttpCtxResume`) from a callback.
+A callback can return while the response is pending. Finish it on the same loop with `xHttpCtxSend` or with `xHttpCtxWrite` followed by `xHttpCtxEndStream`. Keep the context only until the request ends. Use `on_close` to cancel a timer or other outstanding operation when a client disconnects.
 
 ```c
-static int on_start_async(xHttpCtx *ctx, void *arg) {
-    (void)arg;
-    xHttpCtxYield(ctx);                      /* don't auto-respond on return */
-
-    /* Stash ctx somewhere and continue the work from another callback.
-     * When ready:
-    xHttpCtxSetHeader(ctx, "Content-Type", "text/plain");
+static void send_later(void *arg) {
+    xHttpCtx *ctx = arg;
+    xHttpCtxSetUser(ctx, NULL);
     xHttpCtxSend(ctx, "done\n", 5);
-    xHttpCtxResume(ctx);
-     */
-    return 0;
 }
+
+static void defer_reply(xHttpCtx *ctx, void *arg) {
+    (void)arg;
+    xTimer timer = xTimerStart(send_later, ctx, NULL, 50, 0);
+    if (timer) {
+        xHttpCtxSetUser(ctx, timer);
+    } else {
+        xHttpCtxSetStatus(ctx, 500);
+        xHttpCtxSend(ctx, NULL, 0);
+    }
+}
+
+static void cancel_reply(xHttpCtx *ctx, void *arg) {
+    (void)arg;
+    xTimer timer = xHttpCtxUser(ctx);
+    if (timer) xTimerStop(timer);
+}
+
+xHttpRouteConf delayed = {
+    .pattern = "GET /later",
+    .on_done = defer_reply,
+    .on_close = cancel_reply,
+};
 ```
 
 ### HTTPS server
@@ -389,6 +461,7 @@ xHttpServer server = xHttpServerCreate(&sconf);
 xTlsConf tls = {
     .cert = "/path/to/server.pem",
     .key  = "/path/to/server-key.pem",
+    .skip_verify = 1, /* Server accepts clients without a client certificate. */
 };
 xHttpServerListenTls(server, "0.0.0.0", 8443, &tls);
 ```
@@ -425,6 +498,7 @@ static int on_count(xHttpCtx *ctx, void *arg) {
     char body[64];
     int n = snprintf(body, sizeof(body), "{\"count\": %d}\n", s->counter);
     xHttpCtxSetHeader(ctx, "Content-Type", "application/json");
+    if (n < 0 || (size_t)n >= sizeof(body)) return 1;
     xHttpCtxSend(ctx, body, (size_t)n);
     return 0;
 }
@@ -473,13 +547,13 @@ xHttpServer server = xHttpServerCreate(&sconf);
 ## Best Practices
 
 - **Don't block in handlers.** All callbacks run on the event loop thread. Blocking delays every other connection.
-- **Always call `xHttpCtxSend()` or `xHttpCtxWrite()`.** If `on_done` returns without writing, a default 200 OK with empty body is sent automatically — but it's better to be explicit.
+- **Complete each response.** Returning from `on_done` leaves an unfinished response pending until you finish it, the connection closes or the idle timeout expires.
 - **Don't mix `Send` and `Write`.** `Send` is for one-shot responses (sets `Content-Length`); `Write` is for streaming (no `Content-Length`). They are mutually exclusive.
-- **Use `xHttpCtxYield()` for async responses.** It prevents the auto-200 and lets you respond from a later callback. Always pair with `xHttpCtxResume()` when done.
-- **Configure limits before listening.** `xHttpServerSetMaxHeaderSize()` and the `idle_timeout_ms` / `max_header_size` fields of `xHttpServerConf` must be set before `Listen` / `ListenTls`.
-- **Register routes before listening.** Add all `xHttpMuxHandle()` calls before `xHttpServerListen()` — the mux is read on every request.
-- **Free per-request state in `on_done`.** Memory allocated in `on_request` or `on_data` for a single request should be freed in `on_done`.
-- **Copy data you need to keep.** `xHttpCtx` pointers (`method`, `url`, `headers`) and the `data` pointer in `on_data` are valid only during the callback.
+- **End streaming responses** with `xHttpCtxEndStream()` after the last chunk.
+- **Configure limits before listening.** To change the header budget after creating the server, call `xHttpServerSetMaxHeaderSize()` before attaching a listener.
+- **Register routes before listening.** Finish the `xHttpMuxHandle()` calls before `Listen`, `ListenOn` or `ListenTls`. The server consults the mux on every request.
+- **Release per-request state** in `on_close`. An interrupted upload can skip `on_done`.
+- **Respect borrowed data.** Copy `on_data` bytes before the callback returns. The request context and its method, URL, headers and parameters are available through `on_close`. A deferred send can trigger that callback before returning.
 - **Destroy server before event loop.** `xHttpServerDestroy()` closes all connections and frees all resources.
 
 ## Comparison with Other Libraries
@@ -502,6 +576,8 @@ xHttpServer server = xHttpServerCreate(&sconf);
 
 ### Connection Lifecycle
 
+The next two diagrams follow an HTTP/1.1 handler that replies from `on_done`. A handler can also reply early or defer the response. HTTP/2 tracks each stream separately and dispatches completed uploads after `nghttp2_session_mem_recv()` returns.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Accepted: accept() on listen fd
@@ -513,12 +589,12 @@ stateDiagram-v2
     Resolve --> ErrorSent: NULL → 404
     HandlerRunning --> StreamingBody: on_data chunks
     StreamingBody --> HandlerDone: on_done fires
-    HandlerDone --> ResponseQueued: xHttpCtxSend / Write
-    ResponseQueued --> Flushing: conn_try_flush()
+    HandlerDone --> ResponseQueued: xHttpCtxSend
+    ResponseQueued --> Flushing: xHttpConnTryFlush()
     Flushing --> KeepAlive: All written + keep-alive
     Flushing --> Backpressure: EAGAIN (register Write)
     Backpressure --> Flushing: Write event fires
-    KeepAlive --> Reading: Reset parser state
+    KeepAlive --> Reading: on_close and reset parser
     Flushing --> Closed: All written + !keep-alive
     ErrorSent --> Closed: Error responses close connection
 
@@ -546,12 +622,15 @@ sequenceDiagram
     Parser->>Bufs: on_url → xBufferAppend(url)
     Parser->>Bufs: on_header_field → xBufferAppend(headers_raw)
     Parser->>Bufs: on_header_value → xBufferAppend(headers_raw)
-    Proto->>Handler: on_request(ctx) [headers complete]
+    Proto->>Router: resolve(router, ctx)
+    Router-->>Proto: route
+    Proto->>Handler: on_request(ctx, route_arg)
     Parser->>Handler: on_body → on_data(chunk)
     Parser->>Proto: on_message_complete
-    Proto->>Handler: on_done(ctx)
-    Handler->>Conn: xHttpCtxSend / xHttpCtxWrite
+    Conn->>Handler: on_done(ctx, arg)
+    Handler->>Conn: xHttpCtxSend
     Conn->>Client: HTTP response (async flush)
+    Conn->>Handler: on_close(ctx, route_arg)
 ```
 
 ### Routing
@@ -563,23 +642,23 @@ sequenceDiagram
 
 ### Response Serialization
 
-When `xHttpCtxSend()` is called:
+For an HTTP/1.1 response, `xHttpCtxSend()` writes the following fields in order.
 
 1. Status line (`HTTP/1.1 <code> <reason>\r\n`) is written to the `xIOBuffer`.
 2. `Content-Length` header is added automatically.
-3. `Connection: keep-alive` or `Connection: close` is added based on the parser's determination.
-4. User-set headers are appended.
+3. The server chooses `Connection: keep-alive` or `Connection: close` based on the request and shutdown state.
+4. User-set headers are appended, excluding `Connection`.
 5. Header section is terminated with `\r\n`.
 6. Body is appended.
-7. `conn_try_flush()` attempts an immediate `writev()`. If `EAGAIN`, the socket is registered for write events and flushing continues asynchronously.
+7. `xHttpConnTryFlush()` attempts an immediate write through the transport. On `EAGAIN`, the loop resumes the write when the socket becomes writable.
 
-For `xHttpCtxWrite()`, the first call flushes status + headers (with `Transfer-Encoding: chunked` for HTTP/1.1); subsequent calls append chunked data. For HTTP/2, `xHttpCtxWrite` submits DATA frames.
+The first `xHttpCtxWrite()` sends the status and headers. HTTP/1.1 streams send raw bytes and signal the end with connection close. HTTP/2 streams use DATA frames. Finish both with `xHttpCtxEndStream()`.
 
 ### Keep-Alive & Pipelining
 
 - HTTP/1.1 connections default to keep-alive. After a response is fully flushed, the parser is reset and the connection waits for the next request.
-- The parser is paused on `on_message_complete` to prevent parsing the next pipelined request before the current response is sent.
-- Error responses always set `Connection: close`.
+- The parser pauses at the message boundary and saves any pipelined bytes. Once the upload is complete and the response is written, `on_close` runs before the context is reused for the next request.
+- HTTP/1.1 errors generated by the parser or mux set `Connection: close`. A response status set by the application follows the connection's normal reuse policy.
 
 ### HTTP/2 Support (h2c Prior Knowledge)
 

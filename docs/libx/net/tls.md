@@ -33,7 +33,7 @@ Unified TLS configuration for both client and server.
 
 ### xTlsCtx
 
-Opaque handle to a shared TLS context. Created by `xTlsCtxCreate()`, used by both server-side listeners (`xTcpListenerConf.tls_ctx`) and client-side connectors (`xTcpConnectConf.tls_ctx`, `xWsConnectConf.tls_ctx`). Shared across all connections that use the same context. Destroyed by `xTlsCtxDestroy()`. Supports certificate hot-reload via `xTlsCtxReload()`.
+Opaque, reference-counted handle to a shared TLS context. Use `xTlsCtxCreate()` to load a configuration, `xTlsCtxReload()` to update certificates and `xTlsCtxDestroy()` to release the caller's reference.
 
 ### xTlsCtxCreate
 
@@ -43,7 +43,7 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *conf);
 
 Create a shared TLS context. Loads the certificate (if provided), private key (if provided), optional CA, and optional ALPN list. The returned context can be shared across all connections that use the same TLS configuration.
 
-- `conf` — TLS configuration (must not be NULL). For server-side use, `cert` and `key` are required. For client-side use, only `ca` (or defaults) is needed.
+- `conf` — Pass a valid configuration. Supplying both `cert` and `key` selects server mode. With peer verification enabled, a server requires a trusted client certificate. Set `ca` to the client CA. In client mode, `ca` selects a trust store for the server certificate.
 - Returns a TLS context handle, or `NULL` on failure.
 
 ### xTlsCtxDestroy
@@ -52,7 +52,10 @@ Create a shared TLS context. Loads the certificate (if provided), private key (i
 void xTlsCtxDestroy(xTlsCtx ctx);
 ```
 
-Destroy a shared TLS context and release all resources. Safe to call with `NULL` (no-op). Must only be called after all connections using this context have been closed.
+Release one reference. Passing `NULL` is safe. The final release frees the context.
+
+- TCP connectors and listeners retain a supplied `tls_ctx` during submission. Release your reference after `xTcpConnect()`, `xTcpConnectManaged()` or `xTcpListenerCreate()` returns. Each established TLS transport keeps its own reference. See the [shared context example](tcp.md#tls-client-shared-context).
+- The WebSocket connector borrows `xWsConnectConf.tls_ctx` while it establishes a connection. Keep the supplied context alive through the connection callback.
 
 ### xTlsCtxReload
 
@@ -151,7 +154,7 @@ xHttpClient client = xHttpClientCreate(&conf);
 
 ## Relationship with Other Modules
 
-- **xnet** — `xTlsCtxCreate()` / `xTlsCtxDestroy()` / `xTlsCtxReload()` are declared in `tls.h` and implemented in the TLS backend files (`transport_openssl.c`, `transport_mbedtls.c`). The TCP listener uses `xTlsCtx` via `xTcpListenerConf.tls_ctx`, and the TCP connector uses it via `xTcpConnectConf.tls_ctx`.
+- **xnet** — `tls.h` declares the context API implemented in `tls_openssl.c` and `tls_mbedtls.c`. The TCP listener accepts `xTcpListenerConf.tls_ctx` and the connector accepts `xTcpConnectConf.tls_ctx`.
 - **xhttp** — The HTTP server calls `xTlsCtxCreate()` internally when `xHttpServerListenTls()` is invoked, automatically setting ALPN to `{"h2", "http/1.1"}`. The HTTP client uses libcurl for TLS management and consumes `xTlsConf` directly. The WebSocket client supports both `xTlsConf` (auto-creates a context) and a pre-created `xTlsCtx` (shared across connections) via `xWsConnectConf.tls_ctx`. See the [TLS Deployment Guide](../http/tls.md) for end-to-end examples.
 
 ## Security Notes

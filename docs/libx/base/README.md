@@ -14,7 +14,7 @@ xbase is designed to be the "kernel" that higher-level libx modules (xbuf, xhttp
 
 3. **Zero Allocation in the Hot Path** — Data structures like the MPSC queue and min-heap are designed to avoid dynamic allocation during normal operation. Memory is pre-allocated or embedded in user structs.
 
-4. **Thread-Safety Where It Matters** — APIs that are expected to be called cross-thread (e.g., `xEventWake`, `xTimerSubmitAfter`, `xMpscPush`) are explicitly designed to be thread-safe. Single-threaded APIs are documented as such.
+4. **Cross-thread submissions** — Use `xEventLoopPost()` to run a callback on the owner thread or `xEventLoopWake()` to interrupt a wait. Start timers on the owner thread with its loop bound.
 
 5. **vtable-Driven Lifecycle** — The memory module uses a virtual table pattern (ctor/dtor/retain/release) to provide reference-counted object management in pure C, inspired by Objective-C's retain/release model.
 
@@ -26,10 +26,10 @@ xbase is designed to be the "kernel" that higher-level libx modules (xbuf, xhttp
 graph TD
     subgraph "High-Level Services"
         EVENT["event.h<br/>Event Loop"]
-        TIMER["timer.h<br/>Monotonic Timer"]
+        TIMER["event.h<br/>Monotonic Timers"]
         TASK["task.h<br/>N:M Task Model"]
         SOCKET["socket.h<br/>Async Socket"]
-        CMD["cmd.h<br/>Command Executor"]
+        CMD["command.h<br/>Command Executor"]
     end
 
     subgraph "Infrastructure"
@@ -58,8 +58,8 @@ graph TD
     SOCKET -->|"idle timeout"| EVENT
 
     TIMER -->|"schedules entries"| HEAP
-    TIMER -->|"poll-mode queue"| MPSC
-    TIMER -->|"push-mode dispatch"| TASK
+    TIMER -->|"ready timers"| LIST
+    EVENT -->|"posts and work completions"| MPSC
     TIMER -->|"reads clock"| TIME
 
     MPSC -->|"CAS operations"| ATOMIC
@@ -98,7 +98,7 @@ graph TD
 | Header | Document | Description |
 | --- | --- | --- |
 | [`event.h`](event.md) | [event.md](event.md) | Cross-platform event loop (edge-triggered) — kqueue / epoll / poll backends with built-in timer and thread-pool integration |
-| [`timer.h`](timer.md) | [timer.md](timer.md) | Monotonic timer with push (thread-pool) and poll (lock-free MPSC) fire modes |
+| [`event.h`](event.md#timers) | [Timers](event.md#timers) | One-shot and repeating timers dispatched on the owner loop |
 | [`task.h`](task.md) | [task.md](task.md) | N:M task model — lightweight tasks multiplexed onto a configurable thread pool |
 | [`socket.h`](socket.md) | [socket.md](socket.md) | Async socket abstraction with idle-timeout support over xEventLoop |
 | [`memory.h`](memory.md) | [memory.md](memory.md) | Reference-counted allocation with vtable-driven lifecycle (ctor/dtor/retain/release) |
@@ -118,16 +118,16 @@ graph TD
 | `base64.h` | [base64.md](base64.md) | Base64 encode/decode (RFC 4648) — standard and URL-safe alphabets, with or without `=` padding |
 | `random.h` | [random.md](random.md) | Cross-platform cryptographically secure random bytes — `getrandom` / `getentropy` / `BCryptGenRandom` with `/dev/urandom` fallback |
 | `time.h` | — | Time utilities: `xMonoMs()` (monotonic) and `xWallMs()` (wall-clock) in milliseconds |
-| `cmd.h` | [cmd.md](cmd.md) | Async command executor over xEventLoop — spawn child processes with stdout/stderr capture, streaming, discard, and PTY modes |
+| `command.h` | [command.md](command.md) | Async command executor over xEventLoop — spawn child processes with stdout/stderr capture, streaming, discard, and PTY modes |
 | `flag.h` | [flag.md](flag.md) | POSIX/GNU-style command-line flag parser — typed storage, auto-generated `--help`, choice validation, counter and positional support |
-| `fiber.h` | [fiber.md](fiber.md) | Cross-platform lightweight fibers (stackful coroutines) — independent stacks with guard pages, `_setjmp`/`_longjmp` on Unix, `CreateFiber`/`SwitchToFiber` on Windows |
+| `fiber.h` | [fiber.md](fiber.md) | Stackful fibers with independent stacks, `swapcontext` on Unix and `CreateFiber`/`SwitchToFiber` on Windows |
 
 ## How to Choose
 
 | I need to… | Use |
 | --- | --- |
 | React to I/O readiness on file descriptors | [`event.h`](event.md) — register fds and get edge-triggered callbacks |
-| Schedule delayed or periodic work | [`timer.h`](timer.md) — standalone timer, or use `xEventLoopTimerAfter()` for event-loop-integrated timers |
+| Schedule delayed or periodic work | [`xTimerStart()`](event.md#timers) on the current loop |
 | Run CPU-bound work off the main thread | [`task.h`](task.md) — submit to a thread pool, optionally collect results |
 | Post a callback to the event loop from another thread | [`event.h`](event.md) — `xEventLoopPost()` for zero-overhead cross-thread dispatch |
 | Manage non-blocking TCP/UDP connections | [`socket.h`](socket.md) — wraps socket + event loop + idle timeout |
@@ -145,7 +145,7 @@ graph TD
 | Perform atomic read-modify-write | [`atomic.h`](atomic.md) — macro wrappers over compiler builtins |
 | Get current time in milliseconds | `time.h` — `xMonoMs()` for elapsed time, `xWallMs()` for wall-clock |
 | Read/write through abstract I/O interfaces | [`io.h`](io.md) — `xReader` / `xWriter` + helpers like `xReadFull`, `xReadAll` |
-| Submit a shell command asynchronously | [`cmd.h`](cmd.md) — `xCommandExecutorSubmit()` with capture, stream, or discard output modes |
+| Submit a shell command asynchronously | [`command.h`](command.md) — `xCommandExecutorSubmit()` with capture, stream, or discard output modes |
 | Parse command-line arguments | [`flag.h`](flag.md) — `xFlagAddString / Int / Bool / Choice / Counter / Positional` + `xFlagParse` with auto-generated `--help` |
 | Yield and resume execution contexts cooperatively | [`fiber.h`](fiber.md) — `xFiberCreate` / `xFiberSwitch` / `xFiberDestroy`, integrate with `xEventLoop` for async I/O |
 
@@ -163,19 +163,16 @@ static void on_timer(void *arg) {
 }
 
 int main(void) {
-    // Create an event loop
     xEventLoop loop = xEventLoopCreate();
     if (!loop) return 1;
+    xEventLoopEnter(loop);
 
-    // Schedule a timer to fire after 1 second
-    xEventLoopTimerAfter(loop, on_timer, loop, 1000);
+    xTimer timer = xTimerStart(on_timer, loop, NULL, 1000, 0);
+    if (timer) xEventLoopRun(loop, X_RUN_DEFAULT);
 
-    // Run the event loop (blocks until xEventLoopStop is called)
-    xEventLoopRun(loop);
-
-    // Clean up
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return timer ? 0 : 2;
 }
 ```
 
@@ -211,5 +208,5 @@ graph LR
 
 - **xbuf** — Buffer module. `xIOBuffer` uses xbase's `atomic.h` for lock-free block pool management. xhttp uses both xbase and xbuf together.
 - **xhttp** — The async HTTP client is built on top of xbase's event loop (`xEventLoop`) and timer infrastructure, and uses xbuf for response buffering.
-- **xnet** — The networking primitives module. The async DNS resolver uses xbase's event loop for thread-pool offload (`xEventLoopSubmit`) and `atomic.h` for the cancellation flag. Cross-thread notifications (e.g., ICE/TURN completions) can use `xEventLoopPost()` to avoid thread-pool overhead.
+- **xnet** — The async DNS resolver offloads name resolution with `xWorkSubmit()`. Cross-thread notifications can use `xEventLoopPost()` to schedule a callback on the loop.
 - **xlog** — The async logger uses xbase's event loop for timer-based flushing and the MPSC queue for lock-free log message passing from application threads to the logger thread.

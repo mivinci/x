@@ -4,7 +4,7 @@
 
 libx++ smart pointers (`Arc`, `Rc`, `Own`, `Box`) accept an optional `Allocator` template parameter that controls how the control block (or the pointed-to object) is allocated and deallocated. The default `GlobalAllocator` uses `::operator new` / `::operator delete` and is empty (zero overhead via EBO).
 
-The protocol is modeled after Rust's `std::alloc::Allocator` trait: `allocate` returns a fat-pointer `Span<uint8_t>` (pointer + actual size), `deallocate` takes a `Layout` (size + align), and `grow`/`shrink` are optional with default implementations provided.
+The protocol is modeled after Rust's `std::alloc::Allocator` trait: `allocate` returns a fat-pointer `Span<uint8_t>` (pointer + actual size), and `deallocate` releases a block using the same `Layout`.
 
 ## Design Philosophy
 
@@ -28,12 +28,10 @@ graph TD
         E["AllocError (empty)"]
         A["Allocator::allocate(Layout) const → Result&lt;Span, AllocError&gt;"]
         D["Allocator::deallocate(void*, Layout) const noexcept"]
-        G["Allocator::grow / shrink (optional)"]
         A --> L
         A --> S
         A --> E
         D --> L
-        G --> L
     end
 
     subgraph "GlobalAllocator (default)"
@@ -83,7 +81,7 @@ struct GlobalAllocator {
 };
 ```
 
-Uses C++17 aligned `::operator new` / `::operator delete` when available; falls back to non-aligned on C++11.
+For ordinary alignment, `GlobalAllocator` uses `::operator new` and `::operator delete`. With C++17 aligned allocation support, requests above `__STDCPP_DEFAULT_NEW_ALIGNMENT__` use the matching aligned overloads. This follows the allocation rules of `new T` for pointers adopted by `Own<T>` or `Box<T>`. In C++11 the global allocator supports fundamental alignment.
 
 ## API Reference
 
@@ -96,14 +94,19 @@ Uses C++17 aligned `::operator new` / `::operator delete` when available; falls 
 
 ### Optional methods
 
-| Signature | Description |
-| --- | --- |
-| `Result<Span<uint8_t>, AllocError> grow(void *ptr, Layout old_l, Layout new_l) const` | Grow an existing allocation. If not provided, `default_grow` (allocate + memcpy + deallocate) is used. |
-| `Result<Span<uint8_t>, AllocError> shrink(void *ptr, Layout old_l, Layout new_l) const` | Shrink an existing allocation. If not provided, `default_shrink` is used. |
+The allocator protocol currently requires only `allocate()` and `deallocate()`.
+An allocator may provide a `grow()` or `shrink()` method for its own raw-buffer
+use, but `Vec`, `Arc`, `Rc`, `Box`, and `Own` do not dispatch to those optional
+methods.
 
 ### Default grow / shrink
 
-Free functions that implement grow/shrink as allocate + memcpy + deallocate. Used when the allocator doesn't provide its own.
+The free functions allocate a new block, copy the retained bytes, and release
+the original allocation. They operate on raw byte storage; callers using typed
+objects must manage element lifetime separately. `Vec` does not call these
+helpers because non-trivial objects require move construction rather than
+bytewise copying. `default_grow` and `default_shrink` remain available for
+plain byte buffers and allocator tests.
 
 ```cpp
 template <class A>
@@ -128,10 +131,13 @@ Result<Span<uint8_t>, AllocError> default_shrink(const A &alloc, void *ptr,
 
 ## Usage Examples
 
+These snippets use `<xpp/arc.h>`, `<xpp/own.h>`, `<atomic>`, `<cassert>`,
+`<cstdio>`, `<new>` and `<string>`. Run the statements inside a function.
+
 ### Arc with default allocator
 
 ```cpp
-auto a = Arc<std::string>::make("hello");
+auto a = xpp::Arc<std::string>::make("hello");
 // sizeof(a) == sizeof(std::string*)
 ```
 
@@ -145,16 +151,14 @@ struct CountingAllocator {
   CountingAllocator(std::atomic<int> *a, std::atomic<int> *d) : allocs(a), deallocs(d) {}
 
   xpp::Result<xpp::Span<uint8_t>, xpp::AllocError> allocate(xpp::Layout layout) const {
-    void *p = ::operator new(layout.size);
-    if (!p) return xpp::Result<xpp::Span<uint8_t>, xpp::AllocError>(xpp::err, xpp::AllocError{});
-    allocs->fetch_add(1, std::memory_order_relaxed);
-    return xpp::Result<xpp::Span<uint8_t>, xpp::AllocError>(
-        xpp::ok, xpp::Span<uint8_t>(static_cast<uint8_t *>(p), layout.size));
+    auto block = xpp::GlobalAllocator{}.allocate(layout);
+    if (block.is_ok()) allocs->fetch_add(1, std::memory_order_relaxed);
+    return block;
   }
 
-  void deallocate(void *ptr, xpp::Layout) const {
+  void deallocate(void *ptr, xpp::Layout layout) const noexcept {
     deallocs->fetch_add(1, std::memory_order_relaxed);
-    ::operator delete(ptr);
+    xpp::GlobalAllocator{}.deallocate(ptr, layout);
   }
 };
 
@@ -162,12 +166,12 @@ std::atomic<int> allocs{0}, deallocs{0};
 CountingAllocator alloc(&allocs, &deallocs);
 
 {
-  auto a = Arc<int, CountingAllocator>::make(alloc, 42);  // SFINAE: alloc detected
-  EXPECT_EQ(allocs.load(), 1);
+  auto a = xpp::Arc<int, CountingAllocator>::make(alloc, 42);  // SFINAE: alloc detected
+  assert(allocs.load() == 1);
   auto b = a.clone();                                       // no new alloc — shares inner
-  EXPECT_EQ(allocs.load(), 1);
+  assert(allocs.load() == 1);
 }
-EXPECT_EQ(deallocs.load(), 1);
+assert(deallocs.load() == 1);
 ```
 
 ### Own / Box with custom allocator
@@ -187,33 +191,31 @@ xpp::Own<FILE, FileAlloc> file(fopen("data.txt", "r"), FileAlloc{});
 
 ```cpp
 struct Logger {
-  explicit Logger(GlobalAllocator) {}  // first ctor arg convertible to Allocator
+  explicit Logger(xpp::GlobalAllocator) {}  // first ctor arg convertible to Allocator
 };
 
-// make(GlobalAllocator{}) would be ambiguous — SFINAE treats it as the alloc.
-// Use make_in to force the alloc interpretation:
-auto a = Arc<Logger>::make_in(GlobalAllocator{}, GlobalAllocator{});
-//                     ^ alloc         ^ Logger ctor arg
+// The first argument selects the allocator, the second constructs Logger.
+auto a = xpp::Arc<Logger>::make_in(xpp::GlobalAllocator{}, xpp::GlobalAllocator{});
 ```
 
 ### grow / shrink
 
 ```cpp
-// Default implementation (allocate + memcpy + deallocate):
-auto r = xpp::default_grow(alloc, old_ptr, old_layout, new_layout);
-
-// Custom implementation (e.g. in-place realloc):
-struct ReallocAllocator {
-  // ... allocate / deallocate ...
-
-  xpp::Result<xpp::Span<uint8_t>, xpp::AllocError> grow(void *ptr, xpp::Layout old_l,
-                                                          xpp::Layout new_l) const {
-    void *p = ::realloc(ptr, new_l.size);
-    if (!p) return xpp::default_grow(*this, ptr, old_l, new_l);
-    return xpp::Result<xpp::Span<uint8_t>, xpp::AllocError>(
-        xpp::ok, xpp::Span<uint8_t>(static_cast<uint8_t *>(p), new_l.size));
-  }
-};
+xpp::GlobalAllocator alloc;
+xpp::Layout small{16, alignof(int)};
+xpp::Layout large{64, alignof(int)};
+auto block = alloc.allocate(small);
+if (block.is_ok()) {
+    auto* ptr = block.unwrap().data();
+    ptr[0] = 42;
+    auto grown = xpp::default_grow(alloc, ptr, small, large);
+    if (grown.is_ok()) {
+        assert(grown.unwrap().data()[0] == 42);
+        alloc.deallocate(grown.unwrap().data(), large);
+    } else {
+        alloc.deallocate(ptr, small);
+    }
+}
 ```
 
 ## Comparison
@@ -223,7 +225,7 @@ struct ReallocAllocator {
 | Protocol | `allocate`/`deallocate` methods | `do_allocate`/`do_deallocate` virtuals | `allocate`/`deallocate` methods |
 | Return type | `Result<Span<uint8_t>, AllocError>` | `void*` (throws on failure) | `Result<NonNull<[u8]>, AllocError>` |
 | Layout | `Layout { size, align }` | `size_t` + `size_t` args | `Layout` struct |
-| grow / shrink | Optional, default impl provided | Not in API | Optional, default impl provided |
+| grow / shrink | Not used by containers; raw-buffer helpers exist | Not in API | Optional, default impl provided |
 | Empty alloc EBO | Yes (inheritance / CompressedPair) | N/A (type-erased) | Yes (zero-sized type) |
 | Storage in smart pointer | Control block (Arc/Rc) or CompressedPair (Own/Box) | N/A | Control block (Arc/Rc) |
 | Const-qualified | Yes (`allocate`/`deallocate` are `const`) | No (virtual, mutates vtable state) | Yes (`&self`) |
@@ -237,7 +239,7 @@ When `Allocator` is an empty class (like `GlobalAllocator`), it is stored as a *
 
 - `sizeof(Arc<T, GlobalAllocator>) == sizeof(T*)`
 - `sizeof(Own<T, GlobalAllocator>) == sizeof(T*)`
-- `sizeof(ArcInner<T, GlobalAllocator>) == sizeof(strong) + sizeof(weak) + sizeof(T)` (no Allocator byte)
+- `ArcInner<T, GlobalAllocator>` stores the two counts and the value, with padding as needed for alignment.
 
 When `Allocator` is stateful, it is stored as a member and `sizeof` grows by `sizeof(Allocator)` (rounded for alignment). The `Arc`/`Rc`/`ArcWeak`/`Weak` handles themselves stay at `sizeof(T*)` because the `Allocator` lives in the control block, not in the handle — only `Own`/`Box` grow because they have no separate control block.
 
@@ -249,8 +251,7 @@ The trickiest part of the stateful-allocator path: the `Allocator` lives **insid
 
 ```cpp
 // In arc_dec_weak_and_maybe_dealloc:
-if (inner->weak.fetch_sub(1, std::memory_order_release) == 1) {
-  std::atomic_thread_fence(std::memory_order_acquire);
+if (inner->weak.fetch_sub(1, std::memory_order_acq_rel) == 1) {
   Allocator a = std::move(inner->alloc_ref());   // move out
   Layout layout = Layout::of<ArcInner<T, Allocator>>();
   a.deallocate(inner, layout);                // free the memory that contained `a`
@@ -263,7 +264,7 @@ if (inner->weak.fetch_sub(1, std::memory_order_release) == 1) {
 
 The destructor calls `~T()` explicitly, then `alloc.deallocate(ptr, Layout::of<T>())` — separating object destruction from memory deallocation, matching Rust's `Allocator` trait. This is necessary because `deallocate` only frees memory; it does not call destructors.
 
-For `T = void`, `~T()` is skipped via tag dispatch (`_::destroy_and_dealloc` checks `std::is_void<T>`), and `Layout{0, 1}` is used as a sentinel — `GlobalAllocator::deallocate` calls `::operator delete(ptr, 0, align_val_t(1))`, which is valid (size 0 is a no-op hint, the actual free still happens).
+For `T = void`, `_::destroy_and_dealloc` skips the destructor and passes `Layout{0, 1}` to the allocator. The global allocator uses ordinary `::operator delete(ptr)` for this sentinel. Keep the concrete type when destruction or extended alignment is required.
 
 ### Shared helpers in allocator.h
 

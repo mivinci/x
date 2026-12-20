@@ -2,23 +2,23 @@
 
 ## Introduction
 
-`event.h` provides a cross-platform, edge-triggered event loop abstraction for I/O multiplexing. It unifies three OS-specific backends — **kqueue** (macOS/BSD), **epoll** (Linux), and **poll** (POSIX fallback) — behind a single API. The event loop is the central coordination point in xbase: it monitors file descriptors for readiness, dispatches timer callbacks, offloads CPU-bound work to thread pools, and watches for POSIX signals — all from a single thread.
+`event.h` provides one event loop API for **kqueue** (macOS/BSD), **epoll** (Linux), **poll** (POSIX fallback) and **WSAPoll** (Windows). A loop owner dispatches I/O, timers, posted callbacks, scheduler tasks and completed worker jobs. Unix backends also support POSIX signal watches.
 
 ## Design Philosophy
 
-1. **Edge-Triggered Everywhere** — All three backends operate in edge-triggered mode. kqueue uses `EV_CLEAR`, epoll uses `EPOLLET`, and poll emulates edge-triggered behavior by clearing the event mask after each notification (requiring the caller to re-arm via `xEventMod()`). This design encourages callers to drain fds completely, reducing spurious wakeups.
+1. **Trigger modes** — Edge-triggered registrations use `EV_CLEAR` on kqueue and `EPOLLET` on epoll. The poll backends emulate edges by saving interests until the callback returns and checking whether the callback drained the input. Use `xEvent_LevelTriggered` at registration for level-triggered delivery.
 
-2. **Backend Selection at Compile Time** — The backend is chosen via preprocessor macros (`X_HAS_KQUEUE`, `X_HAS_EPOLL`), with poll as the universal fallback. This means zero runtime dispatch overhead.
+2. **Backend selection** — The build selects a backend with `X_HAS_KQUEUE`, `X_HAS_EPOLL` or `_WIN32`, falling back to POSIX poll. The common driver calls the selected backend through its function table.
 
-3. **Integrated Timer Heap** — Rather than requiring a separate timer facility, the event loop embeds a min-heap of timer entries. `xEventLoopRun()` automatically adjusts its timeout to fire the earliest timer, providing sub-millisecond timer resolution without a dedicated timer thread.
+3. **Integrated timer heap** — The earliest monotonic deadline in a min-heap bounds the poll timeout in milliseconds. Callback execution and OS scheduling can delay delivery.
 
-4. **Thread-Pool Offload** — `xWorkSubmit()` bridges the event loop and the task system: CPU-bound work runs on a worker thread, and the completion callback is dispatched on the event loop thread via a lock-free MPSC queue + cross-thread wake, ensuring single-threaded callback semantics. Offloaded work can be cancelled via `xWorkCancel()` if it hasn't started yet.
+4. **Thread-Pool Offload** — `xWorkSubmit()` bridges the event loop and the task system: CPU-bound work runs on a worker thread, and the completion callback is dispatched on the event loop thread via a lock-free MPSC queue + cross-thread wake, ensuring single-threaded callback semantics. The returned `xWork` handle is borrowed and valid only until dispatch; `xWorkCancel()` attempts to skip queued work and suppresses `done_fn`, but a running worker keeps its argument until `on_cancel` runs on the loop thread.
 
 5. **Direct Cross-Thread Posting** — `xEventLoopPost()` allows any thread to queue a callback for execution on the event loop thread without involving a thread pool. This is the lightest cross-thread communication primitive — ideal for notifying the loop of external events (e.g., ICE/TURN callbacks, inter-module signals) with zero thread-pool overhead.
 
 6. **Self-Pipe Trick for Signals** — On epoll and poll backends, signal delivery uses the self-pipe trick (a `sigaction` handler writes to a pipe) rather than `signalfd`, avoiding the fragile requirement of blocking signals in every thread. On kqueue, `EVFILT_SIGNAL` is used natively.
 
-7. **Named Loop → Named Thread** — `xEventLoopEnter()` sets the calling thread's OS name (via `pthread_setname_np`) to the loop's configured name, making loops visible in `ps`, `htop`, and debuggers. The name is restored from the previous loop on `xEventLoopLeave()`. The default is `"xEventLoop"` — override via `xEventLoopConf.name`.
+7. **Explicit Per-Thread Binding and Naming** — `xEventLoopEnter()` binds the loop to the calling thread's TLS stack and sets its OS name (via `pthread_setname_np`), making loops visible in `ps`, `htop`, and debuggers. `xEventLoopLeave()` restores the previous binding and name. `xEventLoopRun()` does not enter or leave the loop: call `xEventLoopEnter(loop)` on the loop thread before registration APIs or callbacks that use `xEventLoopCurrent()`, and leave before destroying the loop. Bindings are per-thread, so different threads may enter the same loop independently. The default name is `"xEventLoop"` — override via `xEventLoopConf.name`.
 
 ## Architecture
 
@@ -27,21 +27,25 @@ graph TD
     subgraph "Public API"
         ADD["xEventAdd(fd, mask, fn, arg)"]
         TIMER["xTimerStart(fn, arg, on_cancel, timeout, repeat)"]
-        WORK["xWorkSubmit(group, work_fn, done_fn, arg)"]
+        WORK["xWorkSubmit(group, work_fn, done_fn, on_cancel, arg)"]
+        GETS["xEventLoopGetScheduler(loop)"]
         POST["xEventLoopPost(loop, fn, arg)"]
         SIGNAL["xSignal(signo, fn, arg)"]
     end
 
     subgraph "Event Loop Thread"
-        RUN["xEventLoopRun(mode)"]
+        RUN["xEventLoopRun(loop, mode)"]
+        FAST["X_RUN_WAIT<br/>scheduler.run(1)"]
+        RETURN["Return to waiter"]
 
         subgraph "Per-Iteration Pipeline"
             DONE1["loop_run_done<br/>drain done queue (batch 16)"]
+            READY["scheduler.ready + scheduler.run<br/>dispatch up to 16 tasks"]
             POLL["loop_poll_and_dispatch<br/>backend.poll() + I/O dispatch"]
             DONE2["loop_run_done<br/>drain done queue (batch 16)"]
             TIME["loop_update_time<br/>update monotonic clock"]
             FIRE["loop_run_timers<br/>pop & fire expired timers"]
-            SWEEP["loop_sweep<br/>free deleted sources"]
+            SWEEP["loop_sweep<br/>free deleted sources (outermost only)"]
         end
 
         TL_LOOP["tl_loop (thread-local)"]
@@ -52,12 +56,14 @@ graph TD
         HEAP["Timer Min-Heap<br/>(O(log n) push/pop)"]
         DONE_Q["Done Queue<br/>(lock-free MPSC)"]
         SIGNALS["Signal Watches<br/>(per-signo slots, max 64)"]
+        SCHED["Scheduler Slot<br/>(ready / run / destroy)"]
     end
 
     subgraph "Backend (compile-time vtable)"
         KQ["kqueue<br/>EV_CLEAR, EVFILT_USER"]
         EP["epoll<br/>EPOLLET, eventfd"]
         PO["poll<br/>emulated edge, pipe"]
+        WS["WSAPoll<br/>emulated edge, loopback sockets"]
     end
 
     subgraph "Cross-Thread"
@@ -70,26 +76,37 @@ graph TD
     WORK --> POOL
     POST --> DONE_Q
     SIGNAL --> SIGNALS
+    GETS --> SCHED
+    SCHED --> READY
 
-    RUN --> DONE1
-    DONE1 --> POLL
+    RUN -->|"ordinary run or idle wait"| DONE1
+    RUN -->|"wait with a ready task"| FAST
+    FAST -->|"steps 1–15"| RETURN
+    FAST -->|"step 16"| DONE1
+    DONE1 -->|"wait"| POLL
+    DONE1 -->|"other modes"| READY
+    READY --> POLL
     POLL --> DONE2
     DONE2 --> TIME
     TIME --> FIRE
     FIRE --> SWEEP
-    SWEEP --> DONE1
+    SWEEP -->|"default run continues"| DONE1
+    SWEEP -->|"wait"| RETURN
 
     POLL --> KQ
     POLL --> EP
     POLL --> PO
+    POLL --> WS
 
     POOL -->|"push result"| DONE_Q
     WAKE -->|"trigger"| POLL
 
     style RUN fill:#4a90d9,color:#fff
     style POLL fill:#4a90d9,color:#fff
+    style FAST fill:#4a90d9,color:#fff
     style HEAP fill:#f5a623,color:#fff
     style DONE_Q fill:#50b86c,color:#fff
+    style SCHED fill:#50b86c,color:#fff
 ```
 
 ### Event Loop Lifecycle
@@ -98,32 +115,35 @@ graph TD
 sequenceDiagram
     participant App
     participant EL as xEventLoop
-    participant Backend as kqueue / epoll / poll
+    participant Backend as kqueue / epoll / poll / WSAPoll
     participant Timer as Timer Heap
     participant DoneQ as MPSC Done Queue
     participant Pool as Worker Pool
 
     App->>EL: xEventLoopCreate()
-    App->>EL: xEventAdd(fd, mask, callback)
+    App->>EL: xEventLoopEnter(loop)
+    App->>EL: xEventAdd(fd, mask, callback, arg)
     App->>EL: xTimerStart(on_timer, arg, NULL, 1000, 0)
-    App->>EL: xWorkSubmit(group, work, done, arg)
+    App->>EL: xWorkSubmit(group, work, done, on_cancel, arg)
     Pool-->>DoneQ: push result (async)
     App->>EL: xEventLoopRun(X_RUN_DEFAULT)
 
     loop Main Loop
         EL->>DoneQ: loop_run_done(batch 16)
-        EL->>Timer: Check earliest deadline
-        Timer-->>EL: timeout = min(deadline, -1)
+        EL->>EL: scheduler.run if ready (up to 16)
+        EL->>Timer: Compute poll timeout
+        Timer-->>EL: 0 if work ready, else deadline or -1
         EL->>Backend: backend.poll(timeout)
         Backend-->>EL: I/O events + signals
         EL->>App: callback(fd, mask)
         EL->>DoneQ: loop_run_done(batch 16)
         EL->>EL: update monotonic time
         EL->>Timer: Pop & fire expired timers
-        EL->>EL: Sweep deleted sources
+        EL->>EL: Sweep deleted sources (outermost only)
     end
 
     App->>EL: xEventLoopStop()
+    App->>EL: xEventLoopLeave()
     App->>EL: xEventLoopDestroy()
 ```
 
@@ -133,16 +153,18 @@ sequenceDiagram
 
 | Type | Description |
 | --- | --- |
-| `xEventMask` | Bitmask enum: `xEvent_Read` (1), `xEvent_Write` (2), `xEvent_Timeout` (4) |
+| `xEventMask` | Event bits `xEvent_Read` (1), `xEvent_Write` (2), `xEvent_Timeout` (4) and registration flag `xEvent_LevelTriggered` (8) |
 | `xEventFunc` | `void (*)(int fd, xEventMask mask, void *arg)` — I/O callback |
 | `xTimerFunc` | `void (*)(void *arg)` — Timer callback |
 | `xSignalFunc` | `void (*)(int signo, void *arg)` — Signal callback |
 | `xWorkDoneFunc` | `void (*)(void *arg, void *result)` — Offload completion callback |
+| `xWorkCancelFunc` | `void (*)(void *arg, void *result)` — Offload cancellation cleanup callback |
 | `xEventLoopPostFunc` | `void (*)(void *arg)` — Posted callback (via `xEventLoopPost`) |
+| `xEventLoopScheduler` | Optional per-loop task scheduler hook (`context`, `ready`, `run`, `destroy`, `external_poll`) |
 | `xEventLoop` | Opaque handle to an event loop |
 | `xEventSource` | Opaque handle to a registered event source |
 | `xTimer` | Opaque handle to a builtin timer |
-| `xWork` | Opaque handle to a submitted offload work item |
+| `xWork` | Borrowed handle to an offload item; valid until the loop dispatches it |
 
 ### Functions
 
@@ -154,14 +176,20 @@ sequenceDiagram
 | `xEventLoopCreateWithConf` | `xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf)` | Not thread-safe |
 | `xEventLoopCreateWithGroup` | `xEventLoop xEventLoopCreateWithGroup(xTaskGroup group)` | Not thread-safe |
 | `xEventLoopDestroy` | `void xEventLoopDestroy(xEventLoop loop)` | Not thread-safe |
-| `xEventLoopRun` | `int xEventLoopRun(xEventLoop loop, int mode)` | Not thread-safe (call from one thread) |
+| `xEventLoopRun` | `int xEventLoopRun(xEventLoop loop, int mode)` | Not thread-safe (call on one thread at a time) |
+| `xEventLoopRunDepth` | `unsigned xEventLoopRunDepth(void)` | Per-thread dispatch depth during runs and cleanup |
 | `xEventLoopStop` | `void xEventLoopStop(xEventLoop loop)` | **Thread-safe** |
-| `xEventLoopEnter` | `void xEventLoopEnter(xEventLoop loop)` | Not thread-safe |
-| `xEventLoopLeave` | `void xEventLoopLeave(void)` | Not thread-safe |
+| `xEventLoopEnter` | `void xEventLoopEnter(xEventLoop loop)` | Per-thread TLS; bindings nest |
+| `xEventLoopLeave` | `void xEventLoopLeave(void)` | Per-thread TLS; restores previous binding |
 | `xEventLoopCurrent` | `xEventLoop xEventLoopCurrent(void)` | **Thread-safe** |
 | `xEventLoopGlobal` | `xEventLoop xEventLoopGlobal(void)` | Not thread-safe |
 | `xEventLoopFd` | `int xEventLoopFd(xEventLoop loop)` | Not thread-safe |
 | `xEventLoopNextTimeout` | `int xEventLoopNextTimeout(xEventLoop loop)` | Not thread-safe |
+| `xEventLoopGetScheduler` | `xEventLoopScheduler *xEventLoopGetScheduler(xEventLoop loop)` | Loop-thread only |
+
+`xEventLoopRun()` does not call `xEventLoopEnter()` or `xEventLoopLeave()`. Call `xEventLoopEnter(loop)` on each thread that will register sources or timers, submit or cancel work, or run callbacks that use `xEventLoopCurrent()`, and call the matching `xEventLoopLeave()` before `xEventLoopDestroy()`. Bindings are per-thread, so multiple threads may enter the same loop independently (for example, to submit offload work); loop-thread-only mutation and run calls must still be serialized on one thread. Threads that only call `xEventLoopPost()`, `xEventLoopWake()`, or `xEventLoopStop()` do not need to enter the loop. Reentrant `xEventLoopRun()` calls from callbacks on the same entered loop need no extra Enter/Leave.
+
+`xEventLoopRunDepth()` counts active runs and loop cleanup scopes on the calling thread across all loops. It is `0` outside dispatch, at least `1` inside a callback, and increases temporarily during a nested run or cleanup. Changing the thread's binding with `xEventLoopEnter()` or `xEventLoopLeave()` does not change the count. A `NULL` loop runs no iteration and does not increment it. Dispatch-aware code can use this synchronous per-thread count to distinguish a root run from reentrant callback execution, for example to reject a blocking wait that would recurse into the active dispatcher.
 
 #### I/O Sources
 
@@ -176,7 +204,14 @@ sequenceDiagram
 | Function | Signature | Thread Safety |
 | --- | --- | --- |
 | `xTimerStart` | `xTimer xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
-| `xTimerStop` | `xErrno xTimerStop(xTimer timer)` | **Thread-safe** |
+| `xTimerStartManaged` | `xTimer xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
+| `xTimerStop` | `xErrno xTimerStop(xTimer timer)` | **Thread-safe** (deferred off the owner thread) |
+
+`xTimerStart()` and `xTimerStartManaged()` require the owning loop to be current. They return a process-unique registration ID or `NULL` on failure. Keep `arg` alive until the final callback finishes or the owner removes the registration and any running callback returns.
+
+On the thread driving the loop, `xTimerStop()` removes an active timer immediately and returns `xErrno_Ok`. Before the first run, the thread preparing the timers is the owner. A serialized handoff to another driver updates the owner when the outermost run begins. An inactive ID gives `xErrno_InvalidState`. From another thread, `xErrno_Ok` confirms that the stop was posted. The owner checks the ID again before removing the timer. Expiry or another stop can win this race. A successful post alone gives the caller no ownership of `arg`.
+
+`xTimerStart()` invokes `on_cancel` only when the loop is destroyed with the timer still pending (including entries already moved to the ready list); it does not invoke `on_cancel` on stop or fire. `xTimerStartManaged()` adds explicit-stop cleanup: when `xTimerStop()` actually removes the timer on the owner loop, the owner invokes `on_cancel(arg)` once. A deferred stop runs this cleanup only if it wins the race with expiry or loop destruction. A one-shot that fires transfers `arg` to `fn` instead; a repeating callback that stops itself must finish using `arg` before calling `xTimerStop()`. Destroy-time callbacks must not call back into the loop being destroyed. If submission fails, the caller retains `arg`.
 
 #### Cross-Thread
 
@@ -184,8 +219,10 @@ sequenceDiagram
 | --- | --- | --- |
 | `xEventLoopWake` | `xErrno xEventLoopWake(xEventLoop loop)` | **Thread-safe** (signal-handler-safe) |
 | `xEventLoopPost` | `xErrno xEventLoopPost(xEventLoop loop, xEventLoopPostFunc fn, void *arg)` | **Thread-safe** |
-| `xWorkSubmit` | `xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn, void *arg)` | **Thread-safe** |
-| `xWorkCancel` | `xErrno xWorkCancel(xWork work)` | **Thread-safe** |
+| `xWorkSubmit` | `xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn, xWorkCancelFunc on_cancel, void *arg)` | **Thread-safe** (caller must have entered owning loop) |
+| `xWorkCancel` | `xErrno xWorkCancel(xWork work)` | **Thread-safe** (owning loop must be current; handle must still be live) |
+
+`xWorkSubmit()` requires the owning loop to be current. A `NULL` `group` uses the loop's configured default group, falling back to `xTaskGroupGlobal()`. It returns a borrowed `xWork` handle valid only until the loop dispatches completion or cancellation, even when the selected callback is `NULL`; the loop may immediately reuse the slot for another item. Use `xWorkCancel()` only before dispatch begins. `NULL` returns `xErrno_InvalidArg`, an unbound or different current loop returns `xErrno_InvalidContext`, and an item already claimed by dispatch returns `xErrno_InvalidState`. Accepted cancellation suppresses `done_fn` and attempts to skip queued work, but a running `work_fn` continues with `arg` until it returns. Keep `arg` alive through `work_fn` and the selected callback: after an accepted `xWorkCancel()` before dispatch, `on_cancel` runs later on the loop thread with `result` (the worker's return value if it ran, or `NULL` if it was skipped), even when cancellation follows worker completion. Keep `arg` and any result it owns alive until `on_cancel` returns. Loop destruction waits for in-flight workers, invokes `on_cancel` for undispatched work, and discards queued posts; destroy-time cleanup must not call back into the loop being destroyed. If `xWorkSubmit()` fails, `arg` remains with the caller and no callback runs.
 
 #### Signal
 
@@ -197,9 +234,94 @@ sequenceDiagram
 
 | Constant | Value | Description |
 | --- | --- | --- |
-| `X_RUN_DEFAULT` | -1 | Block until `xEventLoopStop()` or no active handles |
-| `X_RUN_ONCE` | -2 | Single iteration, block until at least one event |
-| `X_RUN_NOWAIT` | -3 | Single iteration, non-blocking poll |
+| `X_RUN_DEFAULT` | -1 | Run until `xEventLoopStop()` or no live work remains |
+| `X_RUN_ONCE` | -2 | Single iteration; blocks up to the next timer deadline (or earlier event), and polls non-blocking when no timer is pending |
+| `X_RUN_NOWAIT` | -3 | Single non-blocking iteration |
+| `X_RUN_WAIT` | -4 | Dispatch at most one ready task. Every 16th consecutive ready step also polls for I/O and services timers. An idle step waits for I/O, a timer or a wake. |
+
+`xEventLoopRun()` returns `1` while live work remains (handles, ready/active timers, pending offloads, queued posts, or ready scheduler tasks) and `0` when no work remains; `xEventLoopRun(NULL, mode)` returns `0`.
+
+`X_RUN_WAIT` makes one step even when the loop has no active handles or a stop is pending. The first 15 consecutive ready steps each dispatch one task and return to the waiter. The 16th dispatches one task, drains posted work, polls with a zero timeout and services completions and timers. This poll stays nonblocking even if the task just finished the operation the caller is waiting for and emptied the queue.
+
+When there is no ready task, the step services posted work, I/O and timers. An idle loop can sleep indefinitely until another thread wakes it. A pending stop remains for the enclosing or next non-`X_RUN_WAIT` run.
+
+A C or C++ callback can call `xEventLoopRun()` again on the same entered loop. Each active call raises `xEventLoopRunDepth()` for its duration. Nested runs share the active I/O batch, ready timers and ready-step counter. The loop counts a task before calling it so a nested wait shares the same limit. Only the outermost run sweeps deleted sources. A nested non-`X_RUN_WAIT` run observes `xEventLoopStop()` and leaves the stop pending. A nested wait occupies another stack frame, so avoid waiting for progress that requires the enclosing callback to return.
+
+### Callback Exceptions
+
+Every loop callback (`xEventFunc`, `xTimerFunc`, `xSignalFunc`, `xEventLoopPostFunc`, `xWorkDoneFunc`, `xWorkCancelFunc`, and the scheduler hooks) is invoked through a C dispatcher. A C++ exception must not escape such a callback. Wrap C++ callback bodies in `try`/`catch (...)`, handle the failure in place (record it, reject a promise, or report it through caller-owned state), and return normally. The dispatcher has no exception boundary: letting an exception escape crosses the C ABI, skips remaining cleanup and callbacks in the current dispatch batch, and can leave run-depth and queued-work state inconsistent. An outer C++ caller cannot reliably catch the failure after the callback unwinds through the dispatcher.
+
+### Scheduler Hook
+
+`xEventLoopGetScheduler(loop)` returns the loop's reserved, initially zero-initialized `xEventLoopScheduler` slot, which lives until loop destruction. Install it on the loop thread before publishing work:
+
+| Field | Meaning |
+| --- | --- |
+| `context` | Opaque state passed to all three callbacks |
+| `ready(context)` | Reports whether runnable tasks exist; ready tasks count as live work and make `xEventLoopNextTimeout()` return `0` |
+| `run(context, budget)` | Dispatches up to `budget` tasks and returns the number run |
+| `destroy(context)` | Releases queued and suspended tasks during `xEventLoopDestroy()`, before timers and I/O sources are torn down |
+| `external_poll` | Set to `true` when `xEventLoopFd()` exposes a backend fd |
+
+Scheduler callbacks execute on the loop thread. When `ready()` reports runnable work, `run()` receives a budget of 1 in `X_RUN_WAIT` and 16 in other modes.
+
+`destroy()` runs with the loop temporarily bound as current, so task destructors may cancel timers and work on that loop. `xEventLoopGetScheduler()` returns `NULL` throughout destruction. The loop closes admission before invoking any cleanup. New timer, work and I/O registrations return `NULL`, new posts return `xErrno_InvalidState` and a run on that loop returns `0`. Finish all external uses of the loop handle before destruction. Each `Enter` still requires a matching `Leave`. A binding to a destroyed loop on the owner thread reads as `NULL` until that `Leave` restores the outer scope. Consumers that watch the backend fd in an external poller must wake the loop (`xEventLoopWake()`) even for locally submitted work when `external_poll` is set, otherwise the external poller may not observe the new work until some unrelated event.
+
+Minimal scheduler installation example:
+
+```c
+#include <stdbool.h>
+
+#include <x/base/event.h>
+
+struct SchedulerState {
+    int remaining;
+};
+
+static bool scheduler_ready(void *context) {
+    return ((struct SchedulerState *)context)->remaining > 0;
+}
+
+static int scheduler_run(void *context, int budget) {
+    struct SchedulerState *state = (struct SchedulerState *)context;
+    int ran = 0;
+    while (ran < budget && state->remaining > 0) {
+        --state->remaining;
+        ++ran;
+    }
+    return ran;
+}
+
+static void scheduler_destroy(void *context) {
+    (void)context;
+}
+
+static void init_scheduler(xEventLoop loop, struct SchedulerState *state) {
+    xEventLoopScheduler *scheduler = xEventLoopGetScheduler(loop);
+    scheduler->context = state;
+    scheduler->ready = scheduler_ready;
+    scheduler->run = scheduler_run;
+    scheduler->destroy = scheduler_destroy;
+}
+
+int main(void) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+
+    struct SchedulerState state = {1};
+    init_scheduler(loop, &state);
+    while (state.remaining > 0) {
+        xEventLoopRun(loop, X_RUN_WAIT);
+    }
+
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return 0;
+}
+```
+
+Call `init_scheduler()` on the loop thread after `xEventLoopEnter(loop)`, before submitting scheduler work. A non-empty ready state keeps `xEventLoopRun()` alive, and `X_RUN_WAIT` runs one task per step until its 16-step poll budget is reached.
 
 ## Usage Examples
 
@@ -217,45 +339,96 @@ static void on_timer(void *arg) {
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
     if (!loop) return 1;
+    xEventLoopEnter(loop);
 
     // Fire after 500ms, one-shot (repeat_ms = 0)
     xTimerStart(on_timer, loop, NULL, 500, 0);
 
     xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
 ```
 
-### Monitoring a File Descriptor
+### Monitoring a File Descriptor with a Self-Contained Pipe
+
+`xEventAdd()` puts the watched descriptor into non-blocking mode. This POSIX example uses a pipe instead of stdin so it needs no terminal input and does not alter standard input's flags. The callback drains until `EAGAIN`, treats `read() == 0` as EOF, and stops the loop on EOF; the timeout timer bounds failure. When monitoring stdin, apply the same EOF and `EAGAIN` handling rather than waiting for a terminal that may never close.
 
 ```c
+#include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
+
 #include <x/base/event.h>
 
 static void on_readable(int fd, xEventMask mask, void *arg) {
+    xEventLoop loop = (xEventLoop)arg;
     char buf[1024];
-    ssize_t n;
-    // Edge-triggered: must drain completely
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        fwrite(buf, 1, (size_t)n, stdout);
-    }
     (void)mask;
-    (void)arg;
+
+    // Edge-triggered: drain until EAGAIN or EOF.
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            fwrite(buf, 1, (size_t)n, stdout);
+        } else if (n == 0) {
+            // EOF: the peer closed the write end after all data was read.
+            xEventLoopStop(loop);
+            return;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        } else {
+            xEventLoopStop(loop);
+            return;
+        }
+    }
+}
+
+static void stop_timer(void *arg) {
+    xEventLoopStop((xEventLoop)arg);
 }
 
 int main(void) {
+    int fds[2];
+    if (pipe(fds) != 0) return 1;
+
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) {
+        close(fds[0]);
+        close(fds[1]);
+        return 1;
+    }
+    xEventLoopEnter(loop);
 
-    // Monitor stdin for readability (loop obtained from thread-local context)
-    xEventAdd(STDIN_FILENO, xEvent_Read, on_readable, NULL);
+    xEventSource source = xEventAdd(fds[0], xEvent_Read, on_readable, loop);
+    xTimer stop_guard = xTimerStart(stop_timer, loop, NULL, 1000, 0);
+    if (!source || !stop_guard) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        close(fds[0]);
+        close(fds[1]);
+        return 1;
+    }
 
-    // Run for up to 10 seconds, then stop
-    xTimerStart((xTimerFunc)xEventLoopStop, loop, NULL, 10000, 0);
+    static const char message[] = "hello from the pipe\n";
+    ssize_t written = write(fds[1], message, sizeof(message) - 1);
+    close(fds[1]);  // EOF follows the readable data
+
+    if (written != (ssize_t)(sizeof(message) - 1)) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        close(fds[0]);
+        return 1;
+    }
+
     xEventLoopRun(loop, X_RUN_DEFAULT);
 
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
+    close(fds[0]);
     return 0;
 }
 ```
@@ -273,12 +446,15 @@ static void on_timer(void *arg) {
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
     xTimerStart(on_timer, loop, NULL, 500, 0);
 
     // Run loop with timer-driven stop after 500ms
     xEventLoopRun(loop, X_RUN_DEFAULT);
 
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -286,35 +462,61 @@ int main(void) {
 
 ### Posting a Callback to the Loop Thread
 
+`X_RUN_DEFAULT` may return before another thread posts a callback when the loop has no live work. Recheck an explicit completion condition after each `X_RUN_WAIT` step. A deadline bounds the wait if the worker fails to post. Only callbacks on the loop thread update `notified`.
+
 ```c
-#include <stdio.h>
 #include <pthread.h>
+#include <stdio.h>
+
 #include <x/base/event.h>
+
+struct PostContext {
+    xEventLoop loop;
+    int notified;
+};
 
 static void on_notify(void *arg) {
     // Runs on the event loop thread — safe to access loop state
+    struct PostContext *ctx = (struct PostContext *)arg;
     printf("Notified from another thread!\n");
-    xEventLoopStop((xEventLoop)arg);
+    ctx->notified = 1;
+}
+
+static void on_timeout(void *arg) {
+    struct PostContext *ctx = (struct PostContext *)arg;
+    if (!ctx->notified) ctx->notified = -1;
 }
 
 static void *background_thread(void *arg) {
-    xEventLoop loop = (xEventLoop)arg;
+    struct PostContext *ctx = (struct PostContext *)arg;
     // Do some work...
-    xEventLoopPost(loop, on_notify, loop);
+    if (xEventLoopPost(ctx->loop, on_notify, ctx) != xErrno_Ok)
+        fputs("Post failed\n", stderr);
     return NULL;
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
+    struct PostContext ctx = {loop, 0};
     pthread_t th;
-    pthread_create(&th, NULL, background_thread, loop);
+    if (!xTimerStart(on_timeout, &ctx, NULL, 1000, 0) ||
+        pthread_create(&th, NULL, background_thread, &ctx) != 0) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        return 1;
+    }
 
-    xEventLoopRun(loop, X_RUN_DEFAULT);
+    while (!ctx.notified) {
+        xEventLoopRun(loop, X_RUN_WAIT);
+    }
 
     pthread_join(th, NULL);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return ctx.notified != 1;
 }
 ```
 
@@ -338,16 +540,27 @@ static void on_done(void *arg, void *result) {
     (void)arg;
 }
 
+static void stop_timer(void *arg) {
+    xEventLoopStop((xEventLoop)arg);
+}
+
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     int value = 21;
 
-    xWorkSubmit(NULL, heavy_work, on_done, &value);
+    if (!xWorkSubmit(NULL, heavy_work, on_done, NULL, &value)) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        return 1;
+    }
 
     // Run briefly to process the completion
-    xTimerStart((xTimerFunc)xEventLoopStop, loop, NULL, 1000, 0);
+    xTimerStart(stop_timer, loop, NULL, 1000, 0);
     xEventLoopRun(loop, X_RUN_DEFAULT);
 
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -360,28 +573,43 @@ int main(void) {
 #include <x/base/event.h>
 
 static void *slow_work(void *arg) {
-    // Simulate long-running work
-    sleep(5);
-    return NULL;
+    // Runs on a worker thread; arg stays alive until on_cancel returns
+    return arg;
 }
 
 static void on_done(void *arg, void *result) {
-    (void)result;
-    printf("Work completed (should not print if cancelled)\n");
+    (void)arg;
+    printf("Work completed: %p\n", result);
+}
+
+static void on_cancel(void *arg, void *result) {
+    int *state = (int *)arg;
+    printf("Work cancelled: state=%d result=%p\n", *state, result);
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
-    xWork work = xWorkSubmit(NULL, slow_work, on_done, NULL);
-    if (!work) return 1;
+    int state = 42;
 
-    // Cancel before work starts — done_fn won't be called
+    // The handle is borrowed and valid only until the loop dispatches it
+    xWork work = xWorkSubmit(NULL, slow_work, on_done, on_cancel, &state);
+    if (!work) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        return 1;
+    }
+
+    // Use the handle before dispatch begins; done_fn will not run
     xErrno rc = xWorkCancel(work);
     if (rc == xErrno_Ok) {
         printf("Cancelled successfully\n");
     }
+
+    // Pump the loop so on_cancel can run; state stays alive until afterward
+    xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xEventLoopLeave();
     xEventLoopDestroy(loop);
@@ -392,25 +620,98 @@ int main(void) {
 ### Watching POSIX Signals
 
 ```c
-#include <stdio.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
 #include <x/base/event.h>
+
+static int received = 0;
 
 static void on_signal(int signo, void *arg) {
     printf("Received signal %d\n", signo);
+    received = 1;
     xEventLoopStop((xEventLoop)arg);
+}
+
+static void on_timeout(void *arg) {
+    xEventLoopStop((xEventLoop)arg);
+}
+
+static void *send_signal(void *arg) {
+    (void)arg;
+    usleep(100000);
+    kill(getpid(), SIGUSR1);
+    return NULL;
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
-    // Watch SIGUSR1 — callback runs on the event loop thread
-    xSignal(SIGUSR1, on_signal, loop);
+    // A signal watch alone does not keep X_RUN_DEFAULT alive. Pair it with
+    // a timeout timer so the loop waits for the cross-thread sender.
+    int failed = xSignal(SIGUSR1, on_signal, loop) != xErrno_Ok;
+    if (!failed) failed = xTimerStart(on_timeout, loop, NULL, 1000, 0) == NULL;
 
-    // Cancel the watch (restore SIG_DFL)
-    // xSignal(SIGUSR1, NULL, NULL);
+    pthread_t th;
+    int started = 0;
+    if (!failed) {
+        failed = pthread_create(&th, NULL, send_signal, NULL) != 0;
+        started = !failed;
+    }
+    if (!failed) xEventLoopRun(loop, X_RUN_DEFAULT);
+    if (started) pthread_join(th, NULL);
 
+    xSignal(SIGUSR1, NULL, NULL);
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return failed || !received;
+}
+```
+
+### Nested Run from a C Callback
+
+A C callback can explicitly call `xEventLoopRun()` on its entered loop. The nested run shares the active batch, raises `xEventLoopRunDepth()`, and needs no extra `xEventLoopEnter()`/`xEventLoopLeave()`.
+
+```c
+#include <stdio.h>
+
+#include <x/base/event.h>
+
+static void on_inner(void *arg) {
+    (void)arg;
+    printf("inner callback depth: %u\n", xEventLoopRunDepth());
+}
+
+static void on_outer(void *arg) {
+    xEventLoop loop = (xEventLoop)arg;
+    printf("outer callback depth: %u\n", xEventLoopRunDepth());
+
+    if (!xTimerStart(on_inner, NULL, NULL, 0, 0)) {
+        xEventLoopStop(loop);
+        return;
+    }
+
+    // Explicit nested run from the C callback; no extra Enter/Leave needed.
+    xEventLoopRun(loop, X_RUN_WAIT);
+    printf("after nested run: %u\n", xEventLoopRunDepth());
+    xEventLoopStop(loop);
+}
+
+int main(void) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+    printf("before outer run: %u\n", xEventLoopRunDepth());
+
+    xTimerStart(on_outer, loop, NULL, 0, 0);
     xEventLoopRun(loop, X_RUN_DEFAULT);
+    printf("after outer run: %u\n", xEventLoopRunDepth());
+
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -434,11 +735,14 @@ static void on_tick(void *arg) {
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
     // Fire every 200ms (repeat_ms > 0 for repeating)
     xTimerStart(on_tick, loop, NULL, 200, 200);
 
     xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -459,15 +763,18 @@ static void on_timer(void *arg) {
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
     xTimerStart(on_timer, loop, NULL, 100, 0);
 
-    // Pump one iteration at a time (blocks until event or timer fires)
-    for (int elapsed = 0; elapsed < 500 && callback_count == 0; elapsed += 10) {
+    // Pump one iteration at a time; X_RUN_ONCE blocks only up to the timer
+    for (int i = 0; i < 50 && callback_count == 0; ++i) {
         xEventLoopRun(loop, X_RUN_ONCE);
     }
 
     assert(callback_count == 1);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -479,12 +786,19 @@ int main(void) {
 #include <stdio.h>
 #include <x/base/event.h>
 
+static void on_tick(void *arg) {
+    (void)arg;
+    printf("%s\n", (const char *)arg);
+    xEventLoopStop(xEventLoopCurrent());
+}
+
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
     if (!loop) return 1;
+    xEventLoopEnter(loop);
 
-    // Register a repeating timer
-    xTimerStart((xTimerFunc)(void (*)(void *))puts, "tick", NULL, 0, 500);
+    // Register a one-shot timer
+    xTimerStart(on_tick, "tick", NULL, 100, 0);
 
     // Get the backend fd for embedding (kqueue fd, epoll fd, etc.)
     int fd = xEventLoopFd(loop);
@@ -495,11 +809,12 @@ int main(void) {
         int timeout = xEventLoopNextTimeout(loop);
         printf("Next timer in %d ms (fd=%d)\n", timeout, fd);
 
-        // In a real integration, you'd add fd to the external loop
-        // with the computed timeout, then call:
+        // In a real integration, wait on fd with the computed timeout,
+        // then pump one iteration:
         xEventLoopRun(loop, X_RUN_ONCE);
     }
 
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -511,7 +826,7 @@ int main(void) {
 
 2. **Timer-Driven State Machines** — Use `xTimerStart()` to schedule state transitions, retries, or heartbeat checks. The timer is integrated into the event loop, so no separate timer thread is needed.
 
-3. **Hybrid I/O + CPU Workloads** — Use `xWorkSubmit()` to offload CPU-intensive parsing or compression to a thread pool, then process results on the event loop thread where I/O state is safely accessible. Use `xWorkCancel()` to cancel pending work when the associated resource is being released.
+3. **Hybrid I/O + CPU Workloads** — Use `xWorkSubmit()` to offload CPU-intensive parsing or compression to a thread pool, then process results on the event loop thread where I/O state is safely accessible. A borrowed `xWork` handle can request cancellation before dispatch; keep `arg` and any worker result alive until `done_fn` or `on_cancel` completes.
 
 4. **Cross-Thread Notifications** — Use `xEventLoopPost()` to notify the event loop from external callbacks (e.g., ICE/TURN completions, OS notifications) without the overhead of a thread pool round-trip. The callback runs on the loop thread, so no additional synchronisation is needed.
 
@@ -519,30 +834,34 @@ int main(void) {
 
 - **Always drain fds in edge-triggered mode.** Read/write until `EAGAIN` in every callback. Missing data means you won't be notified again until new data arrives.
 - **Never block in callbacks.** The event loop is single-threaded; a blocking call stalls all I/O and timer processing. Offload heavy work via `xWorkSubmit()`.
+- **Bind the loop on every thread that needs it.** Call `xEventLoopEnter(loop)` before source/timer registration, offload submission/cancellation, or callbacks that call `xEventLoopCurrent()`, and pair it with `xEventLoopLeave()` before loop destruction. `xEventLoopRun()` does not enter or leave the loop.
 - **Prefer `xEventLoopPost()` over `xWorkSubmit()` when no worker thread is needed.** If you just need to run a callback on the loop thread from another thread, `xEventLoopPost()` avoids the thread-pool overhead entirely.
-- **Use `xEventLoopRun()` for the main loop.** Pass `X_RUN_DEFAULT` for indefinite blocking, `X_RUN_ONCE` for a single blocking iteration, or `X_RUN_NOWAIT` for non-blocking poll. For tests, pump the loop manually with `X_RUN_ONCE` in a loop with a timeout counter.
-- **Cancel offloaded work when releasing resources.** If you submit work via `xWorkSubmit()` and the associated resource (passed as `arg`) is about to be freed, use `xWorkCancel()` to prevent use-after-free. If cancel succeeds (`xErrno_Ok`), the arg is safe to free immediately. If it fails (`xErrno_InvalidState`), the work is already running — let `done_fn` handle cleanup.
-- **Cancel timers you no longer need.** Uncancelled timers hold memory until they fire. Use `xTimerStop()` to free them early.
-- **Be aware of the poll backend's edge emulation.** On systems without kqueue or epoll, the poll backend clears the event mask after dispatch. You must call `xEventMod()` to re-arm.
+- **Choose the run mode deliberately.** Pass `X_RUN_DEFAULT` for the main loop, `X_RUN_ONCE` for one poll bounded by the next timer (non-blocking when none is pending), or `X_RUN_NOWAIT` for a non-blocking turn. Use `X_RUN_WAIT` for a waiter that must block for an event or wake even when idle, including an external-thread wake source. For tests, pump with `X_RUN_ONCE` or `X_RUN_WAIT` and a timeout guard. C callbacks may explicitly nest `xEventLoopRun()` on the same entered loop; reentrant runs share that loop's batch and timer state, do not add Enter/Leave around each run, and raise `xEventLoopRunDepth()`.
+- **Handle C++ exceptions in place inside C callbacks.** Every callback dispatched by the event loop must catch its own exceptions and return normally. Do not let an exception escape through the C dispatcher or rely on an outer caller to catch it after dispatch.
+- **Keep offloaded arguments alive through callbacks.** Treat `xWork` as a borrowed handle valid only until the loop dispatches completion or cancellation. Call `xWorkCancel()` before dispatch when you want to skip queued work or suppress `done_fn`; even on `xErrno_Ok`, a running worker keeps `arg` until it returns, and `on_cancel` runs later on the loop thread with `result`. Free `arg` or a worker-owned result only after `done_fn`/`on_cancel` returns, or on submission failure.
+- **Respect asynchronous timer stops.** `xTimerStop()` is immediate only on the timer's owner thread. From another thread, `xErrno_Ok` only confirms that a stop request was posted; the loop revalidates the handle, so the timer may fire or already be stopped before that post runs. Keep `arg` alive until `fn` returns, until the applicable `on_cancel` completes, or until an owner-thread stop succeeds. Plain `xTimerStart()` has destroy-only `on_cancel`; `xTimerStartManaged()` also calls `on_cancel` when an explicit stop actually removes the timer, but a posted stop does not transfer ownership by itself.
+- **Drain edge-triggered reads.** The poll and WSAPoll backends check for unread data after the callback. If data remains, read interest stays disabled until you rearm it with `xEventMod()`. An explicit modification inside the callback takes priority over automatic restoration.
 
 ## Comparison with Other Libraries
 
 | Feature | xbase event.h | libevent | libev | libuv |
 | --- | --- | --- | --- | --- |
-| **Trigger Mode** | Edge-triggered only | Level (default), edge optional | Level + edge | Level-triggered |
-| **Backends** | kqueue, epoll, poll | kqueue, epoll, poll, select, devpoll, IOCP | kqueue, epoll, poll, select, port | kqueue, epoll, poll, IOCP |
+| **Trigger Mode** | Edge by default, level optional | Level (default), edge optional | Level + edge | Level-triggered |
+| **Backends** | kqueue, epoll, poll, WSAPoll | kqueue, epoll, poll, select, devpoll, IOCP | kqueue, epoll, poll, select, port | kqueue, epoll, poll, IOCP |
 | **Timer Integration** | Built-in min-heap | Separate timer API | Built-in | Built-in |
-| **Thread Pool** | Built-in (`xEventLoopSubmit`) | None (external) | None (external) | Built-in (`uv_queue_work`) |
+| **Thread Pool** | Built-in (`xWorkSubmit`) | None (external) | None (external) | Built-in (`uv_queue_work`) |
 | **Signal Handling** | Self-pipe / EVFILT_SIGNAL | evsignal | ev_signal | uv_signal |
 | **API Style** | Opaque handles, C99 | Struct-based, C89 | Struct-based, C89 | Handle-based, C99 |
 | **Binary Size** | ~15 KB | ~200 KB | ~50 KB | ~500 KB |
 | **Dependencies** | None | None | None | None |
-| **Windows Support** | Not yet | Yes (IOCP) | Yes (select) | Yes (IOCP) |
+| **Windows Support** | Yes (WSAPoll) | Yes (IOCP) | Yes (select) | Yes (IOCP) |
 | **Design Goal** | Minimal building block | Full-featured framework | Minimal + performant | Cross-platform framework |
 
 **Key Differentiator:** xbase's event loop is intentionally minimal — it provides the essential primitives (I/O, timers, signals, thread-pool offload) without buffered I/O, DNS resolution, or HTTP parsing. This makes it ideal as a foundation layer for higher-level libraries (like xhttp) rather than a standalone application framework.
 
 ## Benchmark
+
+These historical measurements predate the per-loop scheduler and managed timer changes. The timer and offload results describe the implementation measured on the system below.
 
 > Environment: Apple M3 Pro, 36 GB RAM, macOS 26.4, Release build (`-O2`), kqueue backend.
 > Source: [`xbase/event_bench.cpp`](https://github.com/mivinci/libx/blob/main/libx/x/base/event_bench.cpp)
@@ -578,25 +897,31 @@ int main(void) {
 
 ### Backend Architecture
 
-Each backend is implemented in a separate `.c` file that provides the full public API:
+The common driver selects one backend for polling and registration.
 
 | File | Backend | Trigger Mode | Selection |
 | --- | --- | --- | --- |
 | `event_kqueue.c` | kqueue | `EV_CLEAR` (native edge) | `#ifdef X_HAS_KQUEUE` |
 | `event_epoll.c` | epoll | `EPOLLET` (native edge) | `#ifdef X_HAS_EPOLL` |
-| `event_poll.c` | poll(2) | Emulated edge (mask cleared after dispatch) | Fallback |
+| `event_poll.c` | poll(2) | Emulated edge with a post-callback drain check | POSIX fallback |
+| `event_wsapoll.c` | WSAPoll | Emulated edge for sockets | `_WIN32` |
+
+For edge-triggered registration, poll and WSAPoll suspend interest while dispatching a callback. An explicit modification inside the callback takes precedence. Otherwise the backend checks whether the callback drained the readable data. On POSIX, a positive `FIONREAD` count suppresses another read notification. If the query is unavailable, as on a Linux listening socket, the loop restores read interest so it can accept later connections.
+
+A persistent `POLLHUP` or `POLLNVAL` signals a terminal condition. The emulated edge fires once and stays disarmed until the caller changes the registration. This prevents idle callbacks from repeatedly resetting timeouts. Use `xEvent_LevelTriggered` when a callback consumes only part of a stream or must keep observing data that arrives between the last read and the drain check. The HTTP server uses this mode for accepted connections.
 
 All backends share a common base structure (`struct xEventLoop_`) defined in `event_private.h`, which contains:
 
 - A dynamic source array with deferred deletion (sweep after dispatch)
-- A cross-thread wake mechanism (`EVFILT_USER` on kqueue, `eventfd` on epoll, pipe on poll) with atomic coalescing
-- A min-heap for builtin timers (protected by `timer_mu` mutex)
+- A cross-thread wake mechanism with atomic coalescing
+- A min-heap for builtin timers, a pool of slots and a registry with 256 independently locked buckets. Each ID encodes a generation and a bucket index
 - A lock-free MPSC done-queue for offload completion and posted callbacks
+- A reserved scheduler slot for `ready` / `run` / `destroy` hooks and `external_poll` tracking
 - Signal watch slots (up to `X_SIGNAL_MAX = 64`)
 
 ### Deferred Source Deletion
 
-When `xEventDel()` is called during a callback dispatch, the source is marked `deleted = 1` rather than freed immediately. After the dispatch batch completes, `source_array_sweep()` frees all deleted sources. This prevents use-after-free when multiple events reference the same source in a single dispatch cycle.
+When `xEventDel()` is called during a callback dispatch, the source is marked `deleted = 1` rather than freed immediately. After the dispatch batch completes, only that loop's outermost run (`loop->run_depth == 1`) calls `source_array_sweep()` to free deleted sources. This prevents use-after-free when multiple events reference the same source in a single dispatch cycle, including when a nested run consumes part of the active poll batch. This per-loop counter is distinct from `xEventLoopRunDepth()`, which counts active runs and cleanup scopes on the calling thread across loops.
 
 ### Cross-Thread Wake
 
@@ -607,14 +932,15 @@ Each backend uses the lightest available mechanism for cross-thread wakeup:
 | kqueue | `EVFILT_USER` with `NOTE_TRIGGER` | 0 (kernel event, no fd) |
 | epoll | `eventfd` (`EFD_NONBLOCK \| EFD_CLOEXEC`) | 1 (`wake_rfd`) |
 | poll | Non-blocking pipe (`wake_rfd` / `wake_wfd`) | 2 (POSIX fallback) |
+| WSAPoll | Nonblocking loopback TCP connection | 2 sockets |
 
-`xEventLoopWake()` triggers the backend-specific notification; the event loop drains it and processes the done-queue. Multiple wakes before the next `xEventLoopRun()` iteration are coalesced via an atomic `wake_pending` flag — only the first caller after the loop clears the flag performs the actual syscall, subsequent callers skip it entirely. This reduces wake overhead from O(N) syscalls to O(1) in batch completion scenarios.
+`xEventLoopWake()` triggers the backend-specific notification; the backend poll records the wake and the event loop prioritizes done-queue callbacks ahead of I/O. Multiple wakes before the loop records a wake are coalesced via an atomic `wake_pending` flag: only the first caller after the flag is cleared performs the actual syscall, while subsequent callers skip it. A producer that coalesced its wake onto a concurrently drained one is acquired by the loop's atomic handoff before the queue is read; later producers see the cleared flag and issue another wake.
 
 ### Timer Integration
 
-Builtin timers are stored in a min-heap inside the event loop. Before each polling call, the effective timeout is clamped to the earliest timer deadline. After I/O dispatch, expired timers are popped and fired. Timer operations (`xTimerStart`, `xTimerStop`) are thread-safe, protected by `timer_mu`.
+Builtin timers are stored in a min-heap inside the event loop. Before each polling call, the effective timeout is the earliest timer deadline (or `0` when a done-queue item, scheduler task, or expired ready timer is pending). Expired timers are moved to a shared ready list, then popped and fired. Timer handles are process-unique ids resolved through a lock-protected registry; `xTimerStop()` from a non-owner thread posts the id to the loop so the owner can revalidate it, while owner-thread starts and stops manipulate the heap and slot pool directly.
 
-`xTimerStart(fn, arg, NULL, timeout_ms, repeat_ms)` combines the old `xEventLoopTimerAfter` (one-shot) and `xEventLoopTimerAt` (absolute time) into a single function. Pass `repeat_ms = 0` for one-shot behavior, or a positive value for repeating timers.
+`xTimerStart(fn, arg, on_cancel, timeout_ms, repeat_ms)` and `xTimerStartManaged(...)` combine the old one-shot and absolute-time timer APIs. Pass `repeat_ms = 0` for one-shot behavior or a positive value for repeating timers. `xTimerStart()` uses `on_cancel` only on loop destruction; `xTimerStartManaged()` also uses it when a stop actually removes the timer on the owner loop.
 
 ### Signal Handling
 
@@ -623,5 +949,6 @@ Builtin timers are stored in a min-heap inside the event loop. Before each polli
 | kqueue | `EVFILT_SIGNAL` with `EV_CLEAR` — native kernel support |
 | epoll | Self-pipe trick: `sigaction` handler writes to a per-signal pipe |
 | poll | Self-pipe trick: same as epoll |
+| WSAPoll | POSIX signal watches return `xErrno_InvalidArg` |
 
 The self-pipe approach avoids `signalfd`'s requirement to block signals in all threads, which is fragile in the presence of third-party libraries and test frameworks.

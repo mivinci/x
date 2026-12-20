@@ -1,126 +1,92 @@
 # xpp::http
 
-HTTP client and server for libxpp — `Client` / `Server`, async-first, wrapping libx's `xHttpClient` / `xHttpServer` C APIs.
+[Client](client.md) sends requests, [http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Both C++11 and C++20 use `xpp::Promise<http::Result<T>>` for fallible asynchronous operations.
 
-- [Client](client.md)
-- [Server](server.md)
-- [Body](body.md)
+## One request, two ways to read it
 
-## Introduction
-
-`xpp::http` provides a hyper/reqwest-shaped HTTP stack: a `Client` with `get`/`post`/`put`/`del`/`patch`/`head` conveniences, and a `Server` with template-injected path parameters and async handlers. Everything is Promise-based — no blocking I/O in the async path.
-
-Header-only, C++11-compatible, with C++20 coroutine sugar (`co_await` / `co_return`) when `XPP_HAS_COROUTINES` is defined. Errors flow through `Result<T, http::Error>` — no exceptions.
-
-## Client at a Glance
-
-**C++20 — coroutines:**
+The C++11 program below starts a local server on a kernel-assigned port, fetches a path parameter and checks the text returned by the handler. The caller submits the GET before passing its promise to `read_text`. The continuation returns a second promise, which `.then()` flattens.
 
 ```cpp
+#include <string>
+#include <utility>
+
 #include <xpp/http/client.h>
-
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto client = xpp::http::Client::builder().timeout(5000).build().unwrap();
-
-xpp::Promise<void> fetch() {
-  auto r = co_await client.get("https://example.com/api");
-  if (r.is_err()) { /* transport failure or 4xx/5xx */ co_return; }
-  auto resp = std::move(r).unwrap();
-  auto body = co_await resp.bytes();
-  // ...
-  co_return;
-}
-// Drive it — either parks the caller (running the loop) or fire-and-forget:
-fetch(client).await();
-xpp::spawn(fetch(client));
-```
-
-**C++11 — `.await()`** (parks the caller, driving the event loop):
-
-```cpp
-#include <xpp/http/client.h>
-
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto client = xpp::http::Client::builder().timeout(5000).build().unwrap();
-
-auto r = client.get("https://example.com/api").await();
-if (r.is_err()) { /* transport failure or 4xx/5xx */ }
-auto resp = r.unwrap();
-auto body = resp.bytes().await().unwrap();
-```
-
-The response `Body` is streamed through an mpsc channel with backpressure — read it via `bytes()`, `text()`, or `body().read()`. 4xx/5xx statuses surface as `Err(Error)` (a `Protocol` error carrying the status code).
-
-## Server at a Glance
-
-```cpp
 #include <xpp/http/server.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
+namespace http = xpp::http;
+using Reply = xpp::Promise<http::Result<http::Response>>;
+using Text = http::Result<xpp::String>;
 
-auto server = xpp::http::Server::builder()
-  .route("GET /users/:id", [](xpp::http::Request req, xpp::String id) {
-    return xpp::http::Response::ok(id);
-  })
-  .bind("127.0.0.1", 8080)   // port 0 = kernel-assigned
-  .build()
-  .unwrap();
+xpp::Promise<Text> read_text(Reply request) {
+    return request.then([](http::Result<http::Response> response) -> xpp::Promise<Text> {
+        if (response.is_err())
+            return xpp::resolve(Text(xpp::err, std::move(response).unwrap_err()));
+        return response.unwrap().text();
+    });
+}
 
-auto running = server.serve();   // listens synchronously; resolves on stop()
-// ... on another fiber/loop iteration:
-server.stop();
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto bound = xpp::net::TcpListener::bind("127.0.0.1:0").await();
+    if (bound.is_err()) return 1;
+    auto listener = std::move(bound).unwrap();
+    auto port = listener.local_addr().unwrap().port();
+    auto app = http::Router().route("GET /users/:id", [](http::Request, xpp::String id) {
+        return http::Response::ok(std::move(id));
+    });
+    auto stop = xpp::async<void>();
+    auto running = xpp::spawn(http::serve(
+        std::move(listener), std::move(app), std::move(stop.first)));
+
+    auto client = http::Client::builder().timeout(5000).build().unwrap();
+    auto url = "http://127.0.0.1:" + std::to_string(port) + "/users/42";
+    auto text = read_text(client.get(url.c_str())).await();
+
+    stop.second.resolve();
+    if (running.await().is_err()) return 1;
+    return text.is_ok() && text.unwrap() == "42" ? 0 : 1;
+}
 ```
 
-Async handlers come in two flavors — the same `POST /echo` route:
-
-**C++20 — coroutine:**
+In C++20, replace just the `read_text` function. The signature, call site and error handling stay the same. The coroutine owns its input and starts on the first poll.
 
 ```cpp
-.route("POST /echo", [](xpp::http::Request req) -> xpp::Promise<xpp::http::Result<xpp::http::Response>> {
-  auto body = co_await req.into_body().bytes();
-  return xpp::http::Response::ok(body.unwrap());
-})
+xpp::Promise<Text> read_text(Reply request) {
+    auto response = co_await std::move(request);
+    if (response.is_err())
+        co_return Text(xpp::err, std::move(response).unwrap_err());
+    co_return co_await response.unwrap().text();
+}
 ```
 
-**C++11 — `.then()` chain:**
+`.await()` drives the loop at the synchronous entry point. Inside a handler or ordinary task, return a promise or use `co_await`. See [Waiting for a promise](../promise/await.md).
 
-```cpp
-.route("POST /echo", [](xpp::http::Request req) -> xpp::Promise<xpp::http::Result<xpp::http::Response>> {
-  return req.into_body().bytes().then([](xpp::http::Result<xpp::Bytes> b) {
-    return xpp::http::Response::ok(b.unwrap());
-  });
-})
-```
+## When operations start and finish
 
-Handlers run on the event loop via `xpp::spawn` (waker-driven, no per-request fiber). Path parameters (`:name`) are injected as handler arguments in pattern order. A channel-backed response body is streamed out (`xHttpCtxWrite` / close-delimited in HTTP/1).
-
-## Body Model
-
-`xpp::http::Body` has three kinds:
-
-| Kind | Producer | Consumer |
+| Operation | Starts | Completes |
 | --- | --- | --- |
-| `Empty` | `Body::empty()` | EOF immediately |
-| `Once` | `Body::from(bytes / string / Vec)` | one-shot bytes |
-| `Channel` | `Body::from_channel(mpsc::Receiver<Bytes>)` | streamed, waker-driven |
+| `TcpListener::bind(addr)` | Binds an IPv4 address during the call or resolves a hostname first | Returns `io::Result<TcpListener>` |
+| `http::serve(listener, app)` | Takes ownership during the call and accepts on first poll | Runs until cancellation or returns a startup error |
+| `http::serve(listener, app, shutdown)` | Takes ownership during the call and accepts on first poll | Returns `http::Result<void>` after draining, or a startup error |
+| `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error, or completes when `stop()` is called or the server is destroyed |
+| `client.send(request)` | Submits the request during the call | Publishes a response on the first body chunk, at completion for a bodyless response, or reports an error |
+| `body.read(buf, len)` | Reads on the first poll | Returns a byte count, zero for EOF or a negative count on failure |
+| `body.bytes()` or `body.text()` | Takes ownership immediately and starts reading when polled | Returns the accumulated body or a read or decoding error |
 
-See [Body](body.md) for reading, backpressure, and streaming responses.
+The example starts an independent task and keeps the shutdown resolver. Resolving it stops new connections and gives active requests time to finish. Dropping a spawned task's result detaches the task. For details about direct cancellation and the handle API, see [Server](server.md).
 
-## Error Handling
+Keep the client alive through the transfer. Already buffered bytes belong to the response.
 
-- Transport failures (connect/DNS/timeout) → `Err(Error{Kind::Connect|Dns|Timeout|…})`
-- 4xx/5xx responses → `Err(Error{Kind::Protocol, status})`
-- Server handler returning `Err` → 500 to the client
-- Unmatched route → 404
-- Request body overflow (channel full) → 413
+## Error handling
+
+HTTP statuses from 400 through 599 reach the client as `Error::Kind::Protocol` with a status code. A request can succeed initially and then fail while reading its body. Check both results. The server answers 500 for a handler error or an uncaught exception before a response is produced. The default router answers 404 for a missing path and 405 for a method mismatch.
 
 ## Related
 
-- [libx HTTP (C API)](../../libx/http/README.md)
-- [Promise / coroutines](../promise/README.md)
-- [Channels](../channels/README.md)
+- [Client construction, requests and timeouts](client.md)
+- [Server routes, middleware and asynchronous handlers](server.md)
+- [Reading and producing bodies](body.md)
+- [libx HTTP (C API)](../../libx/http/)
+- [Promises and coroutines](../promise/)
+- [Channels](../channels/)

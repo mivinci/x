@@ -58,18 +58,16 @@ xpp::NonNull<int> p(x);   // Always safe — references are non-null
 ### Checked construction from raw pointer
 
 ```cpp
-int* raw = get_some_pointer_maybe_null();
+int value = 41;
+int* raw = &value;
 auto opt = xpp::NonNull<int>::from(raw);
-opt.inspect([](auto p) { *p += 1; });
+opt.inspect([](xpp::NonNull<int> p) { *p += 1; });
 ```
 
 ### Type-level contract in APIs
 
 ```cpp
-// Before: "widget must not be null" (documentation contract)
-void draw(Widget* widget);
-
-// After: contract enforced at compile time
+struct Widget;
 void draw(xpp::NonNull<Widget> widget);
 ```
 
@@ -78,18 +76,19 @@ void draw(xpp::NonNull<Widget> widget);
 ```cpp
 struct Node {
     int value;
-    xpp::Option<xpp::NonNull<Node>> next;  // 8 bytes, not 16
-    // nullptr = None, any other = Some
+    xpp::Option<xpp::NonNull<Node>> next;
 };
-static_assert(sizeof(Node) == 16);  // int (4+padding) + pointer (8)
+static_assert(sizeof(Node::next) == sizeof(Node*), "one pointer for the link");
 ```
 
 ### Combinator chain
 
 ```cpp
-auto result = xpp::NonNull<Connection>::from(raw)
-    .map([](auto conn) { conn->send("ping"); return conn->recv(); })
-    .unwrap_or("timeout");
+int doubled_or_zero(int* raw) {
+    return xpp::NonNull<int>::from(raw)
+        .map([](xpp::NonNull<int> n) { return 2 * *n; })
+        .unwrap_or(0);
+}
 ```
 
 ## Implementation Notes
@@ -131,7 +130,7 @@ class Option<NonNull<T>> {
 Unlike the general `Option<T>` which uses `aligned_storage + bool` (16 bytes for pointers), this specialization stores only the pointer. `nullptr` is a niche value — `NonNull` guarantees `m_ptr != nullptr`, so `nullptr` is free to repurpose.
 
 ```cpp
-static_assert(sizeof(Option<NonNull<int>>) == sizeof(int*));
+static_assert(sizeof(xpp::Option<xpp::NonNull<int>>) == sizeof(int*), "one pointer");
 ```
 
 The same pattern is used by `Option<Box<T>>` (box.h) and Rust's `Option<Box<T>>` / `Option<NonNull<T>>` in the standard library.

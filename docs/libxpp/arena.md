@@ -14,7 +14,7 @@ The size `N` is a compile-time template parameter. Small arenas (N ≤ 256) stor
 
 3. **`nullptr` on overflow, not auto-grow.** When the arena is full, `allocate()` returns `nullptr`. The caller checks and falls back to heap. This keeps the arena simple (no chunk list, no growth logic) and makes `owns()` a trivial O(1) pointer range check.
 
-4. **No destructor tracking.** The arena does not call `~T()` — the caller is responsible for destructing objects before `reset()` or arena destruction. This keeps the arena zero-overhead. `make<T>()` constructs in-place, but the caller must call `~T()` manually.
+4. **No destructor tracking.** The arena does not call `~T()` — the caller is responsible for destructing nontrivial objects before `reset()` or arena destruction. Pointers into the arena's old buffer do not transfer ownership to a moved-inline arena. This keeps the arena zero-overhead. `make<T>()` constructs in-place, but the caller must call `~T()` manually.
 
 5. **C++11, header-only, no dependencies.** `arena.h` includes only `<cstddef>`, `<cstdint>`, `<new>`, `<type_traits>`, `<utility>`. No libx dependency.
 
@@ -109,14 +109,27 @@ Arena<256> on the stack:
 
 ### Move semantics
 
-- **Inline arenas**: move copies the buffer and adjusts pointers. The moved-from arena is invalidated.
-- **Heap arenas**: move steals the heap pointer. The moved-from arena is invalidated.
+- **Inline arenas**: move leaves the source arena's buffer behind and recomputes `m_pos`/`m_end` relative to the destination. Previously returned pointers, and objects constructed in the source buffer, belong to the source arena; they are not valid as objects in the destination. `used()` (the bump offset) transfers to the destination.
+- **Heap arenas**: move steals the heap pointer, so previously allocated objects move with the storage. The moved-from arena is invalidated.
 - Copy is deleted (bump allocators are not copyable).
+
+A moved-from arena is safe to destroy, query, and move again. `used()` and
+`remaining()` return `0`, `owns()` returns `false`, `allocate()` returns
+`nullptr`, and `reset()` is a no-op. A second move leaves the destination empty
+rather than performing pointer arithmetic on the source's cleared pointers.
+
+Move only an empty inline arena, or an inline arena whose externally owned
+allocations are no longer referenced. To move non-empty inline storage without
+losing ownership, keep the arena in place (for example behind an `Own`) or move
+it before allocating. `Arena::owns(p)` checks the destination's buffer after a
+move, so a pointer into the moved-from inline buffer must not be treated as owned
+by the destination.
 
 ### `owns()` — O(1) ownership check
 
 ```cpp
 bool owns(const void* p) const {
+    if (!p || !m_pos || !m_end) return false;
     const char* cp = static_cast<const char*>(p);
     return cp >= m_storage.begin() && cp < m_end;
 }
@@ -139,6 +152,8 @@ void* c = arena.allocate(128);  // bump, 0 malloc
 void* d = arena.allocate(64);   // nullptr — overflow
 // Caller checks and falls back to heap:
 if (!d) d = ::operator new(64);
+// Release the fallback allocation after use.
+if (!arena.owns(d)) ::operator delete(d);
 ```
 
 ### Typed allocation with make\<T\>
@@ -146,15 +161,16 @@ if (!d) d = ::operator new(64);
 ```cpp
 xpp::Arena<256> arena;
 
-auto* str = arena.make<std::string>("hello");
+using Text = std::string;
+auto* str = arena.make<Text>("hello");
 auto* num = arena.make<int>(42);
 
-EXPECT_EQ(*str, "hello");
-EXPECT_EQ(*num, 42);
-EXPECT_TRUE(arena.owns(str));
+assert(str && *str == "hello");
+assert(num && *num == 42);
+assert(arena.owns(str));
 
 // Caller must destruct manually (arena doesn't track):
-str->~basic_string();
+str->~Text();
 // num is trivially destructible, no need.
 ```
 
@@ -170,7 +186,7 @@ arena.make<int>(2);
 
 // Reset — buffer stays, bump pointer goes back to start
 arena.reset();
-EXPECT_EQ(arena.used(), 0u);
+assert(arena.used() == 0);
 
 // Phase 2: reuse the same buffer
 arena.make<int>(3);  // overwrites the old memory
@@ -210,8 +226,8 @@ xpp::Arena<4096> arena;  // sizeof(arena) ≈ 24 bytes
                           // 1 heap allocation for 4KB buffer
 
 void* p = arena.allocate(2048);
-EXPECT_TRUE(arena.owns(p));
-EXPECT_EQ(arena.total_capacity(), 4096u);
+assert(arena.owns(p));
+assert(arena.total_capacity() == 4096);
 ```
 
 ### Stack allocation (zero malloc)
@@ -220,7 +236,7 @@ EXPECT_EQ(arena.total_capacity(), 4096u);
 void process() {
     xpp::Arena<128> arena;  // on the stack, 0 malloc
     auto* tmp = arena.make<int>(42);
-    // ...
+    assert(tmp && *tmp == 42);
     // arena destructed on scope exit — buffer is stack memory, no free needed
 }
 ```
@@ -273,19 +289,31 @@ Unlike `kj::Arena`, `xpp::Arena` does not maintain a destructor list. Rationale:
 
 ### Move semantics for inline arenas
 
-Moving an inline arena is tricky: `m_pos` and `m_end` point into the old object's `buf[N]` member. After move, the buffer contents are copied (memcpy), and the pointers are recomputed relative to the new object's buffer:
+Moving an inline arena is deliberately limited: `m_pos` and `m_end` point into the
+old object's `buf[N]` member, and the destination has its own independent buffer.
+The move constructor saves the valid source offset before clearing the source
+pointers and sets the destination's `m_pos`/`m_end` relative to its own buffer:
 
 ```cpp
-Arena(Arena&& o) : m_storage(std::move(o.m_storage)) {
-    if (N <= k_arena_inline_threshold) {
-        size_t used = static_cast<size_t>(o.m_pos - (o.m_end - N));
-        m_pos = m_storage.begin() + used;
-        m_end = m_storage.begin() + N;
-    } else {
-        m_pos = o.m_pos;  // heap: pointers are absolute
-        m_end = o.m_end;
-    }
+static size_t offset_from_begin(const Arena& o) noexcept {
+    char* begin = o.m_storage.begin();
+    if (!o.m_pos || !o.m_end || !begin) return 0;
+    return static_cast<size_t>(o.m_pos - begin);
+}
+
+Arena(Arena&& o) noexcept
+    : m_storage(std::move(o.m_storage)),
+      m_pos(N <= k_arena_inline_threshold
+                ? m_storage.begin() + offset_from_begin(o)
+                : o.m_pos),
+      m_end(N <= k_arena_inline_threshold
+                ? m_storage.begin() + N
+                : o.m_end) {
+    o.m_pos = nullptr;
+    o.m_end = nullptr;
 }
 ```
 
-For heap arenas, the pointer is stolen (no copy needed) and the old arena is invalidated.
+Only the bump offset transfers for an inline arena. No allocation, object, or
+pointer into the source buffer transfers to the destination. For heap arenas, the
+pointer is stolen and all allocated objects remain valid under the destination.

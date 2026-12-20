@@ -1,4 +1,10 @@
-# TODO: fiber 驱动的 spawn —— 让 spawn fn 里的 `.await()` 普遍可用
+# Synchronous waits in spawned tasks
+
+**Status — superseded on December 19, 2026.** Ordinary tasks return a promise or suspend with `co_await`. A direct `.await()` in a task, continuation or event callback raises `BlockingAwaitError` before polling, with either setting of `XPP_FIBER`. For sequential waits, return `xpp::fiber(fn)` from the task. The fiber uses a separate stack and shares the loop's ready queue.
+
+The original proposal below records the earlier deadlock and the alternative of allocating a fiber for each task. See [Waiting for a promise](../docs/libxpp/promise/await.md) for the implemented contract.
+
+## Original proposal
 
 > 来源：README 示例改 spawn 时发现（2026-08-26）——`spawn` + `.await()` 在
 > 生产/消费依赖循环场景死锁

@@ -1,6 +1,6 @@
 # Serde
 
-[← libxpp](../README.md)
+[← libxpp](../)
 
 ## Introduction
 
@@ -17,7 +17,7 @@ and template-monomorphized per call site.
 - Serde inverts this: each type implements **one** pair of traits, each
   format implements **one** pair of backends, and the two meet at the
   call site. N types + M formats instead of N×M.
-- The same `XPP_SERDE(Person, (name)(age))` macro works for JSON, binary,
+- The same `XPP_SERDE(Person, (name), (age))` macro works for JSON, binary,
   and any future backend — zero edits to user types when adding a format.
 
 Two backends ship in-tree:
@@ -29,7 +29,7 @@ Two backends ship in-tree:
 
 ```cpp
 #include <xpp/serde/json.h>
-#include <xpp/serde/serde.h>
+#include <xpp/serde/macros.h>
 #include <xpp/string.h>
 
 struct Person {
@@ -41,7 +41,7 @@ struct Person {
 XPP_SERDE(Person, (name), (age))
 
 int main() {
-  Person p{"Alice", 30};
+  Person p{xpp::String::from_utf8("Alice").unwrap(), 30};
 
   // Serialize to JSON (one-step: mirrors serde_json::to_string)
   auto j = xpp::serde::json::to_string(p);
@@ -62,24 +62,28 @@ int main() {
 }
 ```
 
-Switching to binary is one line at the call site — `Person` and the
-`XPP_SERDE` macro stay untouched:
+Include `<xpp/serde/bin.h>` and use the same `Person` declaration with
+the binary backend. This function checks a complete round trip.
 
 ```cpp
 #include <xpp/serde/bin.h>
 
-xpp::serde::bin::Serializer ser;
-xpp::serde::serialize(p, ser);
-xpp::Vec<uint8_t> bytes = ser.into_buffer();
-
-auto d = xpp::serde::bin::Deserializer::from_bytes(bytes).unwrap();
-auto r = xpp::serde::deserialize<Person>(d);
+bool round_trip(const Person &p) {
+  xpp::serde::bin::Serializer ser;
+  if (xpp::serde::serialize(p, ser).is_err()) return false;
+  auto bytes = ser.into_buffer();
+  auto input = xpp::serde::bin::Deserializer::from_bytes(bytes);
+  if (input.is_err()) return false;
+  auto r = xpp::serde::deserialize<Person>(input.unwrap());
+  return r.is_ok() && r.unwrap().name == p.name && r.unwrap().age == p.age;
+}
 ```
 
 ## Trait Model
 
 ```cpp
-namespace xpp::serde {
+namespace xpp {
+namespace serde {
 
 template <class T> struct Serialize;     // user specializes
 template <class T> struct Deserialize;   // user specializes
@@ -89,12 +93,13 @@ Result<Void, Error> serialize(const T&, S&);        // dispatcher
 
 template <class T, class D>
 Result<T, Error>    deserialize(D&);                 // dispatcher
-}
+} // namespace serde
+} // namespace xpp
 ```
 
 - `Serialize<T>::run(const T&, S&)` writes `T` through `S&`.
 - `Deserialize<T>::run(D&)` reads a `T` from `D&`.
-- Both return `Result<T, Error>` — **no exceptions, no RTTI**.
+- Serialization returns `Result<Void, Error>` and deserialization returns `Result<T, Error>`.
 - Call sites use `serde::serialize(v, ser)` / `serde::deserialize<T>(d)`,
   not the trait directly.
 
@@ -103,17 +108,18 @@ Built-in specializations: `bool`, `int32_t`, `int64_t`, `uint32_t`,
 
 ### Hand-writing a specialization
 
-The `XPP_SERDE` macro covers the 80% case, but understanding the
-hand-written form is useful for custom logic (validation, computed
-fields, third-party types). The canonical example:
+For custom validation or computed fields, replace the `Person` declaration
+and macro in the quick start with these definitions. Include
+`<xpp/serde/serde.h>` for the traits and error propagation macros.
 
 ```cpp
 struct Person {
   xpp::String name;
-  int32_t     age = 0;
+  int32_t     age;
 };
 
-namespace xpp::serde {
+namespace xpp {
+namespace serde {
 
 template <>
 struct Serialize<Person> {
@@ -172,10 +178,10 @@ Key points:
 - `XPP_SERDE_TRY(expr)` propagates the error from `expr` if it's `Err`.
   `XPP_SERDE_TRY_VAR(name, expr)` also captures the `Ok` value.
 - The `Visitor` struct's `visit_map` receives a `MapAccess&` — call
-  `next_key()` (returns `Option<String>`, `None` at end) and
+  `next_key()` (returns `Result<Option<String>, Error>`, `Ok(None)` at end) and
   `next_value<T>()` (returns `Result<T, Error>`).
-- Unknown fields are **skipped by default** — forward-compatible. Call
-  `next_value_ignored()` to advance the cursor without parsing.
+- The JSON visitor calls `next_value_ignored()` to skip an unknown field.
+  The binary format requires a shared field order.
 - Missing required fields produce `Err(Error{ErrorKind::MissingField, ...})`.
 
 ### Nested types
@@ -188,7 +194,7 @@ special syntax. A field of type `Person` inside another struct calls
 struct Team {
   xpp::String  team_name;
   Person       lead;
-  Vec<Person>  members;
+  xpp::Vec<Person> members;
 };
 XPP_SERDE(Team, (team_name), (lead), (members))
 ```
@@ -216,13 +222,13 @@ The macro generates the same `Serialize<T>` / `Deserialize<T>`
 specializations shown above, mechanically. Each field is paren-wrapped,
 comma-separated. Max 64 fields.
 
-```cpp
+```text
 XPP_SERDE(Type, (field1), (field2), ..., (fieldN))
 ```
 
 ### Field Attributes
 
-Three attributes compose inline in the field list:
+Each field may specify one attribute.
 
 ```cpp
 struct Config {
@@ -240,7 +246,7 @@ XPP_SERDE(Config,
   (internal_id, XPP_FIELD_SKIP(internal_id)))
 ```
 
-Serializing `Config{"localhost", 0, 0, "sk_123", "i_456"}` produces:
+For host `localhost`, port and retries set to zero and API key `sk_123`, the JSON output is
 
 ```json
 {"host":"localhost","port":0,"retries":0,"apiKey":"sk_123"}
@@ -264,6 +270,8 @@ messages, webhook payloads, GraphQL responses, and any protocol with a
 type discriminator.
 
 ```cpp
+#include <xpp/enum.h>
+
 struct ShapeCircle   { double r; };
 struct ShapeSquare   { double s; };
 struct ShapeTriangle { double base; double height; };
@@ -307,10 +315,9 @@ XPP_ENUM_SERDE_ADJACENT(AdjShape, "tag", "content",
 // JSON: {"tag":"circle","content":{"r":1.0}}
 ```
 
-Internal tagging (`{"type":"circle","r":1.0}` — tag and payload fields
-flat in the same object) is just adjacent with the payload fields inlined
-directly. Use `XPP_ENUM_SERDE_ADJACENT` with the appropriate `tag_field`
-name.
+The adjacent visitor expects the tag first and the nested payload second.
+For a flat object such as `{"type":"circle","r":1.0}`, write a custom
+specialization that handles the tag and payload fields together.
 
 Unknown tags on deserialize produce
 `Err(Error{ErrorKind::UnknownField, ...})`.
@@ -329,7 +336,7 @@ enum class ErrorKind {
   InvalidValue,    // type mismatch, bad UTF-8, NaN/Inf, etc.
   MissingField,    // required struct field absent on deserialize
   UnknownField,    // unknown variant tag (not unknown struct field — those are skipped)
-  Custom,          // user-thrown via Error::custom
+  Custom,          // user-defined via Error::custom
 };
 
 struct Error {
@@ -351,7 +358,7 @@ Common error scenarios:
 | Unknown variant tag (e.g. `"triangle"` when only `circle`/`square` declared) | `UnknownField` |
 | Type mismatch (e.g. expecting `i32`, got string) | `InvalidValue` |
 | Truncated binary input | `Eof` |
-| NaN/Inf in `f64` | `InvalidValue` |
+| Serializing NaN/Inf to JSON | `InvalidValue` |
 
 ## C++11 Compatibility
 

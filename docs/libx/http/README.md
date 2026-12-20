@@ -10,14 +10,14 @@
 
 ## Unified Type Model
 
-The refactor collapses the previous request, response, and response-writer types into a single context type and four callback types shared by both client and server.
+The client and server share `xHttpCtx` and the callbacks for headers, body chunks and completion. The client can also pull upload bytes from a producer. The server has a separate callback for the end of each request's lifetime.
 
 ### The `xHttpCtx` struct
 
 ```c
 XDEF_STRUCT(xHttpCtx) {
   const char *method;       /* Request method (server: from request line; client: NULL) */
-  const char *url;          /* Request URL    (server: from request line; client: NULL) */
+  const char *url;          /* Request target on the server, effective URL on the client */
   long        status_code;  /* HTTP status code (e.g. 200), 0 on failure                 */
   int         curl_code;    /* CURLcode (client only; 0 = CURLE_OK)                      */
   const char *curl_error;   /* Human-readable curl error, or NULL (client only)          */
@@ -27,9 +27,9 @@ XDEF_STRUCT(xHttpCtx) {
 };
 ```
 
-There is **no `body`/`body_len` field**. Body data is delivered as streaming chunks via `on_data` (download) or pulled via `on_read` (upload). This keeps memory usage flat regardless of transfer size.
+Body bytes arrive in `on_data`. Copy any bytes you need to keep before the callback returns. A client can supply an upload incrementally through `on_read`.
 
-### Four symmetric callback types
+### Request callbacks
 
 | Type | Signature | Client | Server |
 | --- | --- | --- | --- |
@@ -37,10 +37,13 @@ There is **no `body`/`body_len` field**. Body data is delivered as streaming chu
 | `xHttpDataFunc` | `int (const char *, size_t, void *)` | `on_data` — response body chunks | `on_data` — request body chunks |
 | `xHttpReadFunc` | `size_t (char *, size_t, void *)` | `on_read` — pull request body for upload | *(not used)* |
 | `xHttpDoneFunc` | `void (xHttpCtx *, void *)` | `on_done` — transfer complete | `on_done` — request fully received |
+| `xHttpCloseFunc` | `void (xHttpCtx *, void *)` | — | `on_close` — request context about to be released or reused |
 
-Both sides use the same `xHttpInitFunc` and `xHttpDoneFunc` types — the only difference is what fields of `xHttpCtx` are populated. On the client, `status_code`/`curl_code`/`curl_error`/`headers` are set. On the server, `method`/`url`/`headers` are set, and response state is written through `internal_` via the `xHttpCtx*` helper functions.
+Return zero from `on_data` to accept a chunk. A client can return a positive value to pause and call `xHttpClientResume` to receive that chunk again. A negative value aborts the transfer. On the server any nonzero return rejects the upload with 413 if a response can still be sent.
 
-### Symmetric callback model
+### Callback lifetime
+
+The diagram shows a completed request. The two columns describe independent operations. A server handler can reply as soon as it receives the headers or finish its response later on the same loop.
 
 ```
  ┌─────────────── Client (libcurl) ───────────────┐     ┌─────────────── Server (llhttp / nghttp2) ───────────────┐
@@ -58,8 +61,8 @@ Both sides use the same `xHttpInitFunc` and `xHttpDoneFunc` types — the only d
  │         │                  (xHttpReadFunc)      │     │                                                          │
  │         ▼                                       │     │         ▼                                                │
  │  transfer done ───► on_done(ctx, arg)           │     │  request complete ──► on_done(ctx, arg)                 │
- │                          (xHttpDoneFunc)        │     │  then write response via xHttpCtxSend / xHttpCtxWrite   │
- │                                                 │     │                                                          │
+ │                          (xHttpDoneFunc)        │     │         ▼                                                │
+ │                                                 │     │  request ends ──────► on_close(ctx, route_arg)           │
  └─────────────────────────────────────────────────┘     └──────────────────────────────────────────────────────────┘
 ```
 
@@ -71,9 +74,9 @@ Both sides use the same `xHttpInitFunc` and `xHttpDoneFunc` types — the only d
 
 3. **Decoupled Routing (server)** — `xHttpServerCreate(conf)` takes a resolver callback. The built-in `xHttpMux` + `xHttpMuxResolve` covers the common case; custom resolvers can dispatch on any criterion (method, host, header).
 
-4. **Symmetric Callback Types** — Client and server share `xHttpInitFunc`, `xHttpDataFunc`, `xHttpDoneFunc`. Only `xHttpReadFunc` is client-only (upload side).
+4. **Request lifetime** — The client context is borrowed for each callback. On the server, release per-request state in `on_close`. A disconnect or a rejected upload can skip `on_done`.
 
-5. **Automatic Resource Management** — Request contexts, curl easy handles, and buffers are cleaned up after `on_done` returns. In-flight requests are cancelled with error callbacks when the client is destroyed.
+5. **Shutdown** — `xHttpServerShutdown` stops admission and drains active HTTP requests. The [server guide](server.md#lifecycle) covers listener ownership and the optional drain callback.
 
 ## Architecture
 
@@ -148,11 +151,16 @@ graph TD
 
 ## Quick Start
 
+Run the server example first. The client connects to its `GET /hello` route on the loopback interface.
+
 ### Client (GET request)
 
 ```c
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
 #include <x/base/event.h>
 #include <x/http/client.h>
 
@@ -161,7 +169,10 @@ struct Resp { long status; char *buf; size_t len; };
 
 static int on_data(const char *data, size_t len, void *arg) {
     struct Resp *r = arg;
-    r->buf = realloc(r->buf, r->len + len + 1);
+    if (len > SIZE_MAX - r->len - 1) return -1;
+    char *buf = realloc(r->buf, r->len + len + 1);
+    if (!buf) return -1;
+    r->buf = buf;
     memcpy(r->buf + r->len, data, len);
     r->len += len;
     r->buf[r->len] = '\0';
@@ -170,33 +181,35 @@ static int on_data(const char *data, size_t len, void *arg) {
 
 static void on_done(xHttpCtx *ctx, void *arg) {
     struct Resp *r = arg;
-    r->status = ctx->status_code;
+    r->status = ctx->curl_code == 0 ? ctx->status_code : 0;
     if (ctx->curl_code != 0)
         printf("Error: %s\n", ctx->curl_error ? ctx->curl_error : "?");
     else
         printf("HTTP %ld: %s\n", r->status, r->buf ? r->buf : "(empty)");
+    xEventLoopStop(xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpClient client = xHttpClientCreate(NULL);
 
     xHttpRequestConf conf = {0};
-    conf.url     = "https://httpbin.org/get";
+    conf.url     = "http://127.0.0.1:8080/hello";
     conf.on_data = on_data;
     conf.on_done = on_done;
 
     struct Resp r = {0};
-    xHttpClientGet(client, &conf, &r);
+    if (client && xHttpClientGet(client, &conf, &r) == xErrno_Ok)
+        xEventLoopRun(loop, X_RUN_DEFAULT);
 
-    xEventLoopRun(loop);
-
-    free(r.buf);
     xHttpClientDestroy(client);
+    free(r.buf);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return r.status == 200 ? 0 : 1;
 }
 ```
 
@@ -204,6 +217,7 @@ int main(void) {
 
 ```c
 #include <stdio.h>
+
 #include <x/base/event.h>
 #include <x/http/server.h>
 
@@ -215,35 +229,39 @@ static void on_hello(xHttpCtx *ctx, void *arg) {
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpMux mux = xHttpMuxCreate();
     xHttpRouteConf route = {
         .pattern    = "GET /hello",
-        .on_request = on_hello,
+        .on_done    = on_hello,
     };
-    xHttpMuxHandle(mux, &route);
 
     xHttpServerConf sconf = {0};
     sconf.resolve = xHttpMuxResolve;
     sconf.router  = mux;
 
-    xHttpServer server = xHttpServerCreate(&sconf);
-    xHttpServerListen(server, "0.0.0.0", 8080);
-
-    printf("Listening on :8080\n");
-    xEventLoopRun(loop);
+    xHttpServer server = NULL;
+    if (mux && xHttpMuxHandle(mux, &route) == xErrno_Ok)
+        server = xHttpServerCreate(&sconf);
+    int listening = server && xHttpServerListen(server, "127.0.0.1", 8080) == xErrno_Ok;
+    if (listening) {
+        printf("Listening on 127.0.0.1:8080\n");
+        xEventLoopRun(loop, X_RUN_DEFAULT);
+    }
 
     xHttpServerDestroy(server);
     xHttpMuxDestroy(mux);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return listening ? 0 : 1;
 }
 ```
 
 ## Relationship with Other Modules
 
-- **xbase** — Uses [`xEventLoop`](../base/event.md) for I/O multiplexing and [`xEventLoopTimerAfter`](../base/timer.md) for curl timeout management and idle-connection timeouts.
+- **xbase** — Uses [`xEventLoop`](../base/event.md) for I/O multiplexing and [`xTimerStart`](../base/event.md#timers) for request and idle-connection timeouts.
 - **xbuf** — Uses [`xBuffer`](../buf/buf.md) for header accumulation and [`xIOBuffer`](../buf/io.md) for connection read/write buffering.
 - **xnet** — Provides `xTlsConf`, `xTlsCtx`, and DNS resolution used by client, server, and WebSocket code.
 - **libcurl** — External dependency (client). Multi-socket API (`curl_multi_socket_action`) for non-blocking HTTP and SSE.

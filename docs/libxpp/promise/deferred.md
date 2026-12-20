@@ -1,105 +1,46 @@
 # Deferred Resolution
 
-[← Promise](README.md)
+[← Promise](./)
 
-## When to Use
+## Manual completion
 
-You have an async operation that completes later (timer, network, thread pool) and want to create a Promise that resolves when it finishes.
-
-## `xpp::async<T>()`
-
-Returns `std::pair<Promise<T>, PromiseResolver<T>>`. The resolver is safe to call after the Promise is destroyed — it holds `ArcWeak`, so `resolve()` silently drops if the Promise is gone.
+`xpp::async<T>()` returns a move-only promise and resolver. Pass the resolver to the producer and keep the promise for one consumer. A producer can call `resolve` or `reject` on another thread. Keep the resolver object alive for the whole call, including the wake after publication.
 
 ```cpp
-#include <xpp/promise.h>
-#include <xpp/promise_adapter.h>
-
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto [p, r] = xpp::async<int>();
-
-// Resolve from a timer callback
-xpp::Timer t(100, 0, [&]() { r.resolve(42); });
-
-int result = p.await();  // blocks ~100ms
-// result == 42
-```
-
-## Cross-Thread Resolve
-
-`resolve()` is thread-safe — `ArcWeak::upgrade()` is a CAS loop. Safe to call from any thread.
-
-```cpp
+#include <cassert>
 #include <thread>
+#include <xpp/promise.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto [p, r] = xpp::async<std::string>();
-
-std::thread worker([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    r.resolve(std::string("from another thread"));
-});
-
-std::string result = p.await();
-// result == "from another thread"
-worker.join();
-```
-
-## Safe After Promise Destruction
-
-If the Promise is destroyed before `resolve()` is called (e.g., a losing branch in `race()`), `resolve()` silently drops — no UAF.
-
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-xpp::PromiseResolver<int> r;
-{
-    auto [p, r2] = xpp::async<int>();
-    r = std::move(r2);
-    // p is destroyed when the scope ends
+int main() {
+    auto pending = xpp::async<int>();
+    std::thread worker([&] { pending.second.resolve(42); });
+    int result = pending.first.await();
+    worker.join();
+    assert(result == 42);
 }
-// Promise is gone. resolve() safely drops.
-r.resolve(42);
-// No crash.
 ```
 
-## Double Resolve
-
-Only the first `resolve()` takes effect. Subsequent calls are silently dropped via `compare_exchange_strong` on the `resolved` flag.
+A loop-free caller sleeps on a condition variable if the result is pending. For a timer on this thread, bind a loop so the wait can drive it. Keep the callback timer alive until completion.
 
 ```cpp
-auto [p, r] = xpp::async<int>();
-r.resolve(42);
-r.resolve(99);  // silently dropped
-EXPECT_EQ(p.await(), 42);
+#include <cassert>
+#include <xpp/promise.h>
+#include <xpp/timer.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto pending = xpp::async<int>();
+    xpp::Timer timer(1, 0, [&] { pending.second.resolve(42); });
+    int value = pending.first.await();
+    assert(value == 42);
+}
 ```
 
-## Nested wait()
+## Publication and errors
 
-`wait()` inside a `.then()` callback is safe — `WaitScope` owns the loop binding, nested `xEventLoopRun` doesn't unbind it.
+The first completion claims the state, writes the payload or exception, then publishes readiness. Later calls have no effect. Use `resolve()` for `async<void>()`. `reject(std::current_exception())` inside a catch block forwards the original failure. A consumer observes it through `.await()` or `co_await`.
 
-```cpp
-auto [outer_p, outer_r] = xpp::async<int>();
-auto [inner_p, inner_r] = xpp::async<int>();
+The resolver holds a weak reference. Once the consumer releases its state, a late completion simply drops its result. `is_pending()` is a thread-safe snapshot. A competing completion can win immediately after the check. Dropping the only resolver leaves an unresolved promise pending, so arrange a completion or explicit cancellation on every exit path.
 
-// Schedule: outer at 60ms, inner at 30ms
-// ...
-
-int result = outer_p
-    .then([&](int outer_val) {
-        int inner_val = inner_p.await();  // nested Run
-        return outer_val + inner_val;
-    })
-    .await();
-```
-
-## Best Practices
-
-- **`PromiseResolver` can safely outlive the Promise.** `ArcWeak` — `resolve()` silently drops. No UAF.
-- **`is_pending()` is not atomic.** Check only from the owner thread.
-- **Don't `wait()` on an empty promise.** Check `operator bool()` first.
-- **Nested `wait()` is safe but beware deadlocks.** If the inner promise is never resolved, `wait()` spins indefinitely.
+For a reference result such as `async<int &>()`, keep the referenced object alive until the consumer has finished using it. Use owned values for [executor tasks](executor.md). See [Internals](internals.md) for the publication and wake protocol.

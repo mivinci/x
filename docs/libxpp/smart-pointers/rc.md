@@ -81,8 +81,8 @@ This two-stage teardown means `Weak::upgrade()` can safely read `strong` even af
 | **Covariant copy** | `Rc<Base>(const Rc<Derived>&)` | Same inner, +1 strong |
 | **Covariant move** | `Rc<Base>(Rc<Derived>&&)` | Same inner, no count change |
 | **Clone (member)** | `r.clone()` | Explicit +1, returns new Rc |
-| **Clone (static)** | `Rc<T>::clone(&r)` | Rust-style explicit +1 |
-| **Downgrade** | `Rc<T>::downgrade(&r)` → `Weak<T>` | Creates observer; `weak += 1` |
+| **Clone (static)** | `Rc<T>::clone(r)` | Rust-style explicit +1 |
+| **Downgrade** | `Rc<T>::downgrade(r)` → `Weak<T>` | Creates observer; `weak += 1` |
 | **Deref** | `*r`, `r->field`, `r.get()` → `T&`, `T*` | Direct access through the inner |
 | **Counts** | `r.strong_count()`, `r.weak_count()` | Debug/instrumentation (do not branch on) |
 | **Swap** | `r.swap(other)`, `swap(r1, r2)` | Exchange inners |
@@ -114,19 +114,21 @@ A full specialization of `Option<Rc<T>>` at `sizeof(T*)` via the niche (nullptr 
 
 ## Usage Examples
 
+These snippets use `<xpp/weak.h>`, `<cassert>`, `<string>`, `<vector>` and `using namespace xpp;`.
+
 ### Basic lifecycle
 
 ```cpp
 auto r1 = Rc<std::string>::make("hello");
-EXPECT_EQ(r1.strong_count(), 1);
+assert(r1.strong_count() == 1);
 
 {
     auto r2 = r1;                    // copy — strong += 1
-    EXPECT_EQ(r1.strong_count(), 2);
-    EXPECT_EQ(*r2, "hello");
+    assert(r1.strong_count() == 2);
+    assert(*r2 == "hello");
 }                                    // r2 dropped — strong -= 1
 
-EXPECT_EQ(r1.strong_count(), 1);
+assert(r1.strong_count() == 1);
 ```
 
 ### Covariant upcast
@@ -144,10 +146,10 @@ Rc<Base>    base    = derived;                    // implicit covariant copy
 
 ```cpp
 Option<Rc<int>> opt = Rc<int>::make(42);          // Some
-EXPECT_TRUE(opt.is_some());
+assert(opt.is_some());
 
 Rc<int> taken = std::move(opt).unwrap();          // Move out
-EXPECT_TRUE(opt.is_none());                       // Niche preserved
+assert(opt.is_none());                       // Niche preserved
 
 static_assert(sizeof(Option<Rc<int>>) == sizeof(int*), "niche check");
 ```
@@ -168,7 +170,7 @@ child->parent = Rc<Node>::downgrade(root);        // weak += 1, strong unchanged
 
 // Walk up:
 if (auto p = child->parent.upgrade()) {
-    p.unwrap()->...                               // parent still alive
+    assert(p.as_deref()->children.size() == 1);
 }
 
 // When root goes out of scope:
@@ -182,6 +184,11 @@ if (auto p = child->parent.upgrade()) {
 ### Observer pattern
 
 ```cpp
+struct Observer {
+    int events = 0;
+    void on_event() { ++events; }
+};
+
 class Subject {
     std::vector<Weak<Observer>> m_observers;       // weak — doesn't own
 
@@ -193,7 +200,7 @@ public:
     void notify() {
         for (auto& w : m_observers) {
             if (auto obs = w.upgrade()) {
-                obs.unwrap()->on_event();
+                obs.as_deref()->on_event();
             }
             // expired entries naturally skipped; lazy cleanup possible
         }
@@ -222,11 +229,12 @@ public:
 ### Inner block layout
 
 ```cpp
+// Layout for a stateful allocator
 template <class T, class Allocator> struct RcInner {
     size_t strong;   // number of Rc<T, Allocator> handles
     size_t weak;     // number of Weak<T, Allocator> + 1 (the +1 represents all live Rcs)
     T      value;    // co-located — warm cache
-    Allocator  alloc;    // for deallocation (EBO if empty)
+    Allocator alloc;
 };
 ```
 
@@ -244,7 +252,8 @@ Rc drop path:
 Weak drop path:
   rc_dec_weak_and_maybe_dealloc(inner):
     if --weak == 0:
-      ::operator delete(inner)             // ③ free inner block
+      move out the allocator
+      alloc.deallocate(inner, layout)      // ③ free inner block
 ```
 
 Steps ② and ③ are the same function. When no Weak ever existed, `weak` goes from 1→0 in the same call as ②, so the inner is freed immediately — no dangling empty block.

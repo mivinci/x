@@ -21,7 +21,7 @@ XPP_PANIC("invariant X violated");
 XPP_PANIC("idx %zu out of range (size=%zu)", idx, size);
 ```
 
-Outputs `panic at <file>:<line>: <message>` and terminates the process. The format suffix `—` (U+2014 em dash) separates the standard prefix from the user message.
+Outputs `panic at <file>:<line>: <message>` and terminates the process.
 
 ### XPP_ASSERT
 
@@ -56,12 +56,14 @@ Override with `-DXPP_DEBUG=1` or `-DXPP_DEBUG=0` to decouple from build type.
 
 ```cpp
 // Public API: always check — caller might misuse
+template <class T>
 T& Option<T>::unwrap() & {
     XPP_ASSERT(m_has_value, "unwrap() on None Option");
     return *reinterpret_cast<T*>(&m_storage);
 }
 
 // Internal hot path: debug check only — caller has verified
+template <class T>
 T& Option<T>::unwrap_unchecked() & noexcept {
     XPP_DEBUG_ASSERT(m_has_value, "internal: Option must be Some");
     return *reinterpret_cast<T*>(&m_storage);
@@ -70,6 +72,6 @@ T& Option<T>::unwrap_unchecked() & noexcept {
 
 ## Implementation Notes
 
-`do_panic` is defined in `panic.cpp` (not header-only) to avoid pulling in the libx logging dependency transitively. A type-safe `printf`-style `__attribute__((format(printf, 1, 2)))` on GCC/Clang lets the compiler validate format strings at every macro use site.
+`panic.h` defines `do_panic` inline. It formats the user message and sends it to the libx fatal logger with the source location and optional condition. GCC and Clang check the format string and arguments using `__attribute__((format(printf, 4, 5)))`.
 
 `XPP_ASSERT` uses `XPP_UNLIKELY` to hint the branch predictor that the assertion rarely fires, keeping the hot path in the instruction cache.

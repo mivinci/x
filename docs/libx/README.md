@@ -25,15 +25,15 @@ libx is organized into nine libraries, layered from low-level core primitives up
 
 | Library | Description |
 | ------- | ----------- |
-| **[xbase](base/README.md)** | Core primitives — event loop, timers, tasks, async sockets, memory, lock-free data structures |
-| **[xbuf](buf/README.md)** | Buffer primitives — linear, ring, and block-chain I/O buffers |
-| **[xcrypto](crypto/README.md)** | Cryptographic primitives — SHA-1, SHA-256 (OpenSSL / mbedTLS / builtin), MD5, CRC-32, HMAC, UUID (v4/v5/v7) |
-| **[xnet](net/README.md)** | Networking primitives — URL parser, async DNS resolution, TCP, shared TLS configuration types |
-| **[xlog](log/README.md)** | Async logging — MPSC queue, timer/pipe flush, log rotation |
-| **[xhttp](http/README.md)** | Async HTTP client & server — libcurl multi-socket client with SSE streaming, HTTP/1.1 & HTTP/2 async server with TLS, WebSocket server & client |
-| **[xdns](dns/README.md)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |
-| **[xp2p](p2p/README.md)** | P2P connectivity — ICE agent, STUN/TURN client, SDP codec, NAT traversal |
-| **[xfs](fs/README.md)** | Async filesystem I/O — open, close, read, write, stat, mkdir, rmdir, unlink, rename via thread pool offload with dual async/sync modes |
+| **[xbase](base/)** | Core primitives — event loop, timers, tasks, async sockets, memory, lock-free data structures |
+| **[xbuf](buf/)** | Buffer primitives — linear, ring, and block-chain I/O buffers |
+| **[xcrypto](crypto/)** | Cryptographic primitives — SHA-1, SHA-256 (OpenSSL / mbedTLS / builtin), MD5, CRC-32, HMAC, UUID (v4/v5/v7) |
+| **[xnet](net/)** | Networking primitives — URL parser, async DNS resolution, TCP, shared TLS configuration types |
+| **[xlog](log/)** | Async logging — MPSC queue, timer/pipe flush, log rotation |
+| **[xhttp](http/)** | Async HTTP client & server — libcurl multi-socket client with SSE streaming, HTTP/1.1 & HTTP/2 async server with TLS, WebSocket server & client |
+| **[xdns](dns/)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |
+| **[xp2p](p2p/)** | P2P connectivity — ICE agent, STUN/TURN client, SDP codec, NAT traversal |
+| **[xfs](fs/)** | Async filesystem I/O — open, close, read, write, stat, mkdir, rmdir, unlink, rename via thread pool offload with dual async/sync modes |
 
 ## Dependency Order
 

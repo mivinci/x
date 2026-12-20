@@ -6,7 +6,7 @@
 
 - **v4** — Random UUID. Uses `xRandomBytes` for cryptographically secure randomness.
 - **v7** — Time-ordered UUID. 48-bit Unix timestamp (ms) in the high bits + 74 random bits. Sortable, database-friendly.
-- **v5** — Namespace + name SHA-1 UUID. Deterministic — same namespace + name always produces the same UUID. Uses `xSha1` from [`xcrypto`](../crypto/README.md).
+- **v5** — Namespace + name SHA-1 UUID. Deterministic — same namespace + name always produces the same UUID. Uses `xSha1` from [`xcrypto`](./).
 
 UUIDs are 16-byte value types (`xUuid`). They are stack-allocatable with no lifetime management. All generation functions return by value.
 
@@ -160,4 +160,4 @@ assert(!xUuidIsNil(a));
 ## Relationship with Other Modules
 
 - **xbase** — Uses [`xRandomBytes`](../base/random.md) for v4 and v7 random bits, and `xMonoMs()` for v7 timestamps.
-- **xcrypto** — Uses `xSha1()` from [`sha1.h`](../crypto/../crypto/README.md) for v5 name hashing. UUID lives in xcrypto (not xbase) because v5's SHA-1 dependency would create a circular dependency.
+- **xcrypto** — Uses `xSha1()` from [`sha1.h`](../../api/x/html/sha1_8h_source.html) for v5 name hashing. UUID lives in xcrypto (not xbase) because v5's SHA-1 dependency would create a circular dependency.

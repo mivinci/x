@@ -1,151 +1,97 @@
-# event.h — RAII Event Loop Wrapper
+# Event loops and thread binding
 
-## Introduction
+`xpp::EventLoop` owns a C event loop. `xpp::WaitScope` binds that loop to the current thread. Construct the loop first so that the scope leaves it before the loop is destroyed. The examples on this page work with C++11.
 
-`event.h` provides C++ RAII wrappers for the libx event loop. Two classes with distinct responsibilities:
-
-- **`EventLoop`** — Owns the `xEventLoop` handle. Creates on construction, destroys when out of scope. Move-only.
-- **`WaitScope`** — Binds the loop to the current thread (`xEventLoopEnter`/`Leave`). Non-copyable, non-movable — tied to its scope.
-
-This separation mirrors the C API where `xEventLoopCreate`/`Destroy` and `xEventLoopEnter`/`Leave` are independent operations. `EventLoop` manages the resource; `WaitScope` manages the thread binding.
-
-## Design Philosophy
-
-1. **Handle ownership vs. thread binding are separate concerns.** Creating a loop and binding it to a thread are two orthogonal operations. Collapsing them into a single RAII type would complicate sharing and lifetime management.
-
-2. **WaitScope is scope-tied, not a movable object.** `xEventLoopEnter`/`Leave` form a stack-like pair. Moving the guard would leave the original scope without a corresponding `Leave`, violating the contract.
-
-3. **The handle itself is thread-safe.** `stop()`, `wake()`, and `xEventLoopPost` can be called from any thread. `run()`, `xTimerStart`, and `xEventAdd` must be called from the entered thread.
-
-4. **`EventLoop::current()` panics outside WaitScope.** This catches the common bug of calling `Promise::await()` without an active event loop binding.
-
-5. **Fiber integration.** With `XPP_FIBER`, `PromiseContext::park()` can suspend a fiber via `xFiberYield()` instead of blocking the thread with `X_RUN_ONCE`. The same WaitScope and EventLoop drive all fibers — no separate scheduler needed. See [`.await()` docs](promise/await.md).
-
-## API Reference
-
-### EventLoop
-
-| Member | Description |
-|---|---|
-| `EventLoop()` | Create an event loop. `operator bool()` checks success. |
-| `~EventLoop()` | Destroy the loop. Does NOT call `xEventLoopLeave`. |
-| `EventLoop(EventLoop&&)` | Move ctor. Source becomes falsy. |
-| `EventLoop& operator=(EventLoop&&)` | Move assignment. Old loop destroyed. |
-| `void run(RunMode mode)` | Run the loop (blocks until stopped or idle). |
-| `void stop()` | Stop a running loop (thread-safe). |
-| `void wake()` | Wake from `epoll_wait`/`kevent` (thread-safe). |
-| `xEventLoop handle()` | Access the underlying C handle for interop. |
-| `operator bool()` | True if the loop was created successfully. |
-| `static xEventLoop current()` | The loop bound to this thread. Panics outside WaitScope. |
-
-### RunMode
-
-| Value | Behavior |
-|---|---|
-| `RunMode::Default` | Block until `stop()` or no more active handles. |
-| `RunMode::Once` | Single iteration, block until at least one event. |
-| `RunMode::NoWait` | Single iteration, non-blocking poll. |
-
-### WaitScope
-
-| Member | Description |
-|---|---|
-| `WaitScope(const EventLoop&)` | Enter the loop. Binds it to the current thread. |
-| `~WaitScope()` | Leave the loop. Unbinds the thread. |
-| Non-copyable, non-movable | The enter/leave pair must stay in one scope. |
-
-## Usage Examples
-
-### Basic event loop
+## Run a timer
 
 ```cpp
+#include <cassert>
 #include <xpp/event.h>
 #include <xpp/timer.h>
 
 int main() {
     xpp::EventLoop loop;
-
-    {
-        xpp::WaitScope scope(loop);
-
-        // One-shot: fire once after 100ms, then stop the loop
-        xpp::Timer(100, 0, [&]() { loop.stop(); });
-
-        loop.run();  // Blocks ~100ms, then timer fires → stop
-    }
-    // WaitScope leaves the loop here
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+    int ticks = 0;
+    xpp::Timer timer(1, [&] {
+        if (++ticks == 3) loop.stop();
+    });
+    if (!timer) return 2;
+    loop.run();
+    assert(ticks == 3);
 }
 ```
 
-### Interop with Promise\<T\>
+Keep the timer in scope until its callback runs. Destroying the timer stops its registration. Calling `stop()` on the **loop** asks the outer run to return. The loop and its pending registrations remain available for another run.
+
+## Choose a run mode
+
+| `loop.run(mode)` | When control returns |
+| --- | --- |
+| `RunMode::Default` (default) | On stop or when there are no ready tasks, active handles, timers, pending events, posts or in-flight work |
+| `RunMode::Once` | After at most one iteration. The next timer bounds the wait. With no timer the poll is nonblocking |
+| `RunMode::NoWait` | After at most one nonblocking iteration |
+| `RunMode::Wait` | After a single wait step. An idle loop can sleep until an event, timer, post or wake arrives |
+
+`Wait` runs up to one ready task per step. The 16th consecutive ready step also polls for I/O with a zero timeout and services posts and timers. A wait step leaves stop requests for the outermost ordinary run. Recheck your completion condition after each step because unrelated events and coalesced wakes can also return control.
+
+A task parked on a channel alone may outlive a default run. To wait for a particular result, use `.await()`. To accept future submissions on dedicated loop threads, use [Runtime](promise/executor.md).
+
+## Await a callback result
 
 ```cpp
-#include <xpp/event.h>
+#include <cassert>
 #include <xpp/promise.h>
 #include <xpp/timer.h>
 
-xpp::EventLoop loop;
-{
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
     xpp::WaitScope scope(loop);
-
-    auto r = xpp::PromiseResolver<int>::create();
-
-    xpp::Timer(50, 0, [&]() { r.resolve(42); });
-
-    int result = r.promise().await();  // EventLoop::current() succeeds
+    auto pair = xpp::async<int>();
+    xpp::Timer timer(1, 0, [&] { pair.second.resolve(42); });
+    if (!timer) return 2;
+    int value = pair.first.await();
+    assert(value == 42);
 }
 ```
 
-### Manual wake from another thread
+On the main stack, a pending `.await()` drives the bound loop with `X_RUN_WAIT`. Inside `xpp::fiber`, it switches back to the current resumer and a later wake schedules the fiber on its owner. A thread without a bound loop can wait for a producer on another thread through a condition variable. See [Waiting for a promise](promise/await.md).
+
+Inside a callback, resolve a promise or schedule work and return. A synchronous `.await()` there throws `BlockingAwaitError`, even after rebinding the loop. Callbacks registered directly with libx must catch their exceptions. The C++ `Timer` and `PromiseWaker` wrappers report callback failures to the enclosing C++ run after batch cleanup. See [Error handling](promise/error.md).
+
+## Wake an idle loop from another thread
 
 ```cpp
+#include <atomic>
 #include <thread>
+#include <xpp/event.h>
 
-xpp::EventLoop loop;
-{
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
     xpp::WaitScope scope(loop);
-
-    std::thread worker([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        loop.wake();   // Thread-safe: unblocks epoll_wait
-        // or: loop.stop();
+    std::atomic<bool> done(false);
+    std::thread worker([&] {
+        done.store(true, std::memory_order_release);
+        loop.wake();
     });
-
-    loop.run();
+    while (!done.load(std::memory_order_acquire)) {
+        loop.run(xpp::RunMode::Wait);
+    }
     worker.join();
 }
 ```
 
-## Comparison
+Publish the condition before calling `wake()`. The wake interrupts a current or future poll. It carries no data. For a callback on the owner thread, use `xEventLoopPost(loop.handle(), fn, arg)` or submit a callable to a captured [Executor](promise/executor.md).
 
-| | `xpp::EventLoop` + `WaitScope` | `uv_loop_t` + `uv_run()` | `asio::io_context` |
-|---|---|---|---|
-| **Ownership** | RAII (move-only) | Manual alloc/free | RAII (copyable or moveable) |
-| **Thread binding** | Explicit via WaitScope | Implicit on first call | Explicit via `run()` |
-| **Wake from another thread** | `loop.wake()` | `uv_async_send` | `post()` |
-| **Size** | `sizeof(void*)` (opaque handle) | ~1KB struct | Large (many members) |
-| **Embeddability** | Zero deps beyond libx | libuv needed | Boost/standalone asio needed |
+## Ownership and C interop
 
-## Implementation Notes
+- The move-only `EventLoop` stores an `OwnedHandle<Destroy>`. Its deleter calls `xEventLoopDestroy`. Check `operator bool()` after construction. A moved-from loop holds an empty handle.
+- `WaitScope` calls `xEventLoopEnter` and restores the previous binding with `xEventLoopLeave`. It stays on its original thread and cannot be copied or moved. Each nested scope restores exactly one previous loop.
+- `EventLoop::current()` asserts that a loop is bound. Use `xEventLoopCurrent()` when an absent binding is expected. `loop.handle()` returns a borrowed C handle.
+- Drive the loop, register I/O and timers, and destroy the scheduler on the owner thread. Moving the wrapper transfers ownership of the handle and preserves the scheduler's thread affinity.
+- Other threads may call `wake()`, `stop()` and `xEventLoopPost()` while the handle is alive. Finish such calls before destroying the loop. An executor can outlive the loop and reports closure on subsequent submissions.
 
-### Storage
-
-```cpp
-class EventLoop {
-    OwnedOpaquePointer<Destroy> m_loop;
-};
-```
-
-`EventLoop` stores an `OwnedOpaquePointer<Destroy>` — essentially `Own<void, Destroy>` — where `Destroy` is a stateless deleter that calls `xEventLoopDestroy`. The handle itself is opaque; `operator bool()` delegates to `Own::operator bool()`.
-
-### EventLoop::current()
-
-```cpp
-static xEventLoop current() {
-    xEventLoop loop = xEventLoopCurrent();
-    XPP_ASSERT(loop != nullptr, "EventLoop::current() called outside WaitScope");
-    return loop;
-}
-```
-
-On macOS/Linux, `xEventLoopCurrent()` reads a `__thread` / `thread_local` variable set by `xEventLoopEnter`. No global registry, no lookup — pure thread-local storage. The assert catches the case where no `WaitScope` is active on the calling thread.
+See the [C event loop](../libx/base/event.md) for external polling, signal handling and work submission.

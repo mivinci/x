@@ -1,125 +1,89 @@
 # Promise\<T\> — Composable Deferred Values
 
-[← libxpp](../README.md)
+[← libxpp](../)
 
 ## Introduction
 
-`Promise<T>` provides a type-safe async programming system within the libx event loop. It combines the poll-based model from Rust's `Future` trait with the node-hierarchy and per-chain arena allocation from KJ (Cap'n Proto), plus stackful fiber support via `xpp::fiber()`.
+Write the asynchronous API once, returning `xpp::Promise<T>`. A C++11 caller chains the next operation with `.then()`. A C++20 caller can use `co_await` on the same return type. Either implementation can call the other and return a promise to its caller.
 
-The core API (`.then()`, `.await()`, `resolve()`, `all()`, `race()`) is C++11. C++20 is required only for `co_await` / `co_return`.
+Suppose `fetch_value()` returns a `Promise<int>`. Both versions of `compute` below take ownership of that promise, wait for it and double its value. The call site is `compute(fetch_value())`.
 
-`Promise<T>` supports three equivalent coding styles — pick whichever fits your compiler and preference:
-
-**C++11 + `.await()`** (works everywhere):
+### C++11 with `.then()`
 
 ```cpp
-xpp::Promise<int> compute() {
-    return fetch_value()
-        .then([](int x) { return x * 2; });
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    return input.then([](int x) { return x * 2; });
 }
-int result = compute().await();  // drives event loop if not in fiber
 ```
 
-**C++11 + fiber** (non-blocking inside `xpp::fiber()`):
+### C++20 with `co_await`
+
+```cpp
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    int x = co_await std::move(input);
+    co_return x * 2;
+}
+```
+
+The chain and the coroutine both use the caller's task and waker. A continuation runs once its input is ready. The coroutine starts on its first poll. Passing the input by value makes its lifetime explicit. Moving a call such as `fetch_value()` into a coroutine body also moves the call itself to the first poll, which matters for operations that start on construction.
+
+### Driving the result
+
+At a synchronous entry point, bind a loop with `WaitScope` and use `compute(fetch_value()).await()`. An independent fiber can also use `.await()` on its own stack.
 
 ```cpp
 int result = xpp::fiber([]() {
-    int x = fetch_value().await();     // fiber suspends, event loop continues
-    return x * 2;
+    return compute(fetch_value()).await();
 }).await();
 ```
 
-**C++20 `co_await` / `co_return`**:
+## Execution and ownership
 
-```cpp
-xpp::Promise<int> compute() {
-    int x = co_await fetch_value();
-    co_return x * 2;
-}
-int result = compute().await();
-```
+A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and exceptions while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()`, `co_await` or `xpp::spawn`.
 
-All three are backed by the same `poll()`-based state machine.
+Dropping a chain releases the nodes and coroutine frames it owns. An independent task or fiber owns its own execution. Dropping its result stops observing it. To request cancellation of an executor task, keep its `JoinHandle`, call `abort()` and observe completion through `join()`. Pass owned captures to any independent work that can outlive the parent.
 
-## Design Philosophy
+Each loop owns its runnable tasks and parked fibers. The owner performs every poll. Cross-thread producers publish results through a resolver and wake that loop. A `Runtime` provides several independent loop threads, with each submitted task pinned to one. See [Executors and tasks](executor.md).
 
-1. **`.await()` First** — `.await()` is the universal entry point. Outside a fiber it drives `xEventLoopRun()` directly. Inside a fiber (via `xpp::fiber()`) it suspends the fiber via `xFiberYield()` — non-blocking, stackful concurrency without `co_await` syntax.
-2. **One-Shot Polling** — `poll()` returns `Option<T>`: `Some(value)` = ready, `None` = pending. No separate `take()`.
-3. **Single-Threaded Executor** — Like Tokio's `current_thread` runtime. The event loop is both reactor (I/O) and scheduler (timers/callbacks). No background thread pool needed.
-4. **Auto-Flatten** — `.then(fn)` returning `Promise<U>` becomes `Promise<U>`, not `Promise<Promise<U>>`.
-5. **Lock-Free Cross-Thread Resolve** — `PromiseResolver` holds `ArcWeak`; `resolve()` silently drops if Promise is destroyed.
-6. **Void-Aware Templates** — `Void` + `FixVoid<T>` maps `void → Void` for uniform generic code.
-7. **Nested `.await()` Is Safe** — `WaitScope` owns the loop binding; nested `Run` calls don't unbind it.
-8. **Per-Chain Arena** — `.then()` chains bump-allocate nodes in a shared 256-byte arena, reducing malloc calls from O(N) to O(1) per chain. Overflow nodes fall back to heap transparently.
-9. **Coroutine-Native** — `Promise<T>` is both a poll-based node container and a C++20 coroutine return type. `co_await` drives the same `poll()` mechanism as `.then()`.
-10. **Adapter Pattern** — External async operations (timers, thread pool, custom I/O) bridge into the poll world via `AdapterPromiseNode` + `PromiseResolver`.
+Use `.await()` at the synchronous entry point or in a fiber function. It drives the bound loop, suspends the fiber or waits for a remote producer on a condition variable. Inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, `.await()` throws `xpp::BlockingAwaitError` before polling. Return a promise from a task or use `co_await` in a coroutine. See [Waiting for a promise](await.md).
 
 ## Architecture
 
 ```mermaid
-graph TD
-    subgraph "User API"
-        PR["resolve(v)"]
-        CHAIN[".then(fn)"]
-        AWAIT[".await()"]
-        FIBER["xpp::fiber()"]
-        ASYNC["async&lt;T&gt;()"]
-        PRR["PromiseResolver&lt;T&gt;"]
-        CORO["co_await / co_return"]
-    end
-
-    subgraph "PromiseNode Hierarchy"
-        BASE["PromiseNode&lt;T&gt;<br/>poll(waker) → Option&lt;T&gt;"]
-        IMM["ImmediatePromiseNode"]
-        TRANS["TransformPromiseNode"]
-        CHAINP["ChainPromiseNode"]
-        ADAPT["AdapterPromiseNode&lt;T, Adapter&gt;"]
-        MANUAL["ManualResolveNode&lt;T&gt;"]
-        COROP["CoroutinePromiseNode&lt;T&gt;"]
-    end
-
-    subgraph "Shared State"
-        RS["ResolveState&lt;T&gt;<br/>Arc / ArcWeak"]
-        AW["AtomicPromiseWaker"]
-        ARENA["PromiseArena (256B)<br/>per-chain bump allocator"]
-        FIB["xFiber / xFiberYield<br/>stackful suspend"]
-    end
-
-    PR --> IMM
-    CHAIN --> TRANS
-    CHAIN --> CHAINP
-    ASYNC --> MANUAL
-    ASYNC --> PRR
-    PRR --> RS
-    ADAPT --> RS
-    CORO --> COROP
-    AWAIT --> BASE
-    FIBER --> FIB
-    FIB --> AWAIT
-    BASE --> AW
-    RS --> AW
-    TRANS -.->|arena-allocated| ARENA
-    CHAINP -.->|arena-allocated| ARENA
-
-    style AWAIT fill:#4a90d9,color:#fff
-    style FIBER fill:#50b86c,color:#fff
-    style RS fill:#e91e63,color:#fff
-    style ADAPT fill:#50b86c,color:#fff
-    style ARENA fill:#f5a623,color:#fff
-    style CORO fill:#9b59b6,color:#fff
-    style FIB fill:#4a90d9,color:#fff
+flowchart TD
+    source["One operation returns Promise&lt;T&gt;"]
+    source --> chain["C++11 · .then(fn)"]
+    source --> coro["C++20 · co_await"]
+    chain --> node["Continuation or coroutine frame owns its input"]
+    coro --> node
+    node --> task["spawn / Executor task"]
+    node --> sync["Synchronous .await()"]
+    node --> fiber["Fiber .await()"]
+    task --> poll["poll(cx) on the owner"]
+    sync --> poll
+    fiber --> poll
+    poll -->|Some| done["Return a value to the caller"]
+    poll -->|throws| failed["Propagate the exception"]
+    poll -->|None| pending["Suspend with the waker registered"]
+    pending --> ready["Producer publishes a result and wakes the waiter"]
+    ready -->|task or fiber| queue["Owner loop ready queue"]
+    queue --> poll
+    ready -->|synchronous| wait["Wake the loop or condition variable"]
+    wait --> poll
 ```
 
 ## Topics
 
-- [`.await()` & Fiber](await.md) — `.await()` semantics, fiber suspend, event loop integration
-- [then()](then.md) — chaining, auto-flatten, type transformations
+- [Chaining with `.then()`](then.md) — transform a value or return another promise
+- [C++20 coroutines](coroutine.md) — `co_await` and `co_return` with `Promise<T>`
+- [`.await()` & Fiber](await.md) — waiting on a loop, in a fiber or on a separate thread
+- [Executors and tasks](executor.md) — `spawn`, `JoinHandle`, `Executor` and `Runtime`
+- [Error handling](error.md) — `Result`, exceptions, cancellation and recovery
 - [Deferred Resolution](deferred.md) — `async()`, `PromiseResolver`, cross-thread resolve
 - [Timers & Timeouts](timers.md) — `after(ms)`, timeout pattern with `race`
 - [Combinators](combinators.md) — `all()`, `race()`, concurrent composition
 - [Utilities](utils.md) — `try_next()`, sequential fall-through
 - [Custom Adapters](adapter.md) — `adapt`, `work`, Adapter contract, `TimerAdapter`, `WorkAdapter`
-- [C++20 Coroutines](coroutine.md) — `co_await` / `co_return` with `Promise<T>` (no `Task<T>`)
 - [Internals](internals.md) — `PromiseNode` hierarchy, waker system, `ResolveState`
 
 ## API Reference
@@ -130,8 +94,7 @@ graph TD
 | -------- | ------------- |
 | `auto then(Func fn)` | Chain transform. If `fn` returns `Promise<U>`, auto-flattens to `Promise<U>` |
 | `Promise<void> discard()` | Drop value, return `Promise<void>` |
-| `T await()` | Wait for resolve. Fiber-aware: suspends inside `xpp::fiber()`, blocks otherwise |
-| `operator co_await()` | (C++20 only) Await in coroutine. Rvalue-qualified |
+| `ValueType await()` | Consume the promise and return its value (`xpp::Void` for `void`) or rethrow the failure |
 | `operator bool()` | True if non-empty (holds a node) |
 
 ### PromiseResolver\<T\>
@@ -140,13 +103,16 @@ graph TD
 | -------- | ------------- |
 | `void resolve(T v)` | Fulfill with value. Thread-safe. Silently drops if Promise destroyed |
 | `void resolve()` | (void specialization) Fulfill with no value |
-| `bool is_pending()` | True if Promise alive and unresolved |
+| `void reject(std::exception_ptr)` | Publish an exception to the consumer |
+| `bool is_pending()` | Snapshot of whether the promise is alive and waiting for publication |
 
 ### Free Functions
 
 | Function | Description |
 | ---------- | ------------- |
-| `resolve(v)` | Immediately-resolved promise. T deduced from argument |
+| `operator co_await(Promise<T>&&)` | C++20 finds this overload through argument-dependent lookup. Use a temporary or `std::move(p)` |
+| `resolve(v)` / `resolve()` | Immediately fulfilled value or completion |
+| `spawn(fn)` / `spawn(promise)` | Queue a task on the current loop and return a result promise |
 | `yield()` | Immediately-resolved `Promise<void>` |
 | `fiber(fn)` | Run `fn` in a stackful fiber (64KB stack). Returns `Promise<decltype(fn())>` |
 | `after(ms)` | Resolve after `ms` milliseconds. Returns `Promise<void>` |
@@ -155,5 +121,5 @@ graph TD
 | `adapt<T, Adapter>(args...)` | Custom adapter-backed promise |
 | `async<T>()` | → `pair<Promise<T>, PromiseResolver<T>>` |
 | `all(Promise<Ts>...)` | Wait for all → `tuple` or `void` |
-| `race(Promise<T>, Promise<T>...)` | First resolved wins |
+| `race(Promise<T>, Promise<T>...)` | First ready input in poll order wins |
 | `try_next(items, fn)` | Try each item sequentially, return first `ok` |

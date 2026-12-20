@@ -1,126 +1,105 @@
 # Client
 
-[← HTTP](README.md)
+[← HTTP](./)
 
-Async HTTP client wrapping libx's `xHttpClient` (libcurl). Promise-based, hyper/reqwest-shaped.
+`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Reuse the client to share connection state and defaults. The snippets use `#include <xpp/http/client.h>` and `namespace http = xpp::http;`.
 
 ## Construction
 
 ```cpp
-auto client = xpp::http::Client::builder()
-  .timeout(5000)          // total request timeout, ms (default: no timeout?)
-  .connect_timeout(3000)  // TCP/TLS connect timeout
-  .read_timeout(5000)     // read timeout
-  .redirect(3)            // follow up to 3 redirects
-  .user_agent("xpp/1.0")
-  .proxy("http://proxy:8080")   // optional
-  .header("Accept-Encoding", "identity")
-  .build()
-  .unwrap();
+auto client = http::Client::builder()
+    .timeout(5000)
+    .connect_timeout(3000)
+    .read_timeout(2000)
+    .redirect(1)
+    .max_redirects(3)
+    .user_agent("xpp/1.0")
+    .header("Accept", "text/plain")
+    .build().unwrap();
 ```
 
-Builder options: `timeout`, `connect_timeout`, `read_timeout`, `redirect`, `max_redirects`, `user_agent`, `proxy`, `no_proxy`, `header` (default request headers).
+All timeouts use milliseconds. `timeout` covers the transfer and defaults to no total limit. `connect_timeout` covers connection establishment. `read_timeout` starts with the first body chunk and restarts with each subsequent chunk. Zero disables this idle timer.
 
-## Making Requests
+`redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. The builder also accepts `proxy` and `no_proxy`. A request header overrides a default of the same name, with case-insensitive matching.
 
-**C++20 — coroutines:**
+## Making requests
+
+`get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<http::Result<http::Response>>`. The URL can be a C string, `xpp::String` or `std::string_view` when available. The next examples take a URL pointing at a POST endpoint that echoes the request body.
+
+Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `http::Result<http::Request>`.
 
 ```cpp
-// Inside a coroutine — convenience methods take URL as String,
-// const char*, or std::string_view:
-xpp::Promise<void> run(xpp::http::Client &client) {
-  auto r = co_await client.get("https://example.com/a");    // Result<Response>
-  auto p = co_await client.post("https://example.com/upload", "payload");
-  auto d = co_await client.del("https://example.com/items/7");
-  auto h = co_await client.head("https://example.com");
-  co_return;
+auto request = http::Request::builder()
+    .method(http::Method::Post)
+    .url(url)
+    .header("Content-Type", "application/json")
+    .header("Accept", "application/json")
+    .body(R"({"k":"v"})").unwrap();
+auto pending = client.send(std::move(request));
+```
+
+The request is already submitted. Choose one of the following functions to transform its response. Both return the HTTP status or the original error.
+
+### C++11 with `.then()`
+
+```cpp
+xpp::Promise<http::Result<uint16_t>> status_of(
+    xpp::Promise<http::Result<http::Response>> pending) {
+    return pending.then([](http::Result<http::Response> response) {
+        return std::move(response).map([](http::Response r) { return r.status_code(); });
+    });
 }
-// fetch(client).await();  — or spawn it:
-// xpp::spawn(fetch(client));
 ```
 
-**C++11 — `.await()`** (parks the caller, driving the event loop):
+### C++20 with `co_await`
 
 ```cpp
-auto r  = client.get("https://example.com/a").await();        // Promise<Result<Response>>
-auto p  = client.post("https://example.com/upload", "payload").await();
-auto d  = client.del("https://example.com/items/7").await();
-auto h  = client.head("https://example.com").await();
+xpp::Promise<http::Result<uint16_t>> status_of(
+    xpp::Promise<http::Result<http::Response>> pending) {
+    auto response = co_await std::move(pending);
+    co_return std::move(response).map([](http::Response r) { return r.status_code(); });
+}
 ```
 
-**Full control via `Request`** (either standard):
+At a synchronous entry point, `status_of(std::move(pending)).await()` consumes the pending operation. In a coroutine use `co_await status_of(std::move(pending))`. Both examples deliberately discard the response body when they extract the status.
+
+## Reading the response
+
+The client delivers the response when the first body chunk arrives, or when a bodyless transfer completes. In this separate example a synchronous caller inspects the response and then consumes the body as UTF-8 text.
 
 ```cpp
-auto req = xpp::http::Request::builder()
-  .method(xpp::http::Method::Post)
-  .url("https://example.com/api")
-  .header("Content-Type", "application/json")
-  .body(R"({"k":"v"})")
-  .build()
-  .unwrap();
-auto r = client.send(std::move(req)).await();    // or: co_await client.send(std::move(req));
+auto result = client.post(url, "hello").await();
+if (result.is_ok()) {
+    auto response = std::move(result).unwrap();
+    uint16_t code = response.status_code();
+    const auto &headers = response.headers();
+    const auto &effective_url = response.url();
+    auto text = response.text().await();
+    if (text.is_err()) return 1;
+}
 ```
 
-Each call returns `Promise<Result<Response, http::Error>>`:
+`response.url()` holds the effective URL after redirects when available. The URL and header references borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
 
-- `Ok(Response)` — headers arrived. The body is **streamed** via an mpsc channel with backpressure; read it with `bytes()` / `text()` / `body().read()`. A transfer failure mid-body surfaces as a read error, not a truncated EOF.
-- `Err(http::Error)` — transport failure before headers (connect/DNS/timeout), **or** a 4xx/5xx status (a `Protocol` error whose `status()` carries the code).
+A bounded channel buffers the response. When the queue fills, the client pauses delivery until a slot becomes available. If the caller drops the receiver, a waiting producer wakes and can release the transfer. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
 
-## Reading the Response
+## Request bodies
+
+`post(url, body)`, `put(url, body)`, `patch(url, body)` and `RequestBuilder::body` accept a C string, `xpp::String`, `xpp::Bytes`, `xpp::Vec<uint8_t>` or `http::Body`. For example, these calls submit the same three bytes.
 
 ```cpp
-auto resp = r.unwrap();
-uint16_t code = resp.status_code();
-auto headers  = resp.headers();          // HeaderMap (case-insensitive keys)
-auto final    = resp.final_url();        // Some(url) after redirects
+auto a = client.post(url, "abc");
+auto b = client.post(url, xpp::Bytes::copy("abc", 3));
 ```
 
-**C++20 — coroutines:**
+The upload callback reads from an in-memory buffer. `Client::send` rejects a channel-backed upload with `Error::Kind::Body` before submission.
 
-```cpp
-// Whole body at once:
-auto bytes = co_await resp.bytes();   // Result<Bytes>
-auto text  = co_await resp.text();    // Result<String> (UTF-8)
+## Error types
 
-// Or stream it:
-auto body = resp.into_body();
-char buf[4096];
-ssize_t n;
-while ((n = co_await body.read(buf, sizeof(buf))) > 0) { /* process */ }
-```
-
-**C++11 — `.await()`:**
-
-```cpp
-// Whole body at once:
-auto bytes = resp.bytes().await().unwrap();   // Promise<Result<Bytes>>
-auto text  = resp.text().await().unwrap();    // Promise<Result<String>> (UTF-8)
-
-// Or stream it:
-auto body = resp.into_body();
-char buf[4096];
-ssize_t n;
-while ((n = body.read(buf, sizeof(buf)).await()) > 0) { /* process */ }
-```
-
-`Response` is move-only (hyper style). `bytes()`/`text()` consume the body; `read()` follows the `AsyncReader` concept so `io::read_all` / `io::copy` work directly.
-
-## Request Bodies
-
-```cpp
-// Once bodies — bytes / Vec<uint8_t> / String / const char*:
-.builder().body("text payload")
-.builder().body(xpp::Bytes::copy(data, len))
-```
-
-Channel (streaming) request bodies are not yet supported for upload — `into_once_bytes()` returns empty for a channel body. This is a documented limitation.
-
-## Error Types
-
-`http::Error` carries a `Kind` (`Connect`, `Dns`, `Timeout`, `Protocol`, `Body`, `Io`, …) and a message. `Protocol` errors additionally carry the HTTP status (`error.status()`). See [error.h](../../../libxpp/xpp/http/error.h) for the full list.
+Connection, DNS and timeout errors can fail the request before a response is available. HTTP 4xx and 5xx statuses produce `Error::Kind::Protocol` and `error.status()` carries the status. A later transfer failure reaches the body reader. See [error.h](../../api/xpp/html/http_2error_8h_source.html) for the full list.
 
 ## Related
 
-- [Body](body.md) — reading and streaming
-- [Server](server.md) — the other half
-- [libx HTTP Client (C API)](../../../libx/http/client.md)
+- [Body](body.md)
+- [Server](server.md)
+- [libx HTTP Client (C API)](../../libx/http/client.md)

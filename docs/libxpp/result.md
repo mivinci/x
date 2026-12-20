@@ -12,11 +12,11 @@ A partial specialization `Result<void, E>` handles operations that succeed with 
 
 1. **Always holds something.** No default constructor, no null state. A `Result` must be initialized with `Ok` or `Err`.
 
-2. **Three unwrap trust levels.** `unwrap()` always checks (release too), `unwrap_unchecked()` only in debug, `operator*()` / `operator->()` never check — identical to `Option`'s pattern.
+2. **Checked access.** `unwrap()` checks in all builds. `unwrap_unchecked()`, `operator*()` and `operator->()` use debug assertions and require a success value.
 
 3. **Combinators mirror Rust.** `map`, `map_err`, `and_then`, `or_else`, `unwrap_or_else`, `inspect`, `inspect_err`, `transpose` — all with the same semantics and rvalue-qualified consuming overloads.
 
-4. **Void success via specialization.** `Result<void, E>` avoids the `OkSentinel` dance: a zero-size tag type marks the Ok variant, `operator*` and `operator->` are removed, and combinators accept zero-arg functions.
+4. **Void success via specialization.** `Result<void, E>` uses an empty tag for success. Its `and_then` callback takes no arguments.
 
 5. **`Option` <-> `Result` bridge.** `Option::ok_or(e)` → `Result<T, E>`, `Result::ok()` → `Option<T>`, `Result::err()` → `Option<E>`, `Result::transpose()` → `Option<Result<U, E>>` when `T = Option<U>`.
 
@@ -163,21 +163,25 @@ xpp::Result<int, const char*> failure = xpp::err("nope");
 
 ### map + and_then chains
 
+Here `parse_number` returns `xpp::Result<int, std::string>`. Giving the callback the same return type converts the `ok` and `err` carriers to a single result type.
+
 ```cpp
 auto result = parse_number("42")
     .map([](int x) { return x * 2; })          // 42 → 84
-    .and_then([](int x) {
-        if (x > 100) return xpp::ok(x / 2);    // 84 → 42
-        return xpp::err("too small");           // short-circuit
+    .and_then([](int x) -> xpp::Result<int, std::string> {
+        if (x >= 84) return xpp::ok(x / 2);   // 84 → 42
+        return xpp::err("too small");
     });
 ```
 
 ### map_err and or_else
 
+Both configuration loaders return `xpp::Result<Config, std::string>`.
+
 ```cpp
 auto result = load_config()
-    .map_err([](auto e) { return "config error: " + e; })  // enrich error
-    .or_else([](auto e) {
+    .map_err([](const std::string &e) { return "config error: " + e; })
+    .or_else([](const std::string &e) {
         log_error(e);
         return load_default_config();  // fallback
     });
@@ -202,12 +206,12 @@ write_result
 ### Transpose: swap Result<Option<T>, E>
 
 ```cpp
-// lookup() returns Option<int> wrapped in Result: Result<Option<int>, E>
-auto found = xpp::ok(xpp::some(42));  // Result<Option<int>, E>
-auto transposed = std::move(found).transpose();  // Option<Result<int, E>>
+using Lookup = xpp::Result<xpp::Option<int>, std::string>;
+Lookup found = xpp::ok(xpp::some(42));
+auto transposed = std::move(found).transpose();  // Option<Result<int, std::string>>
 // transposed == some(Ok(42))
 
-auto not_found = xpp::ok(xpp::Option<int>(xpp::none));
+Lookup not_found = xpp::ok(xpp::Option<int>(xpp::none));
 auto transposed2 = std::move(not_found).transpose();
 // transposed2 == None (no error, just no value)
 ```
@@ -247,7 +251,7 @@ class Result<void, E> {
 };
 ```
 
-`OkSentinel` is a zero-size tag struct. The `Enum<OkSentinel, E>` stores `OkSentinel` at index 0 and `E` at index 1 — no storage overhead for the success case. `is_ok()` checks `m_data.is<OkSentinel>()` (index 0), `is_err()` checks `m_data.is<E>()` (index 1).
+`OkSentinel` is an empty tag struct. The `Enum<OkSentinel, E>` stores `OkSentinel` at index 0 and `E` at index 1. `is_ok()` checks `m_data.is<OkSentinel>()` and `is_err()` checks `m_data.is<E>()`.
 
 ### Option Bridge: ok_or / ok_or_else
 

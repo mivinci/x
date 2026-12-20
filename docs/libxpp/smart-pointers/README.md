@@ -1,8 +1,8 @@
 # Smart Pointers
 
-[← libxpp](../README.md)
+[← libxpp](../)
 
-Rust-inspired smart pointers with `sizeof == sizeof(T*)` guarantees. All are header-only, C++11-compatible.
+The smart pointers in `libxpp` are header-only and support C++11.
 
 ## Overview
 
@@ -27,7 +27,7 @@ accept a custom `Allocator` template parameter. Empty allocators (like
 
 ## Key Design Choices
 
-- **Single pointer storage**: `sizeof == sizeof(T*)` for all types. No two-word `shared_ptr` layout.
+- **Single pointer storage** applies with the default allocator. A stateful allocator can enlarge `Own` and `Box`.
 - **Niche-optimized `Option`**: `Option<Arc<T>>` and `Option<Rc<T>>` are also `sizeof(T*)` — `nullptr = None`.
 - **Non-intrusive**: `RcInner<T, Allocator> = { strong, weak, value, alloc }` in a single heap allocation. T doesn't inherit anything.
 - **Rust-style refcount**: weak count includes +1 for "all strongs as one weak". `weak_count()` subtracts this to match Rust semantics.
@@ -38,102 +38,64 @@ accept a custom `Allocator` template parameter. Empty allocators (like
 
 `Rc<Derived, Allocator>` → `Rc<Base, Allocator>` and `Arc<Derived, Allocator>` → `Arc<Base, Allocator>` work via covariant constructors (copy and move). Same `Allocator` required.
 
-## What xpp Has That STL Doesn't
+## Choosing an ownership type
 
-### Niche-Optimized `Option<T>`
+### Optional owners
 
-The single biggest practical win. In xpp, `Option<Own<T>>`, `Option<Box<T>>`, `Option<Rc<T>>`, `Option<Arc<T>>`, and `Option<NonNull<T>>` all have `sizeof == sizeof(T*)`. The `None` state is encoded via the null pointer — a value that normal construction never produces.
+`Own<T>` represents a nullable owner in one pointer with the default
+allocator. `Option<Own<T>>` distinguishes an absent option from a present
+but empty owner, so it needs a separate presence flag.
+
+For a single empty state, use `Own<T>` or `Option<Box<T>>`. The latter
+uses the null pointer to encode `None`. The same optimization applies to
+`Option<Rc<T>>`, `Option<Arc<T>>` and `Option<NonNull<T>>`.
 
 ```cpp
-// STL: 16 bytes (8-byte pointer + bool + alignment padding)
-std::optional<std::unique_ptr<int>> parent;
-
-// xpp: 8 bytes — same size as a raw pointer
-Option<Own<Node>> parent;
+static_assert(sizeof(xpp::Own<int>) == sizeof(int *), "nullable owner");
+static_assert(sizeof(xpp::Option<xpp::Box<int>>) == sizeof(int *), "optional box");
 ```
 
-In tree, graph, or AST data structures where every node has an `Option<parent>` / `Option<child>`, this saves 8+ bytes per field. A million-node tree saves ~8 MB just on the parent edge alone.
+### Requiring an owner
 
-**Why STL can't do this:** `std::optional` must be generic over all types, and `std::unique_ptr(nullptr)` is a valid (non-empty) state. xpp's smart pointers have a constructor-level invariant that null is unreachable — the type system guarantees a stored null pointer means `None`.
-
-### Non-Null by Default — `Box<T>`
-
-STL has no equivalent. `std::unique_ptr` default-constructs to null, forcing null checks at every use site. `Box<T>` has **no default constructor** — if you have one, it owns a valid object. The compiler enforces this.
+A function that takes `Box<T>` requires ownership of a valid object. Use
+`Box<T>::try_from_raw` when the input pointer might be null.
 
 ```cpp
-// STL: always defensive
-void process(std::unique_ptr<Widget> w) {
-  if (!w) return;          // ← who knows what the caller passed
-  w->do_thing();
-}
-
-// xpp: type system gives the guarantee
-void process(Box<Widget> w) {
-  w->do_thing();           // ← never null, compiler-checked
+void process(xpp::Box<Widget> widget) {
+  widget->do_thing();
 }
 ```
 
-Combined with `Option<Box<T>>`, you get explicit opt-in nullability at zero space cost — exactly Rust's model.
+### Sharing
 
-### Single-Threaded `Rc<T>` (No Atomic Overhead)
-
-`std::shared_ptr`'s control block is **always** atomic, even when you know you're single-threaded. Every copy and destroy pays the memory barrier. xpp splits this into two types:
-
-- `Rc<T>` — plain `int` refcount, zero atomic overhead, for event-loop or single-thread code
-- `Arc<T>` — atomic refcount, for cross-thread sharing
-
-In the dominant xpp use case (single-thread event loops), `Rc<T>` avoids all `shared_ptr`'s atomic penalties.
-
-### Semantic Layering — Pick the Right Tool
-
-| Need | STL gives you | xpp gives you |
-|---|---|---|
-| Maybe-null, unique ownership | `unique_ptr<T>` | `Own<T>` |
-| **Never-null**, unique ownership | — | `Box<T>` |
-| Maybe-null, shared ownership | `shared_ptr<T>` | `Rc<T>` or `Arc<T>` |
-| Maybe-null, non-owning observer | `weak_ptr<T>` | `Weak<T>` or `ArcWeak<T>` |
-| Never-null, non-owning pointer | raw `T*` | `NonNull<T>` |
-
-`Box<T>` and `NonNull<T>` have no STL counterpart — they encode non-null guarantees in the type system that raw pointers and `unique_ptr` leave to convention.
+Use `Rc<T>` for sharing confined to one thread. `Arc<T>` uses atomic
+reference counts for sharing across threads. Synchronize concurrent
+access to mutable data inside the object separately.
 
 ### Promise Ecosystem Integration
 
-xpp smart pointers compose directly with `Promise<T>` chains — no glue code:
+A continuation can transfer unique ownership through a promise. This
+example waits at the synchronous entry point.
 
 ```cpp
-Promise<Own<Data>> fetch() {
-  return Promise<void>::after(100).then([]() {
-    return Own<Data>(new Data{42});  // Own flows through then()
+#include <xpp/own.h>
+#include <xpp/promise.h>
+
+struct Data { int value; };
+
+xpp::Promise<xpp::Own<Data>> fetch() {
+  return xpp::after(1).then([] {
+    return xpp::Own<Data>(new Data{42});
   });
 }
 
-// Own → Box: take ownership, guarantee non-null downstream
-auto boxed = fetch().await()
-  .into_nonnull()   // Option<Box<Data>>
-  .unwrap();        // Box<Data>
+int main() {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto boxed = fetch().await().into_nonnull().unwrap();
+  return boxed->value == 42 ? 0 : 1;
+}
 ```
 
-### Single-Pointer Layout for All Types
-
-All xpp smart pointers are `sizeof(T*)`. `Rc<T>` and `Arc<T>` point directly to a co-located `RcInner { strong, weak, T }` block — single allocation, single pointer. `std::shared_ptr` is two pointers (object + control block), doubling stack/struct footprint.
-
----
-
-## Comparison with std
-
-| Feature | xpp | std |
-|---------|-----|-----|
-| `sizeof` (unique) | `sizeof(T*)` | `sizeof(T*)` |
-| `sizeof` (shared) | `sizeof(T*)` | `2 × sizeof(T*)` |
-| Non-null default | `Box<T>` | — |
-| Niche Option | Yes (`nullptr = None`) | No |
-| Single-thread shared | `Rc<T>` (no atomics) | `shared_ptr` (always atomic) |
-| Thread-safe shared | `Arc<T>` | `shared_ptr` |
-| Custom allocator | Yes (`Allocator` template param, compile-time) | `std::pmr` (type-erased, runtime) |
-| Allocator storage | Control block (Arc/Rc) or `CompressedPair` (Own/Box), EBO when empty | vtable ptr in control block (always) |
-| Deallocation | `~T()` + `alloc.deallocate()` (separated) | `deleter(ptr)` (single call) |
-| Covariant upcast | Implicit (same `Allocator`) | Implicit |
-| Weak observer | `Weak<T>` / `ArcWeak<T>` | `weak_ptr<T>` |
-| Promise interop | Native (`.then()`, `into_nonnull()`) | N/A |
-| Control block | Co-located (single alloc) | Separate or intrusive |
-| Header-only | Yes | Yes |
+Use `fetch().then(...)` in a C++11 task or `co_await fetch()` in a
+C++20 coroutine. See [Promise](../promise/).

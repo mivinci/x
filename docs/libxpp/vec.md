@@ -9,15 +9,15 @@ Key differences from `std::vector`:
 - **Dual API for every growth path.** `push()` / `reserve()` / `resize()` assert on OOM; `try_push()` / `try_reserve()` / `try_resize()` return `Result<void, AllocError>` for explicit error handling.
 - **`first()` / `last()` return `Option<T&>`.** No undefined behavior on empty containers — `None` is a first-class answer.
 - **`pop()` returns `Option<T>`.** Moving the last element out, not just destroying it. The value is consumed, not lost.
-- **Allocator-aware.** Accepts an optional `Alloc` template parameter using xpp's allocator protocol (`allocate` / `deallocate` / `grow` / `shrink`). EBO via `CompressedPair` means `sizeof(Vec<T, GlobalAllocator>)` = 24 bytes (3 words).
+- **Allocator-aware.** Accepts an optional `Alloc` template parameter using xpp's allocator protocol (`allocate` / `deallocate`). `Alloc` must be nothrow move-constructible and nothrow move-assignable, which `Vec` enforces with `static_assert`. EBO via `CompressedPair` means `sizeof(Vec<T, GlobalAllocator>)` = 24 bytes (3 words).
 
 ## Design Philosophy
 
-1. **Explicit OOM, no exceptions.** Every growth path has two forms: a convenience form that `XPP_ASSERT`s on failure (`push`, `reserve`, `resize`, `shrink_to_fit`, `append`), and an explicit `try_*` form that returns `Result<void, AllocError>`. Callers choose their trust level — crash-fast in debug, or handle gracefully in production paths.
+1. **Explicit allocator failure paths.** `push`, `reserve`, `resize`, `shrink_to_fit` and `append` assert on allocation failure in every build. Their `try_*` forms return `Result<void, AllocError>`. Element constructors can still throw. See [Growth and relocation](#growth-and-relocation).
 
 2. **Option for nullable access.** `get(i)`, `first()`, `last()`, and `pop()` all return `Option`. The type system encodes the possibility of "nothing there" without runtime assertions or undefined behavior. `operator[]` remains unchecked (debug-assert only) for hot-loop performance, use `get()` when index validity is uncertain.
 
-3. **Growth: double, minimum 4.** On push-without-capacity, the buffer grows by `max(capacity * 2, 4)`. The minimum ensures small Vecs don't thrash on reallocation (`0 → 4 → 8 → 16 → ...`). Growth uses `default_grow()` (allocate + memcpy + deallocate) which the allocator may override with an in-place `realloc`.
+3. **Growth on push.** A push into a zero-capacity vector allocates four slots. Subsequent pushes into a full buffer double its capacity up to the element limit. `reserve(n)` requests space for `len() + n` elements. `reallocate()` constructs the live elements in the new block before releasing the original buffer.
 
 4. **Move semantics with cleanup.** Move constructor and move assignment steal the buffer and leave the source in a valid empty state (`ptr = nullptr, len = 0, cap = 0`). The moved-from Vec is safely destructible and reusable.
 
@@ -76,7 +76,6 @@ classDiagram
         &lt;&lt;template param&gt;&gt;
         +allocate(Layout) Result~Span, AllocError~
         +deallocate(void*, Layout) void
-        +grow / shrink (optional)
     }
     Vec *-- CompressedPair
     CompressedPair *-- RawStorage
@@ -210,13 +209,22 @@ assert(empty.get(0).is_none());  // None, not UB
 ### Explicit error handling
 
 ```cpp
-xpp::Vec<LargeObject> v;
-auto r = v.try_push(LargeObject{...});
-if (r.is_err()) {
-    // OOM — degrade gracefully
-    return xpp::err(AllocError{});
+xpp::Result<void, xpp::AllocError> append_pair(xpp::Vec<int> &v) {
+    auto space = v.try_reserve(2);
+    if (space.is_err()) return space;
+    v.push_unchecked(10);
+    v.push_unchecked(20);
+    return xpp::ok;
 }
 ```
+
+`Vec` owns its objects through placement-new. Types used with `Vec` therefore need
+to be move-constructible for growth, `split_off`, and `append`; relocating a
+copyable type can use its copy constructor when that is safer than its move
+constructor. `Alloc` must be nothrow move-constructible and nothrow
+move-assignable. When `allocate()` fails, `try_push` / `try_reserve` /
+`try_resize` return `Err(AllocError{})` without moving, destroying, or
+deallocating any existing element.
 
 ### Reserve + unchecked push (hot path)
 
@@ -224,9 +232,11 @@ if (r.is_err()) {
 xpp::Vec<int> v;
 v.reserve(1000);  // one allocation
 for (int i = 0; i < 1000; i++) {
-    v.push_unchecked(i);  // no capacity check, no grow
+    v.push_unchecked(std::move(i));  // no capacity check, no grow
 }
 ```
+
+`push_unchecked` takes `T&&`; pass a temporary or `std::move` a local value.
 
 ### split_off
 
@@ -293,32 +303,36 @@ a = std::move(b);                 // move assignment
 ### Custom allocator
 
 ```cpp
-struct CountingAlloc {
+struct Counts {
     size_t allocs = 0;
     size_t frees  = 0;
+};
+
+struct CountingAlloc {
+    Counts *counts;
 
     xpp::Result<xpp::Span<uint8_t>, xpp::AllocError>
     allocate(xpp::Layout layout) const {
-        void* p = ::operator new(layout.size);
-        if (!p) return xpp::err(xpp::AllocError{});
-        const_cast<CountingAlloc*>(this)->allocs++;
-        return xpp::ok(xpp::Span<uint8_t>(static_cast<uint8_t*>(p), layout.size));
+        auto block = xpp::GlobalAllocator{}.allocate(layout);
+        if (block.is_ok()) ++counts->allocs;
+        return block;
     }
 
-    void deallocate(void* ptr, xpp::Layout) const noexcept {
-        const_cast<CountingAlloc*>(this)->frees++;
-        ::operator delete(ptr);
+    void deallocate(void* ptr, xpp::Layout layout) const noexcept {
+        ++counts->frees;
+        xpp::GlobalAllocator{}.deallocate(ptr, layout);
     }
 };
 
-CountingAlloc ca;
+Counts counts;
+CountingAlloc ca{&counts};
 {
     xpp::Vec<int, CountingAlloc> v(ca);
     v.push(1);
     v.push(2);
-    assert(v.allocator().allocs >= 1);
+    assert(counts.allocs == 1);
 }
-// ca.frees reflects deallocation
+assert(counts.frees == counts.allocs);
 ```
 
 ## Comparison
@@ -326,12 +340,12 @@ CountingAlloc ca;
 | | `xpp::Vec<T, Alloc>` | `std::vector<T, Alloc>` | Rust `Vec<T>` |
 |---|---|---|---|
 | `push()` on OOM | `XPP_ASSERT` | Throws `std::bad_alloc` | Aborts |
-| Explicit OOM | `try_push()` → `Result` | `try_emplace_back` (C++26) | `try_reserve()` + `push` |
+| Explicit OOM | `try_push()` → `Result` | Catch `std::bad_alloc` | `try_reserve()` + `push` |
 | `pop()` | `Option<T>` (move out) | `void` (destructs, value lost) | `Option<T>` (move out) |
 | `get(i)` | `Option<T&>` | — | `get(i)` → `Option<&T>` |
 | `first()` / `last()` | `Option<T&>` | `front()` / `back()` → `T&` (UB if empty) | `first()` / `last()` → `Option<&T>` |
 | Allocator storage | EBO (`CompressedPair`) | EBO (implementation-defined) | Global only |
-| Growth strategy | Double, min 4 | 2x or 1.5x (impl-defined) | Double, min 4 |
+| Growth on push | Start with 4, then double | Implementation-dependent | Implementation-dependent |
 | `swap_remove` | Yes (O(1) unordered) | No | Yes |
 | `split_off` | Yes | No | Yes |
 | `retain` | Yes | `erase(remove_if(...), ...)` | Yes |
@@ -345,17 +359,16 @@ CountingAlloc ca;
 ```cpp
 template <class T, class Alloc>
 class Vec {
-    _::CompressedPair<RawStorage, Alloc> m_data;
-
     struct RawStorage {
         T*     ptr;   // heap buffer
         size_t len;   // initialized elements
         size_t cap;   // allocated slots
     };
+    xpp::_::CompressedPair<RawStorage, Alloc> m_data;
 };
 ```
 
-`CompressedPair` applies EBO: when `Alloc` is empty (like `GlobalAllocator`), `m_data` is exactly `RawStorage` (24 bytes). When `Alloc` is stateful, it grows by `sizeof(Alloc)`.
+`CompressedPair` uses empty base optimization. With `GlobalAllocator`, `m_data` occupies three words (24 bytes on typical 64-bit platforms). Stateful allocators can add storage and alignment padding.
 
 ### Accessor methods for CompressedPair fields
 
@@ -368,29 +381,38 @@ size_t& cap_() { return m_data.first().cap; }
 
 These are inlined by the compiler — zero runtime cost, clean `sizeof`.
 
-### Growth: default_grow and default_shrink
+### Growth and relocation
 
-`grow_to()` delegates to `default_grow(allocator, ptr, old_layout, new_layout)`, which is:
-1. Allocate new buffer (`allocator.allocate(new_layout)`)
-2. `memcpy` old elements to new buffer
-3. Deallocate old buffer (`allocator.deallocate(ptr, old_layout)`)
+Growth and nonempty `try_shrink_to_fit()` share `reallocate()`. Shrinking an empty vector releases its buffer directly.
 
-`try_shrink_to_fit()` uses `default_shrink()` instead of `grow_to()` because `grow_to()` short-circuits when `new_cap <= capacity()` — which is always true for a shrink operation. `default_shrink()` unconditionally reallocates to the smaller size.
+1. Check the element count and byte size for overflow, then allocate the new buffer.
+2. Copy trivial elements with `memcpy`. For other types, construct each destination element with `std::move_if_noexcept`. This selects a copy when moving could throw and copying is available.
+3. Once all elements are constructed, destroy the old elements and release the old buffer.
 
-For allocators with native `realloc` (e.g. jemalloc, tcmalloc), overriding `grow()` and `shrink()` avoids the intermediate copy.
+If relocation throws, `Vec` destroys the constructed destination elements and releases the new buffer. The original buffer, length and capacity survive. Copying preserves the original values. If a move-only element throws during a move, some original values may be moved from. If construction of a new element throws after relocation, the new capacity and any elements already appended by `resize` can remain.
+
+`v.push(v[0])` and `v.resize(n, v[0])` remember the source index across growth. `v.push(std::move(v[0]))` moves from the relocated element. Reallocation invalidates previously borrowed references and iterators.
+
+The free helpers `default_grow()` and `default_shrink()` remain available for
+raw byte buffers, but `Vec` does not call them because they use `memcpy` and
+cannot preserve non-trivial element lifetimes. `Vec` uses the allocator's
+`allocate()` and `deallocate()` methods directly.
 
 ### Placement-new construction and explicit destruction
 
-All element construction uses placement-new:
+`push_value` uses placement-new and increments the length after successful construction.
+
 ```cpp
-::new (ptr() + len()) T(value);   // push
-::new (ptr() + len()) T(std::move(value));  // push (rvalue)
+::new (ptr() + len()) T(std::forward<U>(*source));
+++len_();
 ```
 
-Destruction is explicit (never `delete`):
+`destroy_range` calls the destructor once for each live element in the range.
+
 ```cpp
-ptr()[i].~T();   // individual
-destroy_range(begin_idx, end_idx);  // batch
+for (size_t i = begin; i < end; ++i) {
+    ptr()[i].~T();
+}
 ```
 
 `dealloc_buffer()` calls `allocator.deallocate()` on the raw memory — it does NOT call destructors. The caller must have already destroyed all live elements.

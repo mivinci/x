@@ -53,12 +53,20 @@ auto data = xpp::io::read_all(e).await();
 ### As default reader parameter — `co_await` (C++20)
 
 ```cpp
-template <AsyncReader R>
+#include <cassert>
+#include <xpp/io/empty.h>
+#include <xpp/io/utils.h>
+
+template <xpp::io::AsyncReader R>
 xpp::Promise<void> process(R &reader) {
     auto data = co_await xpp::io::read_all(reader);
+    assert(data.empty());
 }
-auto e = xpp::io::empty();
-process(e).await();
+
+int main() {
+    auto e = xpp::io::empty();
+    process(e).await();
+}
 ```
 
 ### Combined with Take

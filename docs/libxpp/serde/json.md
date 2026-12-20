@@ -1,6 +1,6 @@
 # JSON Backend
 
-[← serde](README.md)
+[← serde](./)
 
 ## Introduction
 
@@ -16,26 +16,33 @@ Link target: any TU including `json.h` must link `xjson`.
 
 ### Serialize
 
-**One-step** (preferred for simple cases — mirrors `serde_json::to_string`):
+Define `Person` once at file scope. The examples below use this declaration.
 
 ```cpp
 #include <xpp/serde/json.h>
+#include <xpp/serde/macros.h>
 
-Person p{"Alice", 30};
+struct Person {
+  xpp::String name;
+  int32_t age;
+};
+XPP_SERDE(Person, (name), (age))
 
-auto r = xpp::serde::json::to_string(p);
-if (r.is_ok()) {
-  xpp::String json = std::move(r).unwrap();
-  // json == R"({"name":"Alice","age":30})"
+xpp::Result<xpp::String, xpp::serde::Error> encode() {
+  Person p{xpp::String::from_utf8("Alice").unwrap(), 30};
+  return xpp::serde::json::to_string(p);
 }
 ```
 
-**Two-step** (when you need to inspect or reuse the `Serializer`):
+To inspect the serializer or reuse it for another value, call `serialize` directly.
 
 ```cpp
-xpp::serde::json::Serializer ser;
-xpp::serde::serialize(p, ser);
-xpp::String json = ser.to_string();
+xpp::Result<xpp::String, xpp::serde::Error> encode_person(const Person &p) {
+  xpp::serde::json::Serializer ser;
+  auto result = xpp::serde::serialize(p, ser);
+  if (result.is_err()) return xpp::err(std::move(result).unwrap_err());
+  return xpp::ok(ser.to_string());
+}
 ```
 
 `Serializer::to_string()` stringifies the internal `xJson` tree to a
@@ -45,26 +52,16 @@ compact JSON string. Call it after `serialize()` returns `Ok`.
 ### Deserialize
 
 ```cpp
-auto d_res = xpp::serde::json::Deserializer::from_string(R"({"name":"Bob","age":25})");
-if (!d_res.is_ok()) {
-  // Parse error (malformed JSON)
-  xpp::serde::Error &e = d_res.unwrap_err();
-  // e.kind == ErrorKind::InvalidValue, e.message has details
-  return;
-}
-auto d = std::move(d_res).unwrap();
-
-auto r = xpp::serde::deserialize<Person>(d);
-if (r.is_ok()) {
-  Person &p = r.unwrap();
-  // p.name == "Bob", p.age == 25
-} else {
-  xpp::serde::Error &e = r.unwrap_err();
-  // e.g. MissingField, InvalidValue
+xpp::Result<Person, xpp::serde::Error> decode(const char *json) {
+  auto input = xpp::serde::json::Deserializer::from_string(json);
+  if (input.is_err()) return xpp::err(std::move(input).unwrap_err());
+  return xpp::serde::deserialize<Person>(input.unwrap());
 }
 ```
 
-Entry points:
+For example, `decode(R"({"name":"Bob","age":25})")` returns a person named Bob.
+
+Entry points
 
 | Method | Input |
 |---|---|
@@ -87,7 +84,7 @@ needed for `Some`; `serialize_some` is a plain forward to
 |---|---|
 | `bool` | `true` / `false` |
 | `int32_t` / `int64_t` | number |
-| `uint32_t` / `uint64_t` | number |
+| `uint32_t` / `uint64_t` | number (use values through `INT64_MAX` for round trips) |
 | `float` / `double` | number (NaN/Inf rejected on serialize) |
 | `xpp::String` | `"..."` |
 
@@ -106,14 +103,14 @@ Example — a struct with `Option` and `Vec`:
 
 ```cpp
 struct Group {
-  xpp::String       name;
-  Option<int32_t>   priority;   // null if not set
-  Vec<xpp::String>  tags;
+  xpp::String           name;
+  xpp::Option<int32_t>  priority;
+  xpp::Vec<xpp::String> tags;
 };
 XPP_SERDE(Group, (name), (priority), (tags))
 ```
 
-`Group{"infra", none, Vec<String>{"a","b"}}` serializes to:
+A group named `infra` with an empty priority and two tags encodes as
 
 ```json
 {"name":"infra","priority":null,"tags":["a","b"]}
@@ -126,7 +123,7 @@ XPP_SERDE(Group, (name), (priority), (tags))
 | External | `{"circle": {"r": 1.0}}` |
 | Adjacent | `{"tag": "circle", "content": {"r": 1.0}}` |
 
-See the [serde README](README.md#tagged-variants-enums) for the macro
+See the [serde README](./#tagged-variants-enums) for the macro
 declarations.
 
 ## Unknown Fields
@@ -147,11 +144,10 @@ All errors surface as `Result<T, Error>`. Common JSON-specific failures:
 
 | Scenario | ErrorKind | Example |
 |---|---|---|
-| Malformed JSON at parse time | `InvalidValue` | `from_string("{bad}")` |
+| Malformed JSON at parse time | `Unexpected` | `from_string("{bad}")` |
 | Type mismatch | `InvalidValue` | expecting `i32`, got `"hello"` |
 | Required field missing | `MissingField` | `{"name":"X"}` into a struct requiring `age` |
 | Unknown variant tag | `UnknownField` | `{"triangle":{...}}` when only `circle`/`square` declared |
 | NaN/Inf in `f64` | `InvalidValue` | `serialize(1.0/0.0, ser)` |
 
-Errors are non-fatal — the `Deserializer` can be reused after an error
-on a different input (call `from_string` again).
+Call `from_string` again to create a fresh deserializer for the next input.
