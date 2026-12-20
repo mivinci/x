@@ -85,7 +85,7 @@ cmake -B build -G Ninja -DX_BUILD_BENCHMARKS=ON && cmake --build build -j
 
 ASan is available via the test scripts (`--asan` flag). LSAN suppressions for known false positives (OpenSSL TLS state, libcurl) are in `scripts/lsan_suppressions.txt`.
 
-TSan is available via the test scripts (`--tsan` flag) and runs as a separate CI lane scoped to the xpp concurrency core (`-L xpp`). ASan and TSan have incompatible runtimes — never combine them in one build; use separate build directories (`--asan` and `--tsan` are mutually exclusive in the scripts). TSan is the tool for order/protocol data races in the sync primitives (mpsc/notify/waker) that ASan cannot see. Pre-existing races in libx's timer/xnet/p2p are tracked in `issues/tsan-preexisting-races.md`; expand the lane scope as they are fixed.
+TSan is available via the test scripts (`--tsan` flag). Its separate CI lane runs the full libx and xpp test suite on Linux and macOS. Use separate build directories for ASan and TSan because their runtimes are incompatible. For a local run focused on the C++ concurrency core, use `ctest --test-dir build-tsan -L xpp --output-on-failure`. The timer, network and P2P regression history is in `issues/tsan-preexisting-races.md`.
 
 UBSan is not currently configured.
 
