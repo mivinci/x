@@ -14,33 +14,12 @@
 /* ── Forward declarations ──────────────────────────────────────────────── */
 
 static void check_multi_info(struct xHttpClient_ *c);
-static void destroy_req(struct xHttpClient_ *c, CURL *easy, struct xHttpReq_ *req, int notify);
+static void destroy_client(struct xHttpClient_ *c);
 static void on_read_timeout(void *arg);
 static int  socket_callback(CURL *easy, curl_socket_t fd, int what, void *userp, void *socketp);
 static int  timer_callback(CURLM *multi, long timeout_ms, void *userp);
 static void fd_ready_callback(int fd, xEventMask mask, void *arg);
 static void on_timeout(void *arg);
-
-/* ── HTTP version helper ───────────────────────────────────────────────── */
-
-static void apply_http_version(CURL *easy, xHttpVersion ver) {
-  switch (ver) {
-  case xHttpVersion_H1:
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    break;
-  case xHttpVersion_H2:
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2);
-    break;
-  case xHttpVersion_H2TLS:
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
-    break;
-  case xHttpVersion_H2C:
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
-    break;
-  default:
-    break; /* xHttpVersion_Default — use libcurl default */
-  }
-}
 
 /* ── Vtable for oneshot HTTP requests ──────────────────────────────────── */
 
@@ -79,16 +58,8 @@ static void req_build_ctx(struct xHttpReq_ *req, CURLcode result) {
   ctx->internal_   = NULL;
   ctx->curl_code   = (int)result;
 
-  /* Always try to get the response code — the server may have sent a
-   * valid response (e.g. 413) before closing the connection while the
-   * client was still uploading.  In that case curl reports an error
-   * (CURLE_SEND_ERROR / CURLE_RECV_ERROR) but the response code is
-   * still available. */
-  long code = 0;
-  curl_easy_getinfo(req->easy, CURLINFO_RESPONSE_CODE, &code);
-  ctx->status_code = code;
-
   if (result == CURLE_OK) {
+    curl_easy_getinfo(req->easy, CURLINFO_RESPONSE_CODE, &ctx->status_code);
     ctx->curl_error = NULL;
   } else {
     ctx->status_code = 0;
@@ -114,6 +85,11 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
   struct xHttpReq_ *req   = (struct xHttpReq_ *)userdata;
   size_t            total = size * nmemb;
   XDEBUGL1("curl: write_cb len=%zu req=%p", total, (void *)req);
+  /* A multiplexed transfer can dispatch more DATA in the same turn after
+   * curl_easy_pause. Keep the one chunk promised to on_data intact and
+   * let curl retain these later bytes until the receive side resumes. */
+  if (req->paused) return CURL_WRITEFUNC_PAUSE;
+
   /* Trigger on_response on first body chunk (if not yet called) */
   if (req_maybe_call_on_response(req) != 0) return 0; /* abort */
 
@@ -131,13 +107,13 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
     int r = req->on_data(ptr, total, req->arg);
     if (r < 0) return 0; /* abort */
     if (r > 0) {
-      /* Pause (backpressure): buffer this chunk and stop delivering.
-       * curl treats a write_cb return < total as abort, so we must return
-       * total after taking ownership of the data. The chunk is re-delivered
-       * to on_data by xHttpClientResume(). */
+      /* Replay exactly this chunk on resume, even if curl coalesces
+       * subsequent writes. Returning total acknowledges our copy. */
+      if (!req->paused_buf) req->paused_buf = xBufferCreate(total);
       if (xBufferAppend(&req->paused_buf, ptr, total) != xErrno_Ok) return 0;
-      if (curl_easy_pause(req->easy, CURLPAUSE_RECV) != CURLE_OK) return 0;
       req->paused = 1;
+      int mask    = CURLPAUSE_RECV | (req->upload_paused ? CURLPAUSE_SEND : 0);
+      if (curl_easy_pause(req->easy, mask) != CURLE_OK) return 0;
     }
   }
   return total;
@@ -151,21 +127,38 @@ static size_t header_callback(char *ptr, size_t size, size_t nmemb, void *userda
   return total;
 }
 
-/* Read callback — delegates to user's on_read for streaming uploads */
-static size_t read_callback(char *buf, size_t size, size_t nmemb, void *userdata) {
-  struct xHttpReq_ *req     = (struct xHttpReq_ *)userdata;
-  size_t            bufsize = size * nmemb;
-  if (!req->on_read) return 0; /* no provider — EOF */
-  return req->on_read(buf, bufsize, req->arg);
-}
-
 /* ── Transfer completion check ─────────────────────────────────────────── */
+
+/* Retire the request before delivering completion. A callback may cancel
+ * another request or release the client, but cannot complete this one twice. */
+static void finish_request(struct xHttpReq_ *req, CURLcode result, const char *reason) {
+  struct xHttpClient_ *c    = req->client;
+  struct xHttpReq_   **link = &c->reqs;
+  while (*link && *link != req)
+    link = &(*link)->next;
+  if (*link) *link = req->next;
+  curl_multi_remove_handle(c->multi, req->easy);
+  if (req->read_timer) {
+    xTimerStop(req->read_timer);
+    req->read_timer = NULL;
+  }
+  if (!reason) {
+    req->vt->on_done(req, result);
+  } else if (req->on_done) {
+    req_build_ctx(req, result);
+    req->ctx.curl_error = reason;
+    req->on_done(&req->ctx, req->arg);
+  }
+  curl_easy_cleanup(req->easy);
+  req->vt->on_cleanup(req);
+  free(req);
+}
 
 static void check_multi_info(struct xHttpClient_ *c) {
   CURLMsg *msg;
   int      msgs_in_queue;
 
-  while ((msg = curl_multi_info_read(c->multi, &msgs_in_queue)) != NULL) {
+  while (!c->closing && (msg = curl_multi_info_read(c->multi, &msgs_in_queue)) != NULL) {
     if (msg->msg != CURLMSG_DONE) continue;
 
     CURL    *easy   = msg->easy_handle;
@@ -174,27 +167,25 @@ static void check_multi_info(struct xHttpClient_ *c) {
     struct xHttpReq_ *req = NULL;
     curl_easy_getinfo(easy, CURLINFO_PRIVATE, &req);
     XDEBUGL1("curl: CURLMSG_DONE req=%p result=%d", (void *)req, result);
-    if (!req) continue;
-
-    if (req->cleaned) continue; /* already destroyed via destroy_req */
-
-    /* Dispatch via vtable — on_done calls user callback only.
-     * After it returns, clean up curl handles + req resources. */
-    if (req->vt && req->vt->on_done) req->vt->on_done(req, result);
-
-    if (!req->cleaned) {
-      req->cleaned = 1;
-      /* Remove from client's request list */
-      struct xHttpReq_ **pp = &c->reqs;
-      while (*pp && *pp != req)
-        pp = &(*pp)->next;
-      if (*pp) *pp = req->next;
-      curl_multi_remove_handle(c->multi, easy);
-      curl_easy_cleanup(easy);
-      if (req->vt && req->vt->on_cleanup) req->vt->on_cleanup(req);
-      free(req);
-    }
+    if (req) finish_request(req, result, NULL);
   }
+}
+
+static void end_dispatch(struct xHttpClient_ *c) {
+  if (--c->dispatch_depth == 0 && c->closing) destroy_client(c);
+}
+
+static void drive_client(struct xHttpClient_ *c, curl_socket_t fd, int events) {
+  int running = 0;
+  ++c->dispatch_depth;
+  c->in_transfer = 1;
+  curl_multi_socket_action(c->multi, fd, events, &running);
+  c->in_transfer = 0;
+  check_multi_info(c);
+  /* Threaded DNS can leave running transfers without a curl timer. */
+  if (fd == CURL_SOCKET_TIMEOUT && running > 0 && !c->timer && !c->closing)
+    c->timer = xTimerStart(on_timeout, c, NULL, 100, 0);
+  end_dispatch(c);
 }
 
 /* ── Oneshot HTTP request handlers ─────────────────────────────────────── */
@@ -216,7 +207,9 @@ static void oneshot_on_done(struct xHttpReq_ *req, CURLcode result) {
    * chunk would never be re-delivered and data would be lost. The on_data
    * callback is expected to accept on this final delivery. */
   if (req->paused && req->on_data && xBufferLen(req->paused_buf) > 0) {
-    req->on_data((const char *)xBufferData(req->paused_buf), xBufferLen(req->paused_buf), req->arg);
+    int rc = req->on_data((const char *)xBufferData(req->paused_buf), xBufferLen(req->paused_buf),
+                          req->arg);
+    if (rc < 0 && result == CURLE_OK) result = CURLE_WRITE_ERROR;
     xBufferReset(req->paused_buf);
     req->paused = 0;
   }
@@ -224,19 +217,12 @@ static void oneshot_on_done(struct xHttpReq_ *req, CURLcode result) {
   /* Build/refresh ctx for on_done */
   req_build_ctx(req, result);
 
-  /* Invoke user callback — do NOT clean up here, let check_multi_info handle it */
+  /* finish_request owns the easy handle through this callback. */
   XDEBUGL1("curl: on_done req=%p user_cb=%p", (void *)req, (void *)req->on_done);
   if (req->on_done) req->on_done(&req->ctx, req->arg);
 }
 
 static void oneshot_on_cleanup(struct xHttpReq_ *req) {
-  /* Only clean up request-specific resources here.
-   * curl_multi_remove + curl_easy_cleanup + free(req) are handled
-   * by destroy_req() which calls this. */
-  if (req->read_timer) {
-    xTimerStop(req->read_timer);
-    req->read_timer = NULL;
-  }
   xBufferDestroy(req->header_buf);
   xBufferDestroy(req->paused_buf);
   if (req->post_data) free(req->post_data);
@@ -299,9 +285,7 @@ static void fd_ready_callback(int fd, xEventMask mask, void *arg) {
   if (mask & xEvent_Read) ev_bitmask |= CURL_CSELECT_IN;
   if (mask & xEvent_Write) ev_bitmask |= CURL_CSELECT_OUT;
 
-  int running = 0; /* output param — number of running transfers, unused */
-  curl_multi_socket_action(c->multi, (curl_socket_t)fd, ev_bitmask, &running);
-  check_multi_info(c);
+  drive_client(c, (curl_socket_t)fd, ev_bitmask);
 }
 
 /* ── Timer callback (CURLMOPT_TIMERFUNCTION) ───────────────────────────── */
@@ -316,19 +300,12 @@ static int timer_callback(CURLM *multi, long timeout_ms, void *userp) {
     c->timer = NULL;
   }
 
-  if (timeout_ms == -1) {
+  if (timeout_ms == -1 || c->closing) {
     /* curl says no timeout needed */
     return 0;
   }
 
-  /*
-   * For timeout_ms == 0, curl wants immediate action. However, this callback
-   * may be invoked from within curl_multi_add_handle(), so calling
-   * curl_multi_socket_action() here would be reentrant. Schedule a 1ms
-   * timer instead to defer the action to the next event loop iteration.
-   */
-  if (timeout_ms == 0) timeout_ms = 1;
-
+  /* A zero-delay timer defers immediate work without re-entering curl. */
   /* Cap the timer at 200 ms.  When curl uses the threaded DNS resolver,
    * it may report a long timeout (e.g. the request-level CURLOPT_TIMEOUT_MS)
    * while the resolver runs on a background thread.  The resolver's
@@ -349,16 +326,7 @@ static void on_timeout(void *arg) {
   struct xHttpClient_ *c = (struct xHttpClient_ *)arg;
   c->timer               = NULL;
 
-  int running = 0;
-  curl_multi_socket_action(c->multi, CURL_SOCKET_TIMEOUT, 0, &running);
-  check_multi_info(c);
-
-  /* Fallback timer: if curl has running transfers but didn't set a
-   * new timer (e.g. during threaded DNS resolution, curl may report
-   * timeout_ms=-1), set a short polling timer to ensure progress. */
-  if (running > 0 && !c->timer) {
-    c->timer = xTimerStart(on_timeout, c, NULL, 100, 0);
-  }
+  drive_client(c, CURL_SOCKET_TIMEOUT, 0);
 }
 
 /* ── Read timeout (idle body detection) ───────────────────────────────── */
@@ -366,9 +334,7 @@ static void on_timeout(void *arg) {
 static void on_read_timeout(void *arg) {
   struct xHttpReq_ *req = (struct xHttpReq_ *)arg;
   req->read_timer       = NULL; /* handle consumed by the fire */
-  if (req->cleaned || req->read_timed_out) return;
-  req->read_timed_out = 1;
-  destroy_req(req->client, req->easy, req, 1);
+  finish_request(req, CURLE_OPERATION_TIMEDOUT, "Read timeout: no body data");
 }
 
 /* ── Lifecycle: Create / Destroy ───────────────────────────────────────── */
@@ -434,25 +400,8 @@ static void apply_client_conf(struct xHttpClient_ *c, const xHttpClientConf *con
     return;
   }
 
-  /* follow_location: zero-init struct means "default = follow".  Callers
-   * who want to disable redirects must set follow_location = 0 explicitly.
-   * We treat any non-zero value as "follow" to match curl semantics. */
-  c->follow_location = (conf->follow_location != 0) ? 1 : 0;
-  if (c->follow_location) {
-    /* max_redirects == 0 means "follow infinitely" in curl.  If the caller
-     * zero-initialized the struct and enabled follow (the default), cap at
-     * 10.  If they explicitly set 0 with follow on, we honor "infinite". */
-    c->max_redirects = conf->max_redirects;
-    if (c->max_redirects == 0) {
-      /* Only apply the default cap when follow_location was the implicit
-       * default — i.e. the caller didn't set max_redirects.  We can't tell
-       * that apart from an explicit "infinite", so we treat both as 10.
-       * Callers wanting infinite redirects can set a very large value. */
-      c->max_redirects = 10;
-    }
-  } else {
-    c->max_redirects = 0;
-  }
+  c->follow_location = conf->follow_location != 0;
+  c->max_redirects   = conf->max_redirects ? conf->max_redirects : 10;
 
   c->timeout_ms         = conf->timeout_ms;
   c->connect_timeout_ms = conf->connect_timeout_ms;
@@ -494,76 +443,23 @@ xHttpClient xHttpClientCreate(const xHttpClientConf *conf) {
   return (xHttpClient)c;
 }
 
-/**
- * @brief Helper: clean up a single request context and its easy handle.
- *
- * Two cleanup paths exist:
- * 1. Oneshot completion: check_multi_info -> vt->on_done -> vt->on_cleanup ->
- * free(req)
- * 2. Early destroy: destroy_req -> curl cleanup -> vt->on_cleanup -> free(req)
- *
- * The cleaned flag ensures they don't interfere with each other.
- */
-static void destroy_req(struct xHttpClient_ *c, CURL *easy, struct xHttpReq_ *req, int notify) {
-  if (req && notify && req->on_done) {
-    if (req->read_timed_out) {
-      req_build_ctx(req, CURLE_OPERATION_TIMEDOUT);
-      req->ctx.curl_error = "Read timeout: no body data";
-    } else {
-      req_build_ctx(req, CURLE_ABORTED_BY_CALLBACK);
-      req->ctx.curl_error = "Request aborted: client destroyed";
-    }
-    req->on_done(&req->ctx, req->arg);
-  }
-
-  if (req && !req->cleaned) {
-    req->cleaned = 1;
-    /* Remove from client's request list */
-    struct xHttpReq_ **pp = &c->reqs;
-    while (*pp && *pp != req)
-      pp = &(*pp)->next;
-    if (*pp) *pp = req->next;
-    curl_multi_remove_handle(c->multi, easy);
-    curl_easy_cleanup(easy);
-    if (req->vt && req->vt->on_cleanup) req->vt->on_cleanup(req);
-    free(req);
-  }
-}
-
 void xHttpClientDestroy(xHttpClient client) {
   if (!client) return;
   struct xHttpClient_ *c = (struct xHttpClient_ *)client;
+  if (c->closing) return;
+  c->closing = 1;
+  if (!c->dispatch_depth) destroy_client(c);
+}
 
+static void destroy_client(struct xHttpClient_ *c) {
   /* Cancel the curl timeout timer if active */
   if (c->timer) {
     xTimerStop(c->timer);
     c->timer = NULL;
   }
 
-  /*
-   * Drain any already-completed transfers first, then forcibly remove
-   * all remaining in-flight handles.
-   */
-  CURLMsg *msg;
-  int      msgs_in_queue;
-
-  while ((msg = curl_multi_info_read(c->multi, &msgs_in_queue)) != NULL) {
-    if (msg->msg != CURLMSG_DONE) continue;
-    CURL             *easy = msg->easy_handle;
-    struct xHttpReq_ *req  = NULL;
-    curl_easy_getinfo(easy, CURLINFO_PRIVATE, &req);
-    destroy_req(c, easy, req, 1);
-  }
-
-  /*
-   * Forcibly remove any still-running easy handles by walking the
-   * client's own request list.  This avoids curl_multi_get_handles()
-   * which requires libcurl >= 7.84.0.
-   */
-  while (c->reqs) {
-    struct xHttpReq_ *req = c->reqs;
-    destroy_req(c, req->easy, req, 1);
-  }
+  while (c->reqs)
+    finish_request(c->reqs, CURLE_ABORTED_BY_CALLBACK, "Request aborted: client destroyed");
 
   curl_multi_cleanup(c->multi);
   tls_conf_free(c);
@@ -582,20 +478,14 @@ static xErrno http_submit(struct xHttpClient_ *c, struct xHttpReq_ *req) {
   curl_easy_setopt(req->easy, CURLOPT_HEADERFUNCTION, header_callback);
   curl_easy_setopt(req->easy, CURLOPT_HEADERDATA, req);
 
-  /* Read callback: for streaming uploads (on_read).
-   * Don't set CURLOPT_UPLOAD — it forces PUT.  Instead, rely on the
-   * method setting (POST/PUT/etc.) + CURLOPT_READFUNCTION. */
   if (req->on_read) {
-    curl_easy_setopt(req->easy, CURLOPT_READFUNCTION, read_callback);
+    curl_easy_setopt(req->easy, CURLOPT_READFUNCTION, xHttpReadUpload);
     curl_easy_setopt(req->easy, CURLOPT_READDATA, req);
   }
 
   curl_easy_setopt(req->easy, CURLOPT_PRIVATE, req);
   curl_easy_setopt(req->easy, CURLOPT_ERRORBUFFER, req->errbuf);
   curl_easy_setopt(req->easy, CURLOPT_NOSIGNAL, 1L);
-
-  /* Apply HTTP version: per-request override or client default */
-  if (req->client) apply_http_version(req->easy, req->client->http_ver);
 
   /* Apply client-level defaults: redirects, connect_timeout, proxy, UA.
    * Per-request total timeout is handled in xHttpClientDo (it knows both
@@ -657,17 +547,16 @@ static struct xHttpReq_ *http_req_new(struct xHttpClient_ *c, const xHttpRequest
     return NULL;
   }
 
-  req->vt             = &oneshot_vtable;
-  req->client         = c;
-  req->arg            = arg;
-  req->on_done        = conf->on_done;
-  req->on_response    = conf->on_response;
-  req->on_data        = conf->on_data;
-  req->on_read        = conf->on_read;
-  req->headers_done   = 0;
-  req->paused         = 0;
-  req->read_timer     = NULL;
-  req->read_timed_out = 0;
+  req->vt           = &oneshot_vtable;
+  req->client       = c;
+  req->arg          = arg;
+  req->on_done      = conf->on_done;
+  req->on_response  = conf->on_response;
+  req->on_data      = conf->on_data;
+  req->on_read      = conf->on_read;
+  req->headers_done = 0;
+  req->paused       = 0;
+  req->read_timer   = NULL;
   memset(req->errbuf, 0, sizeof(req->errbuf));
   req->post_data   = NULL;
   req->req_headers = NULL;
@@ -676,15 +565,6 @@ static struct xHttpReq_ *http_req_new(struct xHttpClient_ *c, const xHttpRequest
   /* Header buffer: always needed for on_response / on_done */
   req->header_buf = xBufferCreate(512);
   if (!req->header_buf) {
-    curl_easy_cleanup(req->easy);
-    free(req);
-    return NULL;
-  }
-
-  /* Pause buffer: lazily filled when on_data returns > 0 (backpressure). */
-  req->paused_buf = xBufferCreate(0);
-  if (!req->paused_buf) {
-    xBufferDestroy(req->header_buf);
     curl_easy_cleanup(req->easy);
     free(req);
     return NULL;
@@ -719,6 +599,7 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
   if (!client || !conf || !conf->url) return xErrno_Unknown;
   struct xHttpClient_ *c = (struct xHttpClient_ *)client;
   if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (c->closing) return xErrno_InvalidState;
 
   struct xHttpReq_ *req = http_req_new(c, conf, arg);
   if (!req) return xErrno_Unknown;
@@ -729,7 +610,7 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
     curl_easy_setopt(req->easy, CURLOPT_HTTPGET, 1L);
     break;
   case xHttpMethod_POST:
-    curl_easy_setopt(req->easy, CURLOPT_POST, 1L);
+    xHttpSetPost(req->easy, conf->on_read);
     break;
   case xHttpMethod_PUT:
     curl_easy_setopt(req->easy, CURLOPT_CUSTOMREQUEST, "PUT");
@@ -773,7 +654,7 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
     if (conf->content_length > 0) {
       curl_easy_setopt(req->easy, CURLOPT_INFILESIZE_LARGE, (curl_off_t)conf->content_length);
     }
-    /* content_length == 0 → chunked transfer-encoding (automatic) */
+    /* An unknown length uses HTTP/1.1 chunking or HTTP/2 DATA frames. */
 
     /* Disable Expect: 100-continue — libcurl adds it for uploads >1KB
      * on Linux, and our server doesn't send 100 Continue, causing
@@ -810,39 +691,76 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
   /* Read timeout (idle body detection): client-level option. */
   req->read_timeout_ms = c->read_timeout_ms;
 
-  /* Per-request HTTP version override */
-  if (conf->http_version != xHttpVersion_Default) {
-    apply_http_version(req->easy, conf->http_version);
-  }
-
+  xHttpApplyVersion(req, conf->http_version);
   return http_submit(c, req);
 }
 
 /* ── Public API: Resume (backpressure) ────────────────────────────────── */
 
-xErrno xHttpClientResume(xHttpClient client_, void *arg) {
+static xErrno find_request(xHttpClient client_, void *arg, struct xHttpReq_ **out) {
   struct xHttpClient_ *c = (struct xHttpClient_ *)client_;
   if (!c) return xErrno_InvalidArg;
   if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (c->in_transfer) return xErrno_InvalidState;
 
+  for (struct xHttpReq_ *req = c->reqs; req; req = req->next) {
+    if (req->arg != arg) continue;
+    *out = req;
+    return xErrno_Ok;
+  }
+  return xErrno_Unknown;
+}
+
+xErrno xHttpClientCancel(xHttpClient client, void *arg) {
   struct xHttpReq_ *req;
-  for (req = c->reqs; req; req = req->next) {
-    if (req->arg == arg) break;
-  }
-  if (!req || !req->paused) return xErrno_Unknown;
-
-  /* Re-deliver the buffered chunk(s) to on_data. If the callback pauses
-   * again (or aborts), the data stays buffered and the transfer stays
-   * paused — the caller resumes again later. */
-  if (req->on_data && xBufferLen(req->paused_buf) > 0) {
-    int r = req->on_data((const char *)xBufferData(req->paused_buf), xBufferLen(req->paused_buf),
-                         req->arg);
-    if (r != 0) return xErrno_Ok; /* still paused */
-  }
-  xBufferReset(req->paused_buf);
-  req->paused = 0;
-  if (curl_easy_pause(req->easy, CURLPAUSE_RECV_CONT) != CURLE_OK) {
-    return xErrno_Unknown;
-  }
+  xErrno            rc = find_request(client, arg, &req);
+  if (rc != xErrno_Ok) return rc;
+  if (req->vt != &oneshot_vtable) return xErrno_InvalidArg;
+  finish_request(req, CURLE_ABORTED_BY_CALLBACK, "Request cancelled");
   return xErrno_Ok;
+}
+
+static xErrno resume_request(xHttpClient client, void *arg, int upload) {
+  struct xHttpReq_ *req;
+  xErrno            rc = find_request(client, arg, &req);
+  if (rc != xErrno_Ok) return rc;
+  int *paused = upload ? &req->upload_paused : &req->paused;
+  if (!*paused) return xErrno_Unknown;
+
+  /* curl_easy_pause can synchronously dispatch buffered data. Preserve
+   * the other direction's pause and keep the client live through replay. */
+  struct xHttpClient_ *c = req->client;
+  ++c->dispatch_depth;
+  c->in_transfer = 1;
+  int replay     = 0;
+  if (!upload && req->on_data && xBufferLen(req->paused_buf) > 0) {
+    replay = req->on_data((const char *)xBufferData(req->paused_buf), xBufferLen(req->paused_buf),
+                          req->arg);
+  }
+  CURLcode result = CURLE_OK;
+  if (!replay && !c->closing) {
+    if (!upload) xBufferReset(req->paused_buf);
+    *paused  = 0;
+    int mask = (req->upload_paused ? CURLPAUSE_SEND : 0) | (req->paused ? CURLPAUSE_RECV : 0);
+    result   = curl_easy_pause(req->easy, mask);
+  }
+  c->in_transfer = 0;
+  if (replay < 0) {
+    finish_request(req, CURLE_WRITE_ERROR, "Response body rejected");
+  } else if (result != CURLE_OK) {
+    /* A callback can reject buffered bytes during unpause. The original
+     * chunk is already consumed and there is no further resume to wait for. */
+    finish_request(req, result, NULL);
+    rc = xErrno_Unknown;
+  }
+  end_dispatch(c);
+  return rc;
+}
+
+xErrno xHttpClientResumeUpload(xHttpClient client, void *arg) {
+  return resume_request(client, arg, 1);
+}
+
+xErrno xHttpClientResume(xHttpClient client, void *arg) {
+  return resume_request(client, arg, 0);
 }

@@ -233,30 +233,17 @@ static size_t sse_write_callback(char *ptr, size_t size, size_t nmemb, void *use
   return total;
 }
 
-/* ── curl read callback (streaming upload via on_read) ── */
-
-static size_t sse_read_callback(char *buf, size_t size, size_t nmemb, void *userdata) {
-  struct xHttpReq_ *req     = (struct xHttpReq_ *)userdata;
-  size_t            bufsize = size * nmemb;
-  if (!req->on_read) return 0; /* no provider — EOF */
-  return req->on_read(buf, bufsize, req->arg);
-}
-
 /* ── Completion ── */
 
 static void sse_on_done(struct xHttpReq_ *req_, CURLcode result) {
   struct xSseReq_ *req = xContainerOf(req_, struct xSseReq_, base);
 
-  /* Invoke user callback only — cleanup is handled by
-   * check_multi_info / destroy_req after on_done returns. */
+  /* The client releases the request after on_done returns. */
   if (req->on_done) req->on_done((int)result, req->base.arg);
 }
 
 static void sse_on_cleanup(struct xHttpReq_ *req_) {
   struct xSseReq_ *req = xContainerOf(req_, struct xSseReq_, base);
-  /* Only clean up request-specific resources here.
-   * curl_multi_remove + curl_easy_cleanup + free(req) are handled
-   * by destroy_req() which calls this. */
   if (req->sse_headers) curl_slist_free_all(req->sse_headers);
   if (req->base.post_data) free(req->base.post_data);
   sse_parser_free(&req->parser);
@@ -280,6 +267,8 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
   if (!client_ || !config || !config->url || !on_event) return xErrno_InvalidArg;
 
   struct xHttpClient_ *c = (struct xHttpClient_ *)client_;
+  if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (c->closing) return xErrno_InvalidState;
 
   struct xSseReq_ *req = (struct xSseReq_ *)calloc(1, sizeof(*req));
   if (!req) return xErrno_NoMemory;
@@ -312,7 +301,7 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
   /* Method */
   switch (config->method) {
   case xHttpMethod_POST:
-    curl_easy_setopt(easy, CURLOPT_POST, 1L);
+    xHttpSetPost(easy, config->on_read);
     break;
   case xHttpMethod_PUT:
     curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, "PUT");
@@ -336,7 +325,7 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
    * method setting (POST/PUT/etc.) + CURLOPT_READFUNCTION. */
   req->base.on_read = config->on_read;
   if (config->on_read) {
-    curl_easy_setopt(easy, CURLOPT_READFUNCTION, sse_read_callback);
+    curl_easy_setopt(easy, CURLOPT_READFUNCTION, xHttpReadUpload);
     curl_easy_setopt(easy, CURLOPT_READDATA, &req->base);
     if (config->content_length > 0) {
       curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)config->content_length);
@@ -375,31 +364,7 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
    * with CURLE_HTTP_RETURNED_ERROR so on_done surfaces a real error. */
   curl_easy_setopt(easy, CURLOPT_FAILONERROR, 1L);
 
-  /* Apply HTTP version: per-request override or client default */
-  {
-    xHttpVersion ver = config->http_version;
-    if (ver == xHttpVersion_Default) ver = c->http_ver;
-    if (ver != xHttpVersion_Default) {
-      long curl_ver = 0;
-      switch (ver) {
-      case xHttpVersion_H1:
-        curl_ver = CURL_HTTP_VERSION_1_1;
-        break;
-      case xHttpVersion_H2:
-        curl_ver = CURL_HTTP_VERSION_2;
-        break;
-      case xHttpVersion_H2TLS:
-        curl_ver = CURL_HTTP_VERSION_2TLS;
-        break;
-      case xHttpVersion_H2C:
-        curl_ver = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
-        break;
-      default:
-        break;
-      }
-      if (curl_ver) curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, curl_ver);
-    }
-  }
+  xHttpApplyVersion(&req->base, config->http_version);
 
   /* Apply TLS configuration */
   if (c->tls_skip_verify) {
@@ -414,7 +379,7 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
   CURLMcode mc = curl_multi_add_handle(c->multi, easy);
   if (mc != CURLM_OK) goto fail_easy;
 
-  /* Track in client's request list so destroy_req can clean up */
+  /* Track alongside ordinary requests for completion and client cleanup. */
   req->base.next = c->reqs;
   c->reqs        = &req->base;
 

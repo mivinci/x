@@ -180,6 +180,7 @@ xHmacMd5
 xHmacSha1
 xHmacSha256
 xHmacUpdate
+xHttpClientCancel
 xHttpClientCreate
 xHttpClientDestroy
 xHttpClientDo
@@ -188,7 +189,10 @@ xHttpClientGet
 xHttpClientGetSse
 xHttpClientPost
 xHttpClientResume
+xHttpClientResumeUpload
 xHttpCtxEndStream
+xHttpCtxPauseBody
+xHttpCtxResumeBody
 xHttpCtxSetUser
 xHttpCtxUser
 xHttpCtxParam

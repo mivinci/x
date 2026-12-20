@@ -30,6 +30,7 @@ XDEF_STRUCT(xH2StreamData) {
   struct xHttpStream_ *stream;
   char                *method;
   xIOBuffer            stream_buf;
+  size_t               withheld;
   int                  closed;
   xH2StreamData       *next;
 };
@@ -145,29 +146,16 @@ static int h2_on_data_chunk_recv_callback(nghttp2_session *session, uint8_t flag
   (void)user_data;
 
   xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(session, stream_id);
-  if (!sd) return 0;
+  if (sd && xHttpStreamReceiveBody(sd->stream, (const char *)data, len) < 0)
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
 
-  struct xHttpStream_ *stream = sd->stream;
-
-  /* If there's a pending error or request was aborted, skip body */
-  if (stream->pending_error || stream->request_aborted) return 0;
-
-  /* If no route or no on_data callback, discard body */
-  if (!stream->route_info || !stream->route_info->on_data) return 0;
-
-  /* Same arg resolution as h1 (proto_h1.c on_body): the per-request
-   * user data (xHttpCtxSetUser) wins, falling back to the route-level
-   * arg. h2 must not use route_info->arg directly — on_request sets
-   * per-request state via SetUser and on_data expects to see it. */
-  void *arg = stream->user ? stream->user : stream->route_info->arg;
-  int   rc  = stream->route_info->on_data((const char *)data, len, arg);
-  if (stream->conn->closed) return NGHTTP2_ERR_CALLBACK_FAILURE;
-  if (rc != 0) {
-    stream->pending_error        = 413;
-    stream->pending_error_reason = "Content Too Large";
+  /* Always return connection credit, including for an ignored stream.
+   * A paused upload can only fill its existing stream window. */
+  if (sd && sd->stream->body_paused) {
+    sd->withheld += len;
+    return nghttp2_session_consume_connection(session, len) ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
   }
-
-  return 0;
+  return nghttp2_session_consume(session, stream_id, len) ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
 
 static int h2_on_frame_recv_callback(nghttp2_session *session, const nghttp2_frame *frame,
@@ -229,7 +217,9 @@ static int h2_flush_frames(struct xHttpConn_ *conn) {
     xH2StreamData **link = &h2->streams;
     while (*link) {
       xH2StreamData *sd = *link;
-      if (!sd->closed) {
+      /* An early reply can close the protocol stream while the application
+       * still has buffered DATA to consume. A reset clears request_complete. */
+      if (!sd->closed || (sd->stream->request_complete && sd->stream->body_paused)) {
         link = &sd->next;
         continue;
       }
@@ -259,6 +249,34 @@ static int h2_shutdown(struct xHttpConn_ *conn) {
   return conn->dispatch_depth > 1 ? 0 : h2_flush_frames(conn);
 }
 
+static int h2_finish_input(struct xHttpConn_ *conn) {
+  xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
+
+  /* A handler may submit a response or close the entire server. Run it
+   * outside nghttp2 and keep every stream alive through this dispatch. */
+  for (xH2StreamData *sd = h2->streams; sd; sd = sd->next) {
+    if (!sd->stream->request_complete || sd->stream->body_paused) continue;
+    if (sd->closed) h2->has_closed_streams = 1;
+    sd->stream->request_complete = 0;
+    conn->stream                 = sd->stream;
+    xHttpConnDispatchRequest(conn);
+    conn->stream = NULL;
+    if (conn->closed) return 0;
+  }
+  return h2_flush_frames(conn);
+}
+
+static int h2_resume_body(struct xHttpStream_ *stream) {
+  xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
+  xH2StreamData *sd =
+    (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, stream->stream_id);
+  if (sd && sd->withheld) {
+    if (nghttp2_session_consume_stream(h2->session, stream->stream_id, sd->withheld)) return -1;
+    sd->withheld = 0;
+  }
+  return h2_finish_input(stream->conn);
+}
+
 static int h2_on_data(struct xHttpConn_ *conn, const char *buf, size_t len) {
   xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
   ssize_t       rv = nghttp2_session_mem_recv(h2->session, (const uint8_t *)buf, len);
@@ -267,18 +285,7 @@ static int h2_on_data(struct xHttpConn_ *conn, const char *buf, size_t len) {
     xLog(false, "xhttp h2: nghttp2_session_mem_recv error: %s", nghttp2_strerror((int)rv));
     return -1;
   }
-
-  /* A handler may submit a response or close the entire server. Run it
-   * outside nghttp2 and keep every stream alive through this dispatch. */
-  for (xH2StreamData *sd = h2->streams; sd; sd = sd->next) {
-    if (!sd->stream->request_complete) continue;
-    sd->stream->request_complete = 0;
-    conn->stream                 = sd->stream;
-    xHttpConnDispatchRequest(conn);
-    conn->stream = NULL;
-    if (conn->closed) return 0;
-  }
-  return h2_flush_frames(conn);
+  return h2_finish_input(conn);
 }
 
 static void h2_destroy(struct xHttpConn_ *conn) {
@@ -427,7 +434,13 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, h2_on_frame_recv_callback);
   nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, h2_on_stream_close_callback);
 
-  rv = nghttp2_session_server_new(&h2->session, callbacks, conn);
+  nghttp2_option *options = NULL;
+  rv                      = nghttp2_option_new(&options);
+  if (rv == 0) {
+    nghttp2_option_set_no_auto_window_update(options, 1);
+    rv = nghttp2_session_server_new2(&h2->session, callbacks, conn, options);
+    nghttp2_option_del(options);
+  }
   nghttp2_session_callbacks_del(callbacks);
 
   if (rv != 0) {
@@ -453,6 +466,7 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   }
 
   conn->proto.on_data       = h2_on_data;
+  conn->proto.resume_body   = h2_resume_body;
   h2->tail                  = &h2->streams;
   conn->proto.close_streams = h2_close_streams;
   conn->proto.shutdown      = h2_shutdown;

@@ -95,6 +95,7 @@ XDEF_STRUCT(xHttpResponseWriter_) {
 XDEF_STRUCT(xHttpProto) {
   /* Data ingestion */
   int (*on_data)(struct xHttpConn_ *conn, const char *buf, size_t len);
+  int (*resume_body)(struct xHttpStream_ *stream);
   /* Connection lifecycle */
   void (*reset)(struct xHttpConn_ *conn);
   int (*shutdown)(struct xHttpConn_ *conn);
@@ -137,7 +138,10 @@ XDEF_STRUCT(xHttpStream_) {
   xHttpCtx ctx;
 
   /* Stream state */
-  int         request_complete;     /**< Request fully parsed          */
+  int         request_complete; /**< Request fully parsed          */
+  int         in_body_callback;
+  int         body_paused;
+  xBuffer     deferred_body;        /**< Remainder of the read or HTTP/2 receive window */
   int         pending_error;        /**< Error status to send          */
   const char *pending_error_reason; /**< Error reason string        */
 
@@ -230,6 +234,36 @@ static inline void xHttpStreamNotifyClose(struct xHttpStream_ *stream) {
   const xHttpRouteInfo *route = stream->route_info;
   stream->route_info          = NULL;
   if (route->on_close) route->on_close(&stream->ctx, route->arg);
+}
+
+/* A parser can deliver multiple chunks from one read. After a pause,
+ * coalesce only bytes already covered by the read or stream window. */
+static inline int xHttpStreamReceiveBody(struct xHttpStream_ *stream, const char *data,
+                                         size_t len) {
+  if (!len || stream->pending_error || stream->request_aborted || !stream->route_info ||
+      !stream->route_info->on_data)
+    return 0;
+
+  if (stream->body_paused) {
+    if (!stream->deferred_body) stream->deferred_body = xBufferCreate(len);
+    if (stream->deferred_body && xBufferAppend(&stream->deferred_body, data, len) == xErrno_Ok)
+      return 0;
+    stream->pending_error        = 500;
+    stream->pending_error_reason = "Internal Server Error";
+    return -1;
+  }
+
+  void *arg                = stream->user ? stream->user : stream->route_info->arg;
+  stream->in_body_callback = 1;
+  int rc                   = stream->route_info->on_data(data, len, arg);
+  stream->in_body_callback = 0;
+  if (stream->conn->closed || stream->conn->write_failed) return -1;
+  if (rc != 0) {
+    stream->body_paused          = 0;
+    stream->pending_error        = 413;
+    stream->pending_error_reason = "Content Too Large";
+  }
+  return 0;
 }
 
 XCAPI(struct xHttpStream_ *) xHttpStreamCreate(struct xHttpConn_ *conn, int32_t stream_id);

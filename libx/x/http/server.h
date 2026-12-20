@@ -196,6 +196,26 @@ XCAPI(xErrno) xHttpMuxHandle(xHttpMux mux, const xHttpRouteConf *conf);
  */
 XCAPI(const xHttpRouteInfo *) xHttpMuxResolve(void *router, xHttpCtx *ctx);
 
+/**
+ * @brief Accept the current body chunk and defer further delivery.
+ *
+ * Call inside a server on_data callback and return zero. A nonzero
+ * callback return still rejects the upload with 413. HTTP/1 stops reading
+ * the connection. HTTP/2 withholds flow-control credit for this stream
+ * while continuing to process other streams. Bytes already in flight
+ * may be combined into a single chunk on resume.
+ */
+XCAPI(xErrno) xHttpCtxPauseBody(xHttpCtx *ctx);
+
+/**
+ * @brief Continue a paused upload from the server's event loop.
+ *
+ * Call outside request callbacks, while the context is live. This can
+ * synchronously invoke on_data, on_done and on_close. Stop using the
+ * context when on_close runs. A new pause requires another resume.
+ */
+XCAPI(xErrno) xHttpCtxResumeBody(xHttpCtx *ctx);
+
 /* ── Response (xHttpCtx write functions) ──────────────────────────────── */
 
 /**

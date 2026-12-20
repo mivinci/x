@@ -50,6 +50,10 @@
 namespace xpp {
 namespace http {
 
+namespace _ {
+struct ReqState;
+}
+
 /**
  * @brief HTTP message body. Empty / Once / Channel.
  *
@@ -90,7 +94,7 @@ public:
   static Body from(Bytes bytes) {
     if (bytes.size() == 0) return Body();
     Body b;
-    b.m_storage = xpp::some(Enum<Bytes, sync::mpsc::Receiver<Bytes>>(std::move(bytes)));
+    b.m_storage = xpp::some(Storage(std::move(bytes)));
     return b;
   }
 
@@ -112,16 +116,16 @@ public:
   /**
    * @brief A streaming body fed by an mpsc::Receiver<Bytes>.
    *
-   * The receiver returns Bytes chunks. When the channel closes
+   * Empty chunks free a slot like any other chunk. When the channel closes
    * (recv() returns None), read() returns 0 for EOF or -1 on transfer failure.
    *
-   * @param on_drain Optional callback invoked each time a chunk is
-   *        successfully pulled from the channel. Runs on the reader's
-   *        thread, so the callback must be valid there.
-   * @param xfer_error Optional shared error flag written by the transfer
-   *        owner (e.g. xHttpClient's on_done) when the connection fails
-   *        mid-body; the Body reports it as a read error instead of a
-   *        clean EOF.
+   * @param rx Receiver moved into the body.
+   * @param on_drain Optional callback invoked on the reader's thread
+   *        each time a chunk is removed, including an empty chunk.
+   * @param xfer_error Optional shared error written by the transfer
+   *        owner before closing the channel. If the transfer failed,
+   *        the reader reports the error after draining buffered data.
+   * @return A body that owns the receiver.
    */
   static Body from_channel(sync::mpsc::Receiver<Bytes> rx,
                            std::function<void()>       on_drain   = std::function<void()>(),
@@ -129,7 +133,7 @@ public:
     Body b;
     b.m_on_drain   = std::move(on_drain);
     b.m_xfer_error = std::move(xfer_error);
-    b.m_storage    = xpp::some(Enum<Bytes, sync::mpsc::Receiver<Bytes>>(std::move(rx)));
+    b.m_storage    = xpp::some(Storage(std::move(rx)));
     return b;
   }
 
@@ -171,6 +175,11 @@ public:
    * After this call, the Body is consumed (reads will return 0).
    */
   Promise<http::Result<Bytes>> bytes() {
+    if (m_storage && m_storage.unwrap().is<ClosedChannel>()) {
+      m_storage = none;
+      if (channel_eof() < 0) return xpp::resolve(http::Result<Bytes>(xpp::err, m_error.unwrap()));
+      return xpp::resolve(http::Result<Bytes>(xpp::ok, std::move(m_pending)));
+    }
     // Move *this into an Arc<Body> so the reader stays alive across the
     // async read loop. `io::read_all(*this)` only stores a reference; if
     // the Body is a temporary (e.g. `Response::bytes()` → `into_body().bytes()`)
@@ -210,7 +219,7 @@ public:
 
   /** @brief True if the body is fed by a streaming channel. */
   bool is_channel() const noexcept {
-    return m_storage.is_some() && m_storage.unwrap().template is<sync::mpsc::Receiver<Bytes>>();
+    return m_storage && !m_storage.unwrap().is<Bytes>();
   }
 
   /**
@@ -230,7 +239,20 @@ public:
   }
 
 private:
-  using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>>;
+  friend struct _::ReqState;
+
+  // A server upload may reach EOF before the handler starts. Preserve
+  // channel semantics for forwarding, partial reads and into_once_bytes().
+  struct ClosedChannel {};
+  using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>, ClosedChannel>;
+
+  static Body closed_channel(Bytes remaining, Arc<Option<Error>> error) {
+    Body body;
+    body.m_storage    = xpp::some(Storage(ClosedChannel{}));
+    body.m_pending    = std::move(remaining);
+    body.m_xfer_error = std::move(error);
+    return body;
+  }
 
   // None = Empty; Some(Once|Channel) holds the active source.
   Option<Storage> m_storage;
@@ -282,10 +304,7 @@ private:
   }
 
   /// Copy up to @p len bytes from a received chunk, stashing the rest.
-  /// Fires the backpressure resume hook (a channel slot was freed).
   ssize_t take_chunk(const Bytes &chunk, void *buf, size_t len) noexcept {
-    if (chunk.size() == 0) return 0; // defensive: empty chunk = EOF
-    if (m_on_drain) m_on_drain();    // a slot freed — producer may resume
     size_t n = chunk.size() < len ? chunk.size() : len;
     std::memcpy(buf, chunk.data(), n);
     if (n < chunk.size()) m_pending = chunk.slice_from(n);
@@ -300,19 +319,26 @@ inline Promise<ssize_t> Body::read(void *buf, size_t len) {
     Read(Body &body, void *buf, size_t len) : body(body), buf(buf), len(len) {}
 
     Option<ssize_t> poll(const PromiseContext &cx) override {
-      if (!pending) {
-        if (!body.m_storage) return 0;
-        auto &source = body.m_storage.unwrap();
-        if (source.is<Bytes>()) return body.read_once(source.get<Bytes>(), buf, len);
-        if (body.m_pending.size()) return body.drain_pending(buf, len);
-        auto &rx = source.get<sync::mpsc::Receiver<Bytes>>();
-        pending  = xpp::_::_extract_node(rx.recv());
+      if (!body.m_storage) return 0;
+      auto &source = body.m_storage.unwrap();
+      if (source.is<Bytes>()) return body.read_once(source.get<Bytes>(), buf, len);
+      if (body.m_pending.size()) return body.drain_pending(buf, len);
+      if (source.is<ClosedChannel>()) return body.channel_eof();
+      auto &rx = source.get<sync::mpsc::Receiver<Bytes>>();
+      // A zero-byte message is not EOF. Bound the work if a producer
+      // continually supplies empty chunks.
+      for (unsigned i = 0; i < 64; ++i) {
+        if (!pending) pending = xpp::_::_extract_node(rx.recv());
+        auto next = pending->poll(cx);
+        if (!next) return none;
+        pending.reset();
+        auto &chunk = next.unwrap();
+        if (!chunk) return body.channel_eof();
+        if (body.m_on_drain) body.m_on_drain();
+        if (!chunk.unwrap().empty()) return body.take_chunk(chunk.unwrap(), buf, len);
       }
-      auto next = pending->poll(cx);
-      if (!next) return none;
-      auto &chunk = next.unwrap();
-      if (!chunk) return body.channel_eof();
-      return body.take_chunk(chunk.unwrap(), buf, len);
+      cx.waker().wake();
+      return none;
     }
 
     Body                                 &body;
