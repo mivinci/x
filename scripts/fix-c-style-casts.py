@@ -316,7 +316,7 @@ def fix_file(filepath, dry_run=False):
 def main():
     dry_run = "--dry-run" in sys.argv
 
-    roots = ["libx/x", "libdlproxy"]
+    roots = ["libx/x"]
     total = 0
     files_fixed = 0
 

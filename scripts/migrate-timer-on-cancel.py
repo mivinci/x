@@ -125,7 +125,7 @@ def main():
     if "--dry-run" in args:
         dry_run = True
         args.remove("--dry-run")
-    paths = args or ["libx", "libdlproxy", "libxpp"]
+    paths = args or ["libx", "libxpp"]
     total = 0
     for root in paths:
         if os.path.isfile(root):

@@ -12,8 +12,7 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  ABI & symbol-visibility macros
  *
- *  Three macros govern every public/private/inline API declaration in libx
- *  and libdlproxy:
+ *  Three macros govern every public/private/inline API declaration in libx:
  *
  *    XCAPI(T)         — public API. Exported in shared builds.
  *    XCAPI_LOCAL(T)   — private API. C-linkage (called across TUs within the
@@ -29,7 +28,7 @@
  *                          (inline / static builds).
  *
  *  When to use each:
- *    - Public header (libx/x/ headers, libdlproxy/ headers):
+ *    - Public header (libx/x/ headers):
  *        XCAPI(xFoo) xFooCreate(void);
  *    - Private header (*_private.h), function called from other TUs:
  *        XCAPI_LOCAL(int) xFooImpl_(void);
@@ -44,7 +43,7 @@
  *                        dllexport/dllimport machinery. Default OFF to
  *                        preserve byte-identical behavior with existing
  *                        static builds.
- *    X_BUILDING_LIB    — Defined PRIVATE on libx/libdlproxy targets while
+ *    X_BUILDING_LIB    — Defined PRIVATE on libx targets while
  *                        the library itself is being compiled. Switches
  *                        X_EXPORT from `dllimport` to `dllexport` on
  *                        Windows. MUST NOT propagate to consumers (CMake
