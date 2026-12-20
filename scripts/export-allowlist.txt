@@ -236,9 +236,11 @@ xHttpProtoH2Init
 xHttpServerCreate
 xHttpServerDestroy
 xHttpServerListen
-xHttpServerPort
+xHttpServerListenOn
 xHttpServerListenTls
+xHttpServerPort
 xHttpServerSetMaxHeaderSize
+xHttpServerShutdown
 xIOBlockAcquire
 xIOBlockPoolDrain
 xIOBlockPoolWarmup

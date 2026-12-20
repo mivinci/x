@@ -20,6 +20,7 @@
 #include <x/base/error.h>
 #include <x/base/event.h>
 #include <x/http/client.h> /* xHttpCtx, xHttpInitFunc, xHttpDataFunc, xHttpDoneFunc */
+#include <x/net/tcp.h>
 #include <x/net/tls.h>
 
 /* ── Types ─────────────────────────────────────────────────────────────── */
@@ -35,8 +36,7 @@ XDEF_HANDLE(xHttpServer);
 XDEF_HANDLE(xHttpMux);
 
 /**
- * @brief Callback invoked right before the connection's request stream is
- *        torn down (client disconnect, error, or normal close).
+ * @brief Callback invoked before a request stream is destroyed or reused.
  *
  * Unlike @ref xHttpDoneFunc, this fires on *every* path that ends the
  * request's lifetime, including an abrupt close that never reaches
@@ -56,10 +56,10 @@ typedef void (*xHttpCloseFunc)(xHttpCtx *ctx, void *arg);
  * The library calls @p on_request (if non-NULL) right after resolution,
  * streams the body via @p on_data (if non-NULL), and finally invokes
  * @p on_done when the request is fully received. @p on_close (if non-NULL)
- * is invoked immediately before the stream is destroyed, on every teardown
- * path.
+ * ends the request lifetime, including HTTP/1 keep-alive reuse.
  *
- * All callbacks receive @p arg as the user-provided context.
+ * @p on_data and @p on_done receive per-request data when set with
+ * xHttpCtxSetUser(). @p on_request and @p on_close receive the route argument.
  */
 XDEF_STRUCT(xHttpRouteInfo) {
   xHttpInitFunc  on_request; /**< Called once after headers (may be NULL) */
@@ -121,9 +121,31 @@ XDEF_STRUCT(xHttpRouteConf) {
 XCAPI(xHttpServer) xHttpServerCreate(const xHttpServerConf *conf);
 
 /**
- * @brief Start listening for HTTP connections.
+ * @brief Start listening for HTTP connections on the server's event loop.
+ * A second HTTP listener on this server returns xErrno_InvalidState.
  */
 XCAPI(xErrno) xHttpServerListen(xHttpServer server, const char *host, uint16_t port);
+
+/**
+ * @brief Serve an already bound TCP listener on the server's event loop.
+ *
+ * On success the server owns the listener, including pending accepts, and
+ * replaces its callback. On failure the caller retains ownership.
+ */
+XCAPI(xErrno) xHttpServerListenOn(xHttpServer server, xTcpListener listener);
+
+/** @brief Called once on the server loop after the last HTTP connection closes. */
+typedef void (*xHttpDrainedFunc)(void *arg);
+
+/**
+ * @brief Stop accepting and let admitted requests finish writing.
+ *
+ * Call once on the server loop. Closes idle connections, disables HTTP/1
+ * reuse and sends HTTP/2 GOAWAY. The optional callback may run before this
+ * function returns. Destroying the server first cancels the callback and
+ * closes active connections. Upgraded WebSockets live until destruction.
+ */
+XCAPI(xErrno) xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg);
 
 /**
  * @brief The actual bound port (useful after xHttpServerListen with port 0).
@@ -242,7 +264,8 @@ typedef xTlsConf xHttpTlsServerConf;
 /**
  * @brief Start listening for HTTPS connections with TLS.
  *
- * ALPN negotiation selects HTTP/1.1 or HTTP/2.
+ * ALPN negotiation selects HTTP/1.1 or HTTP/2. The server's event loop
+ * supports one TLS listener alongside its plain HTTP listener.
  */
 XCAPI(xErrno) xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port,
                                    const xTlsConf *config);

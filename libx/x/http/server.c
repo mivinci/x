@@ -19,8 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <x/base/log.h>
@@ -31,17 +31,15 @@
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
-static void on_listen_event(xSocket sock, xEventMask mask, void *arg);
+static void on_tcp_accept(xTcpListener listener, xTcpConn tcp, const struct sockaddr *addr,
+                          socklen_t len, void *arg);
 static void on_conn_event(xSocket sock, xEventMask mask, void *arg);
 
 /* Internal helpers */
-static void conn_init_parser(struct xHttpConn_ *conn);
 static void conn_reset_request_state(struct xHttpConn_ *conn);
 static void conn_dispatch_request(struct xHttpConn_ *conn);
 static int  conn_write_ready(struct xHttpConn_ *conn);
 static void conn_after_response(struct xHttpConn_ *conn);
-static void conn_try_flush(struct xHttpConn_ *conn);
-/* xHttpConnFlushWriteInternal is declared in server_private.h. */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  HTTP status reason phrases
@@ -340,8 +338,6 @@ xHttpServer xHttpServerCreate(const xHttpServerConf *conf) {
   if (!s) return NULL;
 
   s->loop            = loop;
-  s->listen_sock     = NULL;
-  s->listen_fd       = -1;
   s->tls_listen_sock = NULL;
   s->tls_listen_fd   = -1;
   s->tls_ctx         = NULL;
@@ -367,63 +363,69 @@ xHttpServer xHttpServerCreate(const xHttpServerConf *conf) {
 }
 
 xErrno xHttpServerListen(xHttpServer server, const char *host, uint16_t port) {
-  if (!server) return xErrno_InvalidArg;
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (!s) return xErrno_InvalidArg;
+  if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (s->listener || s->draining || s->destroying) return xErrno_InvalidState;
+  struct in_addr addr;
+  if (host && inet_pton(AF_INET, host, &addr) != 1) return xErrno_InvalidArg;
 
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return xErrno_SysError;
+  xTcpListenerConf conf = {0};
+  conf.backlog          = SOMAXCONN;
+  s->listener           = xTcpListenerCreate(host, port, &conf, on_tcp_accept, s);
+  return s->listener ? xErrno_Ok : xErrno_SysError;
+}
 
-  int optval = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
-
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port   = htons(port);
-
-  if (host) {
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-      close(fd);
-      return xErrno_InvalidArg;
-    }
-  } else {
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  }
-
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(fd);
-    return xErrno_SysError;
-  }
-
-  if (listen(fd, SOMAXCONN) < 0) {
-    close(fd);
-    return xErrno_SysError;
-  }
-
-  xSocket sock = xSocketCreateFromFd(fd, xEvent_Read, on_listen_event, s);
-  if (!sock) {
-    close(fd);
-    return xErrno_SysError;
-  }
-
-  s->listen_sock = sock;
-  s->listen_fd   = fd;
-
-  return xErrno_Ok;
+xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener) {
+  struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (!s || !listener) return xErrno_InvalidArg;
+  if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (s->listener || s->draining || s->destroying) return xErrno_InvalidState;
+  xErrno rc = xTcpListenerSetCallback(listener, on_tcp_accept, s);
+  if (rc == xErrno_Ok) s->listener = listener;
+  return rc;
 }
 
 uint16_t xHttpServerPort(xHttpServer server) {
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
-  if (!s || s->listen_fd < 0) return 0;
+  if (!s || !s->listener) return 0;
+  int                fd = xSocketFd(xTcpListenerSocket(s->listener));
   struct sockaddr_in addr;
   socklen_t          len = sizeof(addr);
-  if (getsockname(s->listen_fd, (struct sockaddr *)&addr, &len) != 0) return 0;
+  if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) return 0;
   return ntohs(addr.sin_port);
 }
 
+static void server_stop_listening(struct xHttpServer_ *s) {
+  xTcpListenerDestroy(s->listener);
+  s->listener = NULL;
+  xSocketDestroy(s->tls_listen_sock);
+  s->tls_listen_sock = NULL;
+  s->tls_listen_fd   = -1;
+}
+
+/* Multiple connections can close each other from their route callbacks.
+ * Deliver the drain notification (or free the server) only after the
+ * outermost close, when no callback still borrows the server. */
+static void server_finish_close(struct xHttpServer_ *s) {
+  if (--s->closing) return;
+  if (s->destroying) {
+    xTlsCtxDestroy(s->tls_ctx);
+    if (s->aux_free) s->aux_free(s->aux_data);
+    free(s);
+  } else if (!s->conns && s->on_drained) {
+    xHttpDrainedFunc done = s->on_drained;
+    s->on_drained         = NULL;
+    done(s->drain_arg);
+  }
+}
+
 void xHttpServerDestroy(xHttpServer server) {
-  if (!server) return;
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (!s || s->destroying) return;
+  ++s->closing;
+  s->destroying = 1;
+  server_stop_listening(s);
 
   /* Close all active WebSocket connections. xWsConnClose/Destroy are
    * declared in ws_private.h (included via server_private.h). */
@@ -437,29 +439,7 @@ void xHttpServerDestroy(xHttpServer server) {
     xHttpConnClose(s->conns);
   }
 
-  if (s->listen_sock) {
-    xSocketDestroy(s->listen_sock);
-    s->listen_sock = NULL;
-    s->listen_fd   = -1;
-  }
-
-  if (s->tls_listen_sock) {
-    xSocketDestroy(s->tls_listen_sock);
-    s->tls_listen_sock = NULL;
-    s->tls_listen_fd   = -1;
-  }
-
-  if (s->tls_ctx) {
-    xTlsCtxDestroy(s->tls_ctx);
-    s->tls_ctx = NULL;
-  }
-
-  /* Free auxiliary data */
-  if (s->aux_free) {
-    s->aux_free(s->aux_data);
-  }
-
-  free(s);
+  server_finish_close(s);
 }
 
 /* ── Configuration ─────────────────────────────────────────────────────── */
@@ -477,59 +457,44 @@ xErrno xHttpServerSetMaxHeaderSize(xHttpServer server, size_t max_size) {
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
-static void on_listen_event(xSocket sock, xEventMask mask, void *arg) {
-  (void)sock;
-  struct xHttpServer_ *s = (struct xHttpServer_ *)arg;
+static void conn_attach(struct xHttpServer_ *s, struct xHttpConn_ *conn) {
+  conn->server     = s;
+  conn->keep_alive = 1;
+  xIOBufferInit(&conn->read_buf);
+  xIOBufferInit(&conn->write_buf);
+  if (s->idle_timeout_ms > 0) xSocketSetTimeout(conn->sock, s->idle_timeout_ms, 0);
+  conn->next = s->conns;
+  if (s->conns) s->conns->prev = conn;
+  s->conns = conn;
+}
 
-  if (!(mask & xEvent_Read)) return;
+static void on_tcp_accept(xTcpListener listener, xTcpConn tcp, const struct sockaddr *addr,
+                          socklen_t len, void *arg) {
+  (void)listener;
+  (void)addr;
+  (void)len;
+  struct xHttpServer_ *s    = (struct xHttpServer_ *)arg;
+  struct xHttpConn_   *conn = (struct xHttpConn_ *)calloc(1, sizeof(*conn));
+  if (!conn) {
+    xTcpConnClose(tcp);
+    return;
+  }
 
-  for (;;) {
-    struct sockaddr_in client_addr;
-    socklen_t          addr_len  = sizeof(client_addr);
-    int                client_fd = accept(s->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
-    if (client_fd < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-      if (errno == EMFILE || errno == ENFILE) {
-        xLog(false, "xhttp: accept() failed: %s (fd exhaustion)", strerror(errno));
-        break;
-      }
-      break;
-    }
-
-    struct xHttpConn_ *conn = (struct xHttpConn_ *)calloc(1, sizeof(struct xHttpConn_));
-    if (!conn) {
-      close(client_fd);
-      continue;
-    }
-
-    conn->server = s;
-    xIOBufferInit(&conn->read_buf);
-    xIOBufferInit(&conn->write_buf);
-    conn->keep_alive     = 1;
-    conn->writing        = 0;
-    conn->handshake_done = 1;
-
-    xTransportPlainInit(&conn->transport, client_fd);
-    conn_init_parser(conn);
-
-    xSocket client_sock = xSocketCreateFromFd(client_fd, xEvent_Read, on_conn_event, conn);
-    if (!client_sock) {
-      xIOBufferDeinit(&conn->read_buf);
-      xIOBufferDeinit(&conn->write_buf);
-      free(conn);
-      close(client_fd);
-      continue;
-    }
-    conn->sock = client_sock;
-
-    if (s->idle_timeout_ms > 0) {
-      xSocketSetTimeout(conn->sock, s->idle_timeout_ms, 0);
-    }
-
-    conn->prev = NULL;
-    conn->next = s->conns;
-    if (s->conns) s->conns->prev = conn;
-    s->conns = conn;
+  /* The TCP listener has already registered the fd and completed any
+   * handshake. Keep the same socket and transport through HTTP upgrades. */
+  conn->sock      = xTcpConnTakeSocket(tcp);
+  conn->transport = xTcpConnTakeTransport(tcp);
+  xTcpConnClose(tcp);
+  conn->handshake_done = 1;
+  xSocketSetCallback(conn->sock, on_conn_event, conn);
+  conn_attach(s, conn);
+  if (conn->transport.handshake) {
+    /* A TLS accept leaves the socket disarmed. The final handshake read
+     * may already have buffered the first request in the transport. */
+    if (xSocketSetMask(conn->sock, xEvent_Read) != xErrno_Ok)
+      xHttpConnClose(conn);
+    else
+      on_conn_event(conn->sock, xEvent_Read, conn);
   }
 }
 
@@ -554,7 +519,6 @@ void xHttpStreamDestroy(struct xHttpStream_ *stream) {
   if (!stream) return;
 
   xBufferDestroy(stream->url);
-  xBufferDestroy(stream->header_field);
   xBufferDestroy(stream->headers_raw);
 
   struct xHttpHeader_ *h = stream->writer.headers;
@@ -573,7 +537,6 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   if (!stream) return;
 
   xBufferReset(stream->url);
-  xBufferReset(stream->header_field);
   xBufferReset(stream->headers_raw);
 
   stream->header_bytes         = 0;
@@ -581,8 +544,8 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   stream->pending_error        = 0;
   stream->pending_error_reason = NULL;
   stream->route_info           = NULL;
-  stream->on_request_done      = 0;
   stream->request_aborted      = 0;
+  stream->user                 = NULL;
   stream->param_count          = 0;
   stream->params[0].name       = NULL;
 
@@ -601,11 +564,6 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   stream->writer.streaming    = 0;
 }
 
-static void conn_init_parser(struct xHttpConn_ *conn) {
-  conn->proto_detected = 0;
-  memset(&conn->proto, 0, sizeof(conn->proto));
-}
-
 static void conn_reset_request_state(struct xHttpConn_ *conn) {
   if (conn->stream) {
     xHttpStreamReset(conn->stream);
@@ -613,60 +571,89 @@ static void conn_reset_request_state(struct xHttpConn_ *conn) {
   if (conn->proto.reset) {
     conn->proto.reset(conn);
   }
+  /* A pipelined request can already be entirely in read_buf. Dispatch on
+   * the next writable event so we never reuse a ctx inside its own send. */
+  if (!xIOBufferEmpty(&conn->read_buf)) xSocketSetMask(conn->sock, xEvent_Write);
 }
 
 void xHttpConnResetParser(struct xHttpConn_ *conn) {
   conn_reset_request_state(conn);
 }
 
-void xHttpConnClose(struct xHttpConn_ *conn) {
-  if (!conn) return;
-  if (conn->hijacked) return;
-  struct xHttpServer_ *s = conn->server;
-
-  if (conn->prev)
-    conn->prev->next = conn->next;
-  else
-    s->conns = conn->next;
-  if (conn->next) conn->next->prev = conn->prev;
-
-  if (conn->transport.destroy) {
-    conn->transport.destroy(conn->transport.ctx);
-    conn->transport.ctx = NULL;
-  }
-
-  if (conn->sock) {
-    xSocketDestroy(conn->sock);
-    conn->sock = NULL;
-  }
-
+static void conn_destroy(struct xHttpConn_ *conn) {
   xIOBufferDeinit(&conn->read_buf);
   xIOBufferDeinit(&conn->write_buf);
 
-  if (conn->proto_detected && conn->proto.destroy) {
+  if (conn->proto.destroy) {
     conn->proto.destroy(conn);
   }
 
-  if (conn->stream) {
-    /* Notify the route before the stream (and the xHttpCtx embedded in it)
-     * is freed — the C++ layer uses this to stop in-flight response
-     * streaming. Use route_info->arg (not stream->user, which may already
-     * be freed by a prior on_done). */
-    if (conn->stream->route_info && conn->stream->route_info->on_close) {
-      conn->stream->route_info->on_close(&conn->stream->ctx, conn->stream->route_info->arg);
-    }
-    xHttpStreamDestroy(conn->stream);
-    conn->stream = NULL;
-  }
-
+  xHttpStreamDestroy(conn->stream);
   free(conn);
 }
 
-void xHttpConnHijack(struct xHttpConn_ *conn) {
-  if (!conn) return;
-  struct xHttpServer_ *s = conn->server;
+xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg) {
+  struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (!s) return xErrno_InvalidArg;
+  if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (s->draining || s->destroying) return xErrno_InvalidState;
 
-  conn->hijacked = 1;
+  ++s->closing;
+  s->draining   = 1;
+  s->on_drained = on_drained;
+  s->drain_arg  = arg;
+  server_stop_listening(s);
+
+  s->drain_next = s->conns;
+  while (s->drain_next) {
+    struct xHttpConn_ *conn = s->drain_next;
+    s->drain_next           = conn->next;
+    if (conn->proto.shutdown) {
+      /* Flushing GOAWAY can run stream callbacks and close the connection. */
+      ++conn->dispatch_depth;
+      int rc = conn->proto.shutdown(conn);
+      --conn->dispatch_depth;
+      if (conn->closed) {
+        if (!conn->dispatch_depth) conn_destroy(conn);
+      } else if (rc < 0) {
+        xHttpConnClose(conn);
+      }
+    } else {
+      /* Keep an admitted HTTP/1 request through its final write. An idle
+       * keep-alive socket or an incomplete header has no handler to drain. */
+      conn->keep_alive = 0;
+      if ((!conn->stream || !conn->stream->route_info) && xIOBufferEmpty(&conn->write_buf))
+        xHttpConnClose(conn);
+    }
+  }
+  server_finish_close(s);
+  return xErrno_Ok;
+}
+
+static void conn_finish_socket(xSocket sock) {
+  /* A peer can still have SETTINGS acknowledgements or other frames in
+   * flight after GOAWAY. Closing with unread bytes can reset TCP and lose
+   * the final response. Bound the discard to the bytes already queued. */
+  int fd = xSocketFd(sock);
+  shutdown(fd, SHUT_WR);
+  int queued = 0;
+  if (ioctl(fd, FIONREAD, &queued) != 0) return;
+  while (queued > 0) {
+    char    buf[4096];
+    size_t  limit = (size_t)queued < sizeof(buf) ? (size_t)queued : sizeof(buf);
+    ssize_t n     = recv(fd, buf, limit, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    queued -= (int)n;
+  }
+}
+
+void xHttpConnClose(struct xHttpConn_ *conn) {
+  if (!conn || conn->closed) return;
+  struct xHttpServer_ *s = conn->server;
+  conn->closed           = 1;
+  ++s->closing;
+  if (s->drain_next == conn) s->drain_next = conn->next;
 
   if (conn->prev)
     conn->prev->next = conn->next;
@@ -676,15 +663,37 @@ void xHttpConnHijack(struct xHttpConn_ *conn) {
   conn->prev = NULL;
   conn->next = NULL;
 
-  if (conn->proto_detected && conn->proto.destroy) {
-    conn->proto.destroy(conn);
-    conn->proto.state = NULL;
+  if (conn->transport.destroy) {
+    conn->transport.destroy(conn->transport.ctx);
+    conn->transport.ctx = NULL;
+  }
+  if (conn->sock) {
+    if (s->draining && !s->destroying) conn_finish_socket(conn->sock);
+    xSocketDestroy(conn->sock);
+    conn->sock = NULL;
   }
 
-  if (conn->stream) {
-    xHttpStreamDestroy(conn->stream);
-    conn->stream = NULL;
-  }
+  /* The route belongs to the router, which can be destroyed as soon as
+   * the server closes. Notify it now, even when the parser is still live.
+   * on_done may already have released the per-request user data. */
+  if (conn->proto.close_streams)
+    conn->proto.close_streams(conn);
+  else
+    xHttpStreamNotifyClose(conn->stream);
+
+  /* on_request can run inside llhttp_execute. Keep its parser and request
+   * alive until the outermost dispatch has returned. */
+  if (!conn->dispatch_depth) conn_destroy(conn);
+  server_finish_close(s);
+}
+
+void xHttpConnHijack(struct xHttpConn_ *conn) {
+  if (!conn) return;
+  /* The new protocol owns the transport and socket. */
+  conn->sock              = NULL;
+  conn->transport.destroy = NULL;
+  conn->transport.ctx     = NULL;
+  xHttpConnClose(conn);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -692,18 +701,32 @@ void xHttpConnHijack(struct xHttpConn_ *conn) {
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
+/* Return 1 while waiting for a fragmented HTTP/2 preface. A mismatch
+ * selects HTTP/1 immediately, including a short first read. */
+static int conn_select_protocol(struct xHttpConn_ *conn, const char *data, size_t len) {
+  if (conn->transport.alpn) {
+    const char *protocol = conn->transport.alpn(conn->transport.ctx);
+    return protocol && strcmp(protocol, "h2") == 0 ? xHttpProtoH2Init(conn)
+                                                   : xHttpProtoH1Init(conn);
+  }
+  static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  size_t            prefix    = len < sizeof(preface) - 1 ? len : sizeof(preface) - 1;
+  if (memcmp(data, preface, prefix) != 0) return xHttpProtoH1Init(conn);
+  if (len < sizeof(preface) - 1) return 1;
+  return xHttpProtoH2Init(conn);
+}
+
 static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
   struct xHttpConn_ *conn = (struct xHttpConn_ *)arg;
-  (void)sock;
 
-  if (conn->hijacked) return;
+  if (conn->closed) return;
 
   if (mask & xEvent_Timeout) {
     xHttpConnClose(conn);
     return;
   }
 
-  if (mask & xEvent_Write) {
+  if (conn->writing && (mask & xEvent_Write)) {
     /* conn_write_ready may close the connection (e.g. when keep_alive=0
      * and the write buffer finishes draining). If it did, conn is freed
      * and we must not touch it — bail out before the Read/handshake paths
@@ -716,12 +739,18 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
     switch (hs) {
     case xTransportResult_Done:
       conn->handshake_done = 1;
+      /* A writable socket remains ready after the final handshake write.
+       * Switch back to reads and consume any buffered application data. */
+      if (mask & xEvent_Write) {
+        xSocketSetMask(sock, xEvent_Read);
+        mask |= xEvent_Read;
+      }
       break;
     case xTransportResult_WantRead:
-      xSocketSetMask(conn->sock, xEvent_Read);
+      xSocketSetMask(sock, xEvent_Read);
       return;
     case xTransportResult_WantWrite:
-      xSocketSetMask(conn->sock, xEvent_Read | xEvent_Write);
+      xSocketSetMask(sock, xEvent_Write);
       return;
     case xTransportResult_Error:
     default:
@@ -731,78 +760,71 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
     }
   }
 
+  int buffered = conn->proto.reset && !xIOBufferEmpty(&conn->read_buf);
+  if (buffered && !conn->stream->request_complete) {
+    xSocketSetMask(sock, xEvent_Read);
+    mask |= xEvent_Read;
+  }
   if (mask & xEvent_Read) {
     for (;;) {
-      ssize_t n = xIOBufferReadWith(&conn->read_buf, conn->transport.read, conn->transport.ctx);
-      if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        xHttpConnClose(conn);
-        return;
-      }
-      if (n == 0) {
-        xHttpConnClose(conn);
-        return;
-      }
-
-      size_t buf_len = xIOBufferLen(&conn->read_buf);
-      if (buf_len == 0) {
-        return;
-      }
-
-      /* Protocol auto-detection */
-      if (!conn->proto_detected) {
-        if (conn->transport.alpn) {
-          const char *alpn = conn->transport.alpn(conn->transport.ctx);
-          if (alpn && strcmp(alpn, "h2") == 0) {
-            xHttpProtoH2Init(conn);
-          } else {
-            xHttpProtoH1Init(conn);
-          }
-          conn->proto_detected = 1;
-        } else {
-          static const char   h2_magic[]   = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-          static const size_t h2_magic_len = 24;
-
-          char *peek = (char *)malloc(buf_len);
-          if (!peek) {
-            xHttpConnClose(conn);
-            return;
-          }
-          xIOBufferCopyTo(&conn->read_buf, peek);
-
-          if (buf_len >= h2_magic_len) {
-            if (memcmp(peek, h2_magic, h2_magic_len) == 0) {
-              xHttpProtoH2Init(conn);
-            } else {
-              xHttpProtoH1Init(conn);
-            }
-            conn->proto_detected = 1;
-          } else {
-            if (memcmp(peek, h2_magic, buf_len) == 0) {
-              free(peek);
-              return;
-            } else {
-              xHttpProtoH1Init(conn);
-              conn->proto_detected = 1;
-            }
-          }
-          free(peek);
+      if (!buffered) {
+        ssize_t n = xIOBufferReadWith(&conn->read_buf, conn->transport.read, conn->transport.ctx);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n <= 0) {
+          xHttpConnClose(conn);
+          return;
         }
       }
-
-      buf_len      = xIOBufferLen(&conn->read_buf);
-      char *linear = (char *)malloc(buf_len);
-      if (!linear) {
-        xHttpConnSendError(conn, 500, "Internal Server Error");
-        conn_after_response(conn);
+      buffered = 0;
+      if (conn->stream && conn->stream->request_complete) {
+        /* One HTTP/1 response is still pending. Bound read-ahead to one
+         * buffer and let the kernel apply backpressure until it finishes. */
+        if (xSocketSetMask(sock, conn->writing ? xEvent_Write : 0) != xErrno_Ok)
+          xHttpConnClose(conn);
         return;
       }
-      xIOBufferCopyTo(&conn->read_buf, linear);
-      xIOBufferConsume(&conn->read_buf, buf_len);
 
-      int rc = conn->proto.on_data(conn, linear, buf_len);
-      free(linear);
+      /* Each read fills at most one block. Only a partial preface needs
+       * another read before parsing, and it fits in the same block. */
+      xIOBufferRef input = conn->read_buf.refs[0];
+      const char  *data  = input.block->data + input.offset;
+      if (!conn->proto.on_data) {
+        int rc = conn_select_protocol(conn, data, input.length);
+        if (rc < 0) {
+          xHttpConnClose(conn);
+          return;
+        }
+        if (rc > 0) continue;
+      }
+
+      /* Detach input before callbacks can reuse read_buf for pipelining
+       * or transfer it to an upgraded connection. */
+      xIOBlockRetain(input.block);
+      xIOBufferConsume(&conn->read_buf, input.length);
+      ++conn->dispatch_depth;
+      int rc = conn->proto.on_data(conn, data, input.length);
+      xIOBlockRelease(input.block);
+
+      if (!conn->closed && !conn->write_failed && rc > 0) {
+        conn_dispatch_request(conn);
+      }
+      --conn->dispatch_depth;
+      if (conn->closed) {
+        if (!conn->dispatch_depth) conn_destroy(conn);
+        return;
+      }
+      if (conn->write_failed) {
+        xHttpConnClose(conn);
+        return;
+      }
 
       if (rc < 0) {
+        if (conn->proto.flush_frames) {
+          xHttpConnClose(conn);
+          return;
+        }
+        /* HTTP/1 parsing stopped. No further upload completion can arrive. */
+        if (conn->stream) conn->stream->request_aborted = 1;
         if (conn->stream && conn->stream->pending_error) {
           int         code                   = conn->stream->pending_error;
           const char *reason                 = conn->stream->pending_error_reason;
@@ -817,12 +839,9 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
       }
 
       if (rc > 0) {
-        conn->stream->request_complete = 0;
-        conn_dispatch_request(conn);
-        return;
-      }
-
-      if (n < 0) {
+        /* A route may have sent the response from any request callback.
+         * Wait for both the parser and on_done to release the context. */
+        if (conn->stream->writer.sent) conn_after_response(conn);
         return;
       }
     }
@@ -858,7 +877,9 @@ void xHttpStreamResolve(struct xHttpStream_ *stream) {
 
   /* Call the resolver */
   if (s->resolve) {
-    stream->route_info = s->resolve(s->router, &stream->ctx);
+    const xHttpRouteInfo *route = s->resolve(s->router, &stream->ctx);
+    if (conn->closed) return;
+    stream->route_info = route;
   } else {
     stream->route_info = NULL;
   }
@@ -874,8 +895,7 @@ void xHttpStreamResolve(struct xHttpStream_ *stream) {
 
   /* Call on_request if present */
   if (stream->route_info->on_request) {
-    stream->on_request_done = 1;
-    int rc                  = stream->route_info->on_request(&stream->ctx, stream->route_info->arg);
+    int rc = stream->route_info->on_request(&stream->ctx, stream->route_info->arg);
     if (rc != 0) {
       stream->request_aborted = 1;
     }
@@ -897,7 +917,6 @@ static void conn_dispatch_request(struct xHttpConn_ *conn) {
     stream->pending_error        = 0;
     stream->pending_error_reason = NULL;
     xHttpConnSendError(conn, code, reason);
-    conn_after_response(conn);
     return;
   }
 
@@ -906,47 +925,15 @@ static void conn_dispatch_request(struct xHttpConn_ *conn) {
     if (!stream->writer.sent && !stream->writer.streaming) {
       xHttpConnSendError(conn, 500, "Internal Server Error");
     }
-    conn_after_response(conn);
     return;
   }
 
-  /* Call on_done if present.
-   *
-   * on_done may call xHttpCtxSend / xHttpCtxEndStream, which internally
-   * call conn_after_response.  If the connection is not keep-alive,
-   * conn_after_response will close and free conn.  Save the hijacked
-   * flag BEFORE calling on_done so we can safely clean up a hijacked
-   * connection without touching freed memory. */
   if (stream->route_info && stream->route_info->on_done) {
-    int   hijacked = conn->hijacked;
-    void *arg      = stream->user ? stream->user : stream->route_info->arg;
+    void *arg = stream->user ? stream->user : stream->route_info->arg;
     stream->route_info->on_done(&stream->ctx, arg);
-
-    /* If the handler hijacked the connection (e.g. WebSocket upgrade
-     * in on_request), clean up and return.  conn is still valid here
-     * because hijacked connections don't call conn_after_response. */
-    if (hijacked) {
-      xIOBufferDeinit(&conn->read_buf);
-      xIOBufferDeinit(&conn->write_buf);
-      free(conn);
-    }
-    /* If not hijacked, conn may have been freed by conn_after_response
-     * (called from xHttpCtxSend/xHttpCtxEndStream).  Don't touch it. */
-    return;
   }
 
-  /* No on_done handler — check hijacked directly. */
-  if (conn->hijacked) {
-    xIOBufferDeinit(&conn->read_buf);
-    xIOBufferDeinit(&conn->write_buf);
-    free(conn);
-    return;
-  }
-
-  /* If handler already sent (xHttpCtxSend finalizes internally) or
-   * is streaming (waits for xHttpCtxEndStream), nothing to do.
-   * If nothing was sent, the connection stays open — the handler
-   * may send a response later from a callback. */
+  /* A handler may send its response later from another callback. */
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -991,21 +978,46 @@ xErrno xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value) {
   return xErrno_Ok;
 }
 
+static xErrno conn_write_response(struct xHttpConn_ *conn, int rc, int final) {
+  if (rc < 0) conn->write_failed = 1;
+  if (!conn->proto.flush_frames) xHttpConnTryFlush(conn);
+  if (conn->write_failed) {
+    /* A synchronous callback still owns its request data until it returns. */
+    if (!conn->dispatch_depth) xHttpConnClose(conn);
+    return xErrno_SysError;
+  }
+  if (!conn->proto.flush_frames) {
+    if (final && !conn->dispatch_depth) conn_after_response(conn);
+    return xErrno_Ok;
+  }
+
+  /* An HTTP/2 read dispatch flushes once after all callbacks. A handler
+   * completing later must drive the session itself. Stream close callbacks
+   * can destroy the server during the flush. */
+  if (conn->dispatch_depth) return xErrno_Ok;
+  ++conn->dispatch_depth;
+  rc = conn->proto.flush_frames(conn);
+  --conn->dispatch_depth;
+  if (conn->closed) {
+    conn_destroy(conn);
+  } else if (rc < 0) {
+    xHttpConnClose(conn);
+  }
+  return rc < 0 ? xErrno_SysError : xErrno_Ok;
+}
+
 xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len) {
   if (!ctx) return xErrno_InvalidArg;
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
   if (!stream) return xErrno_InvalidArg;
   struct xHttpResponseWriter_ *w = &stream->writer;
 
-  if (w->sent || w->streaming) return xErrno_InvalidState;
+  if (stream->conn->closed || w->sent || w->streaming) return xErrno_InvalidState;
   w->sent = 1;
 
   struct xHttpConn_ *conn = stream->conn;
-  conn->proto.send_response(stream, w->status_code, w->headers, body, body_len);
-  conn_try_flush(conn);
-  conn_after_response(conn);
-
-  return xErrno_Ok;
+  int rc = conn->proto.send_response(stream, w->status_code, w->headers, body, body_len);
+  return conn_write_response(conn, rc, 1);
 }
 
 xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len) {
@@ -1014,13 +1026,11 @@ xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len) {
   if (!stream) return xErrno_InvalidArg;
   struct xHttpResponseWriter_ *w = &stream->writer;
 
-  if (w->sent) return xErrno_InvalidState;
+  if (stream->conn->closed || w->sent) return xErrno_InvalidState;
 
   struct xHttpConn_ *conn = stream->conn;
-  conn->proto.write_data(stream, data, len);
-  conn_try_flush(conn);
-
-  return xErrno_Ok;
+  int                rc   = conn->proto.write_data(stream, data, len);
+  return conn_write_response(conn, rc, 0);
 }
 
 xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
@@ -1028,9 +1038,10 @@ xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
   struct xHttpConn_   *conn   = stream->conn;
 
+  if (conn->closed) return xErrno_InvalidState;
   if (stream->writer.streaming && !stream->writer.sent) {
-    conn->proto.end_stream(stream);
-    conn_try_flush(conn);
+    int rc = conn->proto.end_stream(stream);
+    return conn_write_response(conn, rc, 1);
   }
   conn_after_response(conn);
   return xErrno_Ok;
@@ -1067,42 +1078,24 @@ const char *xHttpCtxParam(xHttpCtx *ctx, const char *name, size_t *len) {
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
-static void conn_try_flush(struct xHttpConn_ *conn) {
-  /* Loop until EAGAIN or buffer empty — ensures we drain as much as
-   * possible in one call.  Without the loop, a partial writev (common
-   * for large responses) leaves data in the buffer, and edge-triggered
-   * epoll may not fire again if the socket is still technically writable. */
+void xHttpConnTryFlush(struct xHttpConn_ *conn) {
+  if (conn->write_failed) return;
+  /* Drain to EAGAIN so edge-triggered backends can signal the next write.
+   * Permanent failures must release even a partially buffered response. */
   while (!xIOBufferEmpty(&conn->write_buf)) {
-    struct iovec iov[XHTTP_MAX_IOV];
-    int          cnt = xIOBufferReadIov(&conn->write_buf, iov, XHTTP_MAX_IOV);
-    if (cnt == 0) break;
-
-    ssize_t n = conn->transport.writev(conn->transport.ctx, iov, cnt);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (!conn->writing) {
-          conn->writing = 1;
-          xSocketSetMask(conn->sock, xEvent_Read | xEvent_Write);
-        }
-        return;
-      }
-      conn->keep_alive = 0;
-      return;
-    }
-    if (n > 0) xIOBufferConsume(&conn->write_buf, (size_t)n);
-    if (n == 0) break;
+    ssize_t n = xIOBufferWriteWith(&conn->write_buf, conn->transport.writev, conn->transport.ctx);
+    if (n > 0) continue;
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    conn->write_failed = 1;
+    return;
   }
 
-  /* Buffer fully drained */
-  if (xIOBufferEmpty(&conn->write_buf)) {
-    if (conn->writing) {
-      conn->writing = 0;
-      xSocketSetMask(conn->sock, xEvent_Read);
-    }
-  } else if (!conn->writing) {
-    conn->writing = 1;
-    xSocketSetMask(conn->sock, xEvent_Read | xEvent_Write);
-  }
+  int writing = !xIOBufferEmpty(&conn->write_buf);
+  if (conn->writing == writing) return;
+  conn->writing   = writing;
+  xEventMask mask = writing ? xEvent_Read | xEvent_Write : xEvent_Read;
+  if (xSocketSetMask(conn->sock, mask) != xErrno_Ok) conn->write_failed = 1;
 }
 
 void xHttpConnSendError(struct xHttpConn_ *conn, int status_code, const char *reason) {
@@ -1149,26 +1142,50 @@ void xHttpConnSendError(struct xHttpConn_ *conn, int status_code, const char *re
   }
 
   stream->writer.sent = 1;
-  conn->proto.send_response(stream, stream->writer.status_code, stream->writer.headers, body,
-                            (size_t)body_len);
-  conn_try_flush(conn);
+  if (conn->proto.send_response(stream, status_code, stream->writer.headers, body,
+                                (size_t)body_len) < 0)
+    conn->write_failed = 1;
+  if (!conn->proto.flush_frames) xHttpConnTryFlush(conn);
+}
+
+static int conn_finish_response(struct xHttpConn_ *conn) {
+  if (conn->write_failed) {
+    xHttpConnClose(conn);
+    return 1;
+  }
+  if (!xIOBufferEmpty(&conn->write_buf)) return 0;
+  /* A streaming writer can park while waiting for its next chunk. */
+  if (conn->stream && conn->stream->writer.streaming && !conn->stream->writer.sent) return 0;
+  if (!conn->keep_alive) {
+    /* Shutdown disables reuse immediately, but an admitted HTTP/1 upload
+     * may still be in progress when a deferred early response finishes. */
+    if (conn->server->draining && conn->stream && !conn->stream->request_complete &&
+        !conn->stream->request_aborted)
+      return 0;
+    xHttpConnClose(conn);
+    return 1;
+  }
+  if (!conn->proto.flush_frames) {
+    /* Keep an early reply's request state through the final upload chunk.
+     * A keep-alive connection reuses the stream for a different request. */
+    if (!conn->stream->request_complete) return 0;
+    ++conn->dispatch_depth;
+    xHttpStreamNotifyClose(conn->stream);
+    --conn->dispatch_depth;
+    if (conn->closed) {
+      if (!conn->dispatch_depth) conn_destroy(conn);
+      return 1;
+    }
+    conn_reset_request_state(conn);
+  }
+  if (conn->server->idle_timeout_ms > 0)
+    xSocketSetTimeout(conn->sock, conn->server->idle_timeout_ms, 0);
+  return 0;
 }
 
 int xHttpConnFlushWriteInternal(struct xHttpConn_ *conn) {
-  conn_try_flush(conn);
-
-  if (xIOBufferEmpty(&conn->write_buf)) {
-    if (!conn->keep_alive) {
-      xHttpConnClose(conn);
-      return 1;
-    } else {
-      conn_reset_request_state(conn);
-      if (conn->server->idle_timeout_ms > 0) {
-        xSocketSetTimeout(conn->sock, conn->server->idle_timeout_ms, 0);
-      }
-    }
-  }
-  return 0;
+  xHttpConnTryFlush(conn);
+  return conn_finish_response(conn);
 }
 
 void xHttpConnFlushWrite(struct xHttpConn_ *conn) {
@@ -1182,35 +1199,9 @@ static int conn_write_ready(struct xHttpConn_ *conn) {
 }
 
 static void conn_after_response(struct xHttpConn_ *conn) {
-  /* H2 connections: stream lifecycle is managed by nghttp2 callbacks */
-  if (conn->proto_detected && conn->proto.reset != NULL) {
-    if (conn->proto.should_keep_alive && conn->proto.should_keep_alive(conn) && conn->keep_alive) {
-      if (conn->stream && conn->stream->stream_id > 0) {
-        if (conn->stream->closed_by_peer) {
-          xHttpStreamDestroy(conn->stream);
-          conn->stream = NULL;
-        }
-        return;
-      }
-    }
-  }
-
-  if (xIOBufferEmpty(&conn->write_buf)) {
-    if (!conn->keep_alive) {
-      xHttpConnClose(conn);
-    } else {
-      conn_reset_request_state(conn);
-      if (conn->server->idle_timeout_ms > 0) {
-        xSocketSetTimeout(conn->sock, conn->server->idle_timeout_ms, 0);
-      }
-    }
-  } else if (!conn->writing) {
-    /* Flush may close the connection (keep_alive=0 + buffer drained).
-     * If it did, return immediately rather than relying on the caller
-     * doing nothing afterwards — future code added below this branch
-     * would otherwise risk a use-after-free. */
-    if (xHttpConnFlushWriteInternal(conn)) return;
-  }
+  /* HTTP/2 owns each stream until the session reports its close. */
+  if (conn->proto.flush_frames) return;
+  conn_finish_response(conn);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1220,10 +1211,6 @@ static void conn_after_response(struct xHttpConn_ *conn) {
 
 void xHttpConnDispatchRequest(struct xHttpConn_ *conn) {
   conn_dispatch_request(conn);
-}
-
-void xHttpConnTryFlush(struct xHttpConn_ *conn) {
-  conn_try_flush(conn);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1247,6 +1234,8 @@ xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port,
   return xErrno_NotSupported;
 #else
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (s->tls_listen_sock || s->draining || s->destroying) return xErrno_InvalidState;
 
   static const char *http_alpn[] = {"h2", "http/1.1", NULL};
   xTlsConf           tls_conf    = *config;
@@ -1331,37 +1320,17 @@ static void on_tls_listen_event(xSocket sock, xEventMask mask, void *arg) {
       continue;
     }
 
-    conn->server = s;
-    xIOBufferInit(&conn->read_buf);
-    xIOBufferInit(&conn->write_buf);
-    conn->keep_alive     = 1;
-    conn->writing        = 0;
-    conn->handshake_done = 0;
-
     xTransportTlsServerInit(&conn->transport, s->tls_ctx, client_fd);
-    conn_init_parser(conn);
-
-    xSocket client_sock = xSocketCreateFromFd(client_fd, xEvent_Read, on_conn_event, conn);
-    if (!client_sock) {
-      if (conn->transport.destroy) {
-        conn->transport.destroy(conn->transport.ctx);
-      }
-      xIOBufferDeinit(&conn->read_buf);
-      xIOBufferDeinit(&conn->write_buf);
+    if (conn->transport.read)
+      conn->sock =
+        xSocketCreateFromFd(client_fd, xEvent_Read | xEvent_LevelTriggered, on_conn_event, conn);
+    if (!conn->sock) {
+      if (conn->transport.destroy) conn->transport.destroy(conn->transport.ctx);
       free(conn);
       close(client_fd);
       continue;
     }
-    conn->sock = client_sock;
-
-    if (s->idle_timeout_ms > 0) {
-      xSocketSetTimeout(conn->sock, s->idle_timeout_ms, 0);
-    }
-
-    conn->prev = NULL;
-    conn->next = s->conns;
-    if (s->conns) s->conns->prev = conn;
-    s->conns = conn;
+    conn_attach(s, conn);
   }
 }
 #endif /* X_HAS_OPENSSL || X_HAS_MBEDTLS */

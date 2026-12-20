@@ -25,9 +25,6 @@
 #define XHTTP_DEFAULT_IDLE_TIMEOUT_MS 60000
 #define XHTTP_DEFAULT_MAX_HEADER_SIZE 8192
 
-/* Maximum number of iovec entries for writev */
-#define XHTTP_MAX_IOV 64
-
 /* ───────────────────── Route segment (mux) ───────────────────── */
 
 /**
@@ -100,11 +97,13 @@ XDEF_STRUCT(xHttpProto) {
   int (*on_data)(struct xHttpConn_ *conn, const char *buf, size_t len);
   /* Connection lifecycle */
   void (*reset)(struct xHttpConn_ *conn);
+  int (*shutdown)(struct xHttpConn_ *conn);
+  void (*close_streams)(struct xHttpConn_ *conn);
   void (*destroy)(struct xHttpConn_ *conn);
   /* Request introspection (operates on stream) */
   const char *(*method)(struct xHttpStream_ *stream);
-  int (*should_keep_alive)(struct xHttpConn_ *conn);
   /* Response serialization (protocol-specific) */
+  int (*flush_frames)(struct xHttpConn_ *conn);
   int (*send_response)(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
                        const char *body, size_t body_len);
   int (*write_data)(struct xHttpStream_ *stream, const char *data, size_t len);
@@ -120,7 +119,6 @@ XDEF_STRUCT(xHttpStream_) {
 
   /* Request parsing state (accumulated during parsing) */
   xBuffer url;          /**< Parsed URL                       */
-  xBuffer header_field; /**< Current header field being parsed*/
   xBuffer headers_raw;  /**< Accumulated raw headers          */
   size_t  header_bytes; /**< Total header bytes received      */
 
@@ -129,8 +127,7 @@ XDEF_STRUCT(xHttpStream_) {
 
   /* Route resolution state (set during headers-complete) */
   const xHttpRouteInfo *route_info;      /**< Matched route (NULL if 404)  */
-  int                   on_request_done; /**< on_request has been called   */
-  int                   request_aborted; /**< on_request returned non-0    */
+  int                   request_aborted; /**< Handler or parser stopped delivery */
 
   /* Route params (filled by mux resolver) */
   struct xHttpParam_ params[XHTTP_MAX_PARAMS + 1]; /**< +1 sentinel */
@@ -143,7 +140,6 @@ XDEF_STRUCT(xHttpStream_) {
   int         request_complete;     /**< Request fully parsed          */
   int         pending_error;        /**< Error status to send          */
   const char *pending_error_reason; /**< Error reason string        */
-  int         closed_by_peer;       /**< H2: stream closed by nghttp2  */
 
   void *user; /**< Per-request user data (set via xHttpCtxSetUser).    */
               /**< Delivered as the arg to on_data / on_done when set. */
@@ -168,10 +164,11 @@ XDEF_STRUCT(xHttpConn_) {
   struct xHttpStream_ *stream; /**< Current/implicit stream          */
 
   /* Connection state */
-  int keep_alive;     /**< Whether to keep connection alive */
-  int writing;        /**< Whether we are in write mode     */
-  int proto_detected; /**< Whether protocol has been detected */
-  int hijacked;       /**< Whether connection was hijacked (WS) */
+  int      keep_alive;     /**< Whether to keep connection alive */
+  int      writing;        /**< Whether we are in write mode     */
+  int      write_failed;   /**< Close after the current request callback returns. */
+  int      closed;         /**< Detached by close or protocol upgrade */
+  unsigned dispatch_depth; /**< Parser and route callbacks still using the HTTP state */
 
   /* Linked list of active connections */
   struct xHttpConn_ *prev;
@@ -181,9 +178,12 @@ XDEF_STRUCT(xHttpConn_) {
 /* ───────────────────── Server ───────────────────── */
 
 XDEF_STRUCT(xHttpServer_) {
-  xEventLoop loop;        /**< Event loop                       */
-  xSocket    listen_sock; /**< Listening socket                  */
-  int        listen_fd;   /**< Listening socket fd (raw)         */
+  xEventLoop       loop;
+  xTcpListener     listener;
+  int              draining;
+  unsigned         closing; /**< Synchronous close callbacks can destroy the server. */
+  xHttpDrainedFunc on_drained;
+  void            *drain_arg;
 
   /* TLS listening socket (separate port) */
   xSocket tls_listen_sock; /**< TLS listening socket              */
@@ -195,10 +195,12 @@ XDEF_STRUCT(xHttpServer_) {
   void            *router;  /**< Opaque router passed to resolve   */
 
   /* Active connections (doubly-linked list) */
-  struct xHttpConn_ *conns; /**< Head of active connection list    */
+  struct xHttpConn_ *conns;      /**< Head of active connection list    */
+  struct xHttpConn_ *drain_next; /**< Iterator updated by reentrant closes. */
 
   /* Active WebSocket connections (doubly-linked list) */
-  struct xWsConn_ *ws_conns; /**< Head of WS connection list        */
+  struct xWsConn_ *ws_conns;   /**< Head of WS connection list        */
+  int              destroying; /**< A close callback can reenter server destruction */
 
   /* Configuration */
   int    idle_timeout_ms;
@@ -212,6 +214,24 @@ XDEF_STRUCT(xHttpServer_) {
 /* ───────────────────── Internal functions ───────────────────── */
 
 /* Stream lifecycle (server.c) */
+static inline int xHttpStreamAcceptHeaderBytes(struct xHttpStream_ *stream, size_t len) {
+  size_t limit = stream->conn->server->max_header_size;
+  if (stream->header_bytes > limit || len > limit - stream->header_bytes) {
+    stream->pending_error        = 431;
+    stream->pending_error_reason = "Request Header Fields Too Large";
+    return 0;
+  }
+  stream->header_bytes += len;
+  return 1;
+}
+
+static inline void xHttpStreamNotifyClose(struct xHttpStream_ *stream) {
+  if (!stream || !stream->route_info) return;
+  const xHttpRouteInfo *route = stream->route_info;
+  stream->route_info          = NULL;
+  if (route->on_close) route->on_close(&stream->ctx, route->arg);
+}
+
 XCAPI(struct xHttpStream_ *) xHttpStreamCreate(struct xHttpConn_ *conn, int32_t stream_id);
 XCAPI(void)                  xHttpStreamDestroy(struct xHttpStream_ *stream);
 XCAPI(void)                  xHttpStreamReset(struct xHttpStream_ *stream);

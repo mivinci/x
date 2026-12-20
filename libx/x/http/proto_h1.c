@@ -34,7 +34,7 @@ XDEF_STRUCT(xHttpProtoH1) {
 static int on_url(llhttp_t *parser, const char *at, size_t len) {
   struct xHttpConn_   *conn   = (struct xHttpConn_ *)parser->data;
   struct xHttpStream_ *stream = conn->stream;
-  stream->header_bytes += len;
+  if (!xHttpStreamAcceptHeaderBytes(stream, len)) return HPE_USER;
 
   if (!stream->url) stream->url = xBufferCreate(256);
   if (!stream->url) return HPE_INTERNAL;
@@ -42,48 +42,29 @@ static int on_url(llhttp_t *parser, const char *at, size_t len) {
   return HPE_OK;
 }
 
-static int on_header_field(llhttp_t *parser, const char *at, size_t len) {
+/* llhttp may split a field or a value at any read boundary. Write its
+ * separator only once, and keep the headers borrowed by ctx stable when
+ * chunked trailers arrive. */
+static int on_header_part(llhttp_t *parser, const char *at, size_t len) {
   struct xHttpConn_   *conn   = (struct xHttpConn_ *)parser->data;
   struct xHttpStream_ *stream = conn->stream;
-  stream->header_bytes += len;
-
-  if (stream->header_bytes > conn->server->max_header_size) {
-    stream->pending_error        = 431;
-    stream->pending_error_reason = "Request Header Fields Too Large";
-    return HPE_USER;
-  }
-
+  if (!xHttpStreamAcceptHeaderBytes(stream, len)) return HPE_USER;
+  if (parser->flags & F_TRAILING) return HPE_OK;
   if (!stream->headers_raw) stream->headers_raw = xBufferCreate(512);
   if (!stream->headers_raw) return HPE_INTERNAL;
-  if (xBufferAppend(&stream->headers_raw, at, len) != xErrno_Ok) return HPE_INTERNAL;
-
-  if (stream->header_field) {
-    xBufferReset(stream->header_field);
-  } else {
-    stream->header_field = xBufferCreate(128);
-    if (!stream->header_field) return HPE_INTERNAL;
-  }
-  if (xBufferAppend(&stream->header_field, at, len) != xErrno_Ok) return HPE_INTERNAL;
-
-  return HPE_OK;
+  return xBufferAppend(&stream->headers_raw, at, len) == xErrno_Ok ? HPE_OK : HPE_INTERNAL;
 }
 
-static int on_header_value(llhttp_t *parser, const char *at, size_t len) {
-  struct xHttpConn_   *conn   = (struct xHttpConn_ *)parser->data;
-  struct xHttpStream_ *stream = conn->stream;
-  stream->header_bytes += len;
+static int on_header_field_complete(llhttp_t *parser) {
+  if (parser->flags & F_TRAILING) return HPE_OK;
+  struct xHttpConn_ *conn = (struct xHttpConn_ *)parser->data;
+  return xBufferAppend(&conn->stream->headers_raw, ": ", 2) == xErrno_Ok ? HPE_OK : HPE_INTERNAL;
+}
 
-  if (stream->header_bytes > conn->server->max_header_size) {
-    stream->pending_error        = 431;
-    stream->pending_error_reason = "Request Header Fields Too Large";
-    return HPE_USER;
-  }
-
-  if (xBufferAppend(&stream->headers_raw, ": ", 2) != xErrno_Ok) return HPE_INTERNAL;
-  if (xBufferAppend(&stream->headers_raw, at, len) != xErrno_Ok) return HPE_INTERNAL;
-  if (xBufferAppend(&stream->headers_raw, "\r\n", 2) != xErrno_Ok) return HPE_INTERNAL;
-
-  return HPE_OK;
+static int on_header_value_complete(llhttp_t *parser) {
+  if (parser->flags & F_TRAILING) return HPE_OK;
+  struct xHttpConn_ *conn = (struct xHttpConn_ *)parser->data;
+  return xBufferAppend(&conn->stream->headers_raw, "\r\n", 2) == xErrno_Ok ? HPE_OK : HPE_INTERNAL;
 }
 
 static int on_headers_complete(llhttp_t *parser) {
@@ -94,6 +75,7 @@ static int on_headers_complete(llhttp_t *parser) {
   /* Resolve route and call on_request (if no error so far) */
   if (!conn->stream->pending_error) {
     xHttpStreamResolve(conn->stream);
+    if (conn->closed) return HPE_PAUSED;
   }
 
   return HPE_OK;
@@ -112,6 +94,7 @@ static int on_body(llhttp_t *parser, const char *at, size_t len) {
   /* Deliver body chunk to on_data */
   void *arg = stream->user ? stream->user : stream->route_info->arg;
   int   rc  = stream->route_info->on_data(at, len, arg);
+  if (conn->closed || conn->write_failed) return HPE_PAUSED;
   if (rc != 0) {
     stream->pending_error        = 413;
     stream->pending_error_reason = "Content Too Large";
@@ -125,9 +108,7 @@ static int on_message_complete(llhttp_t *parser) {
   struct xHttpConn_ *conn = (struct xHttpConn_ *)parser->data;
 
   conn->stream->request_complete = 1;
-  llhttp_pause(parser);
-
-  return HPE_OK;
+  return HPE_PAUSED;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -145,6 +126,12 @@ static int h1_on_data(struct xHttpConn_ *conn, const char *buf, size_t len) {
   }
 
   if (conn->stream->request_complete) {
+    /* llhttp stops exactly at the message boundary. Save bytes from the
+     * next request until this response has finished, even for async routes. */
+    const char *next = llhttp_get_error_pos(&h1->parser);
+    if (conn->keep_alive && next && next < buf + len &&
+        xIOBufferAppend(&conn->read_buf, next, (size_t)(buf + len - next)) != xErrno_Ok)
+      conn->keep_alive = 0;
     return 1;
   }
 
@@ -172,11 +159,6 @@ static void h1_destroy(struct xHttpConn_ *conn) {
 static const char *h1_method(struct xHttpStream_ *stream) {
   xHttpProtoH1 *h1 = (xHttpProtoH1 *)stream->conn->proto.state;
   return llhttp_method_name((llhttp_method_t)h1->parser.method);
-}
-
-static int h1_should_keep_alive(struct xHttpConn_ *conn) {
-  xHttpProtoH1 *h1 = (xHttpProtoH1 *)conn->proto.state;
-  return llhttp_should_keep_alive(&h1->parser);
 }
 
 static int h1_send_response(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
@@ -283,25 +265,26 @@ int xHttpProtoH1Init(struct xHttpConn_ *conn) {
   }
 
   memset(&h1->settings, 0, sizeof(h1->settings));
-  h1->settings.on_url              = on_url;
-  h1->settings.on_header_field     = on_header_field;
-  h1->settings.on_header_value     = on_header_value;
-  h1->settings.on_headers_complete = on_headers_complete;
-  h1->settings.on_body             = on_body;
-  h1->settings.on_message_complete = on_message_complete;
+  h1->settings.on_url                   = on_url;
+  h1->settings.on_header_field          = on_header_part;
+  h1->settings.on_header_value          = on_header_part;
+  h1->settings.on_header_field_complete = on_header_field_complete;
+  h1->settings.on_header_value_complete = on_header_value_complete;
+  h1->settings.on_headers_complete      = on_headers_complete;
+  h1->settings.on_body                  = on_body;
+  h1->settings.on_message_complete      = on_message_complete;
 
   llhttp_init(&h1->parser, HTTP_REQUEST, &h1->settings);
   h1->parser.data = conn;
 
-  conn->proto.on_data           = h1_on_data;
-  conn->proto.reset             = h1_reset;
-  conn->proto.destroy           = h1_destroy;
-  conn->proto.method            = h1_method;
-  conn->proto.should_keep_alive = h1_should_keep_alive;
-  conn->proto.send_response     = h1_send_response;
-  conn->proto.write_data        = h1_write_data;
-  conn->proto.end_stream        = h1_end_stream;
-  conn->proto.state             = h1;
+  conn->proto.on_data       = h1_on_data;
+  conn->proto.reset         = h1_reset;
+  conn->proto.destroy       = h1_destroy;
+  conn->proto.method        = h1_method;
+  conn->proto.send_response = h1_send_response;
+  conn->proto.write_data    = h1_write_data;
+  conn->proto.end_stream    = h1_end_stream;
+  conn->proto.state         = h1;
 
   return 0;
 }

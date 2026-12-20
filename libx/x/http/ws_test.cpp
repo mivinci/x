@@ -387,6 +387,7 @@ TEST(WsFrame, EncodeCloseFrame) {
 
 /* Shared state for WS callbacks */
 struct WsTestCtx {
+  int              http_close_count = 0;
   std::atomic<int> open_count{0};
   std::atomic<int> message_count{0};
   std::atomic<int> close_count{0};
@@ -562,6 +563,83 @@ TEST_F(WsServerTest, HandshakeSuccess) {
 
   close(fd);
   run_for(loop, 100);
+}
+
+TEST_F(WsServerTest, UpgradeFromOnRequestTransfersTheSocketOnce) {
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /ws";
+  conf.arg            = &ws_ctx;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    ws_upgrade_handler(ctx, arg);
+    xWsCallbacks callbacks = {};
+    EXPECT_EQ(xWsUpgrade(ctx, &callbacks, arg), xErrno_InvalidState);
+    EXPECT_EQ(xHttpCtxSend(ctx, nullptr, 0), xErrno_InvalidState);
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *) { ADD_FAILURE() << "HTTP dispatch after upgrade"; };
+  conf.on_close = [](xHttpCtx *, void *arg) { ++static_cast<WsTestCtx *>(arg)->http_close_count; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+
+  int fd = ws_connect();
+  ASSERT_GE(fd, 0);
+  EXPECT_EQ(ws_ctx.http_close_count, 1);
+  EXPECT_EQ(ws_ctx.open_count.load(), 1);
+  EXPECT_TRUE(ws_send_frame(fd, 1, XWS_OPCODE_TEXT, "hello", 5));
+  run_for(loop, 50);
+  EXPECT_EQ(ws_ctx.last_message, "hello");
+  close(fd);
+  run_for(loop, 50);
+  EXPECT_EQ(ws_ctx.http_close_count, 1);
+  EXPECT_EQ(ws_ctx.close_count.load(), 1);
+}
+
+TEST_F(WsServerTest, ClosingServerDuringHttpTeardownCancelsOpen) {
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /ws";
+  conf.arg            = &server;
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    xWsCallbacks callbacks = {};
+    callbacks.on_open      = [](xWsConn, void *) { ADD_FAILURE() << "opened after shutdown"; };
+    EXPECT_EQ(xWsUpgrade(ctx, &callbacks, arg), xErrno_Cancelled);
+  };
+  conf.on_close = [](xHttpCtx *, void *arg) {
+    auto &owner = *static_cast<xHttpServer *>(arg);
+    xHttpServerDestroy(owner);
+    owner = nullptr;
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  EXPECT_TRUE(send_str(fd, ws_handshake_request("/ws")));
+  run_for(loop, 50);
+  EXPECT_EQ(server, nullptr);
+  close(fd);
+}
+
+TEST_F(WsServerTest, ClosingServerDuringMessageKeepsPayloadUntilCallbackReturns) {
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /ws";
+  conf.arg            = &server;
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    xWsCallbacks callbacks = {};
+    callbacks.on_message   = [](xWsConn, xWsOpcode, const void *data, size_t len, void *user) {
+      auto &owner = *static_cast<xHttpServer *>(user);
+      xHttpServerDestroy(owner);
+      owner = nullptr;
+      EXPECT_EQ(std::string(static_cast<const char *>(data), len), "hello");
+    };
+    EXPECT_EQ(xWsUpgrade(ctx, &callbacks, arg), xErrno_Ok);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = ws_connect();
+  ASSERT_GE(fd, 0);
+  EXPECT_TRUE(ws_send_frame(fd, 1, XWS_OPCODE_TEXT, "hello", 5));
+  run_for(loop, 50);
+  EXPECT_EQ(server, nullptr);
+  close(fd);
 }
 
 TEST_F(WsServerTest, HandshakeMissingHeaders) {
