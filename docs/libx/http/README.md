@@ -39,32 +39,22 @@ Body bytes arrive in `on_data`. Copy any bytes you need to keep before the callb
 | `xHttpDoneFunc` | `void (xHttpCtx *, void *)` | `on_done` — transfer complete | `on_done` — request fully received |
 | `xHttpCloseFunc` | `void (xHttpCtx *, void *)` | — | `on_close` — request context about to be released or reused |
 
-Return zero from `on_data` to accept a chunk. A client can return a positive value to pause and call `xHttpClientResume` to receive that chunk again. A negative value aborts the transfer. On the server any nonzero return rejects the upload with 413 if a response can still be sent.
+Return zero from `on_data` to accept a chunk. A client can return a positive value to pause and call `xHttpClientResume` to receive that chunk again. A negative value aborts the transfer. An upload source waiting for input returns `X_HTTP_READ_PAUSE` from `on_read` and later calls `xHttpClientResumeUpload`.
+
+On the server, call `xHttpCtxPauseBody` inside `on_data` and return zero to accept this chunk. `xHttpCtxResumeBody` continues with the next bytes. A nonzero return from the server callback rejects the upload with 413 if a response can still be sent.
 
 ### Callback lifetime
 
-The diagram shows a completed request. The two columns describe independent operations. A server handler can reply as soon as it receives the headers or finish its response later on the same loop.
+For a regular upload the client pulls request bytes through `on_read`. A server can reply while the upload is still in progress, so the upload and response callbacks can interleave.
 
-```
- ┌─────────────── Client (libcurl) ───────────────┐     ┌─────────────── Server (llhttp / nghttp2) ───────────────┐
- │                                                 │     │                                                          │
- │  xHttpClientDo(client, &conf, arg)              │     │  resolver(router, ctx) → xHttpRouteInfo                  │
- │         │                                       │     │         │                                                │
- │         ▼                                       │     │         ▼                                                │
- │  headers received ──► on_response(ctx, arg)     │     │  headers received ──► on_request(ctx, arg)               │
- │         │                  (xHttpInitFunc)      │     │         │                  (xHttpInitFunc)                │
- │         ▼                                       │     │         ▼                                                │
- │  each body chunk ──► on_data(data, len, arg)    │     │  each body chunk ──► on_data(data, len, arg)            │
- │         │                  (xHttpDataFunc)      │     │         │                  (xHttpDataFunc)                │
- │         ▼                                       │     │         ▼                                                │
- │  upload pulled ◄── on_read(buf, n, arg)         │     │  (no on_read on server)                                  │
- │         │                  (xHttpReadFunc)      │     │                                                          │
- │         ▼                                       │     │         ▼                                                │
- │  transfer done ───► on_done(ctx, arg)           │     │  request complete ──► on_done(ctx, arg)                 │
- │                          (xHttpDoneFunc)        │     │         ▼                                                │
- │                                                 │     │  request ends ──────► on_close(ctx, route_arg)           │
- └─────────────────────────────────────────────────┘     └──────────────────────────────────────────────────────────┘
-```
+| Stage | Client | Server |
+| --- | --- | --- |
+| Start | Submit with `xHttpClientDo`, `xHttpClientGet` or `xHttpClientPost`. | Resolve the route and call `on_request(ctx, route_arg)` after parsing the headers. |
+| Upload | `on_read(buf, size, arg)` supplies bytes or pauses until the producer is ready. | `on_data(data, len, arg)` consumes chunks. `on_done(ctx, arg)` runs after the upload finishes. |
+| Response | `on_response(ctx, arg)` runs before the first `on_data` callback or at completion for a bodyless response. | Use `xHttpCtxSend` or stream with `xHttpCtxWrite` and `xHttpCtxEndStream`. |
+| Cleanup | `on_done(ctx, arg)` reports the result and releases the callback argument for reuse. | `on_close(ctx, route_arg)` ends the request's lifetime, including after a disconnect. |
+
+On the server, `xHttpCtxSetUser` sets the per-request `arg` for `on_data` and `on_done`. Retrieve it with `xHttpCtxUser` in `on_close`.
 
 ## Design Philosophy
 

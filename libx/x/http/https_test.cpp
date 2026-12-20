@@ -497,6 +497,70 @@ TEST_F(HttpsIntegrationTest, PostWithSkipVerify) {
   EXPECT_EQ(ctx.body, "request-body-data");
 }
 
+TEST_F(HttpsIntegrationTest, PausedUploadResumesAcrossTlsRecords) {
+  struct Upload {
+    xHttpCtx   *ctx;
+    xTimer      resume = nullptr;
+    std::string body;
+  };
+  xHttpRouteConf route = {};
+  route.pattern        = "POST /upload";
+  route.on_request     = [](xHttpCtx *ctx, void *) {
+    auto *upload = new Upload();
+    upload->ctx  = ctx;
+    xHttpCtxSetUser(ctx, upload);
+    return 0;
+  };
+  route.on_data = [](const char *data, size_t len, void *arg) {
+    auto &upload = *static_cast<Upload *>(arg);
+    if (upload.body.empty()) {
+      EXPECT_EQ(xHttpCtxPauseBody(upload.ctx), xErrno_Ok);
+      upload.resume = xTimerStart(
+        [](void *arg) {
+          auto &pending  = *static_cast<Upload *>(arg);
+          pending.resume = nullptr;
+          EXPECT_EQ(xHttpCtxResumeBody(pending.ctx), xErrno_Ok);
+        },
+        arg, nullptr, 1, 0);
+      EXPECT_NE(upload.resume, nullptr);
+    }
+    upload.body.append(data, len);
+    return 0;
+  };
+  route.on_done = [](xHttpCtx *ctx, void *arg) {
+    const auto &upload = *static_cast<Upload *>(arg);
+    EXPECT_EQ(upload.resume, nullptr);
+    xHttpCtxSend(ctx, upload.body.data(), upload.body.size());
+  };
+  route.on_close = [](xHttpCtx *ctx, void *) {
+    auto *upload = static_cast<Upload *>(xHttpCtxUser(ctx));
+    if (upload->resume) xTimerStop(upload->resume);
+    delete upload;
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
+  client_set_ca(ca_cert_path);
+
+  RespCtx ctx;
+  ctx.upload_data.resize(128 * 1024 + 7);
+  for (size_t i = 0; i < ctx.upload_data.size(); ++i)
+    ctx.upload_data[i] = static_cast<char>(i % 251);
+  auto             target = url("/upload");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.http_version       = xHttpVersion_H1;
+  conf.timeout_ms         = 4000;
+  conf.on_read            = on_read_provide;
+  conf.on_data            = on_data_collect;
+  conf.on_done            = on_resp;
+  ASSERT_EQ(xHttpClientPost(client, &conf, &ctx), xErrno_Ok);
+  run_until(client_loop, ctx.done, 5000);
+  ASSERT_TRUE(ctx.done.load());
+  ASSERT_EQ(ctx.curl_code, 0) << ctx.curl_error;
+  EXPECT_EQ(ctx.status_code, 200);
+  EXPECT_EQ(ctx.body, ctx.upload_data);
+}
+
 /* ── HTTPS Do (generic) with custom headers ────────────────────────────── */
 
 TEST_F(HttpsIntegrationTest, DoWithCustomHeaders) {

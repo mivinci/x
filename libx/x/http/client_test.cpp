@@ -259,6 +259,256 @@ TEST_F(HttpClientTest, PostRequest) {
   EXPECT_NE(ctx.body.find("hello"), std::string::npos);
 }
 
+TEST_F(HttpClientTest, PostWithoutAReaderSendsAnEmptyBodyForHttpAndSse) {
+  xHttpRouteConf route = {};
+  route.pattern        = "POST /empty";
+  route.on_data        = [](const char *, size_t, void *) {
+    ADD_FAILURE() << "received bytes without an upload source";
+    return 1;
+  };
+  route.on_done = [](xHttpCtx *ctx, void *) {
+    EXPECT_NE(std::strstr(ctx->headers, "Content-Length: 0\r\n"), nullptr);
+    EXPECT_EQ(std::strstr(ctx->headers, "Transfer-Encoding:"), nullptr);
+    xHttpCtxSend(ctx, nullptr, 0);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+
+  auto             target = url("/empty");
+  xHttpRequestConf conf   = {};
+  conf.method             = xHttpMethod_POST;
+  conf.url                = target.c_str();
+  conf.http_version       = xHttpVersion_H1;
+  conf.on_done            = on_response;
+  ResponseCtx regular;
+  ASSERT_EQ(xHttpClientDo(client, &conf, &regular), xErrno_Ok);
+  run_until(loop, regular.done);
+  ASSERT_TRUE(regular.done);
+  EXPECT_EQ(regular.status_code, 200);
+
+  ResponseCtx stream;
+  auto        event = [](const xSseEvent *, void *) { return 0; };
+  auto        done  = [](int code, void *arg) {
+    EXPECT_EQ(code, 0);
+    static_cast<ResponseCtx *>(arg)->done = true;
+  };
+  ASSERT_EQ(xHttpClientDoSse(client, &conf, event, done, &stream), xErrno_Ok);
+  run_until(loop, stream.done);
+  EXPECT_TRUE(stream.done);
+}
+
+TEST_F(HttpClientTest, PausedUploadResumesWithFreshInputAndExplicitEof) {
+  // The per-request choice controls the framing of this unknown-length upload.
+  xHttpClientDestroy(client);
+  xHttpClientConf defaults = {};
+  defaults.http_version    = xHttpVersion_H2C;
+  client                   = xHttpClientCreate(&defaults);
+  ASSERT_NE(client, nullptr);
+
+  struct Source : ResponseCtx {
+    std::atomic<int> pauses{0};
+    bool             eof = false;
+  } source;
+  auto             target = url("/post");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.http_version       = xHttpVersion_H1;
+  conf.on_read            = [](char *buf, size_t size, void *arg) -> size_t {
+    auto  &s = *static_cast<Source *>(arg);
+    size_t n = on_read_provide(buf, size, &s);
+    if (n || s.eof) return n;
+    ++s.pauses;
+    return X_HTTP_READ_PAUSE;
+  };
+  conf.on_data = on_data_collect;
+  conf.on_done = on_response;
+  ASSERT_EQ(xHttpClientPost(client, &conf, &source), xErrno_Ok);
+  run_until_count(loop, source.pauses, 1, 1000);
+  ASSERT_EQ(source.pauses, 1);
+  EXPECT_EQ(xHttpClientResume(client, &source), xErrno_Unknown);
+  source.upload_data = "first";
+  ASSERT_EQ(xHttpClientResumeUpload(client, &source), xErrno_Ok);
+  run_until_count(loop, source.pauses, 2, 1000);
+  ASSERT_EQ(source.pauses, 2);
+  source.upload_data += "second";
+  source.eof = true;
+  ASSERT_EQ(xHttpClientResumeUpload(client, &source), xErrno_Ok);
+  run_until(loop, source.done);
+  ASSERT_TRUE(source.done);
+  EXPECT_EQ(source.curl_code, 0);
+  EXPECT_EQ(source.body, "firstsecond");
+  EXPECT_EQ(source.headers.find("HTTP/1.1 200"), 0u);
+  EXPECT_EQ(xHttpClientResumeUpload(client, &source), xErrno_Unknown);
+}
+
+TEST_F(HttpClientTest, PausingAndResumingAResponseKeepsTheUploadPaused) {
+  xHttpRouteConf route = {};
+  route.pattern        = "POST /duplex";
+  route.on_request     = [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxWrite(ctx, "ready", 5), xErrno_Ok);
+    return 0;
+  };
+  route.on_data = echo_collect_data;
+  route.on_done = [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxWrite(ctx, "done", 4), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+  };
+  route.arg = &echo_body;
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+
+  struct Transfer : ResponseCtx {
+    int               waiting_reads = 0;
+    std::atomic<bool> paused{false};
+  } transfer;
+  auto             target = url("/duplex");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.http_version       = xHttpVersion_H1;
+  conf.timeout_ms         = 3000;
+  conf.on_read            = [](char *buf, size_t size, void *arg) -> size_t {
+    auto &t = *static_cast<Transfer *>(arg);
+    if (!t.upload_data.empty()) return on_read_provide(buf, size, &t);
+    ++t.waiting_reads;
+    return X_HTTP_READ_PAUSE;
+  };
+  conf.on_data = [](const char *data, size_t size, void *arg) {
+    auto &t = *static_cast<Transfer *>(arg);
+    if (!t.paused.exchange(true)) return 1;
+    return on_data_collect(data, size, &t);
+  };
+  conf.on_done = on_response;
+  ASSERT_EQ(xHttpClientPost(client, &conf, &transfer), xErrno_Ok);
+  run_until(loop, transfer.paused);
+  EXPECT_TRUE(transfer.paused);
+  EXPECT_EQ(xHttpClientResume(client, &transfer), xErrno_Ok);
+
+  // Drive another socket while the server waits for our upload.
+  ResponseCtx      other;
+  auto             get    = url("/get");
+  xHttpRequestConf second = {};
+  second.url              = get.c_str();
+  second.timeout_ms       = 3000;
+  second.on_done          = on_response;
+  EXPECT_EQ(xHttpClientGet(client, &second, &other), xErrno_Ok);
+  run_until(loop, other.done);
+  EXPECT_EQ(other.status_code, 200);
+  EXPECT_EQ(transfer.body, "ready");
+  EXPECT_EQ(transfer.waiting_reads, 1);
+  transfer.upload_data = "input";
+  EXPECT_EQ(xHttpClientResumeUpload(client, &transfer), xErrno_Ok);
+  run_until(loop, transfer.done);
+  EXPECT_TRUE(transfer.done);
+  EXPECT_EQ(transfer.curl_code, 0);
+  EXPECT_EQ(transfer.body, "readydone");
+  EXPECT_EQ(echo_body.body, "input");
+}
+
+TEST_F(HttpClientTest, PausedSsePostResumesWithTheSameUploadContract) {
+  struct Stream {
+    std::atomic<bool> paused{false};
+    std::atomic<bool> done{false};
+    std::string       event;
+  } stream;
+  // The fixture echoes POST bytes. Send one event as the request body.
+  static const char body[] = "data: ready\n\n";
+  auto              target = url("/post");
+  xHttpRequestConf  conf   = {};
+  conf.url                 = target.c_str();
+  conf.method              = xHttpMethod_POST;
+  conf.content_length      = sizeof(body) - 1;
+  conf.on_read             = [](char *dst, size_t size, void *arg) -> size_t {
+    if (!static_cast<Stream *>(arg)->paused.exchange(true)) return X_HTTP_READ_PAUSE;
+    if (size < sizeof(body) - 1) return X_HTTP_READ_ABORT;
+    memcpy(dst, body, sizeof(body) - 1);
+    return sizeof(body) - 1;
+  };
+  auto event = [](const xSseEvent *ev, void *arg) {
+    static_cast<Stream *>(arg)->event += ev->data;
+    return 0;
+  };
+  auto done = [](int code, void *arg) {
+    EXPECT_EQ(code, 0);
+    static_cast<Stream *>(arg)->done = true;
+  };
+  ASSERT_EQ(xHttpClientDoSse(client, &conf, event, done, &stream), xErrno_Ok);
+  run_until(loop, stream.paused);
+  ASSERT_TRUE(stream.paused);
+  EXPECT_EQ(xHttpClientCancel(client, &stream), xErrno_InvalidArg);
+  ASSERT_EQ(xHttpClientResumeUpload(client, &stream), xErrno_Ok);
+  run_until(loop, stream.done);
+  ASSERT_TRUE(stream.done);
+  EXPECT_EQ(stream.event, "ready");
+}
+
+TEST_F(HttpClientTest, CancelRetiresOnlyThePausedRequestBeforeCallingDone) {
+  struct Request {
+    xHttpClient       client;
+    std::atomic<bool> paused{false};
+    int               done = 0;
+  } request;
+  request.client          = client;
+  auto             target = url("/post");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.on_read            = [](char *, size_t, void *arg) -> size_t {
+    auto &s = *static_cast<Request *>(arg);
+    EXPECT_EQ(xHttpClientCancel(s.client, arg), xErrno_InvalidState);
+    s.paused = true;
+    return X_HTTP_READ_PAUSE;
+  };
+  conf.on_done = [](xHttpCtx *ctx, void *arg) {
+    auto &s = *static_cast<Request *>(arg);
+    EXPECT_NE(ctx->curl_code, 0);
+    EXPECT_EQ(xHttpClientCancel(s.client, arg), xErrno_Unknown);
+    ++s.done;
+  };
+  ASSERT_EQ(xHttpClientPost(client, &conf, &request), xErrno_Ok);
+  run_until(loop, request.paused);
+  ASSERT_TRUE(request.paused);
+  ResponseCtx      other;
+  auto             get    = url("/get");
+  xHttpRequestConf second = {};
+  second.url              = get.c_str();
+  second.on_done          = on_response;
+  ASSERT_EQ(xHttpClientGet(client, &second, &other), xErrno_Ok);
+  EXPECT_EQ(xHttpClientCancel(client, &request), xErrno_Ok);
+  EXPECT_EQ(request.done, 1);
+  EXPECT_EQ(xHttpClientCancel(client, &request), xErrno_Unknown);
+  run_until(loop, other.done);
+  EXPECT_EQ(other.status_code, 200);
+  EXPECT_EQ(request.done, 1);
+}
+
+TEST_F(HttpClientTest, CompletionCanReleaseClientWithAnotherUploadPending) {
+  struct Requests {
+    xHttpClient      client;
+    std::atomic<int> done{0};
+  } requests;
+  requests.client         = client;
+  auto             post   = url("/post");
+  xHttpRequestConf upload = {};
+  upload.url              = post.c_str();
+  upload.on_read          = [](char *, size_t, void *) -> size_t { return X_HTTP_READ_PAUSE; };
+  upload.on_done          = [](xHttpCtx *ctx, void *arg) {
+    EXPECT_NE(ctx->curl_code, 0);
+    EXPECT_STREQ(ctx->curl_error, "Request aborted: client destroyed");
+    ++static_cast<Requests *>(arg)->done;
+  };
+  ASSERT_EQ(xHttpClientPost(client, &upload, &requests), xErrno_Ok);
+  auto             get  = url("/get");
+  xHttpRequestConf conf = {};
+  conf.url              = get.c_str();
+  conf.on_done          = [](xHttpCtx *ctx, void *arg) {
+    auto &s = *static_cast<Requests *>(arg);
+    EXPECT_EQ(ctx->status_code, 200);
+    xHttpClientDestroy(s.client);
+    ++s.done;
+  };
+  ASSERT_EQ(xHttpClientGet(client, &conf, &requests), xErrno_Ok);
+  client = nullptr;
+  run_until_count(loop, requests.done, 2, 1000);
+  EXPECT_EQ(requests.done, 2);
+}
+
 /* ───────────────────── Concurrent requests ───────────────────── */
 
 TEST_F(HttpClientTest, ConcurrentRequests) {
@@ -611,6 +861,43 @@ TEST_F(HttpClientTest, PauseResumeBackpressure) {
   EXPECT_GT(ctx.pauses, 1) << "pause path never exercised";
   EXPECT_EQ(ctx.body.size(), kSize) << "data lost across pause/resume cycles";
   EXPECT_EQ(ctx.body, big) << "content corrupted across pause/resume cycles";
+}
+
+TEST_F(HttpClientTest, PausedResponseRetainsTheChunkUntilAcceptedOrRejected) {
+  std::string payload(256 * 1024, 'a');
+  payload[0]           = 'b';
+  xHttpRouteConf route = {};
+  route.pattern        = "GET /paused";
+  route.on_done        = send_body_handler;
+  route.arg            = &payload;
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+
+  struct Reader : ResponseCtx {
+    std::atomic<int> deliveries{0};
+  } reader;
+  auto             target = url("/paused");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.on_data            = [](const char *data, size_t size, void *arg) {
+    auto &r = *static_cast<Reader *>(arg);
+    if (++r.deliveries == 1)
+      r.body.assign(data, size);
+    else
+      EXPECT_EQ(r.body, std::string(data, size));
+    return r.deliveries < 3 ? 1 : -1;
+  };
+  conf.on_done = on_response;
+  ASSERT_EQ(xHttpClientGet(client, &conf, &reader), xErrno_Ok);
+  run_until_count(loop, reader.deliveries, 1, 1000);
+  ASSERT_EQ(reader.deliveries, 1);
+  ASSERT_EQ(xHttpClientResume(client, &reader), xErrno_Ok);
+  EXPECT_EQ(reader.deliveries, 2);
+  EXPECT_FALSE(reader.done);
+  ASSERT_EQ(xHttpClientResume(client, &reader), xErrno_Ok);
+  EXPECT_EQ(reader.deliveries, 3);
+  EXPECT_TRUE(reader.done);
+  EXPECT_NE(reader.curl_code, 0);
+  EXPECT_EQ(xHttpClientResume(client, &reader), xErrno_Unknown);
 }
 
 /* 1. Streaming response: on_data collects a large body; on_done sees body=NULL. */

@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Reuse the client to share connection state and defaults. The snippets use `#include <xpp/http/client.h>` and `namespace http = xpp::http;`.
+`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>` and `namespace http = xpp::http;`.
 
 ## Construction
 
@@ -81,7 +81,7 @@ if (result.is_ok()) {
 
 `response.url()` holds the effective URL after redirects when available. The URL and header references borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
 
-A bounded channel buffers the response. When the queue fills, the client pauses delivery until a slot becomes available. If the caller drops the receiver, a waiting producer wakes and can release the transfer. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
+A bounded channel buffers the response. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 streams can continue on the same connection. The reader receives the pending bytes once, in order. Dropping the receiver wakes a waiting producer. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
 
 ## Request bodies
 
@@ -92,7 +92,23 @@ auto a = client.post(url, "abc");
 auto b = client.post(url, xpp::Bytes::copy("abc", 3));
 ```
 
-The upload callback reads from an in-memory buffer. `Client::send` rejects a channel-backed upload with `Error::Kind::Body` before submission.
+For a stream of unknown length, pass the receiving end of an mpsc channel to `Body::from_channel`. The [C++11 and C++20 producers](body.md#streaming-response-bodies) both define `make_stream()`. The same producer works for an upload.
+
+```cpp
+auto upload = client.post(url, make_stream());
+auto result = upload.await();
+if (result.is_err()) return 1;
+auto echoed = result.unwrap().text().await();
+if (echoed.is_err() || echoed.unwrap() != "part1-part2") return 1;
+```
+
+This example uses a synchronous entry point. In a task, return the promise chain or use `co_await`. The producer can run on another thread. Use `send` to wait for queue capacity and close the sender when generation finishes. An empty chunk frees a slot and the upload continues. Closing the channel or dropping its last sender ends the upload after all queued bytes have been read.
+
+The server can start a successful response while the upload is still open. Keep driving the producer during the response. If you finish producing after seeing the response status, close the sender before waiting for the response body to reach EOF. Otherwise each side can wait for the other to finish.
+
+The client reads ahead into one 8 KiB buffer on its event loop. If the producer has no data ready, only that upload pauses. A transfer timeout includes time spent waiting for input. Dropping the pending upload promise cancels the request on the owner loop. Completion, cancellation and client destruction release the receiver, waking any blocked producers. If the loop itself shuts down, a pending request raises `xpp::TaskCancelled`.
+
+Let the client choose HTTP/1.1 chunked framing or HTTP/2 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source and a redirect that requires rewinding consumed channel data also produce body errors. To retry an upload, supply a fresh body.
 
 ## Error types
 

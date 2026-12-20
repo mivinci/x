@@ -10,11 +10,11 @@
 
 2. **Single-Threaded Callback Model** — All callbacks (`on_response`, `on_data`, `on_read`, `on_done`) run on the event loop thread. No locks needed in callback code.
 
-3. **Streaming Bodies** — There is no `body`/`body_len` field on `xHttpCtx`. Response body chunks arrive via `on_data`; request body bytes are pulled via `on_read`. Memory use is flat regardless of transfer size.
+3. **Streaming Bodies** — Response bytes arrive via `on_data` and the client pulls request bytes via `on_read`. Each direction can pause independently. During a pause libcurl can buffer data already in flight, particularly on a multiplexed connection.
 
 4. **One Config Struct, Four Optional Callbacks** — `xHttpRequestConf` carries the URL, method, headers, and the four callbacks. Any callback left `NULL` is skipped — set `on_done` only for fire-and-forget with completion notification, or set all four for full streaming.
 
-5. **Vtable-Based Polymorphism** — Internally, each request carries a vtable (`xHttpReqVtable`) with `on_done` and `on_cleanup` function pointers. Oneshot, SSE, and WebSocket requests share the same curl multi handle and event-loop infrastructure.
+5. **Request lifecycle** — Regular HTTP and SSE requests share the client's curl multi handle. Each has its own completion and cleanup callbacks.
 
 ## Architecture
 
@@ -69,7 +69,7 @@ graph TD
 | `xHttpDataFunc` | `int (*)(const char *data, size_t len, void *arg)` — `on_data`, per body chunk |
 | `xHttpReadFunc` | `size_t (*)(char *buf, size_t bufsize, void *arg)` — `on_read`, upload pull |
 | `xHttpDoneFunc` | `void (*)(xHttpCtx *ctx, void *arg)` — `on_done`, completion |
-| `xHttpMethod` | Enum: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` |
+| `xHttpMethod` | `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `TRACE` |
 | `xHttpVersion` | Enum: `Default`, `H1`, `H2`, `H2TLS`, `H2C` |
 | `xHttpRequestConf` | Per-request configuration (URL, method, headers, callbacks) |
 | `xHttpClientConf` | Client creation config (TLS, default HTTP version) |
@@ -83,7 +83,7 @@ graph TD
 ```c
 XDEF_STRUCT(xHttpCtx) {
     const char *method;       /* Client: NULL             */
-    const char *url;          /* Client: NULL             */
+    const char *url;          /* Effective URL, or NULL   */
     long        status_code;  /* HTTP status, 0 on failure*/
     int         curl_code;    /* CURLcode, 0 = success    */
     const char *curl_error;   /* Human-readable, or NULL  */
@@ -101,7 +101,7 @@ All pointers are valid only for the duration of the callback. The library manage
 XDEF_STRUCT(xHttpRequestConf) {
     const char  *url;            /* Required                       */
     xHttpMethod  method;         /* Default GET                    */
-    size_t       content_length; /* Body size for on_read (0=chunked) */
+    size_t       content_length; /* Size for on_read (0 = unknown) */
     const char **headers;        /* NULL-terminated "Key: Value"   */
     long         timeout_ms;     /* 0 = no limit                   */
     xHttpVersion http_version;   /* 0 = client default             */
@@ -117,29 +117,37 @@ Zero-initialize for defaults: GET, no headers, no body, no callbacks, no timeout
 
 | Field | Notes |
 | --- | --- |
-| `content_length` | When `on_read` is set: known body size for `Content-Length`, or `0` for `Transfer-Encoding: chunked`. |
+| `content_length` | Set a known upload size or use `0` for an unknown length. The latter uses chunked encoding on HTTP/1.1 and DATA frames on HTTP/2. |
 | `timeout_ms` | For regular HTTP: total transfer timeout. For SSE: connection-phase timeout only; stalled streams are detected via libcurl's low-speed-time. |
-| `on_response` | Returns non-zero to abort before any body data is delivered. |
-| `on_data` | Returns non-zero to abort the transfer. |
-| `on_read` | Returns bytes written into `buf`; `0` signals EOF. |
+| `on_response` | Called before the first response chunk. Return nonzero to abort. For a bodyless response it runs at completion and its return value is ignored. |
+| `on_data` | Return zero to accept, a positive value to pause for redelivery or a negative value to abort. |
+| `on_read` | Return the byte count, zero at EOF, `X_HTTP_READ_PAUSE` while waiting for input or `X_HTTP_READ_ABORT` on failure. Leave it `NULL` to send an empty POST. |
 
 ### xHttpClientConf
 
 ```c
 XDEF_STRUCT(xHttpClientConf) {
-    const xTlsConf *tls;          /* NULL = no TLS config    */
-    xHttpVersion    http_version; /* 0 = H1 (default)        */
+    const xTlsConf *tls;
+    xHttpVersion    http_version;
+    int             follow_location;
+    long            max_redirects;
+    long            timeout_ms;
+    long            connect_timeout_ms;
+    long            read_timeout_ms;
+    const char     *user_agent;
+    const char     *proxy;
+    const char     *no_proxy;
 };
 ```
 
-Pass `NULL` to `xHttpClientCreate()` for the same defaults.
+`xHttpClientCreate(NULL)` follows up to ten redirects for regular HTTP requests. A zero-initialized configuration disables redirects. Set `follow_location` to a nonzero value to enable them. A `max_redirects` value of zero selects ten. An upload source must be able to provide its bytes again if a redirect requires a replay.
 
 ### Lifecycle
 
 | Function | Signature | Description |
 | --- | --- | --- |
 | `xHttpClientCreate` | `xHttpClient xHttpClientCreate(const xHttpClientConf *conf)` | Create a client. `conf` may be NULL for defaults. |
-| `xHttpClientDestroy` | `void xHttpClientDestroy(xHttpClient client)` | Destroy client. In-flight requests are cancelled; their `on_done` is invoked with an error status. |
+| `xHttpClientDestroy` | `void xHttpClientDestroy(xHttpClient client)` | Release the client on its loop. Pending regular HTTP requests receive an error via `on_done`. Destruction inside a data callback takes effect after dispatch. |
 
 ### Request Submission
 
@@ -152,6 +160,22 @@ All three take `(client, conf, arg)` — there is no separate `on_response` para
 | `xHttpClientDo` | `xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg)` | Fully-configured async request. All callbacks come from `conf`. |
 
 `arg` is forwarded unchanged to every callback (`on_response`, `on_data`, `on_read`, `on_done`).
+
+### Flow control and cancellation
+
+Use a unique `arg` for each active transfer. Call these functions from the client's loop outside libcurl data callbacks. A paused upload can still receive a response. The upload and download pause independently.
+
+| Function | Effect |
+| --- | --- |
+| `xHttpClientResumeUpload(client, arg)` | After `X_HTTP_READ_PAUSE`, ask the provider for more bytes using a fresh destination buffer. |
+| `xHttpClientResume(client, arg)` | Replay the paused response chunk to `on_data`. Returning a positive value pauses again. |
+| `xHttpClientCancel(client, arg)` | Cancel one `xHttpClientDo` request and invoke its completion callback with an error. Other requests remain active. |
+
+Each function returns `xErrno_Unknown` if the request has finished. A resume also returns that value when its direction is already running. A total timeout continues to apply while the transfer waits for input.
+
+A successful response can start before upload EOF. Keep servicing `on_read` until it returns zero or the transfer completes. When a paused producer finishes, resume the upload so the callback can report EOF.
+
+`xHttpClientResume` can synchronously deliver the saved chunk and additional response bytes. Accept the saved chunk exactly once. A negative return aborts the transfer. If libcurl finishes while the final chunk is paused, libx offers that chunk once more immediately before `on_done`. Release the request's callback state in `on_done` and retire any scheduled resume work there.
 
 ### SSE Requests
 
@@ -168,10 +192,10 @@ The `xHttpClientConf.http_version` field sets the default for all requests; `xHt
 
 | Value | Description |
 | --- | --- |
-| `xHttpVersion_Default` | Use client default (initially HTTP/1.1) |
+| `xHttpVersion_Default` | Inherit the client setting, then libcurl's default |
 | `xHttpVersion_H1` | Force HTTP/1.1 |
-| `xHttpVersion_H2` | HTTP/2 with TLS (ALPN), fallback to H1 |
-| `xHttpVersion_H2TLS` | HTTP/2 over TLS only, no fallback |
+| `xHttpVersion_H2` | Request HTTP/2 with fallback to HTTP/1.1 |
+| `xHttpVersion_H2TLS` | Try HTTP/2 over TLS and use HTTP/1.1 for cleartext |
 | `xHttpVersion_H2C` | HTTP/2 cleartext (Prior Knowledge) |
 
 ### TLS Configuration
@@ -192,7 +216,10 @@ To change TLS config, destroy and recreate the client.
 
 ### Simple GET (collect body via `on_data`)
 
+Start the [hello server](server.md#minimal-server-with-graceful-shutdown) on port 8080.
+
 ```c
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -208,8 +235,10 @@ struct Resp {
 
 static int on_data(const char *data, size_t len, void *arg) {
     struct Resp *r = arg;
-    r->buf = realloc(r->buf, r->len + len + 1);
-    if (!r->buf) return 1; /* abort on OOM */
+    if (len > SIZE_MAX - r->len - 1) return -1;
+    char *buf = realloc(r->buf, r->len + len + 1);
+    if (!buf) return -1;
+    r->buf = buf;
     memcpy(r->buf + r->len, data, len);
     r->len += len;
     r->buf[r->len] = '\0';
@@ -224,48 +253,50 @@ static void on_done(xHttpCtx *ctx, void *arg) {
         printf("Error: %s\n", ctx->curl_error ? ctx->curl_error : "?");
     else
         printf("HTTP %ld, %zu bytes\n", r->status, r->len);
+    xEventLoopStop(xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpClient client = xHttpClientCreate(NULL);
 
     xHttpRequestConf conf = {0};
-    conf.url     = "https://httpbin.org/get";
+    conf.url     = "http://127.0.0.1:8080/hello";
     conf.on_data = on_data;
     conf.on_done = on_done;
 
     struct Resp r = {0};
-    xHttpClientGet(client, &conf, &r);
+    if (client && xHttpClientGet(client, &conf, &r) == xErrno_Ok)
+        xEventLoopRun(loop, X_RUN_DEFAULT);
 
-    xEventLoopRun(loop);
-
-    free(r.buf);
     xHttpClientDestroy(client);
+    free(r.buf);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return r.status == 200 ? 0 : 1;
 }
 ```
 
 ### HTTPS with TLS configuration
 
+To use a custom CA in the GET example, replace the client creation and set `conf.url` to the HTTPS endpoint.
+
 ```c
 xTlsConf tls = {0};
-tls.skip_verify = 1;                       /* dev only */
-xHttpClientConf conf = {.tls = &tls};
-xHttpClient client = xHttpClientCreate(&conf);
-
-xHttpRequestConf req = {0};
-req.url     = "https://secure.example.com/api";
-req.on_done = on_done;
-xHttpClientGet(client, &req, NULL);
+tls.ca = "ca.pem";
+xHttpClientConf options = {.tls = &tls};
+xHttpClient client = xHttpClientCreate(&options);
 ```
 
 ### POST with a static body (`on_read`)
 
+This sends JSON to the [echo server](server.md#echo-server-with-streaming-upload) on port 9090.
+
 ```c
+#include <stdio.h>
 #include <string.h>
 #include <x/base/event.h>
 #include <x/http/client.h>
@@ -274,6 +305,7 @@ struct Upload {
     const char *data;
     size_t      len;
     size_t      off;
+    long        status;
 };
 
 static size_t on_read(char *buf, size_t bufsize, void *arg) {
@@ -287,98 +319,119 @@ static size_t on_read(char *buf, size_t bufsize, void *arg) {
 }
 
 static void on_done(xHttpCtx *ctx, void *arg) {
-    (void)arg;
+    struct Upload *u = arg;
+    u->status = ctx->status_code;
     if (ctx->curl_code == 0)
         printf("POST → HTTP %ld\n", ctx->status_code);
     else
         printf("Error: %s\n", ctx->curl_error);
+    xEventLoopStop(xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpClient client = xHttpClientCreate(NULL);
 
     const char *body = "{\"key\": \"value\"}";
-    struct Upload up = { body, strlen(body), 0 };
+    struct Upload up = { body, strlen(body), 0, 0 };
 
     const char *headers[] = {
         "Content-Type: application/json",
-        "Authorization: Bearer token123",
         NULL,
     };
 
     xHttpRequestConf conf = {0};
-    conf.url            = "https://api.example.com/data";
+    conf.url            = "http://127.0.0.1:9090/echo";
     conf.method         = xHttpMethod_POST;
     conf.content_length = up.len;
     conf.headers        = headers;
     conf.on_read        = on_read;
     conf.on_done        = on_done;
 
-    xHttpClientPost(client, &conf, &up);
-
-    xEventLoopRun(loop);
+    xErrno rc = xHttpClientPost(client, &conf, &up);
+    if (rc == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
     xHttpClientDestroy(client);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return up.status == 200 ? 0 : 1;
 }
 ```
 
 ### POST with chunked streaming upload
 
-Omit `content_length` (leave it 0) when the total size is unknown or when streaming generated data. libcurl sends `Transfer-Encoding: chunked` automatically.
+Leave `content_length` at zero for a generated stream of unknown length. In this example the producer owns the source bytes until the callback has copied them. Once a paused source has data or reaches EOF, set its fields and call `xHttpClientResumeUpload(client, source)` on the owner loop.
 
 ```c
+struct Source {
+    const char *data;
+    size_t remaining;
+    int finished;
+};
+
 static size_t on_read_chunked(char *buf, size_t bufsize, void *arg) {
-    /* Generate or pull next chunk. Return 0 to signal EOF. */
-    size_t n = produce_next_chunk(buf, bufsize, arg);
+    struct Source *source = arg;
+    if (!source->remaining) return source->finished ? 0 : X_HTTP_READ_PAUSE;
+    size_t n = source->remaining < bufsize ? source->remaining : bufsize;
+    memcpy(buf, source->data, n);
+    source->data += n;
+    source->remaining -= n;
     return n;
 }
 
-xHttpRequestConf conf = {0};
-conf.url            = "https://api.example.com/upload";
-conf.method         = xHttpMethod_POST;
-conf.content_length = 0;            /* chunked */
-conf.on_read        = on_read_chunked;
-conf.on_done        = on_done;
+static xErrno upload(xHttpClient client, const char *url, struct Source *source,
+                     xHttpDoneFunc done) {
+    xHttpRequestConf conf = {0};
+    conf.url = url;
+    conf.on_read = on_read_chunked;
+    conf.on_done = done;
+    return xHttpClientPost(client, &conf, source);
+}
 ```
 
 ### Streaming download (write to file as chunks arrive)
 
+This snippet uses a synchronous file write. For a slow sink, pause and schedule a resume on the client loop once the sink can accept the chunk.
+
 ```c
 static int on_data_to_file(const char *data, size_t len, void *arg) {
     FILE *f = arg;
-    fwrite(data, 1, len, f);
-    return 0;
+    return fwrite(data, 1, len, f) == len ? 0 : -1;
 }
 
-xHttpRequestConf conf = {0};
-conf.url     = "https://example.com/large-file.bin";
-conf.on_data = on_data_to_file;
-conf.on_done = on_done;
-xHttpClientGet(client, &conf, fopen("out.bin", "wb"));
+static void close_file(xHttpCtx *ctx, void *arg) {
+    if (fclose(arg) != 0 || ctx->curl_code != 0)
+        fprintf(stderr, "Download failed\n");
+}
+
+static xErrno download(xHttpClient client, const char *url) {
+    FILE *f = fopen("out.bin", "wb");
+    if (!f) return xErrno_SysError;
+    xHttpRequestConf conf = {0};
+    conf.url     = url;
+    conf.on_data = on_data_to_file;
+    conf.on_done = close_file;
+    xErrno rc = xHttpClientGet(client, &conf, f);
+    if (rc != xErrno_Ok) fclose(f);
+    return rc;
+}
 ```
 
 ### Inspect headers before deciding to download
 
-`on_response` fires once after headers are parsed. Return non-zero to abort before any body data is transferred.
+`on_response` runs immediately before the first chunk reaches `on_data`. Return nonzero to abort delivery. If the response has no body, the callback runs at completion. In the GET example, set `conf.on_response = on_response;` before submitting the request.
 
 ```c
 static int on_response(xHttpCtx *ctx, void *arg) {
+    (void)arg;
     if (ctx->status_code != 200) {
         printf("Not OK: %ld, aborting\n", ctx->status_code);
         return 1;                         /* abort — on_done fires with error */
     }
     return 0;                             /* continue to on_data */
 }
-
-xHttpRequestConf conf = {0};
-conf.url        = "https://example.com/resource";
-conf.on_response = on_response;
-conf.on_data    = on_data;
-conf.on_done    = on_done;
 ```
 
 ## Body Collection Pattern
@@ -390,11 +443,14 @@ struct Body { char *data; size_t len, cap; };
 
 static int body_collect(const char *data, size_t len, void *arg) {
     struct Body *b = arg;
-    if (b->len + len + 1 > b->cap) {
-        size_t ncap = b->cap ? b->cap * 2 : 4096;
-        while (ncap < b->len + len + 1) ncap *= 2;
+    if (len > SIZE_MAX - b->len - 1) return -1;
+    size_t needed = b->len + len + 1;
+    if (needed > b->cap) {
+        size_t ncap = b->cap ? b->cap : 4096;
+        while (ncap < needed && ncap <= SIZE_MAX / 2) ncap *= 2;
+        if (ncap < needed) ncap = needed;
         char *p = realloc(b->data, ncap);
-        if (!p) return 1;                 /* abort on OOM */
+        if (!p) return -1;                /* abort on OOM */
         b->data = p;
         b->cap  = ncap;
     }
@@ -420,7 +476,7 @@ Pass `body_collect` as `conf.on_data` and read `b->data` / `b->len` from `on_don
 - **Don't block in callbacks.** All callbacks run on the event loop thread. Blocking delays every other I/O on the loop.
 - **Copy data you need to keep.** Pointers in `xHttpCtx` (`headers`, `curl_error`) and the `data` pointer in `on_data` are valid only during the callback.
 - **Use `xHttpClientDo()` for full control.** `Get`/`Post` are thin wrappers that force the method — `Do` accepts whatever is in `conf`.
-- **Destroy the client before the event loop.** `xHttpClientDestroy()` cancels in-flight requests and invokes their `on_done` with an error status before resources are freed.
+- **Destroy the client before the event loop.** Keep callback arguments alive until the last completion callback returns. A regular HTTP request can complete during `xHttpClientDestroy()`.
 - **Check `curl_code` first.** A `curl_code` of 0 means the HTTP transfer succeeded; then check `status_code` for the HTTP-level result. Non-zero `curl_code` indicates a transport/DNS/TLS failure.
 - **Never use `skip_verify` in production.** It disables all certificate validation. Use a proper CA path or system CA bundle instead.
 - **For SSE, `timeout_ms` only covers the connection phase.** Once the stream is established, stalled streams are detected via libcurl's low-speed-time mechanism, preventing premature disconnection during slow LLM token generation.
@@ -437,8 +493,6 @@ Pass `body_collect` as `conf.on_data` and read `b->data` / `b->len` from `on_don
 | **TLS Config** | `xHttpClientConf.tls` at creation | `curl_easy_setopt` (manual) | Built-in | `verify`/`cert` params |
 | **Thread Model** | Single-threaded callbacks | One thread per request | One thread per request | One thread per request |
 | **Language** | C99 | C | C++ | Python |
-
-**Key Differentiator:** xhttp provides true event-loop-integrated async HTTP with streaming upload **and** download, plus a built-in SSE parser — all from a single-threaded callback model. The multi-socket API integration means zero-overhead I/O multiplexing alongside other event-loop sources (timers, signals, custom FDs).
 
 ## Implementation Details
 
@@ -457,12 +511,27 @@ sequenceDiagram
     Client->>L: xEventAdd(fd, READ)
     L->>Client: fd ready
     Client->>Curl: curl_multi_socket_action(fd)
+    opt Streaming upload
+        Curl->>Client: read callback
+        Client->>App: on_read(buf, size, arg)
+        opt Source waits for input
+            App-->>Client: X_HTTP_READ_PAUSE
+            App->>Client: xHttpClientResumeUpload(client, arg)
+        end
+    end
     Curl->>Client: header callback / write callback
-    Client->>App: on_response(ctx) — headers complete
-    Client->>App: on_data(chunk) — per body chunk
+    Client->>App: on_response(ctx, arg)
+    loop Each response chunk
+        Client->>App: on_data(data, len, arg)
+        opt Consumer needs capacity
+            App-->>Client: positive return
+            App->>Client: xHttpClientResume(client, arg)
+            Client->>App: on_data with the saved bytes
+        end
+    end
     Note over Curl: Transfer complete
     Client->>Curl: curl_multi_info_read()
-    Client->>App: on_done(ctx)
+    Client->>App: on_done(ctx, arg)
 ```
 
 ### Socket Callback Flow
@@ -479,8 +548,8 @@ Each socket gets an `xHttpSocketCtx_` mapping the fd back to the client and even
 When libcurl needs a timeout:
 
 1. **`timeout_ms == -1`** — Cancel any existing timer.
-2. **`timeout_ms == 0`** — Schedule a 1ms timer (deferred to avoid reentrant `curl_multi_socket_action`).
-3. **`timeout_ms > 0`** — Schedule via `xEventLoopTimerAfter`.
+2. **`timeout_ms == 0`** — Defer work with a zero-delay `xTimerStart` so that the current libcurl call returns first.
+3. **`timeout_ms > 0`** — Schedule a one-shot `xTimerStart` with a delay of at most 200 ms for threaded DNS progress.
 
 When the timer fires, `curl_multi_socket_action(CURL_SOCKET_TIMEOUT)` is called.
 

@@ -91,16 +91,18 @@ public:
     };
 
     /* Data provider for the body */
-    post_body_ = body;
-    post_pos_  = 0;
-
     nghttp2_data_provider data_prd;
     data_prd.source.ptr    = this;
     data_prd.read_callback = post_read_cb;
 
     int32_t stream_id = nghttp2_submit_request(session_, nullptr, nva, 5, &data_prd, nullptr);
+    uploads_[stream_id].body = body;
     flush_session();
     return stream_id;
+  }
+
+  size_t uploaded(int32_t stream_id) const {
+    return uploads_.at(stream_id).pos;
   }
 
   /**
@@ -184,8 +186,11 @@ private:
   std::set<int32_t>           closed_streams_;
   int32_t                     goaway_last_stream_ = -1;
   bool                        eof_                = false;
-  std::string                 post_body_;
-  size_t                      post_pos_ = 0;
+  struct Upload {
+    std::string body;
+    size_t      pos = 0;
+  };
+  std::map<int32_t, Upload> uploads_;
 
   void flush_session() {
     while (nghttp2_session_want_write(session_)) {
@@ -275,18 +280,18 @@ private:
                               size_t length, uint32_t *data_flags, nghttp2_data_source *source,
                               void *user_data) {
     (void)session;
-    (void)stream_id;
     (void)user_data;
     H2Client *self      = reinterpret_cast<H2Client *>(source->ptr);
-    size_t    remaining = self->post_body_.size() - self->post_pos_;
+    auto     &upload    = self->uploads_.at(stream_id);
+    size_t    remaining = upload.body.size() - upload.pos;
     size_t    to_copy   = std::min(remaining, length);
 
     if (to_copy > 0) {
-      memcpy(buf, self->post_body_.data() + self->post_pos_, to_copy);
-      self->post_pos_ += to_copy;
+      memcpy(buf, upload.body.data() + upload.pos, to_copy);
+      upload.pos += to_copy;
     }
 
-    if (self->post_pos_ >= self->post_body_.size()) {
+    if (upload.pos >= upload.body.size()) {
       *data_flags |= NGHTTP2_DATA_FLAG_EOF;
     }
 
@@ -420,6 +425,141 @@ TEST_F(HttpServerH2Test, DeferredResponsesCompleteWithoutAnotherRead) {
   EXPECT_TRUE(client.stream_closed(second));
   EXPECT_EQ(client.response_body(first), "first");
   EXPECT_EQ(client.response_body(second), "second");
+}
+
+TEST_F(HttpServerH2Test, PausedUploadWithholdsOnlyItsOwnWindow) {
+  struct State {
+    xHttpCtx   *ctx = nullptr;
+    std::string received;
+    int         calls = 0;
+    int         done  = 0;
+  } slow, fast;
+  auto add = [&](const char *path, State &state) {
+    xHttpRouteConf conf = {};
+    conf.pattern        = path;
+    conf.arg            = &state;
+    conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+      static_cast<State *>(arg)->ctx = ctx;
+      return 0;
+    };
+    conf.on_data = [](const char *data, size_t len, void *arg) {
+      auto &s = *static_cast<State *>(arg);
+      s.received.append(data, len);
+      if (++s.calls == 1 && s.received.front() == 's')
+        EXPECT_EQ(xHttpCtxPauseBody(s.ctx), xErrno_Ok);
+      return 0;
+    };
+    conf.on_done = [](xHttpCtx *ctx, void *arg) {
+      ++static_cast<State *>(arg)->done;
+      EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok);
+    };
+    ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  };
+  add("POST /slow", slow);
+  add("POST /fast", fast);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  std::string payload(192 * 1024, 's');
+  payload.back() = 'z';
+  auto a         = client.submit_post("/slow", payload);
+  auto b         = client.submit_post("/fast", std::string(131072, 'f'));
+  auto drive     = [&](int32_t id) {
+    for (int i = 0; i < 100 && !client.stream_closed(id); ++i) {
+      run_for(loop, 5);
+      client.perform_io();
+    }
+  };
+  drive(b);
+  ASSERT_EQ(client.response_body(b), "ok");
+  EXPECT_EQ(fast.received, std::string(131072, 'f'));
+  ASSERT_EQ(slow.calls, 1);
+  EXPECT_EQ(slow.done, 0);
+  EXPECT_EQ(client.uploaded(a), 65535u);
+  ASSERT_EQ(xHttpCtxResumeBody(slow.ctx), xErrno_Ok);
+  drive(a);
+  EXPECT_EQ(slow.received, payload);
+  EXPECT_EQ(slow.done, 1);
+  EXPECT_EQ(client.response_body(a), "ok");
+}
+
+TEST_F(HttpServerH2Test, ResetCancelsPausedUploadAndSkipsCompletion) {
+  struct State {
+    xHttpCtx        *ctx = nullptr;
+    std::atomic<int> paused{0};
+    std::atomic<int> closed{0};
+  } state;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /pause";
+  conf.arg            = &state;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    static_cast<State *>(arg)->ctx = ctx;
+    return 0;
+  };
+  conf.on_data = [](const char *, size_t, void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    EXPECT_EQ(xHttpCtxPauseBody(s.ctx), xErrno_Ok);
+    ++s.paused;
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *) { ADD_FAILURE() << "reset upload reached on_done"; };
+  conf.on_close = [](xHttpCtx *, void *arg) { ++static_cast<State *>(arg)->closed; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  route("GET /ok", h2_hello_handler);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_post("/pause", std::string(32768, 'z'));
+  run_until_count(loop, state.paused, 1, 1000);
+  ASSERT_EQ(state.paused, 1);
+  client.cancel(id);
+  auto next = client.submit_get("/ok");
+  run_until_count(loop, state.closed, 1, 1000);
+  for (int i = 0; i < 40 && !client.stream_closed(next); ++i) {
+    run_for(loop, 5);
+    client.perform_io();
+  }
+  EXPECT_EQ(state.closed, 1);
+  EXPECT_EQ(client.response_status(next), 200);
+}
+
+TEST_F(HttpServerH2Test, EarlyReplyKeepsPausedFinalDataThroughShutdown) {
+  struct State {
+    xHttpCtx        *ctx = nullptr;
+    std::atomic<int> pauses{0};
+    std::string      events;
+  } state;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /early";
+  conf.arg            = &state;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    static_cast<State *>(arg)->ctx = ctx;
+    EXPECT_EQ(xHttpCtxSend(ctx, "accepted", 8), xErrno_Ok);
+    return 0;
+  };
+  conf.on_data = [](const char *data, size_t len, void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    s.events.append(data, len);
+    EXPECT_EQ(xHttpCtxPauseBody(s.ctx), xErrno_Ok);
+    ++s.pauses;
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *arg) { static_cast<State *>(arg)->events += " done"; };
+  conf.on_close = [](xHttpCtx *, void *arg) { static_cast<State *>(arg)->events += " close"; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto stream = client.submit_post("/early", "x");
+  run_until_count(loop, state.pauses, 1, 1000);
+  client.perform_io();
+  ASSERT_TRUE(client.stream_closed(stream));
+  EXPECT_EQ(client.response_body(stream), "accepted");
+  auto drained = [](void *arg) { static_cast<State *>(arg)->events += " drained"; };
+  ASSERT_EQ(xHttpServerShutdown(server, drained, &state), xErrno_Ok);
+  ASSERT_EQ(state.events, "x");
+  EXPECT_EQ(xHttpCtxResumeBody(state.ctx), xErrno_Ok);
+  EXPECT_EQ(state.events, "x done close drained");
 }
 
 TEST_F(HttpServerH2Test, EarlyResponseStillCompletesTheUploadBeforeClosing) {

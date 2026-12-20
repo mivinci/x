@@ -75,17 +75,44 @@ struct ServerLifetime {
 struct ReqState {
   explicit ReqState(Arc<ServerLifetime> server) : server(std::move(server)) {}
 
-  Arc<ServerLifetime>  server;
-  Arc<Option<Error>>   error = Arc<Option<Error>>::make();
-  Option<PromiseWaker> waiter;
-  bool                 closed = false;
+  // The parser and the first handler poll run on the same loop. Only
+  // allocate the queue if a second chunk arrives or the handler starts
+  // before EOF. Framing and the request method need no special cases.
+  void open_channel() {
+    auto channel = sync::mpsc::channel<Bytes>(256);
+    tx           = std::move(channel.first);
+    rx           = std::move(channel.second);
+    if (!first.empty()) tx.unwrap().try_send(std::move(first)).unwrap();
+  }
+
+  Body take_body() {
+    if (!rx) {
+      if (finished) return Body::closed_channel(std::move(first), error);
+      open_channel();
+    }
+    return Body::from_channel(std::move(rx).unwrap(), {}, error);
+  }
+
+  void finish() {
+    finished = true;
+    tx       = none;
+  }
+
+  Arc<ServerLifetime>                 server;
+  Arc<Option<Error>>                  error = Arc<Option<Error>>::make();
+  Option<PromiseWaker>                waiter;
+  Bytes                               first;
+  Option<sync::mpsc::Sender<Bytes>>   tx;
+  Option<sync::mpsc::Receiver<Bytes>> rx;
+  bool                                finished = false;
+  bool                                closed   = false;
 };
 
-// The C context owns its upload until on_close. The handler shares just
-// the state it needs to observe a disconnect or a cancelled service.
+// The C context owns its upload until on_close. Only the owner loop
+// touches ReqState, even when the handler passes the body to another loop.
 struct Upload {
-  Arc<ReqState>                     request;
-  Option<sync::mpsc::Sender<Bytes>> tx;
+  xHttpCtx     *ctx;
+  Arc<ReqState> request;
 };
 
 inline const xHttpRouteInfo *xpp_router_resolve(void *router, xHttpCtx * /*ctx*/) {
@@ -180,7 +207,10 @@ struct ServerHandler final : xpp::_::PromiseNode<Result<Response>> {
         (conn->server->destroyed || !child || conn->error->is_none()))
       return Result<Response>(xpp::err, Error{});
     try {
-      if (!child) child = xpp::_::_extract_node(endpoint(std::move(request)));
+      if (!child) {
+        request.body() = conn->take_body();
+        child          = xpp::_::_extract_node(endpoint(std::move(request)));
+      }
       auto result = child->poll(cx);
       if (!result && conn->server->cancel_handlers) {
         if (conn->closed) return Result<Response>(xpp::err, Error{});
@@ -266,9 +296,7 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
 
 /* ── C callback trampolines ────────────────────────────────────────── */
 
-inline Request make_request(xHttpCtx *ctx, Upload &upload) {
-  auto channel         = sync::mpsc::channel<Bytes>(256);
-  upload.tx            = xpp::some(std::move(channel.first));
+inline Request make_request(xHttpCtx *ctx) {
   Method::Value method = Method::Get;
   if (ctx->method) {
     auto m = Method::from_string(String::from_utf8(ctx->method).unwrap());
@@ -277,8 +305,7 @@ inline Request make_request(xHttpCtx *ctx, Upload &upload) {
   RequestBuilder builder = std::move(
     Request::builder().method(method).url(String::from_utf8(ctx->url ? ctx->url : "/").unwrap()));
   parse_server_headers(builder, ctx->headers, ctx->headers_len);
-  return builder.body(Body::from_channel(std::move(channel.second), {}, upload.request->error))
-    .unwrap();
+  return builder.body().unwrap();
 }
 
 inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
@@ -287,8 +314,8 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
 
   try {
     auto        conn = Arc<ReqState>::make(impl->lifetime);
-    Own<Upload> upload(new Upload{conn, none});
-    auto        req      = make_request(ctx, *upload);
+    Own<Upload> upload(new Upload{ctx, conn});
+    auto        req      = make_request(ctx);
     auto        endpoint = impl->m_router.compose(req);
     if (conn->server->destroyed) return 1;
     auto handler =
@@ -305,19 +332,43 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
 }
 
 inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
-  auto &upload = *static_cast<Upload *>(arg);
-  if (!upload.tx) return 0;
-  auto sent = upload.tx.unwrap().try_send(Bytes::copy(data, len));
-  if (sent.is_ok()) return 0;
-  if (sent.unwrap_err().kind == sync::mpsc::TrySendError<Bytes>::Full) return 1;
+  auto &upload  = *static_cast<Upload *>(arg);
+  auto &request = *upload.request;
+  if (request.finished) return 0;
+  try {
+    if (!request.tx) {
+      if (request.first.empty()) {
+        request.first = Bytes::copy(data, len);
+        return 0;
+      }
+      request.open_channel();
+    }
+    auto &tx   = request.tx.unwrap();
+    auto  sent = tx.try_send(Bytes::copy(data, len));
+    if (sent.is_ok()) return 0;
+    auto &failure = sent.unwrap_err();
+    if (failure.kind == sync::mpsc::TrySendError<Bytes>::Full) {
+      // The pending send owns this chunk. Closing the request or dropping
+      // its reader also wakes the waiting task.
+      auto *ctx   = upload.ctx;
+      auto  state = upload.request;
+      if (xHttpCtxPauseBody(ctx) != xErrno_Ok) return 1;
+      xpp::spawn(tx.send(std::move(failure.value)).then([ctx, state] {
+        if (!state->closed) xHttpCtxResumeBody(ctx);
+      }));
+      return 0;
+    }
+  } catch (...) {
+    return 1;
+  }
   // An early reply can drop the reader. Consume the rest of this upload
   // so the connection can carry the next request.
-  upload.tx = none;
+  request.finish();
   return 0;
 }
 
 inline void srv_on_done_cb(xHttpCtx *, void *arg) {
-  static_cast<Upload *>(arg)->tx = none; // Last sender dropped: body EOF.
+  static_cast<Upload *>(arg)->request->finish();
 }
 
 inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
@@ -326,12 +377,12 @@ inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
   xHttpCtxSetUser(ctx, nullptr);
   auto &state  = *upload->request;
   state.closed = true;
-  if (upload->tx) {
+  if (!state.finished) {
     // A disconnect during an upload skips on_done. Publish the error
     // before dropping the sender and waking the pending body reader.
     *state.error =
       xpp::some(Error(Error::Kind::Body, String::from_utf8("request body interrupted").unwrap()));
-    upload->tx = none;
+    state.finish();
   }
   if (state.waiter) state.waiter.unwrap().wake();
 }

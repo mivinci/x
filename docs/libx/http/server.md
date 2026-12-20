@@ -182,6 +182,17 @@ Set `idle_timeout_ms` and `max_header_size` in `xHttpServerConf` at creation tim
 
 Routes are matched in registration order (first match wins). Path segments support `:param` capture — read with `xHttpCtxParam(ctx, "id", &len)`.
 
+### Request body flow control
+
+| Function | When to call it |
+| --- | --- |
+| `xErrno xHttpCtxPauseBody(xHttpCtx *ctx)` | Inside the server's `on_data` callback, after taking the current bytes. Return zero from the callback to accept the chunk. |
+| `xErrno xHttpCtxResumeBody(xHttpCtx *ctx)` | On the server loop, outside request callbacks, when the consumer has space again. |
+
+A pause defers subsequent bytes and `on_done`. On HTTP/1.1 the server stops reading the socket after the current parser batch. On HTTP/2 the server continues to return connection credit and withholds only the paused stream's credit. The first callback after a resume can combine bytes from that batch or receive window.
+
+Save the context in per-request state during `on_request`. Each accepted chunk is delivered once. A nonzero `on_data` return still requests a 413 response. Resuming can synchronously call `on_data`, `on_done` or `on_close`, and a consumer can pause again. Cancel outstanding resume work in `on_close` before releasing the context.
+
 ### Response writing — `xHttpCtx*` functions
 
 | Function | Signature | Description |
@@ -689,7 +700,7 @@ Under HTTP/2, a single TCP connection carries multiple concurrent streams:
 | Headers | Plain text `Key: Value` | HPACK compressed pseudo-headers + regular headers |
 | Keep-alive | `Connection: keep-alive` header | Always persistent (multiplexed) |
 | Response framing | Raw HTTP/1.1 status line + headers + body | `nghttp2_submit_response()` → HEADERS + DATA frames |
-| Flow control | None | Built-in per-stream flow control |
+| Upload backpressure | Pause reads on the connection | Withhold window updates for the paused stream while other streams continue |
 
 ### Idle Timeout
 

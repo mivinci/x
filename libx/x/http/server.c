@@ -520,6 +520,7 @@ void xHttpStreamDestroy(struct xHttpStream_ *stream) {
 
   xBufferDestroy(stream->url);
   xBufferDestroy(stream->headers_raw);
+  xBufferDestroy(stream->deferred_body);
 
   struct xHttpHeader_ *h = stream->writer.headers;
   while (h) {
@@ -538,6 +539,9 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
 
   xBufferReset(stream->url);
   xBufferReset(stream->headers_raw);
+  xBufferDestroy(stream->deferred_body);
+  stream->deferred_body = NULL;
+  stream->body_paused   = 0;
 
   stream->header_bytes         = 0;
   stream->request_complete     = 0;
@@ -760,6 +764,7 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
     }
   }
 
+  if (conn->stream && conn->stream->body_paused) return;
   int buffered = conn->proto.reset && !xIOBufferEmpty(&conn->read_buf);
   if (buffered && !conn->stream->request_complete) {
     xSocketSetMask(sock, xEvent_Read);
@@ -805,7 +810,7 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
       int rc = conn->proto.on_data(conn, data, input.length);
       xIOBlockRelease(input.block);
 
-      if (!conn->closed && !conn->write_failed && rc > 0) {
+      if (!conn->closed && !conn->write_failed && rc > 0 && !conn->stream->body_paused) {
         conn_dispatch_request(conn);
       }
       --conn->dispatch_depth;
@@ -824,7 +829,10 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
           return;
         }
         /* HTTP/1 parsing stopped. No further upload completion can arrive. */
-        if (conn->stream) conn->stream->request_aborted = 1;
+        if (conn->stream) {
+          conn->stream->request_aborted = 1;
+          conn->stream->body_paused     = 0;
+        }
         if (conn->stream && conn->stream->pending_error) {
           int         code                   = conn->stream->pending_error;
           const char *reason                 = conn->stream->pending_error_reason;
@@ -838,6 +846,11 @@ static void on_conn_event(xSocket sock, xEventMask mask, void *arg) {
         return;
       }
 
+      if (conn->stream && conn->stream->body_paused) {
+        if (xSocketSetMask(sock, conn->writing ? xEvent_Write : 0) != xErrno_Ok)
+          xHttpConnClose(conn);
+        return;
+      }
       if (rc > 0) {
         /* A route may have sent the response from any request callback.
          * Wait for both the parser and on_done to release the context. */
@@ -940,6 +953,66 @@ static void conn_dispatch_request(struct xHttpConn_ *conn) {
  *  xHttpCtx write functions
  * ═══════════════════════════════════════════════════════════════════════════
  */
+
+xErrno xHttpCtxPauseBody(xHttpCtx *ctx) {
+  if (!ctx || !ctx->internal_) return xErrno_InvalidArg;
+  struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
+  if (!stream->in_body_callback || stream->conn->closed) return xErrno_InvalidState;
+  stream->body_paused = 1;
+  return xErrno_Ok;
+}
+
+xErrno xHttpCtxResumeBody(xHttpCtx *ctx) {
+  if (!ctx || !ctx->internal_) return xErrno_InvalidArg;
+  struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
+  struct xHttpConn_   *conn   = stream->conn;
+  if (conn->closed || !stream->body_paused || conn->dispatch_depth) return xErrno_InvalidState;
+  if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+
+  /* Hold the context through a callback that pauses again, sends a
+   * response or destroys the entire server. */
+  ++conn->dispatch_depth;
+  stream->body_paused   = 0;
+  xBuffer pending       = stream->deferred_body;
+  stream->deferred_body = NULL;
+  int rc                = 0;
+  if (pending) {
+    rc = xHttpStreamReceiveBody(stream, (const char *)xBufferData(pending), xBufferLen(pending));
+    xBufferDestroy(pending);
+  }
+  if (!rc && !stream->body_paused) {
+    if (conn->proto.resume_body) {
+      rc = conn->proto.resume_body(stream);
+    } else if (stream->request_complete || stream->pending_error) {
+      if (stream->pending_error) stream->request_aborted = 1;
+      conn_dispatch_request(conn);
+    }
+  }
+  --conn->dispatch_depth;
+  if (conn->closed) {
+    conn_destroy(conn);
+    return xErrno_Ok;
+  }
+  if (rc < 0 || conn->write_failed) {
+    xHttpConnClose(conn);
+    return xErrno_SysError;
+  }
+  if (conn->proto.resume_body || stream->body_paused) return xErrno_Ok;
+
+  xEventMask mask = conn->writing ? xEvent_Read | xEvent_Write : xEvent_Read;
+  if (xSocketSetMask(conn->sock, mask) != xErrno_Ok) {
+    xHttpConnClose(conn);
+    return xErrno_SysError;
+  }
+  if (stream->request_complete || stream->request_aborted) {
+    if (stream->writer.sent) conn_after_response(conn);
+  } else {
+    /* TLS may already hold decrypted data and edge-triggered sockets
+     * need a read even if no further readiness notification arrives. */
+    on_conn_event(conn->sock, xEvent_Read, conn);
+  }
+  return xErrno_Ok;
+}
 
 void xHttpCtxSetStatus(xHttpCtx *ctx, int code) {
   if (!ctx) return;
@@ -1095,6 +1168,8 @@ void xHttpConnTryFlush(struct xHttpConn_ *conn) {
   if (conn->writing == writing) return;
   conn->writing   = writing;
   xEventMask mask = writing ? xEvent_Read | xEvent_Write : xEvent_Read;
+  if (!conn->proto.flush_frames && conn->stream && conn->stream->body_paused)
+    mask = writing ? xEvent_Write : 0;
   if (xSocketSetMask(conn->sock, mask) != xErrno_Ok) conn->write_failed = 1;
 }
 
@@ -1154,6 +1229,7 @@ static int conn_finish_response(struct xHttpConn_ *conn) {
     return 1;
   }
   if (!xIOBufferEmpty(&conn->write_buf)) return 0;
+  if (conn->stream && conn->stream->body_paused) return 0;
   /* A streaming writer can park while waiting for its next chunk. */
   if (conn->stream && conn->stream->writer.streaming && !conn->stream->writer.sent) return 0;
   if (!conn->keep_alive) {

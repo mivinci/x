@@ -66,9 +66,9 @@ xpp::Promise<ssize_t> count_bytes(http::Body body) {
 
 ## Streaming request bodies
 
-A [server handler](server.md#request-body) can consume `req.into_body()` as chunks arrive. Its queue holds 256 chunks. If another chunk arrives while the queue is full and the reader is still open, the server rejects the upload with status 413. When the handler drops its reader, the server discards the remaining upload so it can reuse the connection. If the peer disconnects early, the reader sees a transfer failure after draining queued bytes.
+A [server handler](server.md#request-body) can consume `req.into_body()` as chunks arrive. When the 256-slot queue fills, the server waits for room before accepting more data on that request. Dropping the reader lets the server discard the remaining upload and reuse the connection. An interrupted upload reports an error after the reader drains the queued bytes.
 
-The client upload path supports empty and in-memory bodies. `Client::send` returns `Error::Kind::Body` for a channel-backed request. On the response path the client can pause receiving while the queue is full and resume when the consumer frees space.
+The [client](client.md#request-bodies) accepts channel bodies for uploads and exposes responses through a bounded channel. The reader skips empty chunks. The optional `on_drain` callback runs once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
 
 ## Streaming response bodies
 

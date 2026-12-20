@@ -16,6 +16,7 @@
 #ifndef XPP_HTTP_CLIENT_H
 #define XPP_HTTP_CLIENT_H
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -44,6 +45,38 @@ namespace http {
 
 namespace _ {
 
+// libcurl removes socket watches and timers during cleanup. Close it while
+// the loop backend still exists, even when a Client outlives its WaitScope.
+struct ClientImpl : xpp::_::LoopTask {
+  explicit ClientImpl(const xHttpClientConf &conf) : loop(xEventLoopCurrent()) {
+    if (!loop) return;
+    const auto &owner = xpp::_::LoopState::get(loop);
+    if (owner->stopping()) return;
+    handle = xHttpClientCreate(&conf);
+    if (!handle) return;
+    cancel = [](LoopTask *task) { static_cast<ClientImpl *>(task)->close(); };
+    owner->track(this);
+  }
+
+  ~ClientImpl() {
+    close();
+  }
+
+  void close() {
+    if (!handle) return;
+    xListDel(this);
+    auto client       = handle;
+    handle            = nullptr;
+    const bool rebind = loop != xEventLoopCurrent();
+    if (rebind) xEventLoopEnter(loop);
+    xHttpClientDestroy(client);
+    if (rebind) xEventLoopLeave();
+  }
+
+  xEventLoop  loop;
+  xHttpClient handle = nullptr;
+};
+
 /// Accept a Body directly, or wrap convertible types via Body::from.
 inline Body to_body(Body b) {
   return b;
@@ -60,34 +93,19 @@ class ClientBuilder;
  * @brief HTTP client wrapping libx's `xHttpClient`.
  *
  * A `Client` owns a curl multi handle bound to the current `EventLoop`.
- * All requests submitted through a `Client` share the client's defaults
- * (redirect policy, timeouts, proxy, user-agent, TLS) — per-request
- * overrides are set on `RequestBuilder`, not on `Client`.
+ * Keep the client on its owning thread. Requests share the client's
+ * redirect policy, timeouts, proxy and TLS settings. Headers set on
+ * `RequestBuilder` override the corresponding default headers.
  *
  * Move-only. `Client::builder()` is the construction entry point.
  */
 class Client {
 public:
-  Client() = default;
-  ~Client() {
-    if (m_client) xHttpClientDestroy(m_client);
-  }
-
-  Client(Client &&o) noexcept
-      : m_client(o.m_client), m_default_headers(std::move(o.m_default_headers)) {
-    o.m_client = nullptr;
-  }
-  Client &operator=(Client &&o) noexcept {
-    if (this != &o) {
-      if (m_client) xHttpClientDestroy(m_client);
-      m_client          = o.m_client;
-      m_default_headers = std::move(o.m_default_headers);
-      o.m_client        = nullptr;
-    }
-    return *this;
-  }
-  Client(const Client &)            = delete;
-  Client &operator=(const Client &) = delete;
+  Client()                              = default;
+  Client(Client &&) noexcept            = default;
+  Client &operator=(Client &&) noexcept = default;
+  Client(const Client &)                = delete;
+  Client &operator=(const Client &)     = delete;
 
   /** @brief Entry point for fluent construction. */
   static ClientBuilder builder();
@@ -102,6 +120,9 @@ public:
    * an mpsc channel with backpressure — read it via `Response::bytes()` /
    * `text()` / `body().read()`. If the transfer fails mid-body, the body
    * read reports the error (instead of a truncated EOF).
+   *
+   * Channel request bodies stream until the final sender closes. Dropping
+   * the pending send cancels the upload on the client's event loop.
    */
   Promise<http::Result<Response>> send(Request req);
 
@@ -118,7 +139,7 @@ public:
   template <class Url> Promise<http::Result<Response>> post(Url &&url) {
     return simple(Method::Post, std::forward<Url>(url), Body::empty());
   }
-  /** @brief POST @p url with @p body (Bytes/String/Vec<uint8_t>/const char* / Body). */
+  /** @brief POST to @p url with a buffered or streaming @p body. */
   template <class Url, class B> Promise<http::Result<Response>> post(Url &&url, B &&body) {
     return simple(Method::Post, std::forward<Url>(url), _::to_body(std::forward<B>(body)));
   }
@@ -164,10 +185,11 @@ private:
   }
 
   friend class ClientBuilder;
-  Client(xHttpClient c, HeaderMap defaults) : m_client(c), m_default_headers(std::move(defaults)) {}
+  Client(Own<_::ClientImpl> c, HeaderMap defaults)
+      : m_client(std::move(c)), m_default_headers(std::move(defaults)) {}
 
-  xHttpClient m_client = nullptr;
-  HeaderMap   m_default_headers;
+  Own<_::ClientImpl> m_client;
+  HeaderMap          m_default_headers;
 };
 
 /**
@@ -225,7 +247,7 @@ public:
     return *this;
   }
 
-  /** @brief Max redirects to follow. 0 = follow infinitely. */
+  /** @brief Max redirects to follow. Zero selects the default limit of ten. */
   ClientBuilder &max_redirects(long n) {
     m_max_redirects = n;
     return *this;
@@ -369,14 +391,14 @@ public:
     }
     conf.tls = tls_ptr;
 
-    HeaderMap   defaults = m_default_headers;
-    xHttpClient c        = xHttpClientCreate(&conf);
-    if (!c) {
+    HeaderMap          defaults = m_default_headers;
+    Own<_::ClientImpl> c(new _::ClientImpl(conf));
+    if (!c->handle) {
       return http::Result<Client>(
         xpp::err,
         Error(Error::Kind::Connect, String::from_utf8("xHttpClientCreate failed").unwrap()));
     }
-    return http::Result<Client>(xpp::ok, Client(c, std::move(defaults)));
+    return http::Result<Client>(xpp::ok, Client(std::move(c), std::move(defaults)));
   }
 
 private:
@@ -402,6 +424,116 @@ inline ClientBuilder Client::builder() {
 
 namespace _ {
 
+// The response promise can be dropped on another thread. Only share
+// the wake and cancellation state with it so that the input, including
+// any user callbacks, is always released on the client's loop.
+struct UploadSignal {
+  std::atomic<bool>  cancelled{false};
+  AtomicPromiseWaker waiter;
+};
+
+// One owner-loop task fills an upload buffer. The curl callback only
+// copies ready bytes, and can ask for more without blocking the loop.
+struct ClientUpload {
+  ClientUpload(xHttpClient client, void *arg, Body input)
+      : client(client), arg(arg), input(std::move(input)) {}
+
+  size_t read(char *dst, size_t capacity) {
+    if (failed) return X_HTTP_READ_ABORT;
+    if (buffer.pos == buffer.end) {
+      if (eof) return 0;
+      paused = true;
+      return X_HTTP_READ_PAUSE;
+    }
+    const auto available = buffer.end - buffer.pos;
+    const auto n         = available < capacity ? available : capacity;
+    std::memcpy(dst, buffer.data + buffer.pos, n);
+    buffer.pos += n;
+    if (buffer.pos == buffer.end && !eof) signal->waiter.wake();
+    return n;
+  }
+
+  void fill(const PromiseContext &cx) {
+    if (buffer.pos != buffer.end || eof || failed) return;
+    // A pending read may still point into the free tail. Recycle the
+    // array only after the entire buffer has been filled and consumed.
+    if (buffer.end == sizeof(buffer.data)) buffer.pos = buffer.end = 0;
+    while (buffer.end < sizeof(buffer.data)) {
+      auto n = pending.read(cx, input, buffer.data + buffer.end, sizeof(buffer.data) - buffer.end);
+      if (!client || !n) return; // on_drain may have destroyed the client.
+      if (n.unwrap() <= 0) {
+        failed = n.unwrap() < 0;
+        eof    = !failed;
+        return;
+      }
+      buffer.end += static_cast<size_t>(n.unwrap());
+    }
+  }
+
+  xHttpClient       client;
+  void             *arg;
+  Body              input;
+  io::_::Buffer     buffer;
+  io::_::PendingIo  pending;
+  bool              paused = false;
+  bool              eof    = false;
+  bool              failed = false;
+  Arc<UploadSignal> signal = Arc<UploadSignal>::make();
+};
+
+struct UploadDriver final : xpp::_::PromiseNode<void> {
+  explicit UploadDriver(const Arc<ClientUpload> &upload)
+      : upload(Arc<ClientUpload>::downgrade(upload)) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    auto  active = upload.upgrade();
+    auto *state  = active.as_deref();
+    if (!state || !state->client) return Void{};
+    state->signal->waiter.register_by_ref(cx.waker());
+    if (state->signal->cancelled.load(std::memory_order_acquire)) {
+      xHttpClientCancel(state->client, state->arg);
+      return Void{};
+    }
+    try {
+      state->fill(cx);
+    } catch (...) {
+      state->failed = true;
+    }
+    if (!state->client) return Void{};
+    if (state->paused && (state->buffer.pos != state->buffer.end || state->eof || state->failed)) {
+      state->paused = false;
+      if (xHttpClientResumeUpload(state->client, state->arg) != xErrno_Ok && state->client)
+        xHttpClientCancel(state->client, state->arg);
+    }
+    return none;
+  }
+
+  ArcWeak<ClientUpload> upload;
+};
+
+// Keep the usual loop-bound response promise. Until it is consumed,
+// cancellation must also release an upload waiting on an idle producer.
+struct UploadResult final : xpp::_::PromiseNode<Result<Response>> {
+  UploadResult(Arc<UploadSignal> signal, Promise<Result<Response>> result)
+      : signal(std::move(signal)), result(xpp::_::_extract_node(std::move(result))) {}
+
+  ~UploadResult() {
+    if (!result) return;
+    result.reset();
+    signal->cancelled.store(true, std::memory_order_release);
+    signal->waiter.wake();
+  }
+
+  Option<Result<Response>> poll(const PromiseContext &cx) override {
+    auto response = result->poll(cx);
+    if (response) result.reset();
+    return response;
+  }
+
+  Arc<UploadSignal>                        signal;
+  xpp::_::OwnPromiseNode<Result<Response>> result;
+};
+
 /**
  * @brief Per-request state held by `Client::send`.
  *
@@ -414,7 +546,8 @@ namespace _ {
 struct SendAdapter {
   explicit SendAdapter(xHttpClient c) : client(c), xfer_error(Arc<Option<Error>>::make()) {}
 
-  xHttpClient client;
+  xHttpClient               client;
+  Option<Arc<ClientUpload>> upload;
   // Only a paused transfer needs a resume token. The owner loop retires
   // it on replay or completion, including when the client is destroyed.
   struct PausedRequest {
@@ -551,7 +684,7 @@ inline Error error_from_curl(int curl_code, long status_code, const char *curl_e
     return Error(Error::Kind::Tls, std::move(msg));
   case 5:
     return Error(Error::Kind::Connect, std::move(msg));
-  case 23: // CURLE_WRITE_ERROR — our on_data aborted (body buffer overflowed)
+  case 23: // CURLE_WRITE_ERROR — the response consumer aborted
     return Error(Error::Kind::Body,
                  String::from_utf8("response body buffer overflowed (consumer too slow)").unwrap());
   default:
@@ -559,11 +692,10 @@ inline Error error_from_curl(int curl_code, long status_code, const char *curl_e
   }
 }
 
-// Pull request body bytes for libcurl's upload. Serves from the adapter's
-// req_body buffer until exhausted, then returns 0 (EOF). libcurl may call
-// this multiple times — the cursor keeps track of what has been sent.
+// Never borrow libcurl's destination beyond this callback.
 inline size_t on_read_cb(char *buf, size_t bufsize, void *arg) {
-  auto  *adapter   = static_cast<SendAdapter *>(arg);
+  auto *adapter = static_cast<SendAdapter *>(arg);
+  if (auto *upload = adapter->upload.as_deref()) return upload->read(buf, bufsize);
   size_t remaining = adapter->req_body.size() - adapter->req_body_off;
   size_t n         = remaining < bufsize ? remaining : bufsize;
   if (n == 0) return 0; // EOF
@@ -641,18 +773,31 @@ inline int on_data_cb(const char *data, size_t len, void *arg) {
 
 inline void on_done_cb(xHttpCtx *ctx, void *arg) {
   auto *adapter = static_cast<SendAdapter *>(arg);
+  auto *upload  = adapter->upload.as_deref();
+  if (upload) {
+    upload->client = nullptr;
+    upload->signal->waiter.wake();
+  }
+  auto failure = [&] {
+    if (upload && upload->failed)
+      return Error(Error::Kind::Body, String::from_utf8("request body read failed").unwrap());
+    if (upload && ctx->curl_code == 65) // CURLE_SEND_FAIL_REWIND
+      return Error(Error::Kind::Body, String::from_utf8("cannot replay a channel upload").unwrap());
+    return error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error);
+  };
 
-  if (adapter->resolver.is_some()) {
+  // The scheduler is unavailable while its owning loop tears down the client.
+  if (adapter->resolver && !xEventLoopGetScheduler(xEventLoopCurrent())) {
+    adapter->resolver.unwrap().reject(std::make_exception_ptr(TaskCancelled()));
+  } else if (adapter->resolver.is_some()) {
     // on_response never ran — the request failed before headers arrived
     // (connect/DNS/timeout). Resolve the promise with the error.
-    auto err = error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error);
-    adapter->resolver.unwrap().resolve(http::Result<Response>(xpp::err, std::move(err)));
+    adapter->resolver.unwrap().resolve(http::Result<Response>(xpp::err, failure()));
   } else if (ctx->curl_code != 0) {
     // Headers arrived (promise resolved Ok) but the body transfer failed
     // midway (e.g. connection reset). Surface the error to the body
     // consumer instead of a silent truncated EOF.
-    *adapter->xfer_error =
-      xpp::some(error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error));
+    *adapter->xfer_error = xpp::some(failure());
   }
 
   // The last sender closes the channel after publishing the error.
@@ -664,22 +809,13 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
 /* ── Client::send implementation ────────────────────────────────── */
 
 inline Promise<http::Result<Response>> Client::send(Request req) {
-  // 0. Extract the request body (if any).
-  //    libcurl's read callback is synchronous — a streaming (channel)
-  //    request body cannot be fed from within the event loop without
-  //    blocking it. Reject with a clear error instead of silently
-  //    dropping the body.
-  Body req_body = std::move(req).into_body();
-  if (req_body.is_channel()) {
+  if (!m_client || !m_client->handle || m_client->loop != xEventLoopCurrent()) {
     return xpp::resolve(http::Result<Response>(
-      xpp::err,
-      Error(Error::Kind::Body, String::from_utf8("streaming (channel) request bodies are not "
-                                                 "supported yet")
-                                 .unwrap())));
+      xpp::err, Error(Error::Kind::Io,
+                      String::from_utf8("HTTP client is not active on this loop").unwrap())));
   }
-  Bytes req_body_bytes = req_body.into_once_bytes();
 
-  // 0b. Validate the URL and method before allocating anything.
+  // Validate the URL, method and framing before submitting the request.
   if (req.url().empty()) {
     return xpp::resolve(http::Result<Response>(
       xpp::err, Error(Error::Kind::InvalidUrl, String::from_utf8("empty request URL").unwrap())));
@@ -691,12 +827,20 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
       xpp::err, Error(Error::Kind::InvalidUrl,
                       String::from_utf8("CONNECT method is not supported").unwrap())));
   }
+  Body req_body = std::move(req).into_body();
+  if (req_body.is_channel()) {
+    auto has_framing = [](const HeaderMap &headers) {
+      return headers.contains("Content-Length") || headers.contains("Transfer-Encoding");
+    };
+    if (has_framing(req.headers()) || has_framing(m_default_headers)) {
+      return xpp::resolve(http::Result<Response>(
+        xpp::err, Error(Error::Kind::Body,
+                        String::from_utf8("channel upload framing is automatic").unwrap())));
+    }
+  }
 
-  // 1. Create mpsc channel for body streaming. The producer (libcurl's
-  //    on_data) and consumer run on the same event loop thread; curl can
-  //    deliver several chunks per socket event, so the channel needs
-  //    headroom beyond the per-iteration drain. 256 × ~16KB ≈ 4MB of
-  //    buffering worst case. A full channel temporarily pauses libcurl.
+  // Leave room for several chunks per socket event. A full channel
+  // pauses this download until a reader frees a slot.
   auto channel_pair = sync::mpsc::channel<Bytes>(256);
   auto tx           = std::move(channel_pair.first);
   auto rx           = std::move(channel_pair.second);
@@ -709,7 +853,7 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   auto resolver = std::move(pr.second);
 
   // 3. Retain ownership until submission succeeds.
-  Own<_::SendAdapter> adapter(new _::SendAdapter(m_client));
+  Own<_::SendAdapter> adapter(new _::SendAdapter(m_client->handle));
   adapter->tx       = xpp::some(std::move(tx));
   adapter->resolver = xpp::some(std::move(resolver));
 
@@ -749,7 +893,7 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
     method = xHttpMethod_TRACE;
     break;
   case Method::Connect:
-    break; // unreachable — rejected in step 0b
+    break; // rejected above
   }
 
   // Build "Key: Value" array for headers.
@@ -782,16 +926,24 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   conf.on_data          = _::on_data_cb;
   conf.on_done          = _::on_done_cb;
 
-  // Request body (if any): served to libcurl via the synchronous on_read
-  // callback. content_length > 0 → fixed Content-Length header.
-  if (!req_body_bytes.empty()) {
-    adapter->req_body   = std::move(req_body_bytes);
+  // Unknown-length uploads use HTTP/1.1 chunking or HTTP/2 DATA frames.
+  // The adapter owns the source. Neither the driver nor the send promise
+  // keeps a completed transfer alive.
+  if (req_body.is_channel()) {
+    auto upload = Arc<_::ClientUpload>::make(m_client->handle, adapter.get(), std::move(req_body));
+    adapter->upload = upload;
+    conf.on_read    = _::on_read_cb;
+    promise =
+      io::_::operation<http::Result<Response>, _::UploadResult>(upload->signal, std::move(promise));
+    xpp::spawn(io::_::operation<void, _::UploadDriver>(upload));
+  } else if (!req_body.is_empty()) {
+    adapter->req_body   = req_body.into_once_bytes();
     conf.on_read        = _::on_read_cb;
     conf.content_length = adapter->req_body.size();
   }
 
   // 5. Submit the request.
-  xErrno rc = xHttpClientDo(m_client, &conf, adapter.get());
+  xErrno rc = xHttpClientDo(m_client->handle, &conf, adapter.get());
 
   if (rc != xErrno_Ok) {
     return xpp::resolve(http::Result<Response>(

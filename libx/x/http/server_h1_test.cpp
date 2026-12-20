@@ -337,6 +337,111 @@ TEST_F(HttpServerTest, EarlyReplyKeepsTheUploadAliveAndClosesEachRequestOnce) {
   close(fd);
 }
 
+TEST_F(HttpServerTest, PausedBodyCanPauseAgainAndPreservesThePipelinedRequest) {
+  struct Upload {
+    xHttpCtx        *ctx = nullptr;
+    std::string      body;
+    std::atomic<int> pauses{0};
+    std::atomic<int> completed{0};
+  } upload;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /pause";
+  conf.arg            = &upload;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    static_cast<Upload *>(arg)->ctx = ctx;
+    EXPECT_EQ(xHttpCtxPauseBody(ctx), xErrno_InvalidState);
+    return 0;
+  };
+  conf.on_data = [](const char *data, size_t len, void *arg) {
+    auto &s = *static_cast<Upload *>(arg);
+    s.body.append(data, len);
+    if (s.pauses < 2) {
+      EXPECT_EQ(xHttpCtxPauseBody(s.ctx), xErrno_Ok);
+      ++s.pauses;
+    }
+    return 0;
+  };
+  conf.on_done = [](xHttpCtx *ctx, void *arg) {
+    auto &s = *static_cast<Upload *>(arg);
+    ++s.completed;
+    EXPECT_EQ(xHttpCtxSend(ctx, "first", 5), xErrno_Ok);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  route(
+    "GET /next",
+    [](xHttpCtx *ctx, void *arg) {
+      ++static_cast<Upload *>(arg)->completed;
+      EXPECT_EQ(xHttpCtxSend(ctx, "second", 6), xErrno_Ok);
+    },
+    &upload);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "POST /pause HTTP/1.1\r\nHost: localhost\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n"));
+  run_until_count(loop, upload.pauses, 1, 1000);
+  ASSERT_EQ(upload.body, "a");
+  ASSERT_TRUE(send_str(fd, "1\r\nc\r\n0\r\n\r\nGET /next HTTP/1.1\r\n"
+                           "Host: localhost\r\nConnection: close\r\n\r\n"));
+  run_for(loop, 10);
+  EXPECT_EQ(upload.body, "a");
+  ASSERT_EQ(xHttpCtxResumeBody(upload.ctx), xErrno_Ok);
+  run_until_count(loop, upload.pauses, 2, 1000);
+  EXPECT_EQ(upload.completed, 0);
+  ASSERT_EQ(xHttpCtxResumeBody(upload.ctx), xErrno_Ok);
+  run_until_count(loop, upload.completed, 2, 1000);
+  auto reply = recv_all(fd);
+  close(fd);
+  EXPECT_EQ(upload.body, "abc");
+  EXPECT_EQ(upload.completed, 2);
+  EXPECT_NE(reply.find("firstHTTP/1.1 200"), std::string::npos);
+  EXPECT_NE(reply.find("second"), std::string::npos);
+}
+
+TEST_F(HttpServerTest, PausedBodyCanDestroyServerOnResumedDelivery) {
+  struct Upload {
+    xHttpServer     *server;
+    xHttpCtx        *ctx = nullptr;
+    std::atomic<int> paused{0};
+    std::atomic<int> closed{0};
+  } upload;
+  upload.server       = &server;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /pause";
+  conf.arg            = &upload;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    static_cast<Upload *>(arg)->ctx = ctx;
+    return 0;
+  };
+  conf.on_data = [](const char *, size_t, void *arg) {
+    auto &s = *static_cast<Upload *>(arg);
+    if (s.paused) {
+      xHttpServerDestroy(*s.server);
+      *s.server = nullptr;
+    } else {
+      EXPECT_EQ(xHttpCtxPauseBody(s.ctx), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxResumeBody(s.ctx), xErrno_InvalidState);
+      ++s.paused;
+    }
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *) { ADD_FAILURE() << "closed upload reached on_done"; };
+  conf.on_close = [](xHttpCtx *, void *arg) { ++static_cast<Upload *>(arg)->closed; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "POST /pause HTTP/1.1\r\nHost: localhost\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n"));
+  run_until_count(loop, upload.paused, 1, 1000);
+  ASSERT_EQ(upload.paused, 1);
+  EXPECT_EQ(xHttpCtxResumeBody(upload.ctx), xErrno_Ok);
+  run_until_count(loop, upload.closed, 1, 1000);
+  EXPECT_EQ(upload.closed, 1);
+  EXPECT_EQ(server, nullptr);
+  close(fd);
+}
+
 TEST_F(HttpServerTest, ShutdownKeepsReadingAnUploadAfterADeferredEarlyReply) {
   struct Upload {
     std::atomic<int> started{0};

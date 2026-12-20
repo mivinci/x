@@ -85,23 +85,8 @@ static int on_body(llhttp_t *parser, const char *at, size_t len) {
   struct xHttpConn_   *conn   = (struct xHttpConn_ *)parser->data;
   struct xHttpStream_ *stream = conn->stream;
 
-  /* If there's a pending error or request was aborted, skip body */
-  if (stream->pending_error || stream->request_aborted) return HPE_OK;
-
-  /* If no route or no on_data callback, discard body */
-  if (!stream->route_info || !stream->route_info->on_data) return HPE_OK;
-
-  /* Deliver body chunk to on_data */
-  void *arg = stream->user ? stream->user : stream->route_info->arg;
-  int   rc  = stream->route_info->on_data(at, len, arg);
-  if (conn->closed || conn->write_failed) return HPE_PAUSED;
-  if (rc != 0) {
-    stream->pending_error        = 413;
-    stream->pending_error_reason = "Content Too Large";
-    return HPE_USER;
-  }
-
-  return HPE_OK;
+  if (xHttpStreamReceiveBody(stream, at, len) < 0) return HPE_USER;
+  return stream->pending_error ? HPE_USER : HPE_OK;
 }
 
 static int on_message_complete(llhttp_t *parser) {

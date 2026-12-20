@@ -12,7 +12,7 @@
 
 3. **Shared Infrastructure** — SSE requests reuse the same `curl_multi` handle and event-loop integration as regular HTTP requests. The `xHttpReqVtable` mechanism lets SSE plug in its own write callback and completion handler.
 
-4. **POST + Request Body via `on_read`** — `xHttpClientDoSse()` takes a full `xHttpRequestConf`, so the request body for POST-based SSE (LLM APIs) is streamed via `on_read` — no `body`/`body_len` fields to keep alive. Set `content_length` for `Content-Length`, or leave it 0 for chunked.
+4. **POST uploads** — `xHttpClientDoSse()` pulls request bytes through `on_read`. Set `content_length` for a known size or leave it zero for a stream of unknown length. A POST with a `NULL` reader sends an empty body.
 
 5. **User-Controlled Cancellation** — The `xSseEventFunc` callback returns an `int`: 0 to continue, non-zero to close the connection.
 
@@ -79,7 +79,7 @@ All strings are NUL-terminated and valid only during the callback.
 | `xHttpClientGetSse` | `xErrno xHttpClientGetSse(xHttpClient client, const char *url, xSseEventFunc on_event, xSseDoneFunc on_done, void *arg)` | Subscribe to a GET SSE endpoint. |
 | `xHttpClientDoSse` | `xErrno xHttpClientDoSse(xHttpClient client, const xHttpRequestConf *config, xSseEventFunc on_event, xSseDoneFunc on_done, void *arg)` | Fully-configured SSE request — POST + JSON body for LLM APIs. |
 
-`xHttpClientDoSse()` automatically adds `Accept: text/event-stream`. User-provided headers in `config->headers` are merged after this default. The request body comes from `config->on_read` (with `config->content_length` providing the size, 0 for chunked) — there is no `body`/`body_len` field on `xHttpRequestConf`.
+`xHttpClientDoSse()` adds `Accept: text/event-stream` and `Cache-Control: no-cache` before appending `config->headers`. A POST source can return `X_HTTP_READ_PAUSE` while waiting for input. Call [`xHttpClientResumeUpload(client, arg)`](client.md#flow-control-and-cancellation) on the client loop when the source has more bytes or reaches EOF. Use a unique `arg` for each active request.
 
 The `arg` passed to `DoSse`/`GetSse` is forwarded to all three callbacks: `on_event`, `on_done`, and `on_read`. A single struct holding both upload state and SSE state is the cleanest way to share context across them.
 
@@ -101,27 +101,29 @@ static int on_event(const xSseEvent *ev, void *arg) {
 static void on_done(int curl_code, void *arg) {
     (void)arg;
     printf("Stream ended (code=%d)\n", curl_code);
+    xEventLoopStop(xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpClient client = xHttpClientCreate(NULL);
 
-    xHttpClientGetSse(client, "https://example.com/events",
-                      on_event, on_done, NULL);
-
-    xEventLoopRun(loop);
+    xErrno rc = xHttpClientGetSse(client, "https://example.com/events",
+                                 on_event, on_done, NULL);
+    if (rc == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
     xHttpClientDestroy(client);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return rc == xErrno_Ok ? 0 : 1;
 }
 ```
 
 ### LLM API streaming (POST with JSON body)
 
-The request body is provided via `on_read` — the same callback type used for regular POST uploads. Set `content_length` to send `Content-Length`, or leave it 0 for chunked transfer.
+The request body uses the same `on_read` callback as a regular POST. Here the source knows the complete JSON size. The event callback closes the stream on the application's `[DONE]` marker.
 
 ```c
 #include <stdio.h>
@@ -151,8 +153,9 @@ static size_t on_read_body(char *buf, size_t bufsize, void *arg) {
 }
 
 static int on_event(const xSseEvent *ev, void *arg) {
-    (void)arg;
+    struct StreamCtx *c = arg;
     if (strcmp(ev->data, "[DONE]") == 0) {
+        c->got_done = 1;
         printf("\n--- Stream complete ---\n");
         return 1;                           /* close connection */
     }
@@ -163,13 +166,14 @@ static int on_event(const xSseEvent *ev, void *arg) {
 
 static void on_done(int curl_code, void *arg) {
     struct StreamCtx *c = arg;
-    c->got_done = 1;
-    if (curl_code != 0)
+    if (!c->got_done && curl_code != 0)
         printf("\nStream error (code=%d)\n", curl_code);
+    xEventLoopStop(xEventLoopCurrent());
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
     xHttpClient client = xHttpClientCreate(NULL);
@@ -197,12 +201,12 @@ int main(void) {
     conf.timeout_ms     = 60000;            /* connection-phase timeout */
     conf.on_read        = on_read_body;
 
-    xHttpClientDoSse(client, &conf, on_event, on_done, &c);
-
-    xEventLoopRun(loop);
+    if (xHttpClientDoSse(client, &conf, on_event, on_done, &c) == xErrno_Ok)
+        xEventLoopRun(loop, X_RUN_DEFAULT);
     xHttpClientDestroy(client);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return c.got_done ? 0 : 1;
 }
 ```
 
@@ -210,7 +214,7 @@ int main(void) {
 
 ### Early cancellation
 
-Return non-zero from `on_event` to close the connection cleanly:
+Return nonzero from `on_event` to stop receiving events. This aborts the libcurl write callback, so `on_done` can receive a nonzero code. Record the application's stop condition so the completion callback can recognize it.
 
 ```c
 static int on_event(const xSseEvent *ev, void *arg) {
@@ -233,8 +237,8 @@ static int on_event(const xSseEvent *ev, void *arg) {
 ## Best Practices
 
 - **Use `xHttpClientDoSse()` for LLM APIs.** Most LLM APIs require POST with a JSON body and custom headers. `GetSse` is only for simple GET endpoints.
-- **Handle `[DONE]` signals.** Many LLM APIs send a special `[DONE]` data payload to signal the end of the stream. Return non-zero from `on_event` to close cleanly.
-- **Stream the request body via `on_read`.** Don't try to stuff the body into a `body`/`body_len` field — `xHttpRequestConf` has none. Use `on_read` + `content_length` for a known-size body, or `on_read` + `content_length = 0` for chunked.
+- **Handle `[DONE]` signals.** When the endpoint uses a `[DONE]` marker, set the completion flag before returning a nonzero value from `on_event`.
+- **Stream the request body via `on_read`.** Return the byte count, zero at EOF, `X_HTTP_READ_PAUSE` while waiting for input or `X_HTTP_READ_ABORT` on failure.
 - **Set appropriate timeouts.** `timeout_ms` covers the connection phase only; stalled streams are detected via libcurl's low-speed-time. A 60s timeout is reasonable for LLM streams.
 - **Don't block in `on_event`.** The callback runs on the event loop thread. Blocking delays all other I/O.
 - **Copy event data if needed.** `xSseEvent` pointers are valid only during the callback.
@@ -346,5 +350,6 @@ The SSE request uses a dedicated vtable:
 `xHttpClientDoSse()` automatically adds:
 
 - `Accept: text/event-stream`
+- `Cache-Control: no-cache`
 
-User-provided headers are merged after this default.
+The client appends user-provided headers after these defaults.

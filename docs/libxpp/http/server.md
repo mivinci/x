@@ -144,7 +144,11 @@ xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
 }
 ```
 
-Each request has a channel that holds 256 chunks. If another chunk arrives while the queue is full and the reader is still open, `try_send` fails and the server rejects the upload with 413. When a handler drops the reader after an early reply, the server discards the remaining upload so it can reuse the connection. An interrupted upload gives the reader a body error after it consumes the queued bytes. See [Body](body.md) for incremental reads.
+The handler always receives a streaming body, even when the request contains zero bytes. Read it to observe EOF. If the parser finishes with at most one chunk before the handler starts, the body serves those bytes directly. A second chunk or a handler starting before EOF creates a 256-slot queue.
+
+When the queue fills, one pending send keeps the current chunk until the reader frees a slot. HTTP/1.1 suspends reads on the connection. HTTP/2 withholds receive credit for the affected stream and keeps other streams moving. Bytes already in flight may arrive together when reading resumes. An application that needs a size limit should count bytes as it reads.
+
+Dropping the reader after an early reply lets the server discard the remaining upload and reuse the connection. If the peer disconnects before finishing, the reader reports a body error after it consumes the queued bytes. During graceful shutdown, a handler holding a request body must continue reading it or drop it so the upload can finish. See [Body](body.md) for incremental reads.
 
 ## Streaming responses
 
