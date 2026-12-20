@@ -11,6 +11,9 @@
 
 #include <x/net/tls.h>
 
+/** Hold a reference for an asynchronous request or an active transport. */
+XCAPI_LOCAL(xTlsCtx) xTlsCtxRetain(xTlsCtx ctx);
+
 /**
  * @brief Get the native TLS context pointer.
  *

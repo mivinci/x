@@ -53,10 +53,11 @@ XDEF_HANDLE(xDnsQuery);
  * Always called on the event loop thread. The callee takes ownership of
  * `result` and must call xDnsResultFree() when done.
  *
- * @param result  The resolution result (never NULL).
+ * @param result  The resolution result, or NULL if allocation failed.
  * @param arg     User-provided argument from xDnsResolve().
  */
 typedef void (*xDnsCallback)(xDnsResult *result, void *arg);
+typedef void (*xDnsCancelFunc)(void *arg);
 
 /**
  * @brief Asynchronously resolve a hostname to one or more addresses.
@@ -65,26 +66,36 @@ typedef void (*xDnsCallback)(xDnsResult *result, void *arg);
  * pool. When resolution completes, `callback` is invoked on the event
  * loop thread with the result.
  *
- * @param loop      Event loop (must not be NULL).
+ * Call with the owning event loop entered. Hostname and service are copied.
+ *
  * @param hostname  Hostname to resolve (must not be NULL or empty).
  * @param service   Service name or port string, or NULL for address-only.
  * @param hints     Optional addrinfo hints (family, socktype, etc.).
  *                  If NULL, defaults to AF_UNSPEC + SOCK_STREAM.
  * @param callback  Completion callback (must not be NULL).
  * @param arg       Argument forwarded to callback.
- * @return          A query handle, or NULL on invalid arguments.
+ * @return          A query handle, or NULL if submission failed.
  */
 XCAPI(xDnsQuery) xDnsResolve(const char *hostname, const char *service,
                              const struct addrinfo *hints, xDnsCallback callback, void *arg);
 
 /**
+ * @brief Resolve with cleanup for cancellation and loop destruction.
+ *
+ * After successful submission the loop invokes exactly one of callback
+ * or on_cancel (when supplied). A NULL return leaves arg with the caller.
+ * Cancellation cleanup can run later, after the worker finishes.
+ */
+XCAPI(xDnsQuery) xDnsResolveManaged(const char *hostname, const char *service,
+                                    const struct addrinfo *hints, xDnsCallback callback,
+                                    xDnsCancelFunc on_cancel, void *arg);
+
+/**
  * @brief Cancel a pending DNS query.
  *
- * If the query is still in progress, the callback will not be invoked.
- * If the query has already completed, this is a no-op.
- * Passing NULL is safe (no-op).
+ * Call on the submitting loop before completion to suppress callback.
+ * The handle expires on cancellation, callback entry or loop destruction.
  *
- * @param loop   The event loop.
  * @param query  Query handle returned by xDnsResolve(), or NULL.
  */
 XCAPI(void) xDnsCancel(xDnsQuery query);

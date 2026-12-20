@@ -28,6 +28,8 @@
 /* mbedTLS 2.x/3.x: manual RNG management required */
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#else
+#include <psa/crypto.h>
 #endif
 
 /* mbedTLS version compatibility */
@@ -42,7 +44,9 @@
 #endif
 
 #include <stdlib.h>
+#include <string.h>
 
+#include <x/base/atomic.h>
 #include <x/base/log.h>
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -61,11 +65,16 @@ XDEF_STRUCT(xTlsCtxMbedTLS_) {
 #endif
   int          has_ca;
   int          is_server;
-  const char **alpn_list; /**< Borrowed pointer to user's ALPN list */
+  unsigned     refs;
+  const char **alpn_list;
 };
 
 xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
   if (!config) return NULL;
+#if MBEDTLS_VERSION_NUMBER >= 0x04000000
+  /* Certificate parsing also requires PSA when xnet is used on its own. */
+  if (psa_crypto_init() != PSA_SUCCESS) return NULL;
+#endif
 
   /* Determine mode: server if cert+key provided, client otherwise */
   int is_server = (config->cert && config->key) ? 1 : 0;
@@ -77,6 +86,7 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
   mbedtls_x509_crt_init(&ctx->cert);
   mbedtls_pk_init(&ctx->pkey);
   mbedtls_x509_crt_init(&ctx->ca_cert);
+  ctx->refs      = 1;
   ctx->has_ca    = 0;
   ctx->is_server = is_server;
   ctx->alpn_list = NULL;
@@ -232,19 +242,41 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
     }
   }
 
-  /* Configure ALPN (parameterized) */
+  /* mbedTLS stores the list by reference. The caller may release the
+   * configuration as soon as xTlsCtxCreate returns. */
   if (config->alpn) {
-    ret = mbedtls_ssl_conf_alpn_protocols(&ctx->conf, config->alpn);
+    size_t count = 0;
+    while (config->alpn[count])
+      ++count;
+    ctx->alpn_list = (const char **)calloc(count + 1, sizeof(char *));
+    if (!ctx->alpn_list) goto fail;
+    for (size_t i = 0; i < count; ++i) {
+      ctx->alpn_list[i] = strdup(config->alpn[i]);
+      if (!ctx->alpn_list[i]) goto fail;
+    }
+    ret = mbedtls_ssl_conf_alpn_protocols(&ctx->conf, ctx->alpn_list);
     if (ret != 0) {
       xLog(false, "xnet: mbedtls_ssl_conf_alpn_protocols failed: -0x%04x", -ret);
       goto fail;
     }
-    ctx->alpn_list = config->alpn;
   }
 
   return (xTlsCtx)ctx;
 
 fail:
+  xTlsCtxDestroy(ctx);
+  return NULL;
+}
+
+xTlsCtx xTlsCtxRetain(xTlsCtx raw) {
+  if (raw) xAtomicAdd(&((xTlsCtxMbedTLS_ *)raw)->refs, 1, xAtomicRelaxed);
+  return raw;
+}
+
+void xTlsCtxDestroy(xTlsCtx raw) {
+  if (!raw) return;
+  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
+  if (xAtomicSub(&ctx->refs, 1, xAtomicAcqRel)) return;
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
   mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
   mbedtls_entropy_free(&ctx->entropy);
@@ -253,21 +285,11 @@ fail:
   mbedtls_x509_crt_free(&ctx->cert);
   mbedtls_x509_crt_free(&ctx->ca_cert);
   mbedtls_ssl_config_free(&ctx->conf);
-  free(ctx);
-  return NULL;
-}
-
-void xTlsCtxDestroy(xTlsCtx raw) {
-  if (!raw) return;
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
-#if MBEDTLS_VERSION_NUMBER < 0x04000000
-  mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
-  mbedtls_entropy_free(&ctx->entropy);
-#endif
-  mbedtls_pk_free(&ctx->pkey);
-  mbedtls_x509_crt_free(&ctx->cert);
-  if (ctx->has_ca) mbedtls_x509_crt_free(&ctx->ca_cert);
-  mbedtls_ssl_config_free(&ctx->conf);
+  if (ctx->alpn_list) {
+    for (size_t i = 0; ctx->alpn_list[i]; ++i)
+      free((void *)ctx->alpn_list[i]);
+    free(ctx->alpn_list);
+  }
   free(ctx);
 }
 

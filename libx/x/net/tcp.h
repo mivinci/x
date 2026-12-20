@@ -194,8 +194,9 @@ typedef void (*xTcpConnectFunc)(xTcpConn conn, xErrno err, void *arg);
  *
  * Performs DNS resolution → socket creation → non-blocking connect →
  * optional TLS handshake → callback notification, all asynchronously.
+ * The connector retains a supplied TLS context or loads the supplied TLS
+ * configuration during submission. The caller can then release its copy.
  *
- * @param loop      Event loop (must not be NULL).
  * @param host      Hostname or IP address (must not be NULL).
  * @param port      Port number.
  * @param conf      Connection configuration, or NULL for defaults.
@@ -205,6 +206,20 @@ typedef void (*xTcpConnectFunc)(xTcpConn conn, xErrno err, void *arg);
  */
 XCAPI(xErrno) xTcpConnect(const char *host, uint16_t port, const xTcpConnectConf *conf,
                           xTcpConnectFunc callback, void *arg);
+
+typedef void (*xTcpConnectCancelFunc)(void *arg);
+
+/**
+ * @brief Start a connection with cleanup for a pending request at loop shutdown.
+ *
+ * After successful submission, the loop delivers exactly one completion or
+ * cancellation callback (when supplied). A synchronous error leaves @p arg
+ * with the caller. The cancellation callback may release @p arg and must
+ * not submit new work to the closing loop.
+ */
+XCAPI(xErrno) xTcpConnectManaged(const char *host, uint16_t port, const xTcpConnectConf *conf,
+                                 xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel,
+                                 void *arg);
 
 /* ═══════════════════════════════════════════════════════════════════
  *  xTcpListener — async TCP listener
@@ -241,9 +256,9 @@ typedef void (*xTcpListenerFunc)(xTcpListener listener, xTcpConn conn, const str
  * @brief Create a TCP listener.
  *
  * Creates a socket, sets SO_REUSEADDR, binds, listens, and registers
- * with the event loop for accept events.
+ * with the current event loop for accept events. The listener retains
+ * the supplied TLS context until destruction.
  *
- * @param loop      Event loop (must not be NULL).
  * @param host      Bind address, or NULL for INADDR_ANY.
  * @param port      Port number.
  * @param conf      Listener configuration, or NULL for defaults.
@@ -256,10 +271,20 @@ XCAPI(xTcpListener) xTcpListenerCreate(const char *host, uint16_t port,
                                        void *arg);
 
 /**
+ * @brief Change the accept callback on the listener's event loop.
+ *
+ * For plain TCP, a NULL callback pauses acceptance, including the current
+ * accept batch. New connections stay in the kernel backlog until a callback
+ * is installed. A TLS listener requires a callback for pending handshakes.
+ * On error the previous callback and argument remain in effect.
+ */
+XCAPI(xErrno) xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg);
+
+/**
  * @brief Destroy a TCP listener.
  *
- * Closes the listening socket and stops accepting connections.
- * Already-established connections are not affected.
+ * May be called from the accept callback. Closes the listening socket and
+ * cancels pending TLS handshakes. Delivered connections stay with the caller.
  * Safe to call with NULL (no-op).
  *
  * @param listener  Listener to destroy, or NULL.

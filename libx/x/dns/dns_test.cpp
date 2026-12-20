@@ -434,6 +434,11 @@ static void capture_cb(xErrno err, const xDnsRecord *records, void *arg) {
   }
 }
 
+static void capture_and_stop(xErrno err, const xDnsRecord *records, void *arg) {
+  capture_cb(err, records, arg);
+  xEventLoopStop(xEventLoopCurrent());
+}
+
 TEST(DnsClient, ResolveA_8888) {
   if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
 
@@ -502,14 +507,24 @@ TEST(DnsClient, ResolveAAndAAAA_8888) {
 }
 
 TEST(DnsClient, CacheHitReturnsImmediately) {
-  if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
-
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);
   xEventLoopEnter(loop);
 
+  // Serve a record with a known TTL. An upstream answer could expire
+  // before the second lookup or point to a different canonical name.
+  xDnsZone zone = xDnsZoneCreate();
+  ASSERT_NE(zone, nullptr);
+  uint8_t ip[4] = {127, 0, 0, 1};
+  ASSERT_EQ(xDnsZoneAdd(zone, "cache.example", xDnsType_A, ip, 4, 300), xErrno_Ok);
+  xDnsServer server = xDnsServerCreate(nullptr);
+  ASSERT_NE(server, nullptr);
+  ASSERT_EQ(xDnsServerAddZone(server, zone), xErrno_Ok);
+  ASSERT_EQ(xDnsServerListen(server, "127.0.0.1", 0), xErrno_Ok);
+  char ns[32];
+  snprintf(ns, sizeof(ns), "127.0.0.1:%u", xDnsServerPort(server));
   xDnsClientConf conf = {};
-  conf.nameservers[0] = "8.8.8.8";
+  conf.nameservers[0] = ns;
   conf.timeout_ms     = 5000;
   conf.retries        = 1;
   conf.enable_cache   = 1;
@@ -519,21 +534,36 @@ TEST(DnsClient, CacheHitReturnsImmediately) {
 
   /* First query: network */
   DnsResult r1 = {};
-  xDnsClientDo(client, "example.com", xDnsType_A, capture_cb, &r1);
-  pump_loop(loop, 6000);
+  ASSERT_EQ(xDnsClientDo(client, "cache.example", xDnsType_A, capture_and_stop, &r1), xErrno_Ok);
+  EXPECT_FALSE(r1.fired);
+  pump_loop(loop, 2000);
+  xDnsServerDestroy(server);
+  xDnsZoneDestroy(zone);
   ASSERT_TRUE(r1.fired);
   ASSERT_EQ(r1.err, xErrno_Ok);
 
   /* Second query: should hit cache (callback fires synchronously). */
   DnsResult r2 = {};
-  xDnsClientDo(client, "example.com", xDnsType_A, capture_cb, &r2);
+  ASSERT_EQ(xDnsClientDo(client, "cache.example", xDnsType_A, capture_cb, &r2), xErrno_Ok);
   EXPECT_TRUE(r2.fired);
   EXPECT_EQ(r2.err, xErrno_Ok);
-  EXPECT_GE(r2.count, 1);
+  EXPECT_EQ(r2.count, 1);
+  EXPECT_EQ(r2.first_rdlen, sizeof(ip));
+  EXPECT_EQ(memcmp(r2.first_rdata, ip, sizeof(ip)), 0);
 
   xDnsClientDestroy(client);
   xEventLoopLeave();
   xEventLoopDestroy(loop);
+}
+
+static uint16_t bind_loopback(xSocket peer) {
+  sockaddr_in addr     = {};
+  addr.sin_family      = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len        = sizeof(addr);
+  if (bind(xSocketFd(peer), reinterpret_cast<sockaddr *>(&addr), len) < 0) return 0;
+  if (getsockname(xSocketFd(peer), reinterpret_cast<sockaddr *>(&addr), &len) < 0) return 0;
+  return ntohs(addr.sin_port);
 }
 
 TEST(DnsClient, TimeoutUnreachable) {
@@ -541,9 +571,16 @@ TEST(DnsClient, TimeoutUnreachable) {
   ASSERT_NE(loop, nullptr);
   xEventLoopEnter(loop);
 
-  /* 192.0.2.1 is TEST-NET-1 (RFC 5737) — should not respond. */
+  // A bound, silent loopback peer guarantees no DNS reply or ICMP refusal.
+  xSocket peer =
+    xSocketCreate(AF_INET, SOCK_DGRAM, 0, 0, [](xSocket, xEventMask, void *) {}, nullptr);
+  ASSERT_NE(peer, nullptr);
+  auto port = bind_loopback(peer);
+  ASSERT_GT(port, 0);
+  char ns[32];
+  snprintf(ns, sizeof(ns), "127.0.0.1:%u", port);
   xDnsClientConf conf = {};
-  conf.nameservers[0] = "192.0.2.1";
+  conf.nameservers[0] = ns;
   conf.timeout_ms     = 300;
   conf.retries        = 0;
   conf.enable_cache   = 0;
@@ -552,7 +589,7 @@ TEST(DnsClient, TimeoutUnreachable) {
   ASSERT_NE(client, nullptr);
 
   DnsResult res = {};
-  ASSERT_EQ(xDnsClientDo(client, "example.com", xDnsType_A, capture_cb, &res), xErrno_Ok);
+  ASSERT_EQ(xDnsClientDo(client, "example.com", xDnsType_A, capture_and_stop, &res), xErrno_Ok);
 
   pump_loop(loop, 2000);
   EXPECT_TRUE(res.fired);
@@ -560,81 +597,77 @@ TEST(DnsClient, TimeoutUnreachable) {
   EXPECT_EQ(res.count, 0);
 
   xDnsClientDestroy(client);
+  xSocketDestroy(peer);
   xEventLoopLeave();
   xEventLoopDestroy(loop);
 }
 
-/* Partial success: A resolves via real DNS, AAAA times out via unreachable
- * nameserver.  The client should return A records with xErrno_Ok.
- *
- * We use two nameservers: 8.8.8.8 (reachable) and 192.0.2.1 (unreachable,
- * RFC 5737 TEST-NET).  The client tries them in order — first query (A) goes
- * to 8.8.8.8 and succeeds; second query (AAAA) also goes to 8.8.8.8.  To
- * force a timeout on AAAA only, we use a local server that responds to A
- * but ignores AAAA. */
 TEST(DnsClient, PartialSuccessAResolvesAAAATimeout) {
-  if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
-
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);
   xEventLoopEnter(loop);
 
-  /* Set up a local DNS server that responds to A queries but ignores AAAA. */
-  xDnsZone zone = xDnsZoneCreate();
-  /* 93.184.216.34 = example.com's real IP */
-  uint8_t ip[4] = {93, 184, 216, 34};
-  xDnsZoneAdd(zone, "partial.example", xDnsType_A, ip, 4, 300);
-
-  xDnsServerConf sconf = {};
-  sconf.forwarder      = NULL; /* authoritative only — no AAAA → NXDOMAIN */
-  xDnsServer server    = xDnsServerCreate(&sconf);
-  ASSERT_NE(server, nullptr);
-  xDnsServerAddZone(server, zone);
-
-  uint16_t sport = 0;
-  {
-    int                fd  = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in sin = {};
-    sin.sin_family         = AF_INET;
-    sin.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
-    sin.sin_port           = 0;
-    bind(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin));
-    socklen_t slen = sizeof(sin);
-    getsockname(fd, reinterpret_cast<struct sockaddr *>(&sin), &slen);
-    sport = ntohs(sin.sin_port);
-    close(fd);
-  }
+  // Drain both queries, replying only to A so the AAAA timer actually fires.
+  bool saw_aaaa = false;
+  auto reply    = [](xSocket sock, xEventMask, void *arg) {
+    uint8_t buf[DNS_EDNS0_SIZE];
+    for (;;) {
+      sockaddr_storage source{};
+      auto            *addr = reinterpret_cast<sockaddr *>(&source);
+      socklen_t        len  = sizeof(source);
+      auto             n    = xSocketRecvFrom(sock, buf, sizeof(buf), addr, &len);
+      if (n < 0) break;
+      dns_header_t   header{};
+      dns_question_t question{};
+      xDnsRecord    *answers = nullptr;
+      ASSERT_EQ(dns_parse(buf, static_cast<size_t>(n), &header, &question, &answers), xErrno_Ok);
+      dns_records_free(answers);
+      if (question.qtype == DNS_QTYPE_AAAA) {
+        *static_cast<bool *>(arg) = true;
+        continue;
+      }
+      ASSERT_EQ(question.qtype, DNS_QTYPE_A);
+      uint8_t    ip[] = {127, 0, 0, 1};
+      xDnsRecord record{};
+      record.name     = question.name;
+      record.qtype    = question.qtype;
+      record.ttl      = 300;
+      record.rdata    = ip;
+      record.rdlength = sizeof(ip);
+      int size =
+        dns_build_response(buf, sizeof(buf), header.id, 0, record.name, record.qtype, &record);
+      ASSERT_GT(size, 0);
+      EXPECT_EQ(xSocketSendTo(sock, buf, static_cast<size_t>(size), addr, len), size);
+    }
+  };
+  xSocket peer = xSocketCreate(AF_INET, SOCK_DGRAM, 0, xEvent_Read, reply, &saw_aaaa);
+  ASSERT_NE(peer, nullptr);
+  auto sport = bind_loopback(peer);
   ASSERT_GT(sport, 0);
-  ASSERT_EQ(xDnsServerListen(server, "127.0.0.1", sport), xErrno_Ok);
 
-  /* Client queries the local server with A|AAAA.
-   * A: zone hit → returns IP
-   * AAAA: zone miss, no forwarder → NXDOMAIN (not a timeout, but partial) */
   xDnsClientConf cconf = {};
   char           ns[32];
   snprintf(ns, sizeof(ns), "127.0.0.1:%u", sport);
   cconf.nameservers[0] = ns;
-  cconf.timeout_ms     = 2000;
+  cconf.timeout_ms     = 300;
   cconf.retries        = 0;
   cconf.enable_cache   = 0;
 
   xDnsClient client = xDnsClientCreate(&cconf);
   ASSERT_NE(client, nullptr);
 
-  DnsResult res = {};
-  ASSERT_EQ(xDnsClientDo(client, "partial.example", (xDnsType)(xDnsType_A | xDnsType_AAAA),
-                         capture_cb, &res),
-            xErrno_Ok);
-
-  pump_loop(loop, 4000);
+  DnsResult res  = {};
+  auto      both = static_cast<xDnsType>(xDnsType_A | xDnsType_AAAA);
+  ASSERT_EQ(xDnsClientDo(client, "partial.example", both, capture_and_stop, &res), xErrno_Ok);
+  pump_loop(loop, 2000);
+  EXPECT_TRUE(saw_aaaa);
   EXPECT_TRUE(res.fired);
-  /* Should succeed — at least the A record was resolved */
   EXPECT_EQ(res.err, xErrno_Ok);
-  EXPECT_GE(res.count, 1);
+  EXPECT_EQ(res.count, 1);
   EXPECT_TRUE(res.has_a) << "A record should be present";
 
   xDnsClientDestroy(client);
-  xDnsServerDestroy(server);
+  xSocketDestroy(peer);
   xEventLoopLeave();
   xEventLoopDestroy(loop);
 }

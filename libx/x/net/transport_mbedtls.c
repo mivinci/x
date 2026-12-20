@@ -60,15 +60,7 @@
 XDEF_STRUCT(xTlsMbedTLS_) {
   mbedtls_ssl_context ssl;
   int                 fd;
-  /* Client-only fields (NULL/zero for server) */
-  mbedtls_ssl_config *owned_conf;
-  mbedtls_x509_crt   *owned_ca;
-  mbedtls_x509_crt   *owned_client_cert;
-  mbedtls_pk_context *owned_client_key;
-#if MBEDTLS_VERSION_NUMBER < 0x04000000
-  mbedtls_entropy_context  *owned_entropy;
-  mbedtls_ctr_drbg_context *owned_ctr_drbg;
-#endif
+  xTlsCtx             tls_ctx;
 };
 
 static int mbed_send_cb(void *ctx, const unsigned char *buf, size_t len) {
@@ -184,33 +176,7 @@ static void mbed_destroy(void *ctx) {
 #endif
   mbedtls_ssl_free(&t->ssl);
 
-  /* Free client-owned resources (NULL for server transport) */
-  if (t->owned_client_cert) {
-    mbedtls_x509_crt_free(t->owned_client_cert);
-    free(t->owned_client_cert);
-  }
-  if (t->owned_client_key) {
-    mbedtls_pk_free(t->owned_client_key);
-    free(t->owned_client_key);
-  }
-  if (t->owned_ca) {
-    mbedtls_x509_crt_free(t->owned_ca);
-    free(t->owned_ca);
-  }
-#if MBEDTLS_VERSION_NUMBER < 0x04000000
-  if (t->owned_ctr_drbg) {
-    mbedtls_ctr_drbg_free(t->owned_ctr_drbg);
-    free(t->owned_ctr_drbg);
-  }
-  if (t->owned_entropy) {
-    mbedtls_entropy_free(t->owned_entropy);
-    free(t->owned_entropy);
-  }
-#endif
-  if (t->owned_conf) {
-    mbedtls_ssl_config_free(t->owned_conf);
-    free(t->owned_conf);
-  }
+  xTlsCtxDestroy(t->tls_ctx);
   free(t);
 }
 
@@ -254,6 +220,7 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   }
 
   /* Set custom I/O callbacks using the raw fd */
+  t->tls_ctx = xTlsCtxRetain(tls_ctx);
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
 
   transport->read      = mbed_read;
@@ -280,16 +247,6 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
 
   t->fd = fd;
 
-  /* No owned resources — the shared xTlsCtx owns everything */
-  t->owned_conf        = NULL;
-  t->owned_ca          = NULL;
-  t->owned_client_cert = NULL;
-  t->owned_client_key  = NULL;
-#if MBEDTLS_VERSION_NUMBER < 0x04000000
-  t->owned_entropy  = NULL;
-  t->owned_ctr_drbg = NULL;
-#endif
-
   mbedtls_ssl_init(&t->ssl);
 
   int ret = mbedtls_ssl_setup(&t->ssl, client_conf);
@@ -308,6 +265,7 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   }
 
   /* Set custom I/O callbacks */
+  t->tls_ctx = xTlsCtxRetain(tls_ctx);
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
 
   /* Fill transport vtable */

@@ -18,6 +18,7 @@
 #if defined(_WIN32)
 
 #include "fs.h"
+#include "fs_private.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,11 +29,9 @@
 #include <sys/stat.h>
 #include <windows.h>
 
-#include <x/base/event.h>
-
 /* ────── Win32 helpers ──────────────────────────────────────────── */
 
-#define INVALID_FILE_HANDLE ((xFile)(intptr_t)-1)
+#define INVALID_FILE_HANDLE ((xFile)(intptr_t) - 1)
 
 static xFile win32_open(const char *path, int oflag, int mode) {
   DWORD access = 0;
@@ -66,11 +65,10 @@ static inline HANDLE xfile_to_handle(xFile f) {
 
 /* ───────────────────── Worker ───────────────────── */
 
-static void *fs_worker(void *arg) {
-  xFsReq *r = (xFsReq *)arg;
-  HANDLE  h;
-  BOOL    ok;
-  DWORD   n;
+void fs_execute(xFsReq *r) {
+  HANDLE h;
+  BOOL   ok;
+  DWORD  n;
 
   switch (r->op) {
   case xFsOpOpen: {
@@ -86,6 +84,7 @@ static void *fs_worker(void *arg) {
   }
 
   case xFsOpClose:
+    r->done = true;
     if (r->file && r->file != INVALID_FILE_HANDLE) {
       h         = xfile_to_handle(r->file);
       r->retval = CloseHandle(h) ? 0 : -1;
@@ -169,38 +168,6 @@ static void *fs_worker(void *arg) {
     r->retval = -1;
     break;
   }
-  return NULL;
-}
-
-/* ───────────────────── Async done callback ───────────────────── */
-
-static void fs_done(void *arg, void *result) {
-  (void)result;
-  xFsReq *r = (xFsReq *)arg;
-  if (r->cb) r->cb(r);
-}
-
-/* ───────────────────── Public API ───────────────────── */
-
-xErrno xFsReqSubmit(xFsReq *req) {
-  if (!req) return xErrno_InvalidArg;
-
-  if (!req->cb) {
-    /* Synchronous: run directly on calling thread */
-    fs_worker(req);
-    return req->result;
-  }
-
-  /* Async: offload to thread pool */
-  xWork w = xWorkSubmit(NULL, fs_worker, fs_done, NULL, req);
-  if (!w) return xErrno_NoMemory;
-  req->_work = w;
-  return xErrno_Pending;
-}
-
-xErrno xFsReqCancel(xFsReq *req) {
-  if (!req || !req->_work) return xErrno_InvalidArg;
-  return xWorkCancel((xWork)req->_work);
 }
 
 #endif /* _WIN32 */

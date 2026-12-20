@@ -503,8 +503,11 @@ static bool nat_probe_start_phase1(xNatProbe_ *p) {
     nat_probe_gen_txn_id(p->phase1_tests[i].txn_id);
   }
 
-  p->phase1_tests[0].sock = xSocketCreate(family, SOCK_DGRAM, 0, xEvent_Read,
-                                          nat_probe_phase1_on_readable, &p->phase1_tests[0]);
+  /* A second datagram can arrive between recvfrom returning EAGAIN and
+   * the poll backend checking whether the shared socket was drained. */
+  p->phase1_tests[0].sock =
+    xSocketCreate(family, SOCK_DGRAM, 0, xEvent_Read | xEvent_LevelTriggered,
+                  nat_probe_phase1_on_readable, &p->phase1_tests[0]);
   if (!p->phase1_tests[0].sock) {
     XDEBUGL0("[nat-probe] phase1: xSocketCreate failed");
     return false;

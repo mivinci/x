@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -108,10 +109,12 @@ TEST_F(DnsTest, ResolveLocalhost) {
 
 /* ───────────────────── Non-existent domain ───────────────────── */
 
-TEST_F(DnsTest, ResolveNonExistentDomain) {
+TEST_F(DnsTest, ResolveInvalidNameReturnsNotFound) {
   DnsCtx ctx;
 
-  xDnsQuery q = xDnsResolve("this.domain.does.not.exist.invalid", NULL, NULL, dns_callback, &ctx);
+  // A DNS label longer than 63 bytes fails even on wildcard resolvers.
+  const auto name = std::string(64, 'x') + ".invalid";
+  xDnsQuery  q    = xDnsResolve(name.c_str(), NULL, NULL, dns_callback, &ctx);
   ASSERT_NE(q, nullptr);
 
   RunUntilDone(ctx.called);
@@ -228,6 +231,26 @@ TEST_F(DnsTest, CancelPreventsCallback) {
 
 TEST_F(DnsTest, CancelNullIsSafe) {
   xDnsCancel(NULL); /* should not crash */
+}
+
+TEST_F(DnsTest, ManagedQueryReleasesContextExactlyOnce) {
+  struct Counts {
+    int completed;
+    int cancelled;
+  } counts{};
+  auto complete = [](xDnsResult *result, void *arg) {
+    ++static_cast<Counts *>(arg)->completed;
+    xDnsResultFree(result);
+  };
+  auto cancel = [](void *arg) { ++static_cast<Counts *>(arg)->cancelled; };
+  EXPECT_EQ(xDnsResolveManaged("", nullptr, nullptr, complete, cancel, &counts), nullptr);
+  ASSERT_NE(xDnsResolveManaged("127.0.0.1", nullptr, nullptr, complete, cancel, &counts), nullptr);
+  auto query = xDnsResolveManaged("127.0.0.1", nullptr, nullptr, complete, cancel, &counts);
+  ASSERT_NE(query, nullptr);
+  xDnsCancel(query);
+  xEventLoopRun(loop, X_RUN_DEFAULT);
+  EXPECT_EQ(counts.completed, 1);
+  EXPECT_EQ(counts.cancelled, 1);
 }
 
 /* ───────────────────── xDnsResultFree(NULL) is safe ───────────────────── */

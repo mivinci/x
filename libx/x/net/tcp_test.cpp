@@ -13,12 +13,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
 
 #include <x/base/io.h>
+#include <x/base/test_helper.h>
 #include <x/net/tcp.h>
 #include <x/net/transport.h>
 
@@ -68,18 +71,21 @@ protected:
     if (loop) xEventLoopDestroy(loop);
   }
 
-  void RunUntilDone(std::atomic<bool> &done, int timeout_ms = 10000) {
+  template <class Context> void RunUntilConnected(Context &ctx) {
     std::thread runner([&]() {
       xEventLoopEnter(loop);
       xEventLoopRun(loop, X_RUN_DEFAULT);
       xEventLoopLeave();
     });
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    auto deadline = std::chrono::steady_clock::now() + ms(10000);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (ctx.connect_done.load() && ctx.accept_done.load()) break;
       sleep_ms(10);
     }
 
+    // Join before accessing or destroying any resource registered with
+    // the loop. A completion flag can be set in the middle of dispatch.
     xEventLoopStop(loop);
     runner.join();
   }
@@ -155,17 +161,7 @@ TEST_F(TcpTest, LoopbackPlainTcp) {
   ASSERT_EQ(err, xErrno_Ok);
 
   /* Run event loop until both sides are done */
-  std::thread runner([&]() {
-    xEventLoopEnter(loop);
-    xEventLoopRun(loop, X_RUN_DEFAULT);
-    xEventLoopLeave();
-  });
-
-  auto deadline = std::chrono::steady_clock::now() + ms(10000);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (ctx.connect_done.load() && ctx.accept_done.load()) break;
-    sleep_ms(10);
-  }
+  RunUntilConnected(ctx);
 
   EXPECT_TRUE(ctx.connect_done.load());
   EXPECT_TRUE(ctx.accept_done.load());
@@ -202,9 +198,6 @@ TEST_F(TcpTest, LoopbackPlainTcp) {
   if (ctx.client_conn) xTcpConnClose(ctx.client_conn);
   if (ctx.server_conn) xTcpConnClose(ctx.server_conn);
   xTcpListenerDestroy(listener);
-
-  xEventLoopStop(loop);
-  runner.join();
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -225,58 +218,170 @@ static void timeout_connect_cb(xTcpConn conn, xErrno err, void *arg) {
   ctx->done.store(true, std::memory_order_release);
 }
 
+static uint16_t listener_port(xTcpListener listener) {
+  sockaddr_in address{};
+  socklen_t   len = sizeof(address);
+  if (getsockname(xSocketFd(xTcpListenerSocket(listener)), reinterpret_cast<sockaddr *>(&address),
+                  &len) < 0)
+    return 0;
+  return ntohs(address.sin_port);
+}
+
+static int connect_loopback(uint16_t port) {
+  sockaddr_in address{};
+  address.sin_family      = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port        = htons(port);
+  int client              = socket(AF_INET, SOCK_STREAM, 0);
+  if (client < 0) return -1;
+  if (connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
+    close(client);
+    return -1;
+  }
+  return client;
+}
+
+TEST_F(TcpTest, AcceptCallbackCanCloseTheListener) {
+  int  calls    = 0;
+  auto accepted = [](xTcpListener listener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    xTcpListenerDestroy(listener);
+    xTcpConnClose(conn);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accepted, &calls);
+  ASSERT_NE(listener, nullptr);
+  int client = connect_loopback(listener_port(listener));
+  ASSERT_GE(client, 0);
+  xEventLoopRun(loop, X_RUN_WAIT);
+  close(client);
+  if (!calls) xTcpListenerDestroy(listener);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(TcpTest, AcceptDrainsQueuedConnectionsInOneIteration) {
+  int  calls    = 0;
+  auto accepted = [](xTcpListener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    xTcpConnClose(conn);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accepted, &calls);
+  ASSERT_NE(listener, nullptr);
+  const auto port = listener_port(listener);
+  int        clients[3];
+  for (int &client : clients) {
+    client = connect_loopback(port);
+    ASSERT_GE(client, 0);
+  }
+  xEventLoopRun(loop, X_RUN_WAIT);
+  EXPECT_EQ(calls, 3);
+  xTcpListenerDestroy(listener);
+  for (int client : clients)
+    close(client);
+}
+
+TEST_F(TcpTest, PausingInTheCallbackPreservesTheRemainingBacklog) {
+  int  first = 0;
+  auto pause = [](xTcpListener listener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    xTcpConnClose(conn);
+    EXPECT_EQ(xTcpListenerSetCallback(listener, nullptr, nullptr), xErrno_Ok);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, pause, &first);
+  ASSERT_NE(listener, nullptr);
+  int clients[3];
+  for (int &client : clients) {
+    client = connect_loopback(listener_port(listener));
+    ASSERT_GE(client, 0);
+  }
+  run_for(loop, 15);
+  EXPECT_EQ(first, 1);
+  int  rest   = 0;
+  auto resume = [](xTcpListener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    xTcpConnClose(conn);
+  };
+  ASSERT_EQ(xTcpListenerSetCallback(listener, resume, &rest), xErrno_Ok);
+  run_for(loop, 15);
+  EXPECT_EQ(rest, 2);
+  xTcpListenerDestroy(listener);
+  for (int client : clients)
+    close(client);
+}
+
+#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+TEST_F(TcpTest, TlsAcceptClosesPendingHandshakesButKeepsDeliveredConnection) {
+  char dir[] = "/tmp/xnet-tls-XXXXXX";
+  ASSERT_NE(mkdtemp(dir), nullptr);
+  const auto cert    = std::string(dir) + "/cert.pem";
+  const auto key     = std::string(dir) + "/key.pem";
+  const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost "
+                       "-addext subjectAltName=DNS:localhost -keyout " +
+                       key + " -out " + cert + " 2>/dev/null";
+  int      status = std::system(command.c_str());
+  xTlsConf server{};
+  server.cert        = cert.c_str();
+  server.key         = key.c_str();
+  server.skip_verify = 1;
+  xTlsConf client{};
+  client.ca = cert.c_str();
+  xTcpListenerConf listen_conf{};
+  xTcpConnectConf  connect_conf{};
+  listen_conf.tls_ctx  = xTlsCtxCreate(&server);
+  connect_conf.tls_ctx = xTlsCtxCreate(&client);
+  unlink(cert.c_str());
+  unlink(key.c_str());
+  rmdir(dir);
+  ASSERT_EQ(status, 0);
+  ASSERT_NE(listen_conf.tls_ctx, nullptr);
+  ASSERT_NE(connect_conf.tls_ctx, nullptr);
+
+  LoopbackCtx ctx;
+  auto accepted = [](xTcpListener listener, xTcpConn conn, const sockaddr *addr, socklen_t len,
+                     void *arg) {
+    loopback_accept_cb(listener, conn, addr, len, arg);
+    xTcpListenerDestroy(listener);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, &listen_conf, accepted, &ctx);
+  xTlsCtxDestroy(listen_conf.tls_ctx);
+  ASSERT_NE(listener, nullptr);
+  const auto port = listener_port(listener);
+  int        idle = connect_loopback(port);
+  ASSERT_GE(idle, 0);
+  xEventLoopRun(loop, X_RUN_WAIT);
+  EXPECT_FALSE(ctx.accept_done.load());
+
+  auto err = xTcpConnect("localhost", port, &connect_conf, loopback_connect_cb, &ctx);
+  xTlsCtxDestroy(connect_conf.tls_ctx);
+  ASSERT_EQ(err, xErrno_Ok);
+  RunUntilConnected(ctx);
+  EXPECT_TRUE(ctx.accept_done.load());
+  EXPECT_TRUE(ctx.connect_done.load());
+  EXPECT_EQ(ctx.connect_err, xErrno_Ok);
+  if (!ctx.accept_done.load()) xTcpListenerDestroy(listener);
+  if (ctx.server_conn) EXPECT_EQ(xTcpConnSend(ctx.server_conn, "ok", 2), 2);
+  xTcpConnClose(ctx.client_conn);
+  xTcpConnClose(ctx.server_conn);
+  // The idle peer has sent no ClientHello. Its server socket must already be gone.
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  close(idle);
+}
+#endif
+
 TEST_F(TcpTest, ConnectTimeout) {
   TimeoutCtx ctx;
 
-  /* Create a listening socket with backlog=0 and fill it up,
-   * so subsequent connects will hang (SYN queue full).
-   * This is the most reliable way to test connect timeout. */
-  int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(listen_fd, 0);
-
-  struct sockaddr_in addr = {};
-  addr.sin_family         = AF_INET;
-  addr.sin_addr.s_addr    = htonl(INADDR_LOOPBACK);
-  addr.sin_port           = 0;
-  ASSERT_EQ(bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
-
-  socklen_t alen = sizeof(addr);
-  getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &alen);
-  uint16_t port = ntohs(addr.sin_port);
-
-  /* Listen with backlog=1 */
-  ASSERT_EQ(listen(listen_fd, 1), 0);
-
-  /* Fill the backlog with a dummy connection */
-  int dummy_fd = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(dummy_fd, 0);
-  int err = connect(dummy_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
-  (void)err;
-
-  /* Another dummy to overflow */
-  int dummy_fd2 = socket(AF_INET, SOCK_STREAM, 0);
-  ASSERT_GE(dummy_fd2, 0);
-  err = connect(dummy_fd2, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
-  (void)err;
-
-  /* Now try to connect with a short timeout - should timeout */
+  // Leave the DNS completion queued until the deadline has elapsed.
+  // The initial timer pass must cancel it before any socket is opened.
   xTcpConnectConf conf = {};
-  conf.timeout_ms      = 500;
-
-  err = xTcpConnect("127.0.0.1", port, &conf, timeout_connect_cb, &ctx);
-  ASSERT_EQ(err, xErrno_Ok);
-  RunUntilDone(ctx.done, 5000);
+  conf.timeout_ms      = 5;
+  ASSERT_EQ(xTcpConnect("127.0.0.1", 1, &conf, timeout_connect_cb, &ctx), xErrno_Ok);
+  sleep_ms(10);
+  xEventLoopRun(loop, X_RUN_DEFAULT);
 
   EXPECT_TRUE(ctx.done.load());
-  /* The connection should have failed (timeout or refused) */
-  EXPECT_NE(ctx.err, xErrno_Ok);
-  if (ctx.conn) {
-    xTcpConnClose(ctx.conn);
-  }
-
-  close(dummy_fd2);
-  close(dummy_fd);
-  close(listen_fd);
+  EXPECT_EQ(ctx.err, xErrno_Timeout);
+  EXPECT_EQ(ctx.conn, nullptr);
+  if (ctx.conn) xTcpConnClose(ctx.conn);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -291,6 +396,26 @@ TEST_F(TcpTest, ConnectNullArgs) {
   EXPECT_EQ(xTcpConnect(nullptr, 80, nullptr, noop, nullptr), xErrno_InvalidArg);
   EXPECT_EQ(xTcpConnect("host", 80, nullptr, nullptr, nullptr), xErrno_InvalidArg);
   xEventLoopEnter(loop);
+}
+
+TEST(TcpConnectManagedTest, SubmissionAndShutdownTransferOwnershipExactlyOnce) {
+  int  releases = 0;
+  auto complete = [](xTcpConn conn, xErrno, void *) {
+    if (conn) xTcpConnClose(conn);
+    ADD_FAILURE() << "shutdown dispatched a user completion";
+  };
+  auto cleanup = [](void *arg) { ++*static_cast<int *>(arg); };
+  EXPECT_EQ(xTcpConnectManaged("127.0.0.1", 1, nullptr, complete, cleanup, &releases),
+            xErrno_InvalidArg);
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  EXPECT_NE(xTcpConnectManaged("", 1, nullptr, complete, cleanup, &releases), xErrno_Ok);
+  ASSERT_EQ(xTcpConnectManaged("127.0.0.1", 1, nullptr, complete, cleanup, &releases), xErrno_Ok);
+  xEventLoopLeave();
+  EXPECT_EQ(releases, 0);
+  xEventLoopDestroy(loop);
+  EXPECT_EQ(releases, 1);
 }
 
 TEST_F(TcpTest, ListenerNullArgs) {
@@ -344,17 +469,7 @@ TEST_F(TcpTest, TakeSocketAndTransport) {
   xErrno err = xTcpConnect("127.0.0.1", port, nullptr, transfer_connect_cb, &ctx);
   ASSERT_EQ(err, xErrno_Ok);
 
-  std::thread runner([&]() {
-    xEventLoopEnter(loop);
-    xEventLoopRun(loop, X_RUN_DEFAULT);
-    xEventLoopLeave();
-  });
-
-  auto deadline = std::chrono::steady_clock::now() + ms(10000);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (ctx.connect_done.load() && ctx.accept_done.load()) break;
-    sleep_ms(10);
-  }
+  RunUntilConnected(ctx);
 
   EXPECT_TRUE(ctx.connect_done.load());
   EXPECT_EQ(ctx.connect_err, xErrno_Ok);
@@ -382,9 +497,6 @@ TEST_F(TcpTest, TakeSocketAndTransport) {
 
   if (ctx.server_conn) xTcpConnClose(ctx.server_conn);
   xTcpListenerDestroy(listener);
-
-  xEventLoopStop(loop);
-  runner.join();
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -479,17 +591,7 @@ TEST_F(TcpTest, ReaderWriterAdapterLoopback) {
   xErrno err = xTcpConnect("127.0.0.1", port, nullptr, adapter_connect_cb, &ctx);
   ASSERT_EQ(err, xErrno_Ok);
 
-  std::thread runner([&]() {
-    xEventLoopEnter(loop);
-    xEventLoopRun(loop, X_RUN_DEFAULT);
-    xEventLoopLeave();
-  });
-
-  auto deadline = std::chrono::steady_clock::now() + ms(10000);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (ctx.connect_done.load() && ctx.accept_done.load()) break;
-    sleep_ms(10);
-  }
+  RunUntilConnected(ctx);
 
   ASSERT_TRUE(ctx.connect_done.load());
   ASSERT_TRUE(ctx.accept_done.load());
@@ -531,7 +633,4 @@ TEST_F(TcpTest, ReaderWriterAdapterLoopback) {
   xTcpConnClose(ctx.client_conn);
   xTcpConnClose(ctx.server_conn);
   xTcpListenerDestroy(listener);
-
-  xEventLoopStop(loop);
-  runner.join();
 }

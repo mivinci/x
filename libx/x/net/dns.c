@@ -26,8 +26,9 @@ struct xDnsRequest_ {
   struct addrinfo hints;
 
   /* Callback (immutable after creation) */
-  xDnsCallback callback;
-  void        *arg;
+  xDnsCallback   callback;
+  xDnsCancelFunc on_cancel;
+  void          *arg;
 
   /* Work handle for xWorkCancel() */
   xWork work;
@@ -181,6 +182,7 @@ static void dns_done_fn(void *arg, void *work_result) {
 static void dns_on_cancel(void *arg, void *result) {
   struct xDnsRequest_ *req = (struct xDnsRequest_ *)arg;
   if (result) xDnsResultFree((xDnsResult *)result);
+  if (req->on_cancel) req->on_cancel(req->arg);
   free(req->hostname);
   free(req->service);
   free(req);
@@ -190,6 +192,12 @@ static void dns_on_cancel(void *arg, void *result) {
 
 xDnsQuery xDnsResolve(const char *hostname, const char *service, const struct addrinfo *hints,
                       xDnsCallback callback, void *arg) {
+  return xDnsResolveManaged(hostname, service, hints, callback, NULL, arg);
+}
+
+xDnsQuery xDnsResolveManaged(const char *hostname, const char *service,
+                             const struct addrinfo *hints, xDnsCallback callback,
+                             xDnsCancelFunc on_cancel, void *arg) {
   xEventLoop loop = xEventLoopCurrent();
   if (!loop || !hostname || !hostname[0] || !callback) {
     return NULL;
@@ -215,8 +223,9 @@ xDnsQuery xDnsResolve(const char *hostname, const char *service, const struct ad
     req->hints.ai_socktype = SOCK_STREAM;
   }
 
-  req->callback = callback;
-  req->arg      = arg;
+  req->callback  = callback;
+  req->on_cancel = on_cancel;
+  req->arg       = arg;
 
   req->work = xWorkSubmit(NULL, dns_work_fn, dns_done_fn, dns_on_cancel, req);
   if (!req->work) goto fail;

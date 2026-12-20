@@ -10,6 +10,7 @@
  */
 
 #include "tcp_private.h"
+#include "tls_private.h"
 #include "transport_private.h"
 
 #include <errno.h>
@@ -35,7 +36,6 @@ XDEF_ENUM(xTcpConnectPhase_){
   xTcpConnectPhase_Dns,
   xTcpConnectPhase_TcpConnect,
   xTcpConnectPhase_TlsHandshake,
-  xTcpConnectPhase_Done,
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -44,22 +44,18 @@ XDEF_ENUM(xTcpConnectPhase_){
  */
 
 XDEF_STRUCT(xTcpConnector_) {
-  xEventLoop      loop;
-  xTcpConnectFunc callback;
-  void           *user_arg;
+  xTcpConnectFunc       callback;
+  xTcpConnectCancelFunc on_cancel;
+  void                 *user_arg;
 
   /* Config */
   xTcpConnectConf conf;
   char           *host;
-  uint16_t        port;
-
-  /* TLS context (shared or auto-created) */
-  xTlsCtx tls_ctx;
-  int     owns_tls_ctx; /**< Non-zero if we created tls_ctx internally */
 
   /* DNS */
   xDnsQuery   dns_query;
   xDnsResult *dns_result;
+  xDnsAddr   *next_addr;
 
   /* Socket */
   xSocket sock;
@@ -87,9 +83,6 @@ static void connector_dns_cb(xDnsResult *result, void *arg);
 static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg);
 static void connector_timeout_cb(void *arg);
 static void connector_do_tcp_connect(xTcpConnector_ *c);
-static void connector_do_tls_handshake(xTcpConnector_ *c);
-static void connector_on_writable(xTcpConnector_ *c);
-static void connector_on_readable(xTcpConnector_ *c);
 
 /* No-op callback to detach connector from socket before ownership transfer */
 static void noop_sock_cb(xSocket sock, xEventMask mask, void *arg) {
@@ -126,10 +119,7 @@ static void connector_destroy(xTcpConnector_ *c) {
     xSocketDestroy(c->sock);
     c->sock = NULL;
   }
-  if (c->owns_tls_ctx && c->tls_ctx) {
-    xTlsCtxDestroy(c->tls_ctx);
-    c->tls_ctx = NULL;
-  }
+  xTlsCtxDestroy(c->conf.tls_ctx);
   free(c->host);
   free(c);
 }
@@ -200,6 +190,19 @@ static void connector_timeout_cb(void *arg) {
   connector_fail(c, xErrno_Timeout);
 }
 
+/* An ordinary timer's cleanup only runs on loop destruction. Explicit
+ * stop on a successful or failed connection leaves cleanup to that path. */
+static void connector_shutdown_cb(void *arg) {
+  xTcpConnector_       *c        = (xTcpConnector_ *)arg;
+  xTcpConnectCancelFunc cancel   = c->on_cancel;
+  void                 *user_arg = c->user_arg;
+  c->timer                       = NULL;
+  /* The loop discards DNS completions and reclaims their work separately. */
+  c->dns_query = NULL;
+  connector_destroy(c);
+  if (cancel) cancel(user_arg);
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  *  DNS callback
  * ═══════════════════════════════════════════════════════════════════
@@ -209,6 +212,10 @@ static void connector_dns_cb(xDnsResult *result, void *arg) {
   xTcpConnector_ *c = (xTcpConnector_ *)arg;
   c->dns_query      = NULL;
 
+  if (!result) {
+    connector_fail(c, xErrno_NoMemory);
+    return;
+  }
   if (result->error != xErrno_Ok || !result->addrs) {
     xErrno err = result->error != xErrno_Ok ? result->error : xErrno_DnsError;
     xDnsResultFree(result);
@@ -217,6 +224,7 @@ static void connector_dns_cb(xDnsResult *result, void *arg) {
   }
 
   c->dns_result = result;
+  c->next_addr  = result->addrs;
   c->phase      = xTcpConnectPhase_TcpConnect;
   connector_do_tcp_connect(c);
 }
@@ -226,161 +234,82 @@ static void connector_dns_cb(xDnsResult *result, void *arg) {
  * ═══════════════════════════════════════════════════════════════════
  */
 
-static void connector_do_tcp_connect(xTcpConnector_ *c) {
-  xDnsAddr *addr = c->dns_result->addrs;
-
-  /* Create socket */
-  c->sock = xSocketCreate(addr->family, SOCK_STREAM, 0, xEvent_Write, connector_sock_cb, c);
-  if (!c->sock) {
-    connector_fail(c, xErrno_SysError);
-    return;
-  }
-
-  c->fd = xSocketFd(c->sock);
-
-  /* Initiate async connect */
-  int ret = connect(c->fd, (struct sockaddr *)&addr->addr, addr->addrlen);
-  if (ret == 0) {
-    /* Connected immediately (unlikely for TCP) */
-    if (c->conf.tls || c->conf.tls_ctx) {
-      c->phase = xTcpConnectPhase_TlsHandshake;
-      connector_do_tls_handshake(c);
-    } else {
-      xTransportPlainInit(&c->transport, c->fd);
-      if (!c->transport.read) {
-        connector_fail(c, xErrno_NoMemory);
-        return;
-      }
-      connector_succeed(c);
-    }
-  } else if (errno == EINPROGRESS) {
-    /* Normal: wait for writable event */
-  } else {
-    connector_fail(c, xErrno_SysError);
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  TLS handshake
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_do_tls_handshake(xTcpConnector_ *c) {
-  /* Resolve TLS context: prefer tls_ctx, fall back to creating from tls conf */
-  if (!c->tls_ctx) {
-    if (c->conf.tls_ctx) {
-      c->tls_ctx      = c->conf.tls_ctx;
-      c->owns_tls_ctx = 0;
-    } else if (c->conf.tls) {
-      c->tls_ctx = xTlsCtxCreate(c->conf.tls);
-      if (!c->tls_ctx) {
-        connector_fail(c, xErrno_SysError);
-        return;
-      }
-      c->owns_tls_ctx = 1;
-    }
-  }
-
-  if (xTransportTlsClientInit(&c->transport, c->tls_ctx, c->host, c->fd) < 0) {
-    connector_fail(c, xErrno_SysError);
-    return;
-  }
-
-  /* Drive the handshake */
-  int result = c->transport.handshake(c->transport.ctx);
+static void connector_drive_handshake(xTcpConnector_ *c) {
+  int        result = c->transport.handshake(c->transport.ctx);
+  xEventMask mask;
   switch (result) {
   case xTransportResult_Done:
     connector_succeed(c);
-    break;
+    return;
   case xTransportResult_WantRead:
-    xSocketSetMask(c->sock, xEvent_Read);
+    mask = xEvent_Read;
     break;
   case xTransportResult_WantWrite:
-    xSocketSetMask(c->sock, xEvent_Write);
+    mask = xEvent_Write;
     break;
   default:
     connector_fail(c, xErrno_SysError);
-    break;
+    return;
   }
+  if (xSocketSetMask(c->sock, mask) != xErrno_Ok) connector_fail(c, xErrno_SysError);
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Socket event handlers
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_on_writable(xTcpConnector_ *c) {
-  if (c->phase == xTcpConnectPhase_TcpConnect) {
-    /* TCP connect completed: check for errors */
-    int       err    = 0;
-    socklen_t errlen = sizeof(err);
-    getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
-    if (err != 0) {
+static void connector_connected(xTcpConnector_ *c) {
+  if (c->conf.tls_ctx) {
+    c->phase = xTcpConnectPhase_TlsHandshake;
+    if (xTransportTlsClientInit(&c->transport, c->conf.tls_ctx, c->host, c->fd) < 0) {
       connector_fail(c, xErrno_SysError);
       return;
     }
-
-    if (c->conf.tls || c->conf.tls_ctx) {
-      c->phase = xTcpConnectPhase_TlsHandshake;
-      connector_do_tls_handshake(c);
-    } else {
-      xTransportPlainInit(&c->transport, c->fd);
-      if (!c->transport.read) {
-        connector_fail(c, xErrno_NoMemory);
-        return;
-      }
-      connector_succeed(c);
-    }
+    connector_drive_handshake(c);
     return;
   }
 
-  if (c->phase == xTcpConnectPhase_TlsHandshake) {
-    int result = c->transport.handshake(c->transport.ctx);
-    switch (result) {
-    case xTransportResult_Done:
-      connector_succeed(c);
-      break;
-    case xTransportResult_WantRead:
-      xSocketSetMask(c->sock, xEvent_Read);
-      break;
-    case xTransportResult_WantWrite:
-      xSocketSetMask(c->sock, xEvent_Write);
-      break;
-    default:
-      connector_fail(c, xErrno_SysError);
-      break;
-    }
+  xTransportPlainInit(&c->transport, c->fd);
+  if (!c->transport.read) {
+    connector_fail(c, xErrno_NoMemory);
     return;
   }
+  connector_succeed(c);
 }
 
-static void connector_on_readable(xTcpConnector_ *c) {
-  if (c->phase == xTcpConnectPhase_TlsHandshake) {
-    int result = c->transport.handshake(c->transport.ctx);
-    switch (result) {
-    case xTransportResult_Done:
-      connector_succeed(c);
-      break;
-    case xTransportResult_WantRead:
-      xSocketSetMask(c->sock, xEvent_Read);
-      break;
-    case xTransportResult_WantWrite:
-      xSocketSetMask(c->sock, xEvent_Write);
-      break;
-    default:
-      connector_fail(c, xErrno_SysError);
-      break;
+static void connector_do_tcp_connect(xTcpConnector_ *c) {
+  /* All candidates share the original host name and the single connect
+   * deadline. Only TCP connection errors advance to the next address. */
+  while (c->next_addr) {
+    xDnsAddr *addr = c->next_addr;
+    c->next_addr   = addr->next;
+    c->sock = xSocketCreate(addr->family, SOCK_STREAM, 0, xEvent_Write, connector_sock_cb, c);
+    if (!c->sock) continue;
+    c->fd = xSocketFd(c->sock);
+    if (connect(c->fd, (struct sockaddr *)&addr->addr, addr->addrlen) == 0) {
+      connector_connected(c);
+      return;
     }
-    return;
+    if (errno == EINPROGRESS) return;
+    xSocketDestroy(c->sock);
+    c->sock = NULL;
   }
+  connector_fail(c, xErrno_SysError);
 }
 
 static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg) {
   xTcpConnector_ *c = (xTcpConnector_ *)arg;
-  (void)sock;
+  if (c->phase == xTcpConnectPhase_TlsHandshake) {
+    connector_drive_handshake(c);
+    return;
+  }
+  if (!(mask & xEvent_Write)) return;
 
-  if (mask & xEvent_Write) connector_on_writable(c);
-  if (mask & xEvent_Read) connector_on_readable(c);
+  int       err = 0;
+  socklen_t len = sizeof(err);
+  if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+    xSocketDestroy(sock);
+    c->sock = NULL;
+    connector_do_tcp_connect(c);
+    return;
+  }
+  connector_connected(c);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -390,17 +319,21 @@ static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg) {
 
 xErrno xTcpConnect(const char *host, uint16_t port, const xTcpConnectConf *conf,
                    xTcpConnectFunc callback, void *arg) {
+  return xTcpConnectManaged(host, port, conf, callback, NULL, arg);
+}
+
+xErrno xTcpConnectManaged(const char *host, uint16_t port, const xTcpConnectConf *conf,
+                          xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg) {
   xEventLoop loop = xEventLoopCurrent();
   if (!loop || !host || !callback) return xErrno_InvalidArg;
 
   xTcpConnector_ *c = (xTcpConnector_ *)calloc(1, sizeof(xTcpConnector_));
   if (!c) return xErrno_NoMemory;
 
-  c->loop     = loop;
-  c->callback = callback;
-  c->user_arg = arg;
-  c->port     = port;
-  c->phase    = xTcpConnectPhase_Dns;
+  c->callback  = callback;
+  c->on_cancel = on_cancel;
+  c->user_arg  = arg;
+  c->phase     = xTcpConnectPhase_Dns;
 
   /* Copy host string */
   c->host = strdup(host);
@@ -409,16 +342,29 @@ xErrno xTcpConnect(const char *host, uint16_t port, const xTcpConnectConf *conf,
     return xErrno_NoMemory;
   }
 
-  /* Copy config (or use defaults) */
+  /* The submitter can release both the configuration and its context
+   * immediately. A successful transport takes its own reference. */
   if (conf) {
-    c->conf = *conf;
-  } else {
-    memset(&c->conf, 0, sizeof(c->conf));
+    c->conf     = *conf;
+    c->conf.tls = NULL;
+    if (conf->tls_ctx) {
+      c->conf.tls_ctx = xTlsCtxRetain(conf->tls_ctx);
+    } else if (conf->tls) {
+      c->conf.tls_ctx = xTlsCtxCreate(conf->tls);
+      if (!c->conf.tls_ctx) {
+        connector_destroy(c);
+        return xErrno_SysError;
+      }
+    }
   }
 
   /* Set timeout */
   int timeout_ms = c->conf.timeout_ms > 0 ? c->conf.timeout_ms : XTCP_DEFAULT_TIMEOUT_MS;
-  c->timer       = xTimerStart(connector_timeout_cb, c, NULL, (uint64_t)timeout_ms, 0);
+  c->timer = xTimerStart(connector_timeout_cb, c, connector_shutdown_cb, (uint64_t)timeout_ms, 0);
+  if (!c->timer) {
+    connector_destroy(c);
+    return xErrno_NoMemory;
+  }
 
   /* Start DNS resolution */
   char port_str[8];

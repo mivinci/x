@@ -122,6 +122,7 @@ xDnsClientDestroy
 xDnsClientDo
 xDnsClientReloadHosts
 xDnsResolve
+xDnsResolveManaged
 xDnsResultFree
 xDnsServerAddZone
 xDnsServerCreate
@@ -189,6 +190,7 @@ xFiberProcArg
 xFree
 xFsReqCancel
 xFsReqSubmit
+xFsReqSubmitManaged
 xHashVtableMd5
 xHashVtableSha1
 xHashVtableSha256
@@ -527,8 +529,10 @@ xTcpConnTakeTransport
 xTcpConnTransport
 xTcpConnWriter
 xTcpConnect
+xTcpConnectManaged
 xTcpListenerCreate
 xTcpListenerDestroy
+xTcpListenerSetCallback
 xTcpListenerSocket
 xThreadCreate
 xThreadJoin

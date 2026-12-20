@@ -32,10 +32,10 @@
  */
 
 XDEF_STRUCT(xTlsOpenSSL_) {
-  SSL     *ssl;
-  SSL_CTX *owned_ctx; /**< Non-NULL only for client (per-conn CTX) */
-  int      fd;
-  char     alpn_result[16];
+  SSL    *ssl;
+  xTlsCtx tls_ctx; /**< Keeps the ALPN callback data alive through SSL_free. */
+  int     fd;
+  char    alpn_result[16];
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -140,8 +140,7 @@ static void openssl_destroy(void *ctx) {
     ERR_clear_error();
     SSL_free(t->ssl);
   }
-  /* Client transport owns its SSL_CTX; server transport does not */
-  if (t->owned_ctx) SSL_CTX_free(t->owned_ctx);
+  xTlsCtxDestroy(t->tls_ctx);
   free(t);
 }
 
@@ -183,7 +182,7 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   SSL_set_accept_state(ssl);
 
   t->ssl            = ssl;
-  t->owned_ctx      = NULL; /* Server does NOT own the SSL_CTX */
+  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->fd             = fd;
   t->alpn_result[0] = '\0';
 
@@ -230,7 +229,7 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   }
 
   t->ssl            = ssl;
-  t->owned_ctx      = NULL; /* Client no longer owns the SSL_CTX */
+  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->fd             = fd;
   t->alpn_result[0] = '\0';
 
