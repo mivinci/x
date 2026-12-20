@@ -21,6 +21,7 @@
 #define XPP_ALLOCATOR_H
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <new>
 #include <type_traits>
@@ -62,10 +63,13 @@ struct Layout {
 
 struct GlobalAllocator {
   Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
-#if __cplusplus >= 201703L || (defined(_MSC_VER) && _MSVC_LANG >= 201703L)
-    void *p = ::operator new(layout.size, std::align_val_t(layout.align), std::nothrow);
+    // Box and Own also adopt pointers from new T. Match the overload
+    // selected by that expression for both ordinary and extended alignment.
+#if defined(__cpp_aligned_new)
+    void *p = layout.align > __STDCPP_DEFAULT_NEW_ALIGNMENT__
+                ? ::operator new(layout.size, std::align_val_t(layout.align), std::nothrow)
+                : ::operator new(layout.size, std::nothrow);
 #else
-    (void)layout.align;
     void *p = ::operator new(layout.size, std::nothrow);
 #endif
     if (!p) return Result<Span<uint8_t>, AllocError>(err, AllocError{});
@@ -74,16 +78,15 @@ struct GlobalAllocator {
   }
 
   void deallocate(void *ptr, Layout layout) const {
-    (void)layout;
-#if __cplusplus >= 201703L || (defined(_MSC_VER) && _MSVC_LANG >= 201703L)
-    /* Unsized aligned form: the sized-aligned overload
-     * (void*, size_t, align_val_t) is not declared by default on
-     * clang + libstdc++ (they gate it behind -fsized-deallocation /
-     * __cpp_sized_deallocation), while gcc and libc++ provide it. */
-    ::operator delete(ptr, std::align_val_t(layout.align));
+#if defined(__cpp_aligned_new)
+    if (layout.align > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+      ::operator delete(ptr, std::align_val_t(layout.align));
+      return;
+    }
 #else
-    ::operator delete(ptr);
+    (void)layout;
 #endif
+    ::operator delete(ptr);
   }
 };
 
@@ -132,7 +135,7 @@ struct FirstIsAlloc<Allocator, First, Rest...>
 /* ── destroy_and_dealloc — helper for Box/Own dtors ───────────────── */
 // Calls ~T() (if T is not void) then alloc.deallocate(ptr, Layout::of<T>()).
 // For T = void, skips the destructor and uses Layout{0, 1} as a sentinel
-// (GlobalAllocator::deallocate ignores the layout for the actual free).
+// for storage with ordinary alignment.
 template <class T, class Allocator>
 inline void destroy_and_dealloc(T *ptr, Allocator &alloc, std::false_type /*is_void*/) noexcept {
   ptr->~T();

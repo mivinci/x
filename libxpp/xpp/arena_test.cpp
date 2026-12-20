@@ -234,12 +234,58 @@ TEST(ArenaTest, MoveSmallArena) {
   ASSERT_NE(p1, nullptr);
 
   xpp::Arena<128> b(std::move(a));
-  // b should have the same used amount.
   EXPECT_EQ(b.used(), 32u);
   EXPECT_EQ(b.remaining(), 96u);
-  // b's buffer has the data (memcpy'd from a).
-  // p1 pointed into a's buffer; b's buffer is a copy.
-  // We can't compare pointers, but we can check b's state.
+  EXPECT_FALSE(b.owns(p1));
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.remaining(), 0u);
+  EXPECT_FALSE(a.owns(p1));
+  EXPECT_EQ(a.allocate(1), nullptr);
+
+  // The destination keeps its independent buffer and continues at the
+  // transferred bump offset.
+  void *p2 = b.allocate(1, 1);
+  ASSERT_NE(p2, nullptr);
+  EXPECT_NE(p2, p1);
+  EXPECT_EQ(b.used(), 33u);
+
+  // Reset on a valid inline arena is reusable; reset on a moved-from one
+  // is a safe no-op.
+  a.reset();
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.allocate(1), nullptr);
+  b.reset();
+  EXPECT_EQ(b.used(), 0u);
+  EXPECT_EQ(b.remaining(), 128u);
+}
+
+TEST(ArenaTest, MovingMovedFromArenaIsSafe) {
+  xpp::Arena<128> a;
+  ASSERT_NE(a.allocate(32), nullptr);
+
+  xpp::Arena<128> b(std::move(a));
+  xpp::Arena<128> c(std::move(a));
+  EXPECT_EQ(c.used(), 0u);
+  EXPECT_EQ(c.remaining(), 128u);
+  EXPECT_NE(c.allocate(1), nullptr);
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.remaining(), 0u);
+  EXPECT_EQ(b.used(), 32u);
+}
+
+TEST(ArenaTest, MoveAssignSmallArenaIsSafe) {
+  xpp::Arena<128> a;
+  ASSERT_NE(a.allocate(32), nullptr);
+  xpp::Arena<128> b;
+  b = std::move(a);
+  EXPECT_EQ(b.used(), 32u);
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.remaining(), 0u);
+
+  xpp::Arena<128> c;
+  c = std::move(a);
+  EXPECT_EQ(c.used(), 0u);
+  EXPECT_EQ(c.remaining(), 128u);
 }
 
 /* ── Arena > 256 (heap storage) ─────────────────────────── */
@@ -250,12 +296,12 @@ TEST(ArenaTest, HeapMoveFromIsSafeToDestroy) {
   // we don't call ::operator delete(nullptr).
   {
     xpp::Arena<512> a;
-    void *p = a.allocate(64);
+    void           *p = a.allocate(64);
     ASSERT_NE(p, nullptr);
 
     // Move-construct b from a — a's storage ptr is now null
     xpp::Arena<512> b(std::move(a));
-    EXPECT_EQ(a.used(), 0u);  // moved-from arena reports zero used
+    EXPECT_EQ(a.used(), 0u); // moved-from arena reports zero used
 
     // Both a and b destructors run at end of scope.
     // ASAN/ubsan would catch double-free or null-deref.
@@ -273,4 +319,25 @@ TEST(ArenaTest, HeapMoveAssignIsSafeToDestroy) {
 
     // Both destructors run — must not double-free
   }
+}
+
+TEST(ArenaTest, MovedFromHeapArenaQueriesAndRemoveAreSafe) {
+  xpp::Arena<512> a;
+  void           *p = a.allocate(64);
+  ASSERT_NE(p, nullptr);
+  xpp::Arena<512> b(std::move(a));
+
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.remaining(), 0u);
+  EXPECT_FALSE(a.owns(p));
+  EXPECT_EQ(a.allocate(1), nullptr);
+  a.reset();
+  EXPECT_EQ(a.used(), 0u);
+  EXPECT_EQ(a.allocate(1), nullptr);
+
+  xpp::Arena<512> c(std::move(a));
+  EXPECT_EQ(c.used(), 0u);
+  EXPECT_EQ(c.remaining(), 0u);
+  EXPECT_EQ(c.allocate(1), nullptr);
+  EXPECT_TRUE(b.owns(p));
 }

@@ -10,11 +10,14 @@
  * Option-returning accessors, and edge cases.
  */
 
-#include <gtest/gtest.h>
-
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
+#include <gtest/gtest.h>
 #include <xpp/vec.h>
 
 using namespace xpp;
@@ -42,10 +45,10 @@ TEST(VecInt, PushAndAccess) {
 
 TEST(VecInt, PushLvalue) {
   Vec<int> v;
-  int x = 10;
-  v.push(x);  // lvalue overload
+  int      x = 10;
+  v.push(x); // lvalue overload
   EXPECT_EQ(v[0], 10);
-  x = 20;     // should not affect vec
+  x = 20; // should not affect vec
   EXPECT_EQ(v[0], 10);
 }
 
@@ -154,10 +157,12 @@ TEST(VecInt, CapacityGrowth) {
   v.push(1);
   EXPECT_GE(v.capacity(), 1u);
 
-  for (int i = 0; i < 1000; i++) v.push(i);
+  for (int i = 0; i < 1000; i++)
+    v.push(i);
   EXPECT_EQ(v.len(), 1001u);
   EXPECT_GE(v.capacity(), 1001u);
-  for (int i = 0; i < 1000; i++) EXPECT_EQ(v[i + 1], i);
+  for (int i = 0; i < 1000; i++)
+    EXPECT_EQ(v[i + 1], i);
 }
 
 TEST(VecInt, Reserve) {
@@ -167,7 +172,8 @@ TEST(VecInt, Reserve) {
   EXPECT_GE(cap, 100u);
 
   // Pushing within reserved capacity should not change capacity
-  for (int i = 0; i < 50; i++) v.push(i);
+  for (int i = 0; i < 50; i++)
+    v.push(i);
   EXPECT_EQ(v.capacity(), cap);
 }
 
@@ -179,7 +185,8 @@ TEST(VecInt, ReserveZero) {
 
 TEST(VecInt, ShrinkToFit) {
   Vec<int> v;
-  for (int i = 0; i < 100; i++) v.push(i);
+  for (int i = 0; i < 100; i++)
+    v.push(i);
 
   size_t cap_before = v.capacity();
   EXPECT_GT(cap_before, v.len());
@@ -188,7 +195,8 @@ TEST(VecInt, ShrinkToFit) {
   EXPECT_EQ(v.capacity(), v.len());
 
   // Data preserved
-  for (size_t i = 0; i < v.len(); i++) EXPECT_EQ(v[i], static_cast<int>(i));
+  for (size_t i = 0; i < v.len(); i++)
+    EXPECT_EQ(v[i], static_cast<int>(i));
 }
 
 TEST(VecInt, ShrinkToFitAlreadyTight) {
@@ -269,8 +277,8 @@ TEST(VecInt, SelfAssignment) {
   v.push(2);
 
   // Self copy
-  Vec<int>& ref = v;
-  v = ref;
+  Vec<int> &ref = v;
+  v             = ref;
   EXPECT_EQ(v.len(), 2u);
   EXPECT_EQ(v[0], 1);
 
@@ -283,7 +291,8 @@ TEST(VecInt, ResizeGrow) {
   Vec<int> v;
   v.resize(5, 42);
   EXPECT_EQ(v.len(), 5u);
-  for (size_t i = 0; i < 5; i++) EXPECT_EQ(v[i], 42);
+  for (size_t i = 0; i < 5; i++)
+    EXPECT_EQ(v[i], 42);
 }
 
 TEST(VecInt, ResizeShrink) {
@@ -448,7 +457,8 @@ TEST(VecInt, Iteration) {
   v.push(3);
 
   int sum = 0;
-  for (auto& x : v) sum += x;
+  for (auto &x : v)
+    sum += x;
   EXPECT_EQ(sum, 6);
 }
 
@@ -461,7 +471,8 @@ TEST(VecInt, ConstIteration) {
   }();
 
   int sum = 0;
-  for (const auto& x : v) sum += x;
+  for (const auto &x : v)
+    sum += x;
   EXPECT_EQ(sum, 30);
 }
 
@@ -474,7 +485,7 @@ TEST(VecInt, AsSpan) {
   EXPECT_EQ(s.size(), 2u);
   EXPECT_EQ(s[0], 1);
 
-  Span<const int> cs = static_cast<const Vec<int>&>(v).as_span();
+  Span<const int> cs = static_cast<const Vec<int> &>(v).as_span();
   EXPECT_EQ(cs.size(), 2u);
 }
 
@@ -489,15 +500,31 @@ TEST(VecInt, Data) {
 
 struct Tracker {
   static int alive;
-  int value;
+  int        value;
 
-  Tracker(int v) : value(v) { ++alive; }
-  Tracker(const Tracker& o) : value(o.value) { ++alive; }
-  Tracker(Tracker&& o) noexcept : value(o.value) { o.value = -1; ++alive; }
-  ~Tracker() { --alive; }
+  Tracker(int v) : value(v) {
+    ++alive;
+  }
+  Tracker(const Tracker &o) : value(o.value) {
+    ++alive;
+  }
+  Tracker(Tracker &&o) noexcept : value(o.value) {
+    o.value = -1;
+    ++alive;
+  }
+  ~Tracker() {
+    --alive;
+  }
 
-  Tracker& operator=(const Tracker& o) { value = o.value; return *this; }
-  Tracker& operator=(Tracker&& o) noexcept { value = o.value; o.value = -1; return *this; }
+  Tracker &operator=(const Tracker &o) {
+    value = o.value;
+    return *this;
+  }
+  Tracker &operator=(Tracker &&o) noexcept {
+    value   = o.value;
+    o.value = -1;
+    return *this;
+  }
 };
 int Tracker::alive = 0;
 
@@ -574,9 +601,301 @@ TEST(VecTracker, RetainDestroys) {
   v.push(Tracker(2));
   v.push(Tracker(3));
   EXPECT_EQ(Tracker::alive, 3);
-  v.retain([](const Tracker& t) { return t.value % 2 == 0; });
+  v.retain([](const Tracker &t) { return t.value % 2 == 0; });
   EXPECT_EQ(Tracker::alive, 1);
   EXPECT_EQ(v[0].value, 2);
+}
+
+TEST(VecTracker, RetainDestroysMovedAndFilteredTailExactlyOnce) {
+  struct State {
+    int live            = 0;
+    int destroyed       = 0;
+    int first_destroyed = -1;
+  };
+  struct Tracked {
+    int    value;
+    State *state = nullptr;
+    Tracked(int v, State &s) : value(v), state(&s) {
+      ++state->live;
+    }
+    Tracked(const Tracked &) = delete;
+    Tracked(Tracked &&o) noexcept : value(o.value), state(o.state) {
+      if (state) o.state = nullptr;
+      o.value = -1;
+    }
+    Tracked &operator=(Tracked &&o) noexcept {
+      if (this == &o) return *this;
+      if (state) {
+        --state->live;
+        ++state->destroyed;
+        if (state->first_destroyed < 0) state->first_destroyed = value;
+      }
+      value = o.value;
+      state = o.state;
+      if (state) o.state = nullptr;
+      o.value = -1;
+      return *this;
+    }
+    ~Tracked() {
+      if (state) {
+        --state->live;
+        ++state->destroyed;
+        if (state->first_destroyed < 0) state->first_destroyed = value;
+      }
+    }
+  };
+
+  State state;
+  {
+    Vec<Tracked> v;
+    for (int i = 0; i < 9; ++i)
+      v.push(Tracked(i, state));
+    v.retain([](const Tracked &t) { return t.value % 2 == 0; });
+    EXPECT_EQ(v.len(), 5u);
+    EXPECT_EQ(state.live, 5);
+    EXPECT_EQ(state.first_destroyed, 1);
+    EXPECT_NE(v[0].value, -1);
+    EXPECT_NE(v[1].value, -1);
+    EXPECT_NE(v[2].value, -1);
+    EXPECT_NE(v[3].value, -1);
+    EXPECT_NE(v[4].value, -1);
+    EXPECT_EQ(v[0].value, 0);
+    EXPECT_EQ(v[4].value, 8);
+    // The four filtered-out objects release their resources: two are
+    // overwritten by move assignment and two are destroyed from the tail.
+    EXPECT_EQ(state.destroyed, 4);
+  }
+  EXPECT_EQ(state.live, 0);
+  // The five retained objects are destroyed once on Vec destruction.
+  EXPECT_EQ(state.destroyed, 9);
+}
+
+TEST(VecTracker, SwapRemoveDestroysReplacedSlot) {
+  struct State {
+    int live      = 0;
+    int destroyed = 0;
+  };
+  struct Tracked {
+    int    value;
+    State *state = nullptr;
+    Tracked(int v, State &s) : value(v), state(&s) {
+      ++state->live;
+    }
+    Tracked(const Tracked &) = delete;
+    Tracked(Tracked &&o) noexcept : value(o.value), state(o.state) {
+      o.state = nullptr;
+      o.value = -1;
+    }
+    Tracked &operator=(Tracked &&o) noexcept {
+      if (this == &o) return *this;
+      if (state) --state->live;
+      value   = o.value;
+      state   = o.state;
+      o.state = nullptr;
+      o.value = -1;
+      return *this;
+    }
+    ~Tracked() {
+      if (state) {
+        --state->live;
+        ++state->destroyed;
+      }
+    }
+  };
+
+  State state;
+  {
+    Vec<Tracked> v;
+    v.push(Tracked(1, state));
+    v.push(Tracked(2, state));
+    v.push(Tracked(3, state));
+    Tracked removed = v.swap_remove(0);
+    EXPECT_EQ(removed.value, 1);
+    EXPECT_EQ(state.live, 3);
+    EXPECT_EQ(state.destroyed, 0);
+    EXPECT_EQ(v[0].value, 3);
+    EXPECT_EQ(v[1].value, 2);
+  }
+  EXPECT_EQ(state.live, 0);
+  EXPECT_EQ(state.destroyed, 3);
+}
+
+TEST(VecGrowth, NonTrivialElementsMoveAcrossGrowAndShrink) {
+  Vec<std::string> strings;
+  for (int i = 0; i < 40; ++i) {
+    strings.push(std::string(i == 39 ? 200u : 2u, static_cast<char>('a' + i % 26)));
+  }
+  EXPECT_EQ(strings.len(), 40u);
+  EXPECT_EQ(strings[39].size(), 200u);
+  EXPECT_EQ(strings[39][0], static_cast<char>('a' + 39 % 26));
+
+  Vec<std::function<int()>> callbacks;
+  for (int i = 0; i < 12; ++i) {
+    std::string captured(80, static_cast<char>('a' + i));
+    callbacks.push([captured, i] { return static_cast<int>(captured.size()) + i; });
+  }
+  ASSERT_EQ(callbacks.len(), 12u);
+  for (int i = 0; i < 12; ++i)
+    EXPECT_EQ(callbacks[i](), 80 + i);
+
+  callbacks.reserve(30);
+  callbacks.shrink_to_fit();
+  ASSERT_EQ(callbacks.len(), 12u);
+  for (int i = 0; i < 12; ++i)
+    EXPECT_EQ(callbacks[i](), 80 + i);
+}
+
+TEST(VecGrowth, CopiesAndMovesFromAnElementAcrossReallocation) {
+  Vec<std::string> words(1);
+  words.push(std::string(64, 'x'));
+  words.push(words[0]);
+  words.resize(5, words[1]);
+  ASSERT_EQ(words.len(), 5u);
+  for (const auto &word : words)
+    EXPECT_EQ(word, std::string(64, 'x'));
+
+  Vec<std::unique_ptr<int>> values(1);
+  values.push(std::unique_ptr<int>(new int(42)));
+  values.push(std::move(values[0]));
+  EXPECT_FALSE(values[0]);
+  ASSERT_TRUE(values[1]);
+  EXPECT_EQ(*values[1], 42);
+}
+
+TEST(VecGrowth, ThrowingCallbackCopyReleasesPartialBuffer) {
+  struct Callback {
+    std::shared_ptr<int> token;
+    explicit Callback(std::shared_ptr<int> value) : token(std::move(value)) {}
+    Callback(Callback &&) noexcept = default;
+    Callback(const Callback &other) : token(other.token) {
+      if (!token) throw std::runtime_error("copy failed");
+    }
+    void operator()() const {}
+  };
+  auto                       token = std::make_shared<int>(42);
+  Vec<std::function<void()>> callbacks;
+  callbacks.push(Callback(token));
+  callbacks.push(Callback(nullptr));
+  EXPECT_EQ(token.use_count(), 2);
+  EXPECT_THROW(auto copy = callbacks, std::runtime_error);
+  EXPECT_EQ(token.use_count(), 2);
+}
+
+TEST(VecGrowth, OversizedReservePreservesStorage) {
+  Vec<int> values;
+  values.push(42);
+  auto *before = values.data();
+  EXPECT_TRUE(values.try_reserve(SIZE_MAX).is_err());
+  EXPECT_TRUE(values.try_reserve(SIZE_MAX / sizeof(int)).is_err());
+  EXPECT_EQ(before, values.data());
+  EXPECT_EQ(values.len(), 1u);
+  EXPECT_EQ(values[0], 42);
+}
+
+TEST(VecGrowth, MoveAssignmentPreservesAllocatorAndDestroysSourceOnce) {
+  struct AllocatorState {
+    std::shared_ptr<int> tag;
+    mutable int          allocs = 0;
+    mutable int          frees  = 0;
+  };
+  struct Alloc {
+    AllocatorState *state;
+    explicit Alloc(AllocatorState &s) : state(&s) {}
+    Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
+      void *p = ::operator new(layout.size, std::nothrow);
+      if (!p) return err(AllocError{});
+      ++state->allocs;
+      return ok(Span<uint8_t>(static_cast<uint8_t *>(p), layout.size));
+    }
+    void deallocate(void *ptr, Layout) const {
+      ++state->frees;
+      ::operator delete(ptr);
+    }
+  };
+  struct Live {
+    int  value;
+    int *live = nullptr;
+    Live(int v, int &count) : value(v), live(&count) {
+      ++*live;
+    }
+    Live(const Live &) = delete;
+    Live(Live &&o) noexcept : value(o.value), live(o.live) {
+      o.live  = nullptr;
+      o.value = -1;
+    }
+    Live &operator=(Live &&o) noexcept {
+      if (this == &o) return *this;
+      if (live) --*live;
+      value   = o.value;
+      live    = o.live;
+      o.live  = nullptr;
+      o.value = -1;
+      return *this;
+    }
+    ~Live() {
+      if (live) --*live;
+    }
+  };
+
+  int            live = 0;
+  AllocatorState target_state, source_state;
+  {
+    Alloc            target_alloc(target_state);
+    Vec<Live, Alloc> target(target_alloc);
+    target.push(Live(1, live));
+    Alloc            source_alloc(source_state);
+    Vec<Live, Alloc> source(source_alloc);
+    source.push(Live(2, live));
+    source.push(Live(3, live));
+    target = std::move(source);
+    EXPECT_EQ(live, 2);
+    EXPECT_EQ(target.len(), 2u);
+    EXPECT_EQ(target[0].value, 2);
+    EXPECT_EQ(target.allocator().state, &source_state);
+    EXPECT_EQ(target_state.frees, 1);
+    EXPECT_EQ(source_state.frees, 0);
+    target = std::move(target);
+    EXPECT_EQ(live, 2);
+  }
+  EXPECT_EQ(live, 0);
+  EXPECT_EQ(source_state.frees, 1);
+  EXPECT_EQ(target_state.frees, 1);
+}
+
+TEST(VecGrowth, AllocationFailurePreservesElements) {
+  struct LimitingAlloc {
+    mutable int                       allocs = 0;
+    mutable int                       limit  = 2;
+    Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
+      if (allocs >= limit) return err(AllocError{});
+      void *p = ::operator new(layout.size, std::nothrow);
+      if (!p) return err(AllocError{});
+      ++allocs;
+      return ok(Span<uint8_t>(static_cast<uint8_t *>(p), layout.size));
+    }
+    void deallocate(void *ptr, Layout) const {
+      ::operator delete(ptr);
+    }
+  };
+
+  LimitingAlloc           alloc;
+  Vec<int, LimitingAlloc> v(alloc);
+  size_t                  accepted = 0;
+  while (accepted < 100) {
+    auto r = v.try_push(static_cast<int>(accepted));
+    if (r.is_err()) break;
+    ++accepted;
+  }
+  ASSERT_GT(accepted, 0u);
+  ASSERT_LT(accepted, 100u);
+  ASSERT_EQ(v.len(), accepted);
+  for (size_t i = 0; i < v.len(); ++i)
+    EXPECT_EQ(v[i], static_cast<int>(i));
+  EXPECT_EQ(v.capacity(), 8u);
+  v.allocator().limit = 100;
+  EXPECT_TRUE(v.try_reserve(20).is_ok());
+  for (size_t i = 0; i < accepted; ++i)
+    EXPECT_EQ(v[i], static_cast<int>(i));
 }
 
 /* ── Custom allocator test ─────────────────────────────────────────── */
@@ -586,13 +905,14 @@ struct CountingAlloc {
   mutable size_t frees  = 0;
 
   Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
-    void* p = ::operator new(layout.size, std::nothrow);
+    void *p = ::operator new(layout.size, std::nothrow);
     if (!p) return Result<Span<uint8_t>, AllocError>(err, AllocError{});
     ++allocs;
-    return Result<Span<uint8_t>, AllocError>(ok, Span<uint8_t>(static_cast<uint8_t*>(p), layout.size));
+    return Result<Span<uint8_t>, AllocError>(ok,
+                                             Span<uint8_t>(static_cast<uint8_t *>(p), layout.size));
   }
 
-  void deallocate(void* ptr, Layout layout) const {
+  void deallocate(void *ptr, Layout layout) const {
     ::operator delete(ptr);
     ++frees;
     (void)layout;
@@ -678,7 +998,8 @@ TEST(VecEdge, CapacityConstructorZero) {
 
 TEST(VecEdge, LargeSplitOff) {
   Vec<int> v;
-  for (int i = 0; i < 500; i++) v.push(i);
+  for (int i = 0; i < 500; i++)
+    v.push(i);
 
   Vec<int> tail = v.split_off(250);
   EXPECT_EQ(v.len(), 250u);

@@ -19,6 +19,7 @@
 #define XPP_PANIC_H
 
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 
 #include <xpp/compiler.h>
@@ -31,11 +32,9 @@ namespace _ {
 /**
  * @brief Dispatch a panic message and terminate the process.
  *
- * Defined inline in the header so xpp stays header-only. Routes to
- * libx's xLogV(fatal=true), which prints the message, collects a
- * backtrace, and aborts. The XPP_PANIC / XPP_ASSERT macros prepend
- * "panic at __FILE__:__LINE__: " so file/line capture happens for
- * free at every call site.
+ * Pass the file name and stringified condition as data, so even a modulo
+ * expression in an assertion cannot become a printf format directive.
+ * libx's fatal logger collects a backtrace and aborts.
  *
  * Prefer the XPP_PANIC / XPP_ASSERT macros over calling this directly.
  * The printf-format attribute (where supported) lets the compiler
@@ -43,16 +42,19 @@ namespace _ {
  */
 XPP_NORETURN
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 1, 2)))
+__attribute__((format(printf, 4, 5)))
 #endif
 inline void
-do_panic(const char *fmt, ...) {
+do_panic(const char *file, int line, const char *condition, const char *fmt, ...) {
+  char    message[XLOG_BUF_SIZE] = {};
   va_list ap;
   va_start(ap, fmt);
-  xLogV(/*fatal=*/true, fmt, ap);
+  std::vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
-  // xLogV(fatal=true) calls abort() and never returns. The std::abort()
-  // below is unreachable but satisfies XPP_NORETURN on every code path.
+  if (condition)
+    xLog(true, "panic at %s:%d: assertion failed: %s — %s", file, line, condition, message);
+  else
+    xLog(true, "panic at %s:%d: %s", file, line, message);
   std::abort();
 }
 
@@ -70,8 +72,7 @@ do_panic(const char *fmt, ...) {
  *   if (bad_state) XPP_PANIC("invariant X violated");
  *   XPP_PANIC("idx %zu out of range (size=%zu)", idx, size);
  */
-#define XPP_PANIC(fmt, ...) \
-  ::xpp::_::do_panic("panic at %s:%d: " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
+#define XPP_PANIC(...) ::xpp::_::do_panic(__FILE__, __LINE__, nullptr, __VA_ARGS__)
 
 /**
  * @brief Runtime assertion. Panics if @p cond is false.
@@ -87,11 +88,9 @@ do_panic(const char *fmt, ...) {
  *   XPP_ASSERT(idx < size, "index out of range");
  *   XPP_ASSERT(idx < size, "idx=%zu size=%zu", idx, size);
  */
-#define XPP_ASSERT(cond, fmt, ...)                                                            \
-  do {                                                                                        \
-    if (XPP_UNLIKELY(!(cond)))                                                                \
-      ::xpp::_::do_panic("panic at %s:%d: assertion failed: " #cond " \u2014 " fmt, __FILE__, \
-                         __LINE__, ##__VA_ARGS__);                                            \
+#define XPP_ASSERT(cond, ...)                                                              \
+  do {                                                                                     \
+    if (XPP_UNLIKELY(!(cond))) ::xpp::_::do_panic(__FILE__, __LINE__, #cond, __VA_ARGS__); \
   } while (0)
 
 /**
@@ -105,9 +104,9 @@ do_panic(const char *fmt, ...) {
  *   XPP_DEBUG_ASSERT(idx < size, "idx=%zu size=%zu", idx, size);
  */
 #if XPP_DEBUG
-#define XPP_DEBUG_ASSERT(cond, fmt, ...) XPP_ASSERT(cond, fmt, ##__VA_ARGS__)
+#define XPP_DEBUG_ASSERT(cond, ...) XPP_ASSERT(cond, __VA_ARGS__)
 #else
-#define XPP_DEBUG_ASSERT(cond, fmt, ...) ((void)0)
+#define XPP_DEBUG_ASSERT(cond, ...) ((void)0)
 #endif
 
 #endif // XPP_PANIC_H

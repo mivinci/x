@@ -6,6 +6,7 @@
  * allocator_test.cpp — Tests for Allocator protocol and GlobalAllocator.
  */
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 
 #include <gtest/gtest.h>
@@ -70,6 +71,21 @@ TEST(AllocatorTest, GlobalAllocEmpty) {
   ASSERT_TRUE(r.is_ok());
   alloc.deallocate(r.unwrap().data(), Layout{1, 1});
 }
+
+#if defined(__cpp_aligned_new)
+TEST(AllocatorTest, GlobalAllocExtendedAlignment) {
+  struct alignas(64) Aligned {
+    int value;
+  };
+  GlobalAllocator alloc;
+  auto            layout  = Layout::of<Aligned>();
+  auto            storage = alloc.allocate(layout);
+  ASSERT_TRUE(storage.is_ok());
+  auto *ptr = storage.unwrap().data();
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % alignof(Aligned), 0u);
+  alloc.deallocate(ptr, layout);
+}
+#endif
 
 /* ───────────────────── grow / shrink ───────────────────── */
 

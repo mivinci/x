@@ -55,6 +55,7 @@ TEST(PanicDeathTest, AssertIncludesStringifiedCondition) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   int x = 0;
   EXPECT_DEATH({ XPP_ASSERT(x > 0, "x must be positive"); }, "x > 0");
+  EXPECT_DEATH({ XPP_ASSERT(x % 2 == 1, "odd: %d", x); }, "x % 2 == 1 .* odd: 0");
 }
 
 TEST(PanicDeathTest, AssertFormatsArguments) {
