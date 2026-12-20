@@ -3,9 +3,9 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * echo_server.cpp - xpp::http::Server end-to-end benchmark server
+ * echo_server.cpp - xpp::http::serve end-to-end benchmark server
  *
- * Usage: echo_server [port]
+ * Usage: xpp_http_echo_server [port]
  *   Default port: 8080
  *
  * Routes:
@@ -19,12 +19,17 @@
  *   wrk -t4 -c100 -d10s -s post.lua http://127.0.0.1:8080/echo
  */
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #include <xpp/event.h>
 #include <xpp/http/server.h>
+#include <xpp/net/tcp.h>
+
+#include <x/base/event.h>
 
 namespace http = xpp::http;
 
@@ -56,44 +61,52 @@ int main(int argc, char *argv[]) {
   }
   xpp::WaitScope scope(loop);
 
-  auto server_r =
-    http::Server::builder()
+  auto address = "0.0.0.0:" + std::to_string(port);
+  auto bound   = xpp::net::TcpListener::bind(address.c_str()).await();
+  if (bound.is_err()) {
+    fprintf(stderr, "Failed to bind %s: %s\n", address.c_str(), bound.unwrap_err().message());
+    return 1;
+  }
+  auto listener = std::move(bound).unwrap();
+  auto app =
+    http::Router()
       .route("GET /ping", [](http::Request) { return http::Response::ok("pong"); })
       .route("GET /echo",
              [](http::Request req) {
                std::string body(parse_size(req.url()), 'x');
                return http::Response::ok(xpp::Bytes::copy(body.data(), body.size()));
              })
-      .route("POST /echo",
-             [](http::Request req) -> xpp::Promise<http::Result<http::Response>> {
-               return req.into_body().bytes().then(
-                 [](http::Result<xpp::Bytes> b) -> http::Result<http::Response> {
-                   if (b.is_err()) {
-                     return http::Result<http::Response>(
-                       xpp::err, http::Error(http::Error::Kind::Io,
-                                             xpp::String::from_utf8("read body failed").unwrap()));
-                   }
-                   return http::Result<http::Response>(xpp::ok, http::Response::ok(b.unwrap()));
-                 });
-             })
-      .bind("0.0.0.0", port)
-      .build();
+      .route("POST /echo", [](http::Request req) -> xpp::Promise<http::Result<http::Response>> {
+        return req.into_body().bytes().then(
+          [](http::Result<xpp::Bytes> b) -> http::Result<http::Response> {
+            if (b.is_err()) {
+              return http::Result<http::Response>(
+                xpp::err, http::Error(http::Error::Kind::Io,
+                                      xpp::String::from_utf8("read body failed").unwrap()));
+            }
+            return http::Result<http::Response>(xpp::ok, http::Response::ok(b.unwrap()));
+          });
+      });
 
-  if (server_r.is_err()) {
-    fprintf(stderr, "Failed to build server\n");
+  auto stop     = xpp::async<void>();
+  auto shutdown = [](int, void *arg) { static_cast<xpp::PromiseResolver<void> *>(arg)->resolve(); };
+  if (xSignal(SIGINT, shutdown, &stop.second) != xErrno_Ok ||
+      xSignal(SIGTERM, shutdown, &stop.second) != xErrno_Ok) {
+    xSignal(SIGINT, nullptr, nullptr);
+    fprintf(stderr, "Failed to register shutdown signals\n");
     return 1;
   }
-  http::Server server = std::move(server_r).unwrap();
 
-  auto running = server.serve();
-
-  fprintf(stdout, "xpp echo server listening on 0.0.0.0:%u\n", server.port());
+  fprintf(stdout, "xpp echo server listening on 0.0.0.0:%u\n",
+          listener.local_addr().unwrap().port());
   fprintf(stdout, "  GET  /ping        → 200 \"pong\"\n");
   fprintf(stdout, "  GET  /echo?size=N → 200 with N bytes\n");
   fprintf(stdout, "  POST /echo        → 200 echo body\n");
   fflush(stdout);
 
-  loop.run();
-
-  return 0;
+  auto result = http::serve(std::move(listener), std::move(app), std::move(stop.first)).await();
+  xSignal(SIGINT, nullptr, nullptr);
+  xSignal(SIGTERM, nullptr, nullptr);
+  if (result.is_err()) fprintf(stderr, "HTTP service failed\n");
+  return result.is_ok() ? 0 : 1;
 }

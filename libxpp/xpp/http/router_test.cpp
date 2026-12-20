@@ -8,6 +8,7 @@
  * no sockets (the "Router is a handler" unit-test form).
  */
 
+#include <memory>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -162,6 +163,47 @@ TEST(RouterTest, LayerOrderFirstRegisteredIsOutermost) {
     .route("GET /h", [](Request) { return Response::ok("H"); });
 
   EXPECT_EQ(body_str(r(get("/h")).await()), "HL2L1");
+}
+
+TEST(RouterTest, MoreMiddlewareThanInitialCapacityRunsEveryLayer) {
+  EventLoop loop;
+  WaitScope scope(loop);
+
+  Router r;
+  for (int i = 0; i < 12; ++i)
+    r.layer(tag_layer("x"));
+  r.route("GET /h", [](Request) { return Response::ok("H"); });
+
+  auto resp = r(get("/h")).await();
+  ASSERT_TRUE(resp.is_ok());
+  EXPECT_EQ(body_str(std::move(resp)), "Hxxxxxxxxxxxx");
+}
+
+TEST(RouterTest, MiddlewareChainCanNoLongerMutateAfterNesting) {
+  EventLoop loop;
+  WaitScope scope(loop);
+
+  Router api;
+  for (int i = 0; i < 12; ++i)
+    api.layer(tag_layer("i"));
+  api.route("GET /value", [](Request) { return Response::ok("V"); });
+
+  Router root;
+  for (int i = 0; i < 6; ++i)
+    root.layer(tag_layer("o"));
+  root.nest("/api", std::move(api));
+
+  auto http_response = root(get("/api/value")).await();
+  ASSERT_TRUE(http_response.is_ok());
+  EXPECT_EQ(body_str(std::move(http_response)), "Viiiiiiiiiiiioooooo");
+
+  Router copied;
+  for (int i = 0; i < 5; ++i)
+    copied.layer(tag_layer("m"));
+  copied.merge(std::move(root));
+  auto merged_response = copied(get("/api/value")).await();
+  ASSERT_TRUE(merged_response.is_ok());
+  EXPECT_EQ(body_str(std::move(merged_response)), "Viiiiiiiiiiiioooooommmmm");
 }
 
 TEST(RouterTest, LayerShortCircuitSkipsHandler) {
@@ -347,3 +389,58 @@ TEST(RouterTest, ComposedEndpointOutlivesTheRouter) {
   EXPECT_TRUE(resp.is_ok());
   EXPECT_EQ(body_str(std::move(resp)), "A[mw]");
 }
+
+TEST(RouterTest, PendingResponseOwnsTheInvokedHandler) {
+  struct Handler {
+    std::shared_ptr<std::string> text;
+
+    Promise<http::Result<Response>> operator()(Request) const {
+      return after(1).then(
+        [this] { return http::Result<Response>(ok, Response::ok(text->c_str())); });
+    }
+  };
+  EventLoop                       loop;
+  WaitScope                       scope(loop);
+  std::weak_ptr<std::string>      text;
+  Promise<http::Result<Response>> result;
+  {
+    Router  router;
+    Handler handler{std::make_shared<std::string>("hello")};
+    text = handler.text;
+    router.route("/a", handler);
+    result = router(get("/a"));
+  }
+  ASSERT_FALSE(text.expired());
+  EXPECT_EQ(body_str(result.await()), "hello");
+  EXPECT_TRUE(text.expired());
+}
+
+#if XPP_HAS_COROUTINES
+TEST(RouterTest, NestedCoroutineLayerSurvivesUntilCompletionOrCancellation) {
+  EventLoop                  loop;
+  WaitScope                  scope(loop);
+  std::weak_ptr<std::string> active;
+  Router                     child;
+  child.route("/a", [](Request) { return Response::ok("a"); });
+  child.layer([&active](Router::HandlerFn next) -> Router::HandlerFn {
+    auto capture = std::make_shared<std::string>("layer");
+    active       = capture;
+    return [next, capture](Request req) -> Promise<http::Result<Response>> {
+      co_await after(1);
+      EXPECT_EQ(*capture, "layer");
+      co_return co_await next(std::move(req));
+    };
+  });
+  Router router;
+  router.nest("/api", std::move(child));
+  auto result = router(get("/api/a"));
+  ASSERT_FALSE(active.expired());
+  EXPECT_EQ(body_str(result.await()), "a");
+  EXPECT_TRUE(active.expired());
+  {
+    auto dropped = router(get("/api/a"));
+    EXPECT_FALSE(active.expired());
+  }
+  EXPECT_TRUE(active.expired());
+}
+#endif

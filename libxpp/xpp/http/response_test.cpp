@@ -127,6 +127,21 @@ TEST(HttpResponseBodyTest, BodyAccessorBorrows) {
   EXPECT_TRUE(r.has_body());
 }
 
+TEST(HttpResponseBodyTest, DiscardingAnUnpolledReadPreservesTheNextByte) {
+  Response r    = Response::ok("xy");
+  char     byte = '-';
+  r.body().read(&byte, 1);
+  EXPECT_EQ(byte, '-');
+  auto reads = r.body().read(&byte, 1).then([&](ssize_t n) {
+    EXPECT_EQ(n, 1);
+    EXPECT_EQ(byte, 'x');
+    return r.body().read(&byte, 1);
+  });
+  EXPECT_EQ(byte, '-');
+  EXPECT_EQ(reads.await(), 1);
+  EXPECT_EQ(byte, 'y');
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  Move semantics
  * ─────────────────────────────────────────────────────────────────── */

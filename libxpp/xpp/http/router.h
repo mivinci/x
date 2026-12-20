@@ -39,6 +39,7 @@
 #include <functional>
 #include <utility>
 
+#include <xpp/arc.h>
 #include <xpp/http/method.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
@@ -46,6 +47,7 @@
 #include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/promise_combinators.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
@@ -92,7 +94,7 @@ inline Promise<Result<Response>> adapt_handler_result(Promise<http::Result<Respo
 
 template <class H, size_t... I>
 Promise<Result<Response>> invoke_with_params(H &h, Request req, const Vec<String> &params,
-                                             std::index_sequence<I...>) {
+                                             xpp::_::IndexSequence<I...>) {
   return adapt_handler_result(h(std::move(req), params[I]...));
 }
 
@@ -205,7 +207,7 @@ inline bool method_equal(const String &a, const char *b) {
  *     .route("GET /users/:id", [](Request req, String id) { return Response::ok(id); });
  *
  *   Router api;
- *   api.route("/health", [] { ... });
+ *   api.route("/health", [](Request) { return Response::ok("ok"); });
  *   r.nest("/api", std::move(api));        // strips "/api" for `api`
  *
  *   auto server = Server::builder()
@@ -234,7 +236,7 @@ public:
    * `String`. Handler signature: `Ret(Request, String, ...)` with Ret one
    * of Response / Result<Response> / Promise<Result<Response>>.
    */
-  template <class H> Router &route(const char *pattern, H &&handler) {
+  template <class H> Router &route(const char *pattern, H &&handler) & {
     String      method;
     Vec<String> segments;
     Vec<String> param_names;
@@ -253,10 +255,15 @@ public:
     state->param_names = std::move(param_names);
     state->invoke      = [stored](Request req, Vec<String> params) -> Promise<Result<Response>> {
       return _::invoke_with_params(stored, std::move(req), params,
-                                        std::make_index_sequence<Traits::arity - 1>());
+                                        typename xpp::_::MakeIndexSequence<Traits::arity - 1>::Type());
     };
     m_routes.push(std::move(state));
     return *this;
+  }
+
+  template <class H> Router route(const char *pattern, H &&handler) && {
+    route(pattern, std::forward<H>(handler));
+    return std::move(*this);
   }
 
   /**
@@ -267,9 +274,14 @@ public:
    * tower's ServiceBuilder: the FIRST layer registered is the OUTERMOST
    * (it sees the request first and the response last).
    */
-  template <class M> Router &layer(M &&m) {
+  template <class M> Router &layer(M &&m) & {
     m_layers.push(LayerFn(std::forward<M>(m)));
     return *this;
+  }
+
+  template <class M> Router layer(M &&m) && {
+    layer(std::forward<M>(m));
+    return std::move(*this);
   }
 
   /**
@@ -279,7 +291,7 @@ public:
    * is prefix-unaware and independently reusable. The prefix must be a
    * literal path (no ":params").
    */
-  Router &nest(const char *prefix, Router sub) {
+  Router &nest(const char *prefix, Router sub) & {
     // The sub-router is moved in — frozen from here on. Bake its layer
     // chain into its routes/fallback so nested dispatch applies them
     // (sub layers are INNER relative to this router's layers).
@@ -302,13 +314,18 @@ public:
     return *this;
   }
 
+  Router nest(const char *prefix, Router sub) && {
+    nest(prefix, std::move(sub));
+    return std::move(*this);
+  }
+
   /**
    * @brief Merge another router's routes and nested routers (axum merge).
    *
    * Patterns keep their original paths (no prefix). A fallback set on
    * @p other is adopted only if this router has none.
    */
-  Router &merge(Router other) {
+  Router &merge(Router other) & {
     // `other` is moved in — bake its layers into its routes first.
     other.bake_layers();
     for (auto &r : other.m_routes)
@@ -320,6 +337,11 @@ public:
     return *this;
   }
 
+  Router merge(Router other) && {
+    merge(std::move(other));
+    return std::move(*this);
+  }
+
   /**
    * @brief Set the unmatched-path handler (axum fallback).
    *
@@ -327,7 +349,7 @@ public:
    * mismatches (path matches a pattern, method doesn't) still answer
    * 405 automatically.
    */
-  template <class H> Router &fallback(H &&handler) {
+  template <class H> Router &fallback(H &&handler) & {
     using H_t = typename std::decay<H>::type;
     static_assert(_::function_traits<H_t>::arity == 1, "fallback handler takes a single (Request)");
     H_t stored = std::forward<H>(handler);
@@ -335,6 +357,11 @@ public:
       return _::adapt_handler_result(stored(std::move(req)));
     });
     return *this;
+  }
+
+  template <class H> Router fallback(H &&handler) && {
+    fallback(std::forward<H>(handler));
+    return std::move(*this);
   }
 
   /**
@@ -358,7 +385,8 @@ public:
    * and wraps the matched handler (or 405 / fallback / 404) with the
    * middleware chain. The returned HandlerFn is fully self-contained —
    * every capture is by value — so it stays callable after the Router
-   * itself has been destroyed. The Server composes at request arrival
+   * itself has been destroyed. Each returned promise also keeps the
+   * invoked endpoint alive. The Server composes at request arrival
    * (while the server is alive) and spawns only the endpoint, since
    * xpp::spawn defers execution to a later loop iteration; do the same
    * if you defer dispatch yourself.
@@ -400,11 +428,7 @@ public:
       }
     }
 
-    // Wrap the middleware chain: outermost (first registered) first.
-    for (size_t i = m_layers.len(); i-- > 0;)
-      endpoint = m_layers[i](endpoint);
-
-    return endpoint;
+    return apply_layers(std::move(endpoint), m_layers);
   }
 
   /* ── Internals (used by the Server's resolve trampoline + tests) ─── */
@@ -434,6 +458,32 @@ public:
   }
 
 private:
+  // A coroutine lambda or a continuation capturing `this` can borrow its
+  // handler. Invoke it synchronously at a stable address, and destroy the
+  // child before the handler even if the response is dropped mid-flight.
+  struct Dispatch final : xpp::_::PromiseNode<Result<Response>> {
+    Dispatch(Arc<HandlerFn> fn, Request req)
+        : endpoint(std::move(fn)), child(xpp::_::_extract_node((*endpoint)(std::move(req)))) {}
+
+    Option<Result<Response>> poll(const PromiseContext &cx) override {
+      return child->poll(cx);
+    }
+
+    Arc<HandlerFn>                           endpoint;
+    xpp::_::OwnPromiseNode<Result<Response>> child;
+  };
+
+  static HandlerFn apply_layers(HandlerFn endpoint, const Vec<LayerFn> &layers) {
+    for (size_t i = layers.len(); i-- > 0;)
+      endpoint = layers[i](std::move(endpoint));
+
+    auto handler = Arc<HandlerFn>::make(std::move(endpoint));
+    return [handler](Request req) {
+      auto *node = xpp::_::promise::allocate<Dispatch>(nullptr, handler, std::move(req));
+      return Promise<Result<Response>>(xpp::_::OwnPromiseNode<Result<Response>>(node));
+    };
+  }
+
   struct Nested {
     String      prefix;
     Own<Router> router; ///< heap: Router is incomplete inside itself
@@ -467,9 +517,7 @@ private:
         HandlerFn endpoint = HandlerFn([invoke, params](Request rr) -> Promise<Result<Response>> {
           return invoke(std::move(rr), params);
         });
-        for (size_t i = layers.len(); i-- > 0;)
-          endpoint = layers[i](endpoint);
-        return endpoint(std::move(req));
+        return apply_layers(std::move(endpoint), layers)(std::move(req));
       };
     }
     if (m_fallback.is_some()) {

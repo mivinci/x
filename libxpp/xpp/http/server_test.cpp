@@ -7,12 +7,14 @@
  * handlers, path-parameter injection, request body streaming, lifecycle.
  */
 
+#include <stdexcept>
 #include <string>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
+#include <xpp/net/tcp.h>
 
 using namespace xpp;
 using namespace xpp::http;
@@ -155,6 +157,38 @@ TEST(ServerTest, RequestMetadata) {
   running.await();
 }
 
+TEST(ServerTest, RequestHeadersOverrideClientDefaults) {
+  EventLoop loop;
+  WaitScope scope(loop);
+
+  auto server =
+    Server::builder()
+      .route(
+        "GET /",
+        [](Request req) {
+          auto &headers = req.headers();
+          EXPECT_EQ(headers.get_all("X-Mode").size(), 1u);
+          EXPECT_EQ(headers.get("X-Mode").unwrap_or(String()), String::from_utf8("b").unwrap());
+          EXPECT_EQ(headers.get("X-Name").unwrap_or(String()), String::from_utf8("demo").unwrap());
+          EXPECT_TRUE(headers.contains("X-Extra"));
+          return Response::ok("ok");
+        })
+      .bind("127.0.0.1", 0)
+      .build()
+      .unwrap();
+  auto running = server.serve();
+  auto client  = Client::builder().header("X-Name", "demo").header("X-Mode", "a").build().unwrap();
+  auto request = Request::builder()
+                   .url(url_for(server.port()).c_str())
+                   .header("x-mode", "b")
+                   .header("X-Extra", "c")
+                   .body()
+                   .unwrap();
+  EXPECT_TRUE(client.send(std::move(request)).await().is_ok());
+  server.stop();
+  running.await();
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  Errors: handler Err → 500; unmatched route → 404
  * ─────────────────────────────────────────────────────────────────── */
@@ -183,6 +217,52 @@ TEST(ServerTest, HandlerErrorIs500) {
 
   server.stop();
   running.await();
+}
+
+TEST(ServerTest, HandlerExceptionsReturn500AndTheNextRequestSucceeds) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  using Reply = http::Result<Response>;
+
+  bool   fail_layer = true;
+  Router router;
+  router.layer([&](Router::HandlerFn next) -> Router::HandlerFn {
+    if (fail_layer) throw std::runtime_error("layer construction");
+    return next;
+  });
+  router.route("/sync", [](Request) -> Response { throw std::runtime_error("handler"); });
+  router.route("/then", [](Request) {
+    return after(1).then([]() -> Reply { throw std::runtime_error("continuation"); });
+  });
+#if XPP_HAS_COROUTINES
+  router.route("/coro", [](Request) -> Promise<Reply> {
+    co_await after(1);
+    throw std::runtime_error("coroutine");
+  });
+#endif
+  router.route("/ok", [](Request) { return Response::ok("ready"); });
+
+  auto server  = Server::builder().router(std::move(router)).bind("127.0.0.1", 0).build().unwrap();
+  auto running = server.serve();
+  auto client  = Client::builder().timeout(2000).build().unwrap();
+  auto expect_failure = [&](const char *path) {
+    SCOPED_TRACE(path);
+    auto r = client.get(url_for(server.port(), path).c_str()).await();
+    ASSERT_TRUE(r.is_err());
+    ASSERT_TRUE(r.unwrap_err().is_status_error());
+    EXPECT_EQ(r.unwrap_err().status().unwrap(), StatusCode::InternalServerError);
+  };
+  expect_failure("/ok");
+  fail_layer = false;
+  expect_failure("/sync");
+  expect_failure("/then");
+#if XPP_HAS_COROUTINES
+  expect_failure("/coro");
+#endif
+  auto reply = client.get(url_for(server.port(), "/ok").c_str()).await().unwrap();
+  EXPECT_EQ(reply.text().await().unwrap(), "ready");
+  server.stop();
+  EXPECT_TRUE(running.await().is_ok());
 }
 
 TEST(ServerTest, UnmatchedRouteIs404) {
@@ -226,6 +306,47 @@ TEST(ServerTest, ListenFailureIsErr) {
   r1.await();
 }
 
+TEST(ServerTest, ListenAndSendRequireTheOwnerLoop) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      server = Server::builder().bind("127.0.0.1", 0).build().unwrap();
+  auto      client = Client::builder().build().unwrap();
+  {
+    EventLoop other;
+    WaitScope inner(other);
+    EXPECT_TRUE(server.serve().await().is_err());
+    EXPECT_EQ(server.port(), 0u);
+  }
+  auto running = server.serve();
+  ASSERT_GT(server.port(), 0u);
+  EXPECT_TRUE(server.serve().await().is_err());
+  {
+    EventLoop other;
+    WaitScope inner(other);
+    auto      result = client.get(url_for(server.port()).c_str()).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err().kind(), Error::Kind::Io);
+  }
+  server.stop();
+  EXPECT_TRUE(running.await().is_ok());
+}
+
+TEST(ServerTest, MoveAssignmentReleasesTheOldListener) {
+  EventLoop loop;
+  WaitScope scope(loop);
+
+  auto server  = Server::builder().bind("127.0.0.1", 0).build().unwrap();
+  auto running = server.serve();
+  auto port    = server.port();
+  ASSERT_GT(port, 0u);
+  server       = Server::builder().bind("127.0.0.1", port).build().unwrap();
+  auto stopped = running.then([](http::Result<void> r) { return r.is_ok(); });
+  EXPECT_TRUE(xpp::race(std::move(stopped), after(2000).then([] { return false; })).await());
+  auto second = server.serve();
+  server.stop();
+  EXPECT_TRUE(second.await().is_ok());
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  Concurrent requests on the same route (per-request body isolation)
  * ─────────────────────────────────────────────────────────────────── */
@@ -249,8 +370,10 @@ TEST(ServerTest, ConcurrentBodiesStaySeparate) {
 
   auto client = Client::builder().build().unwrap();
   // Fire two requests concurrently (same route) and verify each echoes its own body.
-  auto p1 = client.post(url_for(server.port(), "/echo").c_str(), "alpha").await();
-  auto p2 = client.post(url_for(server.port(), "/echo").c_str(), "beta").await();
+  auto first  = client.post(url_for(server.port(), "/echo").c_str(), "alpha");
+  auto second = client.post(url_for(server.port(), "/echo").c_str(), "beta");
+  auto p1     = first.await();
+  auto p2     = second.await();
   ASSERT_TRUE(p1.is_ok());
   ASSERT_TRUE(p2.is_ok());
   EXPECT_EQ(p1.unwrap().bytes().await().unwrap().to_string().unwrap(),
@@ -258,6 +381,36 @@ TEST(ServerTest, ConcurrentBodiesStaySeparate) {
   EXPECT_EQ(p2.unwrap().bytes().await().unwrap().to_string().unwrap(),
             String::from_utf8("beta").unwrap());
 
+  server.stop();
+  running.await();
+}
+
+TEST(ServerTest, InterruptedUploadFinishesTheBodyWithAnError) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      started = xpp::async<void>();
+  auto      failed  = xpp::async<bool>();
+  auto      server  = Server::builder()
+                  .route("POST /",
+                         [&](Request req) {
+                           started.second.resolve();
+                           return req.into_body().bytes().then([&](http::Result<Bytes> body) {
+                             failed.second.resolve(body.is_err());
+                             return http::Result<Response>(ok, Response::ok("done"));
+                           });
+                         })
+                  .bind("127.0.0.1", 0)
+                  .build()
+                  .unwrap();
+  auto running = server.serve();
+  {
+    std::string address   = "127.0.0.1:" + std::to_string(server.port());
+    auto        stream    = net::TcpStream::connect(address.c_str()).await().unwrap();
+    const char  request[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nab";
+    ASSERT_EQ(stream.write(request, sizeof(request) - 1).await(), sizeof(request) - 1);
+    started.first.await();
+  }
+  EXPECT_TRUE(xpp::race(std::move(failed.first), after(2000).then([] { return false; })).await());
   server.stop();
   running.await();
 }
@@ -272,41 +425,37 @@ TEST(ServerTest, DestroyWithInflightHandlerDoesNotCrash) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  bool handler_done = false;
+  auto started  = xpp::async<void>();
+  auto release  = xpp::async<void>();
+  auto finished = xpp::async<void>();
   {
-    // Handler waits 50ms (after the request starts) — the server is
-    // destroyed in that window, then the handler completes.
-    auto server =
-      Server::builder()
-        .route("GET /slow",
-               [&handler_done](Request req) -> Promise<http::Result<Response>> {
-                 return xpp::after(50).then([&handler_done]() -> http::Result<Response> {
-                   handler_done = true;
-                   return http::Result<Response>(xpp::ok, Response::ok("late"));
-                 });
-               })
-        .bind("127.0.0.1", 0)
-        .build()
-        .unwrap();
+    auto server = Server::builder()
+                    .route("GET /slow",
+                           [&](Request) -> Promise<http::Result<Response>> {
+                             started.second.resolve();
+                             return release.first.then([&finished]() -> http::Result<Response> {
+                               finished.second.resolve();
+                               return http::Result<Response>(xpp::ok, Response::ok("late"));
+                             });
+                           })
+                    .bind("127.0.0.1", 0)
+                    .build()
+                    .unwrap();
     auto running = server.serve();
 
     auto client = Client::builder().build().unwrap();
     auto p      = client.get(url_for(server.port(), "/slow").c_str());
-    // Let the request arrive and the handler start (and suspend on after()).
-    for (int i = 0; i < 10; ++i)
-      xEventLoopRun(loop.handle(), X_RUN_ONCE);
-    // Server destroyed here while the handler is in flight.
+    // A fixed number of loop steps can run past the handler and then
+    // wait for the HTTP idle timeout. Hold it pending across destruction.
+    started.first.await();
+    ASSERT_TRUE(finished.second.is_pending());
   }
-  // Drive the loop past the handler's 50ms — it completes, but the response
-  // write must be dropped (destroyed flag), not touch freed ctx.
-  for (int i = 0; i < 200 && !handler_done; ++i)
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  EXPECT_TRUE(handler_done) << "handler did not complete";
+  release.second.resolve();
+  finished.first.await();
 }
 
 /* ───────────────────────────────────────────────────────────────────
- *  Streaming (channel) response body — not yet supported; write_response
- *  must answer 500 instead of corrupting the connection.
+ *  Stream a channel response across multiple asynchronous sends.
  * ─────────────────────────────────────────────────────────────────── */
 
 TEST(ServerTest, StreamingResponseBody) {
@@ -316,14 +465,15 @@ TEST(ServerTest, StreamingResponseBody) {
   auto server = Server::builder()
                   .route("GET /stream",
                          [](Request req) -> http::Result<Response> {
-                           auto [tx, rx] = sync::mpsc::channel<Bytes>(4);
+                           auto channel = sync::mpsc::channel<Bytes>(4);
+                           auto tx      = std::move(channel.first);
                            // Producer: push chunks (waker-driven), then close.
                            xpp::spawn([tx]() mutable -> Promise<void> {
                              return tx.send(Bytes::copy("chunk1", 6))
                                .then([tx]() mutable { return tx.send(Bytes::copy("-chunk2", 7)); })
                                .then([tx]() mutable { tx.close(); });
                            });
-                           Body b = Body::from_channel(std::move(rx));
+                           Body b = Body::from_channel(std::move(channel.second));
                            return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })
                   .bind("127.0.0.1", 0)
@@ -343,9 +493,58 @@ TEST(ServerTest, StreamingResponseBody) {
   running.await();
 }
 
+TEST(ServerTest, EmptyResponseChannelSendsHeadersAndEof) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      server = Server::builder()
+                  .route("/",
+                         [](Request) {
+                           auto parts = sync::mpsc::channel<Bytes>(1);
+                           return Response::ok(Body::from_channel(std::move(parts.second)));
+                         })
+                  .bind("127.0.0.1", 0)
+                  .build()
+                  .unwrap();
+  auto running = server.serve();
+  auto client  = Client::builder().timeout(2000).build().unwrap();
+  auto r       = client.get(url_for(server.port()).c_str()).await();
+  ASSERT_TRUE(r.is_ok());
+  EXPECT_EQ(r.unwrap().status(), StatusCode::Ok);
+  EXPECT_TRUE(r.unwrap().bytes().await().unwrap().empty());
+  server.stop();
+  running.await();
+}
+
+TEST(ServerTest, ClosingServerReleasesAParkedResponseReader) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      channel = sync::mpsc::channel<Bytes>(1);
+  ASSERT_TRUE(channel.first.try_send(Bytes::from("start")).is_ok());
+  auto client = Client::builder().timeout(2000).build().unwrap();
+  {
+    auto server =
+      Server::builder()
+        .route("/",
+               [&](Request) { return Response::ok(Body::from_channel(std::move(channel.second))); })
+        .bind("127.0.0.1", 0)
+        .build()
+        .unwrap();
+    auto running = server.serve();
+    auto result  = client.get(url_for(server.port()).c_str()).await();
+    ASSERT_TRUE(result.is_ok());
+    server.stop();
+    running.await();
+  }
+  // Run the writer's close notification before checking the producer.
+  xpp::spawn([] {}).await();
+  auto r = channel.first.try_send(Bytes::from("late"));
+  ASSERT_TRUE(r.is_err());
+  EXPECT_EQ(r.unwrap_err().kind, sync::mpsc::TrySendError<Bytes>::Closed);
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  Streaming response: multiple chunks crossing the 4096 read buffer
- *  boundary — the recursive read/write chain must reassemble them.
+ *  boundary. The writer must preserve every byte across poll turns.
  * ─────────────────────────────────────────────────────────────────── */
 
 TEST(ServerTest, StreamingResponseBodyLarge) {
@@ -356,7 +555,8 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
   auto        server = Server::builder()
                   .route("GET /big",
                          [big](Request req) -> http::Result<Response> {
-                           auto [tx, rx] = sync::mpsc::channel<Bytes>(4);
+                           auto channel = sync::mpsc::channel<Bytes>(4);
+                           auto tx      = std::move(channel.first);
                            xpp::spawn([tx, big]() mutable -> Promise<void> {
                              return tx.send(Bytes::copy(big.data(), big.size()))
                                .then([tx, big]() mutable {
@@ -364,7 +564,7 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
                                })
                                .then([tx]() mutable { tx.close(); });
                            });
-                           Body b = Body::from_channel(std::move(rx));
+                           Body b = Body::from_channel(std::move(channel.second));
                            return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })
                   .bind("127.0.0.1", 0)

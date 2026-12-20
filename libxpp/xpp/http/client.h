@@ -8,7 +8,7 @@
  * Wraps libx/x/http/client.h's `xHttpClient` C API. `Client::send(Request)`
  * returns `Promise<http::Result<Response>>` — the push-based C callbacks
  * (`on_response` / `on_data` / `on_done`) are bridged to the pull-based
- * `Body` via an `xpp::sync::mpsc::channel<Bytes>(64)` (SendAdapter).
+ * `Body` via an `xpp::sync::mpsc::channel<Bytes>(256)` (SendAdapter).
  *
  * Mirrors reqwest::Client / hyper::Client. C++11-compatible. Header-only.
  */
@@ -29,7 +29,9 @@
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/spawn.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/vec.h>
@@ -71,14 +73,16 @@ public:
     if (m_client) xHttpClientDestroy(m_client);
   }
 
-  Client(Client &&o) noexcept : m_client(o.m_client) {
+  Client(Client &&o) noexcept
+      : m_client(o.m_client), m_default_headers(std::move(o.m_default_headers)) {
     o.m_client = nullptr;
   }
   Client &operator=(Client &&o) noexcept {
     if (this != &o) {
       if (m_client) xHttpClientDestroy(m_client);
-      m_client   = o.m_client;
-      o.m_client = nullptr;
+      m_client          = o.m_client;
+      m_default_headers = std::move(o.m_default_headers);
+      o.m_client        = nullptr;
     }
     return *this;
   }
@@ -91,8 +95,8 @@ public:
   /**
    * @brief Send a fully-constructed `Request` asynchronously.
    *
-   * Returns a `Promise` that resolves as soon as the response headers
-   * arrive (reqwest semantics): `Ok(Response)` with a live, streamed
+   * Returns a `Promise` that resolves on the first body chunk or on
+   * completion for a bodyless response. `Ok(Response)` holds a streamed
    * `Body`, or `Err(http::Error)` for transport failures before headers
    * (connect/DNS/timeout) and 4xx/5xx statuses. The `Body` is backed by
    * an mpsc channel with backpressure — read it via `Response::bytes()` /
@@ -160,9 +164,10 @@ private:
   }
 
   friend class ClientBuilder;
-  explicit Client(xHttpClient c) : m_client(c) {}
+  Client(xHttpClient c, HeaderMap defaults) : m_client(c), m_default_headers(std::move(defaults)) {}
 
   xHttpClient m_client = nullptr;
+  HeaderMap   m_default_headers;
 };
 
 /**
@@ -364,13 +369,14 @@ public:
     }
     conf.tls = tls_ptr;
 
-    xHttpClient c = xHttpClientCreate(&conf);
+    HeaderMap   defaults = m_default_headers;
+    xHttpClient c        = xHttpClientCreate(&conf);
     if (!c) {
       return http::Result<Client>(
         xpp::err,
         Error(Error::Kind::Connect, String::from_utf8("xHttpClientCreate failed").unwrap()));
     }
-    return http::Result<Client>(xpp::ok, Client(c));
+    return http::Result<Client>(xpp::ok, Client(c, std::move(defaults)));
   }
 
 private:
@@ -399,19 +405,23 @@ namespace _ {
 /**
  * @brief Per-request state held by `Client::send`.
  *
- * Owns the mpsc sender (used by `on_data` to push body chunks), the
- * `PromiseResolver` (used by `on_done` to fulfill the returned Promise),
- * and the channel-backed `Body` (moved into the `Response` at `on_done`).
- *
- * `on_response` populates `status` / `headers` / `final_url`.
- * `on_done` closes the channel, constructs the `Response` (moving the
- * body out of the adapter), resolves the promise, and `delete`s the adapter.
+ * `on_response` resolves the promise with a channel-backed body.
+ * `on_data` feeds the channel. `on_done` records any transfer failure
+ * before releasing the sender and any pending resume callback.
  *
  * Lifetime: `new`-allocated in `Client::send`, `delete`-ed in `on_done`.
  */
 struct SendAdapter {
-  SendAdapter() : xfer_error(Arc<Option<Error>>::make()) {}
+  explicit SendAdapter(xHttpClient c) : client(c), xfer_error(Arc<Option<Error>>::make()) {}
 
+  xHttpClient client;
+  // Only a paused transfer needs a resume token. The owner loop retires
+  // it on replay or completion, including when the client is destroyed.
+  struct PausedRequest {
+    xHttpClient client;
+    void       *arg;
+  };
+  Option<Arc<PausedRequest>> paused;
   // Option<> wrappers allow default-construction; the actual values
   // are moved in by Client::send() before the request is submitted.
   Option<sync::mpsc::Sender<Bytes>>               tx;
@@ -577,9 +587,8 @@ inline int on_response_cb(xHttpCtx *ctx, void *arg) {
   // status_code == 0. Leave resolution to on_done, which carries the error.
   if (ctx->curl_code != 0) return 0;
 
-  // Resolve the send promise as soon as the response headers arrive
-  // (reqwest semantics): the Response carries a live, streamed body that
-  // the consumer reads while the transfer is still in flight.
+  // The first data callback publishes the headers before sending the
+  // chunk. A bodyless response reaches this point during completion.
   if (ctx->status_code >= 400 && ctx->status_code < 600) {
     // Error status — resolve Err immediately; the body is discarded.
     adapter->discard_body = true;
@@ -604,27 +613,36 @@ inline int on_response_cb(xHttpCtx *ctx, void *arg) {
 inline int on_data_cb(const char *data, size_t len, void *arg) {
   auto *adapter = static_cast<SendAdapter *>(arg);
   if (adapter->discard_body) return 0;
-  Bytes chunk = Bytes::copy(data, len);
-  auto  r     = adapter->tx.unwrap().try_send(std::move(chunk));
-  if (r.is_err()) {
-    // Channel full — pause the transfer (backpressure) instead of aborting.
-    // libx buffers this chunk; Body's on_drain hook resumes the transfer
-    // once the consumer frees a channel slot.
-    return 1;
+  if (adapter->paused) {
+    // libx replays the paused chunk on resume or final completion. The
+    // pending send below already owns that chunk.
+    adapter->paused = none;
+    return 0;
   }
-  return 0;
+  auto &tx = adapter->tx.unwrap();
+  auto  r  = tx.try_send(Bytes::copy(data, len));
+  if (r.is_ok()) return 0;
+  auto &failure = r.unwrap_err();
+  if (failure.kind == sync::mpsc::TrySendError<Bytes>::Closed) return -1;
+
+  // Wait for capacity on the client's loop. Dropping the reader also
+  // wakes send(), so an abandoned response cannot strand a paused request.
+  // Retain a sender for a final chunk even if on_done runs before this task.
+  using Paused    = SendAdapter::PausedRequest;
+  auto pending    = Arc<Paused>::make(Paused{adapter->client, adapter});
+  auto token      = Arc<Paused>::downgrade(pending);
+  adapter->paused = std::move(pending);
+  xpp::spawn(tx.send(std::move(failure.value)).then([token, tx] {
+    auto active = token.upgrade();
+    if (auto *request = active.as_deref()) xHttpClientResume(request->client, request->arg);
+  }));
+  return 1;
 }
 
 inline void on_done_cb(xHttpCtx *ctx, void *arg) {
   auto *adapter = static_cast<SendAdapter *>(arg);
 
-  // Close the channel — signals EOF to Body::read on the consumer side
-  // (or a transfer error via xfer_error below).
-  adapter->tx.unwrap().close();
-
-  bool already_resolved = !adapter->resolver.is_some();
-
-  if (!already_resolved) {
+  if (adapter->resolver.is_some()) {
     // on_response never ran — the request failed before headers arrived
     // (connect/DNS/timeout). Resolve the promise with the error.
     auto err = error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error);
@@ -633,12 +651,11 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
     // Headers arrived (promise resolved Ok) but the body transfer failed
     // midway (e.g. connection reset). Surface the error to the body
     // consumer instead of a silent truncated EOF.
-    if (adapter->xfer_error.get()) {
-      *adapter->xfer_error =
-        xpp::some(error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error));
-    }
+    *adapter->xfer_error =
+      xpp::some(error_from_curl(ctx->curl_code, ctx->status_code, ctx->curl_error));
   }
 
+  // The last sender closes the channel after publishing the error.
   delete adapter;
 }
 
@@ -679,34 +696,24 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   //    on_data) and consumer run on the same event loop thread; curl can
   //    deliver several chunks per socket event, so the channel needs
   //    headroom beyond the per-iteration drain. 256 × ~16KB ≈ 4MB of
-  //    buffering worst case. If it still fills, on_data aborts and the
-  //    request fails with a Kind::Body error (see on_data_cb).
+  //    buffering worst case. A full channel temporarily pauses libcurl.
   auto channel_pair = sync::mpsc::channel<Bytes>(256);
   auto tx           = std::move(channel_pair.first);
   auto rx           = std::move(channel_pair.second);
 
   // 2. Create the async result holder (Promise + Resolver).
-  auto pr       = xpp::async<http::Result<Response>>();
+  auto loop = xEventLoopCurrent();
+  auto pr =
+    xpp::_::manual_promise<http::Result<Response>>(loop ? &xpp::_::LoopState::get(loop) : nullptr);
   auto promise  = std::move(pr.first);
   auto resolver = std::move(pr.second);
 
-  // 3. Allocate SendAdapter — on_done will `delete` it.
-  _::SendAdapter *adapter = new _::SendAdapter();
-  adapter->tx             = xpp::some(std::move(tx));
-  adapter->resolver       = xpp::some(std::move(resolver));
+  // 3. Retain ownership until submission succeeds.
+  Own<_::SendAdapter> adapter(new _::SendAdapter(m_client));
+  adapter->tx       = xpp::some(std::move(tx));
+  adapter->resolver = xpp::some(std::move(resolver));
 
-  // The response body drains the channel via Body::read; each successful
-  // recv frees a slot, so resume the transfer (backpressure) there. Safe:
-  // the hook is only reachable while the transfer is in flight — on_done
-  // closes the channel and resolves the promise before deleting the
-  // adapter, and the consumer stops reading once it sees EOF/error.
-  xHttpClient     client_h    = m_client;
-  _::SendAdapter *adapter_ptr = adapter;
-  auto            xfer_error  = Arc<Option<Error>>::make();
-  adapter->xfer_error         = xfer_error;
-  adapter->body               = Body::from_channel(
-    std::move(rx), [client_h, adapter_ptr]() { xHttpClientResume(client_h, adapter_ptr); },
-    xfer_error);
+  adapter->body = Body::from_channel(std::move(rx), {}, adapter->xfer_error);
 
   // 4. Build xHttpRequestConf from the Request.
   //    Keep url_std + header_std_strings alive for the duration of
@@ -749,18 +756,22 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   Vec<std::string>  header_std_strings;
   Vec<const char *> header_ptrs;
   const HeaderMap  &req_headers = req.headers();
-  for (auto it = req_headers.begin(); it != req_headers.end(); ++it) {
-    auto        kv = *it;
-    auto        k  = kv.first.as_bytes();
-    auto        v  = kv.second.as_bytes();
+  header_std_strings.reserve(req_headers.size() + m_default_headers.size());
+  auto append_header = [&](const String &key, const String &value) {
+    auto        k = key.as_bytes();
+    auto        v = value.as_bytes();
     std::string h(reinterpret_cast<const char *>(k.data()), k.size());
     h += ": ";
     h += std::string(reinterpret_cast<const char *>(v.data()), v.size());
     header_std_strings.push(std::move(h));
-    // Address of the just-pushed string — stable as long as we don't
-    // resize/capacity-change after pushing (Vec growth invalidates).
-    header_ptrs.push(header_std_strings[header_std_strings.len() - 1].c_str());
+  };
+  for (auto kv : m_default_headers) {
+    if (!req_headers.contains(kv.first)) append_header(kv.first, kv.second);
   }
+  for (auto kv : req_headers)
+    append_header(kv.first, kv.second);
+  for (const auto &header : header_std_strings)
+    header_ptrs.push(header.c_str());
   header_ptrs.push(nullptr);
 
   xHttpRequestConf conf = {};
@@ -780,15 +791,14 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   }
 
   // 5. Submit the request.
-  xErrno rc = xHttpClientDo(m_client, &conf, adapter);
+  xErrno rc = xHttpClientDo(m_client, &conf, adapter.get());
 
   if (rc != xErrno_Ok) {
-    // Submission failed — clean up and resolve with error.
-    delete adapter;
     return xpp::resolve(http::Result<Response>(
       xpp::err, Error(Error::Kind::Io, String::from_utf8("xHttpClientDo failed").unwrap())));
   }
 
+  adapter.release(); // on_done now owns the request.
   return promise;
 }
 

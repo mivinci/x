@@ -89,6 +89,45 @@ TEST(ClientSendTest, GetReturns200WithBody) {
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("hello").unwrap());
 }
 
+TEST(ClientSendTest, BufferedBodyOutlivesClient) {
+  EventLoop              loop;
+  WaitScope              scope(loop);
+  test::TestResponseSpec spec;
+  spec.body = Bytes::from("hello");
+  test::Server server(spec);
+  Body         body;
+  {
+    auto client   = Client::builder().build().unwrap();
+    auto response = client.get(url_for(server.port()).c_str()).await();
+    ASSERT_TRUE(response.is_ok());
+    body = response.unwrap().into_body();
+  }
+  auto result = body.text().await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), String::from_utf8("hello").unwrap());
+}
+
+TEST(ClientSendTest, PausedFinalChunkArrivesExactlyOnceAfterCompletion) {
+  EventLoop loop;
+  WaitScope scope(loop);
+
+  // Model libx finishing a transfer while the final chunk is paused.
+  // A one-slot queue makes the callback order deterministic.
+  auto  channel = sync::mpsc::channel<Bytes>(1);
+  auto *adapter = new http::_::SendAdapter(nullptr);
+  adapter->tx   = std::move(channel.first);
+  Body body     = Body::from_channel(std::move(channel.second), {}, adapter->xfer_error);
+  EXPECT_EQ(http::_::on_data_cb("a", 1, adapter), 0);
+  EXPECT_EQ(http::_::on_data_cb("b", 1, adapter), 1);
+  EXPECT_EQ(http::_::on_data_cb("b", 1, adapter), 0);
+  xHttpCtx ctx = {};
+  http::_::on_done_cb(&ctx, adapter);
+
+  auto result = body.text().await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), String::from_utf8("ab").unwrap());
+}
+
 TEST(ClientSendTest, PostWithBodyRoundTrips) {
   EventLoop loop;
   WaitScope scope(loop);

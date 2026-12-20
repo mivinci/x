@@ -34,6 +34,14 @@ TEST(TestServerTest, HandlerConstructor) {
   EXPECT_EQ(body, "hello");
 }
 
+TEST(TestServerTest, CloseFromAsyncTask) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  test::Server server([](Request) { return Response::ok("hello"); });
+  EXPECT_NO_THROW(xpp::spawn([&] { server.close(); }).await());
+  EXPECT_EQ(server.port(), 0);
+}
+
 TEST(TestServerTest, SpecConstructor) {
   EventLoop loop;
   WaitScope scope(loop);
