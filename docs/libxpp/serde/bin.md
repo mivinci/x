@@ -1,6 +1,6 @@
 # Binary Backend
 
-[← serde](README.md)
+[← serde](./)
 
 ## Introduction
 
@@ -10,9 +10,7 @@ structs are field values back-to-back. All multi-byte integers are
 little-endian.
 
 This format is **not self-describing** — both ends must agree on the
-schema (field types and order). It is roughly 2-4x smaller than JSON for
-typical structs and faster to parse (no string comparisons for field
-names).
+schema, including field types and order.
 
 ## Usage
 
@@ -20,14 +18,20 @@ names).
 
 ```cpp
 #include <xpp/serde/bin.h>
-#include <xpp/serde/serde.h>
+#include <xpp/serde/macros.h>
 
-Person p{"Alice", 30};
+struct Person {
+  xpp::String name;
+  int32_t age;
+};
+XPP_SERDE(Person, (name), (age))
 
-xpp::serde::bin::Serializer ser;
-xpp::serde::serialize(p, ser);
-xpp::Vec<uint8_t> bytes = ser.into_buffer();
-// bytes contains the compact binary encoding
+xpp::Result<xpp::Vec<uint8_t>, xpp::serde::Error> encode(const Person &p) {
+  xpp::serde::bin::Serializer ser;
+  auto result = xpp::serde::serialize(p, ser);
+  if (result.is_err()) return xpp::err(std::move(result).unwrap_err());
+  return xpp::ok(ser.into_buffer());
+}
 ```
 
 `into_buffer()` moves the internal buffer out (the `Serializer` is left
@@ -39,20 +43,10 @@ this when you need to inspect the bytes without taking ownership.
 ### Deserialize
 
 ```cpp
-auto d_res = xpp::serde::bin::Deserializer::from_bytes(bytes);
-if (!d_res.is_ok()) {
-  // Should not happen for a valid Vec<uint8_t>, but check anyway
-  return;
-}
-auto d = std::move(d_res).unwrap();
-
-auto r = xpp::serde::deserialize<Person>(d);
-if (r.is_ok()) {
-  Person &p = r.unwrap();
-  // p.name == "Alice", p.age == 30
-} else {
-  xpp::serde::Error &e = r.unwrap_err();
-  // e.g. Eof (truncated input), InvalidValue (bad UTF-8)
+xpp::Result<Person, xpp::serde::Error> decode(const xpp::Vec<uint8_t> &bytes) {
+  auto input = xpp::serde::bin::Deserializer::from_bytes(bytes);
+  if (input.is_err()) return xpp::err(std::move(input).unwrap_err());
+  return xpp::serde::deserialize<Person>(input.unwrap());
 }
 ```
 
@@ -79,7 +73,7 @@ buffer outlives the `Deserializer`.
 | `f64` | IEEE 754 LE | 8 bytes |
 | `String` | `u32` length + UTF-8 bytes (no NUL terminator) | 4 + N |
 | `Option::None` | `0x00` | 1 byte |
-| `Option::Some(v)` | `0x01` + value | 1 + sizeof(v) |
+| `Option::Some(v)` | `0x01` + value | 1 + encoded size of v |
 | `Vec<T>` | `u32` count + count × element | 4 + Σ |
 | `struct` | field values back-to-back, no names | Σ |
 | `Enum` (external) | `u32` tag_index + payload | 4 + payload |
@@ -104,8 +98,7 @@ XPP_SERDE(Point, (x), (y))
 └─ x = 42 ─┘  └─ y = -7 ─┘
 ```
 
-For comparison, the JSON encoding is `{"x":42,"y":-7}` — 15 bytes,
-nearly 2x larger.
+The JSON encoding `{"x":42,"y":-7}` occupies 15 bytes.
 
 ## Schema Evolution
 
@@ -114,7 +107,7 @@ Because field names are not on the wire, schema changes require care:
 | Change | Compatible? | Notes |
 |---|---|---|
 | Add field at the **end** | No (old data is shorter) | Reader expects the field, hits `Eof`. |
-| Add field at the end + old reader | Yes | Old reader stops after existing fields; new field ignored. |
+| Append a field, use an old reader | Only for a single, framed value | The unread bytes would shift subsequent fields or records. |
 | Remove field | No | Reader expects it, data is misaligned. |
 | Reorder fields | No | Binary is positional. |
 | Change field type | No | Width/encoding mismatch. |
@@ -133,13 +126,13 @@ JSON and binary. You can serialize to JSON, deserialize from JSON, then
 re-serialize to binary (or vice versa) with no code changes:
 
 ```cpp
-// JSON -> Person -> binary
-auto jd = json::Deserializer::from_string(json_str).unwrap();
-Person p = serde::deserialize<Person>(jd).unwrap();
+#include <xpp/serde/json.h>
 
-bin::Serializer ser;
-serde::serialize(p, ser);
-Vec<uint8_t> bytes = ser.into_buffer();
+xpp::Result<xpp::Vec<uint8_t>, xpp::serde::Error> transcode(const char *json) {
+  XPP_SERDE_TRY_VAR(input, xpp::serde::json::Deserializer::from_string(json));
+  XPP_SERDE_TRY_VAR(person, xpp::serde::deserialize<Person>(input));
+  return encode(person);
+}
 ```
 
 This is useful for transcoding at protocol boundaries (e.g. receive JSON
@@ -153,11 +146,9 @@ Binary-specific failures:
 |---|---|
 | Truncated input (ran out of bytes mid-field) | `Eof` |
 | Invalid UTF-8 in `String` | `InvalidValue` |
-| `f64` is NaN/Inf on serialize | `InvalidValue` |
 | `Option` discriminator byte is neither `0x00` nor `0x01` | `InvalidValue` |
-| `Enum` tag_index out of range | `InvalidValue` |
+| `Enum` tag_index out of range | `UnknownField` |
 
-Unlike JSON, there is no "unknown field" concept — the reader consumes
-exactly the fields it expects, in order. Extra trailing bytes are
-silently ignored (the `Deserializer` stops at the last field, not at end
-of buffer).
+Binary floating-point values preserve their IEEE 754 bits, including NaN
+and infinities. The reader consumes fields in order and stops at the last
+expected field. Any trailing bytes remain available to the next read.

@@ -5,15 +5,9 @@
  *
  * async_fd.h - AsyncFd: reactive async I/O for non-blocking file descriptors.
  *
- * Registers an fd with the event loop once (edge-triggered, Read|Write),
- * tracks readiness via plain bools (single-threaded), and provides
- * readable()/writable() as Promise<void> via the Adapter pattern.
- *
- * Free functions read()/write() combine a fast-path syscall (zero
- * Promise overhead) with readiness wait on EAGAIN.
- *
- * Single-threaded. When multi-threaded scheduler is added, upgrade to
- * atomic<uint8_t> + mutex<Waiters> + double-check-under-lock.
+ * The registration is owned by shared state on the current event loop and
+ * survives moves of AsyncFd. Direct operations try the syscall first and wait
+ * for readiness on EAGAIN. Each direction permits one pending waiter.
  *
  * C++11-compatible. Header-only.
  */
@@ -29,13 +23,18 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/option.h>
+#include <xpp/io/async_fd_adapter.h>
+#include <xpp/io/utils.h>
 #include <xpp/promise.h>
 
 #include <x/base/base.h>
 #include <x/base/event.h>
 
 namespace xpp {
+namespace net {
+class TcpStream;
+class UdpSocket;
+} // namespace net
 namespace io {
 
 namespace _ {
@@ -54,229 +53,137 @@ inline int set_nonblocking(int fd) noexcept {
 
 } // namespace _
 
-/* ── AsyncFd ─────────���─────────────────────────────────────────────── */
-
-namespace _ {
-class AsyncReadAdapter;
-class AsyncWriteAdapter;
-} // namespace _
-
 /**
- * @brief Reactive I/O wrapper for a non-blocking file descriptor.
+ * @brief Move-only registration for a nonblocking descriptor on the current loop.
  *
- * Registers the fd with the event loop once (edge-triggered, Read|Write).
- * Tracks readiness internally. Provides readable()/writable() returning
- * Promise<void> that resolves when the fd becomes ready.
+ * Construction registers the descriptor once on the current event loop.
+ * Each direction (read and write) permits one pending waiter. A second wait
+ * or direct operation in the same direction returns a Promise rejected with
+ * std::logic_error and leaves the first pending. The two directions are
+ * independent. Dropping a pending Promise releases its slot for a later
+ * waiter.
  *
- * Does NOT own the fd — caller is responsible for ::close(fd).
- * close() deregisters from the event loop and wakes pending waiters.
+ * A failed registration makes waits and operations reject with
+ * std::runtime_error (adopted-socket setup failure throws during
+ * construction). A new operation on another loop rejects with std::logic_error.
+ * If a pending syscall still requires this loop, a synchronous caller on the
+ * same thread can retry the named promise after restoring its WaitScope.
  *
- * Move-only. Moved-from state is a tombstone (fd == -1).
- *
- * Single-threaded: all operations must run on the event loop thread.
+ * Construct, use and destroy this wrapper on its owner loop's thread. close()
+ * resolves pending and future waits. With own == true, close() and the
+ * destructor call ::close(fd). With own == false (the default), the caller
+ * keeps ownership: a borrowed descriptor must stay open until the
+ * registration is closed. Moves preserve the registration; a moved-from
+ * wrapper is closed (fd() == -1). Destroying the owning loop rejects
+ * outstanding waits with xpp::TaskCancelled.
  */
 class AsyncFd {
 public:
-  /** @brief Wrap a non-blocking fd. If own is true, ::close(fd) is called on close(). */
-  explicit AsyncFd(int fd, bool own = false);
-  ~AsyncFd();
+  /**
+   * @brief Register fd once on the current event loop.
+   *
+   * @param fd   File descriptor to register.
+   * @param own  If true, close() and the destructor call ::close(fd).
+   *             If false (default), the caller keeps ownership and must
+   *             keep fd open until the registration is closed.
+   */
+  explicit AsyncFd(int fd, bool own = false) try : m_state(Arc<_::AsyncFdState>::make(fd, own)) {
+  } catch (...) {
+    if (own && fd >= 0) ::close(fd);
+    throw;
+  }
 
-  AsyncFd(AsyncFd &&o) noexcept;
-  AsyncFd &operator=(AsyncFd &&o) noexcept;
+  ~AsyncFd() {
+    close();
+  }
+
+  AsyncFd(AsyncFd &&) noexcept = default;
+  AsyncFd &operator=(AsyncFd &&other) noexcept {
+    if (this != &other) {
+      close();
+      m_state = std::move(other.m_state);
+    }
+    return *this;
+  }
   AsyncFd(const AsyncFd &)            = delete;
   AsyncFd &operator=(const AsyncFd &) = delete;
 
-  /** @brief Wait until the fd is readable. Resolves immediately if already ready. */
-  Promise<void> readable() const;
-
-  /** @brief Wait until the fd is writable. Resolves immediately if already ready. */
-  Promise<void> writable() const;
-
-  /** @brief Deregister from event loop, wake all pending waiters. Does NOT close fd. */
-  void close();
-
-  int fd() const {
-    return m_fd;
+  /**
+   * @brief Wait for readability.
+   *
+   * Resolves on the next readiness report, or immediately if already closed.
+   * A second pending read-direction wait or direct read rejects with
+   * std::logic_error without replacing the first; writable() is independent.
+   */
+  Promise<void> readable() const {
+    return m_state ? m_state->wait(xEvent_Read) : xpp::resolve();
   }
+
+  /**
+   * @brief Wait for writability.
+   *
+   * Resolves on the next readiness report, or immediately if already closed.
+   * A second pending write-direction wait or direct write rejects with
+   * std::logic_error without replacing the first; readable() is independent.
+   */
+  Promise<void> writable() const {
+    return m_state ? m_state->wait(xEvent_Write) : xpp::resolve();
+  }
+
+  /**
+   * @brief Settle pending and future waits and release the registration.
+   *
+   * Pending waits resolve. Calls ::close(fd) only when own == true; with
+   * own == false the caller remains responsible for closing the descriptor.
+   */
+  void close() {
+    if (m_state) m_state->close();
+  }
+
+  /// Raw descriptor, or -1 after close() or when moved from.
+  int fd() const {
+    return m_state ? m_state->fd : -1;
+  }
+  /// True after close() or when moved from.
   bool is_closed() const {
-    return m_fd < 0;
+    return fd() < 0;
   }
 
 private:
-  friend class _::AsyncReadAdapter;
-  friend class _::AsyncWriteAdapter;
+  friend class net::TcpStream;
+  friend class net::UdpSocket;
+  friend Promise<ssize_t> read(AsyncFd &, void *, size_t);
+  friend Promise<ssize_t> write(AsyncFd &, const void *, size_t);
 
-  int                   m_fd       = -1;
-  xEventSource          m_src      = nullptr;
-  bool                  m_readable = false;
-  bool                  m_writable = false;
-  bool                  m_owns_fd  = false;
-  PromiseResolver<void> m_read_waiter;
-  PromiseResolver<void> m_write_waiter;
+  // Reuse the existing backend registration. Its owner releases the
+  // transport and then the socket on either close or loop shutdown.
+  AsyncFd(xSocket socket, _::AsyncFdState::SocketOwner owner)
+      : m_state(Arc<_::AsyncFdState>::make(xSocketFd(socket), false, socket, std::move(owner))) {}
 
-  static void on_event(int fd, xEventMask mask, void *arg);
+  // A closed wrapper resolves failure without calling fn. A busy slot rejects
+  // without replacing the pending waiter or operation in that direction.
+  template <class Func, class T = ssize_t>
+  Promise<T> perform(xEventMask direction, Func fn, T failure = -1) const {
+    using Operation = _::FdOperation<T, Func>;
+    if (is_closed()) return xpp::resolve(std::move(failure));
+    auto error = m_state->check<T>(direction);
+    if (error) return error;
+    auto result = Operation::attempt(fd(), fn);
+    if (result) return xpp::resolve(std::move(result).unwrap());
+    return _::operation<T, Operation>(m_state, direction, std::move(fn), std::move(failure));
+  }
 
-  void wake_read();
-  void wake_write();
+  Arc<_::AsyncFdState> m_state;
 };
 
-/* ── Free functions ────────────────────────────────────────────────── */
-
-/** @brief Async read: try recv, on EAGAIN wait for readable then retry. */
-Promise<ssize_t> read(AsyncFd &io, void *buf, size_t len);
-
-/** @brief Async write: try send, on EAGAIN wait for writable then retry. */
-Promise<ssize_t> write(AsyncFd &io, const void *buf, size_t len);
-
-} // namespace io
-} // namespace xpp
-
-/* ── Inline implementations ────────────────────────────────────────── */
-
-#include <xpp/io/async_fd_adapter.h>
-
-namespace xpp {
-namespace io {
-
-/* ── AsyncFd methods ───────────────────────────────────────────────── */
-
-inline AsyncFd::AsyncFd(int fd, bool own) : m_fd(fd), m_owns_fd(own) {
-  if (fd >= 0) {
-    m_src = xEventAdd(fd, static_cast<xEventMask>(xEvent_Read | xEvent_Write), on_event, this);
-  }
-}
-
-inline AsyncFd::~AsyncFd() {
-  close();
-}
-
-inline AsyncFd::AsyncFd(AsyncFd &&o) noexcept
-    : m_fd(o.m_fd), m_src(o.m_src), m_readable(o.m_readable), m_writable(o.m_writable),
-      m_owns_fd(o.m_owns_fd),
-      m_read_waiter(std::move(o.m_read_waiter)), m_write_waiter(std::move(o.m_write_waiter)) {
-  o.m_fd  = -1;
-  o.m_src = nullptr;
-  // Update the event callback's arg pointer to point to us
-  // (xEventMod can't change arg, so we need to re-register)
-  if (m_src && m_fd >= 0) {
-    xEventDel(m_src);
-    m_src = xEventAdd(m_fd, static_cast<xEventMask>(xEvent_Read | xEvent_Write), on_event, this);
-  }
-}
-
-inline AsyncFd &AsyncFd::operator=(AsyncFd &&o) noexcept {
-  if (this != &o) {
-    close();
-    m_fd           = o.m_fd;
-    m_src          = o.m_src;
-    m_readable     = o.m_readable;
-    m_writable     = o.m_writable;
-    m_owns_fd      = o.m_owns_fd;
-    m_read_waiter  = std::move(o.m_read_waiter);
-    m_write_waiter = std::move(o.m_write_waiter);
-    o.m_fd         = -1;
-    o.m_src        = nullptr;
-    o.m_owns_fd    = false;
-    if (m_src && m_fd >= 0) {
-      xEventDel(m_src);
-      m_src = xEventAdd(m_fd, static_cast<xEventMask>(xEvent_Read | xEvent_Write), on_event, this);
-    }
-  }
-  return *this;
-}
-
-inline void AsyncFd::close() {
-  if (m_src) {
-    xEventDel(m_src);
-    m_src = nullptr;
-  }
-  if (m_fd >= 0) {
-    if (m_owns_fd) ::close(m_fd);
-    m_fd = -1;
-  }
-  // Wake pending waiters — they'll see is_closed() or get resolved
-  wake_read();
-  wake_write();
-}
-
-inline void AsyncFd::on_event(int fd, xEventMask mask, void *arg) {
-  auto *self = static_cast<AsyncFd *>(arg);
-  if (mask & xEvent_Read) {
-    if (self->m_read_waiter.is_pending()) {
-      // Have a waiter — resolve it directly, don't set readiness
-      self->wake_read();
-    } else {
-      self->m_readable = true;
-    }
-  }
-  if (mask & xEvent_Write) {
-    if (self->m_write_waiter.is_pending()) {
-      self->wake_write();
-    } else {
-      self->m_writable = true;
-    }
-  }
-}
-
-inline void AsyncFd::wake_read() {
-  if (m_read_waiter.is_pending()) {
-    auto r     = std::move(m_read_waiter);
-    m_readable = false;
-    r.resolve();
-  }
-}
-
-inline void AsyncFd::wake_write() {
-  if (m_write_waiter.is_pending()) {
-    auto r     = std::move(m_write_waiter);
-    m_writable = false;
-    r.resolve();
-  }
-}
-
-inline Promise<void> AsyncFd::readable() const {
-  // Check fast path: already readable
-  if (m_readable) {
-    const_cast<AsyncFd *>(this)->m_readable = false;
-    return xpp::yield(); // immediately resolved
-  }
-  // Slow path: store resolver via adapter
-  // We need a shared reference for the adapter. Since AsyncFd is not
-  // shared via Arc, we pass a raw pointer. The adapter's lifetime is
-  // tied to AdapterPromiseNode, which is tied to the Promise.
-  // The PromiseResolver uses ArcWeak, so if the Promise is destroyed,
-  // resolve() is a no-op.
-  return xpp::adapt<void, _::AsyncReadAdapter>(const_cast<AsyncFd *>(this));
-}
-
-inline Promise<void> AsyncFd::writable() const {
-  if (m_writable) {
-    const_cast<AsyncFd *>(this)->m_writable = false;
-    return xpp::yield();
-  }
-  return xpp::adapt<void, _::AsyncWriteAdapter>(const_cast<AsyncFd *>(this));
-}
-
-/* ── Free functions ────────────────────────────────────────────────── */
-
+/// Async read: try ::read immediately; on EAGAIN wait for readability and retry.
 inline Promise<ssize_t> read(AsyncFd &io, void *buf, size_t len) {
-  // Fast path: try recv immediately
-  ssize_t n = ::read(io.fd(), buf, len);
-  if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-    return xpp::resolve(n); // success or error
-  }
-  // Slow path: EAGAIN — wait for readable, then retry
-  int fd = io.fd();
-  return io.readable().then([fd, buf, len] { return ::read(fd, buf, len); });
+  return io.perform(xEvent_Read, [buf, len](int fd) { return ::read(fd, buf, len); });
 }
 
+/// Async write: try ::write immediately; on EAGAIN wait for writability and retry.
 inline Promise<ssize_t> write(AsyncFd &io, const void *buf, size_t len) {
-  ssize_t n = ::write(io.fd(), buf, len);
-  if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-    return xpp::resolve(n);
-  }
-  int fd = io.fd();
-  return io.writable().then([fd, buf, len] { return ::write(fd, buf, len); });
+  return io.perform(xEvent_Write, [buf, len](int fd) { return ::write(fd, buf, len); });
 }
 
 } // namespace io

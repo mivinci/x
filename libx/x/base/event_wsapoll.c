@@ -135,10 +135,11 @@ static int pfd_grow(struct xEventLoopWSAPoll_ *loop) {
 }
 
 /* Rebuild pollfds array from sources list + wake socket */
-static void pfd_rebuild(struct xEventLoopWSAPoll_ *loop) {
+static int pfd_rebuild(struct xEventLoopWSAPoll_ *loop) {
   size_t needed = 1 + loop->base.sources.len; /* wake + sources */
-  while (loop->pfd_cap < needed)
-    pfd_grow(loop);
+  while (loop->pfd_cap < needed) {
+    if (pfd_grow(loop) != 0) return -1;
+  }
 
   /* Slot 0: wake socket */
   loop->pollfds[0].fd      = (SOCKET)loop->wake_rfd;
@@ -147,12 +148,13 @@ static void pfd_rebuild(struct xEventLoopWSAPoll_ *loop) {
 
   for (size_t i = 0; i < loop->base.sources.len; i++) {
     struct xEventSource_ *src    = loop->base.sources.items[i];
-    loop->pollfds[1 + i].fd      = (SOCKET)src->fd;
+    loop->pollfds[1 + i].fd      = src->deleted || !src->mask ? INVALID_SOCKET : (SOCKET)src->fd;
     loop->pollfds[1 + i].events  = mask_to_poll(src->mask);
     loop->pollfds[1 + i].revents = 0;
   }
 
   loop->pfd_len = needed;
+  return 0;
 }
 
 /* ───────────────────── Backend vtable implementations ───────────────────── */
@@ -211,7 +213,7 @@ static int wsapoll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, in
                         int timeout_ms) {
   struct xEventLoopWSAPoll_ *wl = (struct xEventLoopWSAPoll_ *)loop;
 
-  pfd_rebuild(wl);
+  if (pfd_rebuild(wl) != 0) return -1;
 
   int n = WSAPoll(wl->pollfds, (ULONG)wl->pfd_len, timeout_ms);
   if (n < 0) n = 0;
@@ -224,13 +226,7 @@ static int wsapoll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, in
     char buf[64];
     while (recv(wl->wake_rfd, buf, sizeof(buf), 0) > 0)
       ;
-    loop_clear_wake_pending(loop);
-    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-    events[count].type      = X_POLL_WAKE;
-    events[count].fd        = 0;
-    events[count].mask      = 0;
-    events[count].user_data = NULL;
-    count++;
+    loop_record_wake(loop);
   }
 
   /* Check sources (slots 1..sources.len) */
@@ -244,47 +240,17 @@ static int wsapoll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, in
     xEventMask ready = 0;
     if (pfd->revents & POLLIN) ready |= xEvent_Read;
     if (pfd->revents & POLLOUT) ready |= xEvent_Write;
-    /* POLLERR/POLLHUP map to read so the user gets notified */
-    if (pfd->revents & (POLLERR | POLLHUP)) ready |= xEvent_Read;
+    if (pfd->revents & (POLLERR | POLLHUP | POLLNVAL)) ready |= src->mask;
 
-    if (ready) {
-      xEventMask orig_mask = src->mask;
-      src->mask            = 0; /* edge-triggered: disable to prevent level-triggered re-fire */
-
-      events[count].type      = X_POLL_FD;
-      events[count].fd        = src->fd;
-      events[count].mask      = ready;
-      events[count].user_data = src;
-      count++;
-
-      /* Re-arm the source if the fd was fully drained.
-       * This emulates EPOLLET's "empty → non-empty" edge semantics:
-       * after the callback drains the buffer, restoring the mask
-       * allows the next data arrival to trigger a new edge. */
-      if (!src->deleted && src->mask == 0) {
-        xEventMask restore = 0;
-        if (orig_mask & xEvent_Read) {
-          /* Peek to check if the read buffer is empty */
-          char buf;
-          int  r = recv((SOCKET)src->fd, &buf, 1, MSG_PEEK);
-          if (r <= 0) {
-            /* Buffer is empty (EWOULDBLOCK) or connection closed — re-arm */
-            restore |= (orig_mask & xEvent_Read);
-          }
-          /* r > 0: data still available, keep read disabled (no new edge) */
-        }
-        if (orig_mask & xEvent_Write) {
-          /* Re-arm write: if the write buffer was full (blocking send),
-           * the fire indicated it became writable again. Restoring allows
-           * detecting the next "full → writable" transition. */
-          restore |= (orig_mask & xEvent_Write);
-        }
-        src->mask = restore;
-      }
-    }
+    if (ready) poll_record_fd(&events[count++], src, ready, pfd->revents & (POLLHUP | POLLNVAL));
   }
 
   return count;
+}
+
+static int wsapoll_read_drained(int fd) {
+  char buf;
+  return recv((SOCKET)fd, &buf, 1, MSG_PEEK) <= 0;
 }
 
 static void wsapoll_wake(struct xEventLoop_ *loop) {
@@ -307,7 +273,8 @@ static xErrno wsapoll_add(struct xEventLoop_ *loop, struct xEventSource_ *src) {
 
 static xErrno wsapoll_mod(struct xEventLoop_ *loop, struct xEventSource_ *src, xEventMask mask) {
   (void)loop;
-  src->mask = mask;
+  src->rearm_mask = 0;
+  src->mask       = mask;
   return xErrno_Ok;
 }
 
@@ -328,16 +295,17 @@ static xErrno wsapoll_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn
 /* ───────────────────── Backend vtable ───────────────────── */
 
 const struct xEventBackend_ g_wsapoll_backend = {
-  .size    = sizeof(struct xEventLoopWSAPoll_),
-  .init    = wsapoll_init,
-  .destroy = wsapoll_destroy,
-  .poll    = wsapoll_poll,
-  .wake    = wsapoll_wake,
-  .fd      = wsapoll_fd,
-  .add     = wsapoll_add,
-  .mod     = wsapoll_mod,
-  .del     = wsapoll_del,
-  .signal  = wsapoll_signal,
+  .size         = sizeof(struct xEventLoopWSAPoll_),
+  .init         = wsapoll_init,
+  .destroy      = wsapoll_destroy,
+  .poll         = wsapoll_poll,
+  .read_drained = wsapoll_read_drained,
+  .wake         = wsapoll_wake,
+  .fd           = wsapoll_fd,
+  .add          = wsapoll_add,
+  .mod          = wsapoll_mod,
+  .del          = wsapoll_del,
+  .signal       = wsapoll_signal,
 };
 
 #endif /* _WIN32 */

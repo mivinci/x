@@ -7,7 +7,7 @@
  *
  * Measures event loop overhead across several dimensions:
  *   - Create/Destroy lifecycle
- *   - Cross-thread wake latency
+ *   - Same-thread wake and poll round-trip
  *   - I/O source add/del cycle
  *   - Timer scheduling (single + batch)
  *   - Offload round-trip (submit work → done callback on loop thread)
@@ -43,15 +43,17 @@ static void BM_EventLoop_CreateDestroy(benchmark::State &state) {
 }
 BENCHMARK(BM_EventLoop_CreateDestroy);
 
-// BM_EventLoop_WakeLatency: Measure cross-thread wake latency
+// Consume one backend wake per iteration, even with no active handles.
 static void BM_EventLoop_WakeLatency(benchmark::State &state) {
   xEventLoop loop = xEventLoopCreate();
+  xEventLoopEnter(loop);
 
   for (auto _ : state) {
     xEventLoopWake(loop);
-    xEventLoopRun(loop, X_RUN_NOWAIT);
+    xEventLoopRun(loop, X_RUN_WAIT);
   }
 
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
 }
 BENCHMARK(BM_EventLoop_WakeLatency);
@@ -60,17 +62,33 @@ BENCHMARK(BM_EventLoop_WakeLatency);
 static void BM_EventLoop_PipeAddDel(benchmark::State &state) {
   xEventLoop loop = xEventLoopCreate();
   int        fds[2];
-  pipe(fds);
+  if (pipe(fds) != 0) {
+    state.SkipWithError("pipe failed");
+    xEventLoopDestroy(loop);
+    return;
+  }
+  xEventLoopEnter(loop);
 
-  auto noop = [](int, xEventMask, void *) {};
+  auto noop    = [](int, xEventMask, void *) {};
+  int  pending = 0;
 
   for (auto _ : state) {
     xEventSource src = xEventAdd(fds[0], xEvent_Read, noop, nullptr);
+    if (!src) {
+      state.SkipWithError("xEventAdd failed");
+      break;
+    }
+    // Let the loop sweep deleted sources while it has a live handle.
+    if (++pending == 512) {
+      xEventLoopRun(loop, X_RUN_NOWAIT);
+      pending = 0;
+    }
     xEventDel(src);
   }
 
   close(fds[0]);
   close(fds[1]);
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
 }
 BENCHMARK(BM_EventLoop_PipeAddDel);
@@ -83,19 +101,22 @@ BENCHMARK(BM_EventLoop_PipeAddDel);
  * ═══════════════════════════════════════════════════════════════════ */
 static void BM_EventLoop_TimerSingle(benchmark::State &state) {
   xEventLoop loop = xEventLoopCreate();
+  xEventLoopEnter(loop);
 
   for (auto _ : state) {
-    std::atomic<bool> fired{false};
-    xTimerStart(
-      [](void *arg) {
-        static_cast<std::atomic<bool> *>(arg)->store(true, std::memory_order_release);
-      },
-      &fired, NULL, 0, 0);
+    bool fired = false;
+    if (!xTimerStart([](void *arg) { *static_cast<bool *>(arg) = true; }, &fired, nullptr, 0, 0)) {
+      state.SkipWithError("xTimerStart failed");
+      break;
+    }
     xEventLoopRun(loop, X_RUN_NOWAIT);
-    while (!fired.load(std::memory_order_acquire))
-      ;
+    if (!fired) {
+      state.SkipWithError("zero-delay timer did not fire");
+      break;
+    }
   }
 
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
   state.SetItemsProcessed(state.iterations());
 }
@@ -110,16 +131,21 @@ BENCHMARK(BM_EventLoop_TimerSingle);
 static void BM_EventLoop_TimerBatch(benchmark::State &state) {
   const int64_t batch = state.range(0);
   xEventLoop    loop  = xEventLoopCreate();
+  xEventLoopEnter(loop);
 
   auto noop_timer = [](void *) {};
 
   for (auto _ : state) {
     for (int64_t i = 0; i < batch; i++) {
-      xTimerStart(noop_timer, nullptr, NULL, 0, 0);
+      if (!xTimerStart(noop_timer, nullptr, nullptr, 0, 0)) {
+        state.SkipWithError("xTimerStart failed");
+        break;
+      }
     }
     xEventLoopRun(loop, X_RUN_NOWAIT);
   }
 
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
   state.SetItemsProcessed(state.iterations() * batch);
 }
@@ -136,23 +162,22 @@ static void BM_EventLoop_OffloadSingle(benchmark::State &state) {
   xTaskGroupConf conf = {.nthreads = 4, .queue_cap = 0};
   xTaskGroup     g    = xTaskGroupCreate(&conf);
   xEventLoop     loop = xEventLoopCreateWithGroup(g);
+  xEventLoopEnter(loop);
 
   for (auto _ : state) {
-    std::atomic<bool> done{false};
-
-    xWorkSubmit(
-      loop, nullptr, [](void *) -> void * { return nullptr; },
-      [](void *arg, void *) {
-        static_cast<std::atomic<bool> *>(arg)->store(true, std::memory_order_release);
-      },
-      NULL, &done);
-
-    /* Drive the loop until done_fn fires. */
-    while (!done.load(std::memory_order_acquire)) {
-      xEventLoopRun(loop, X_RUN_ONCE);
+    bool done = false;
+    auto work = xWorkSubmit(
+      g, [](void *) -> void * { return nullptr; },
+      [](void *arg, void *) { *static_cast<bool *>(arg) = true; }, nullptr, &done);
+    if (!work) {
+      state.SkipWithError("xWorkSubmit failed");
+      break;
     }
+    while (!done)
+      xEventLoopRun(loop, X_RUN_WAIT);
   }
 
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
   xTaskGroupDestroy(g);
   state.SetItemsProcessed(state.iterations());
@@ -170,24 +195,26 @@ static void BM_EventLoop_OffloadBatch(benchmark::State &state) {
   xTaskGroupConf conf  = {.nthreads = 4, .queue_cap = 0};
   xTaskGroup     g     = xTaskGroupCreate(&conf);
   xEventLoop     loop  = xEventLoopCreateWithGroup(g);
+  xEventLoopEnter(loop);
 
   for (auto _ : state) {
-    std::atomic<int64_t> remaining{batch};
-
+    int64_t remaining = 0;
     for (int64_t i = 0; i < batch; i++) {
-      xWorkSubmit(
-        loop, nullptr, [](void *) -> void * { return nullptr; },
-        [](void *arg, void *) {
-          static_cast<std::atomic<int64_t> *>(arg)->fetch_sub(1, std::memory_order_release);
-        },
-        NULL, &remaining);
+      auto work = xWorkSubmit(
+        g, [](void *) -> void * { return nullptr; },
+        [](void *arg, void *) { --*static_cast<int64_t *>(arg); }, nullptr, &remaining);
+      if (!work) {
+        state.SkipWithError("xWorkSubmit failed");
+        break;
+      }
+      ++remaining;
     }
-
-    while (remaining.load(std::memory_order_acquire) > 0) {
-      xEventLoopRun(loop, X_RUN_ONCE);
-    }
+    // Drain every submitted item before its callback argument leaves scope.
+    while (remaining)
+      xEventLoopRun(loop, X_RUN_WAIT);
   }
 
+  xEventLoopLeave();
   xEventLoopDestroy(loop);
   xTaskGroupDestroy(g);
   state.SetItemsProcessed(state.iterations() * batch);

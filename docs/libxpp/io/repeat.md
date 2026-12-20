@@ -31,16 +31,18 @@ ssize_t n = r.read(buf, sizeof(buf)).await();
 
 ### Benchmark throughput — `.await()`
 
+Wrap the infinite source in [Take](take.md) to finish the copy after one MiB. Include `<xpp/io/take.h>`, `<xpp/io/sink.h>` and `<xpp/io/utils.h>` for these examples.
+
 ```cpp
-auto r = xpp::io::repeat();
+xpp::io::Take<xpp::io::Repeat> r(xpp::io::repeat(), 1024 * 1024);
 auto s = xpp::io::sink();
-xpp::io::copy(r, s).await();  // measures pure reader + copy throughput
+xpp::io::copy(r, s).await();
 ```
 
 ### Benchmark throughput — `co_await` (C++20)
 
 ```cpp
-auto r = xpp::io::repeat();
+xpp::io::Take<xpp::io::Repeat> r(xpp::io::repeat(), 1024 * 1024);
 auto s = xpp::io::sink();
 co_await xpp::io::copy(r, s);
 ```

@@ -14,7 +14,7 @@ Key differences from `std::string`:
 
 ## Design Philosophy
 
-1. **Valid UTF-8 is a type-level invariant.** The constructor validates; `push()`, `insert()`, and `pop()` preserve it. There is no way to get invalid bytes into a `String` without `from_utf8_unchecked()` (which is call-by-call UB).
+1. **Valid UTF-8.** Use `from_utf8()` for unvalidated input. Both `from_utf8_unchecked()` and `push_str(const char*)` rely on the caller to supply valid UTF-8. `push(char32_t)` checks the Unicode scalar value before encoding it.
 
 2. **Byte storage, code point interface.** Internally `Vec<uint8_t>`, externally `char32_t`. The type system enforces the boundary — `as_bytes()` gives raw bytes, `chars()` gives decoded code points.
 
@@ -167,23 +167,27 @@ classDiagram
 
 ## Usage Examples
 
+These snippets use `xpp::String` and `xpp::Vec` from `<xpp/string.h>` with `using xpp::String;` and `using xpp::Vec;`. Include `<cassert>` and `<cstdio>` for the checks and output.
+
 ### Construction and validation
 
 ```cpp
 // From a C-string — copies and validates
 auto r = String::from_utf8("hello世界");
 if (r.is_ok()) {
-    String s = r.unwrap();
-    fmt::print("len={} chars={}\n", s.len(), s.char_len());
-    // → len=11 chars=7
+    const String &s = r.unwrap();
+    assert(s.len() == 11 && s.char_len() == 7);
 }
 
 // From raw bytes — validates, returns error on failure
-Vec<uint8_t> bytes = read_from_network();
+Vec<uint8_t> bytes;
+bytes.push(0xff);
 auto r2 = String::from_utf8(std::move(bytes));
+assert(r2.is_err() && r2.unwrap_err().error_pos() == 0);
 
 // Unchecked — caller guarantees validity
-Vec<uint8_t> data = ...;
+Vec<uint8_t> data;
+data.push('x');
 String s = String::from_utf8_unchecked(std::move(data));
 ```
 
@@ -193,7 +197,7 @@ String s = String::from_utf8_unchecked(std::move(data));
 String s = String::from_utf8("a你🎉").unwrap();
 
 for (char32_t cp : s.chars()) {
-    fmt::print("U+{:04X}\n", static_cast<uint32_t>(cp));
+    std::printf("U+%04X\n", static_cast<unsigned>(cp));
 }
 // → U+0061, U+4F60, U+1F389
 
@@ -240,9 +244,9 @@ String s = String::from_utf8("hello xpp world").unwrap();
 auto pos = s.find(String::from_utf8("xpp").unwrap());
 // pos == Some(6)
 
-if (s.contains("xpp")) { ... }
-if (s.starts_with("hello")) { ... }
-if (s.ends_with("world")) { ... }
+assert(s.contains("xpp"));
+assert(s.starts_with("hello"));
+assert(s.ends_with("world"));
 ```
 
 ### Filter with retain
@@ -308,6 +312,7 @@ Comparisons use a private `bytes_eq()` loop instead of `memcmp()` to avoid macOS
 The header does not include `<string>`. `into_std_string()` is omitted — users who need `std::string` can construct one from `as_bytes()`:
 
 ```cpp
-String s = ...;
-std::string ss(reinterpret_cast<const char*>(s.as_bytes().data()), s.len());
+String s = String::from_utf8("hello").unwrap();
+std::string ss;
+if (s.len()) ss.assign(reinterpret_cast<const char*>(s.as_bytes().data()), s.len());
 ```

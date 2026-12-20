@@ -1,53 +1,40 @@
-# TODO: xpp HTTP server 每请求堆分配优化
+# xpp HTTP 服务端每请求堆分配优化
 
-> 来源：`libxpp/bench` 压测（2026-08-26）——xpp echo server 单核 77.9k QPS，但
-> 已赢 Go 多核（72.9k @ 240% CPU），分配开销不是当前瓶颈
-> 优先级：低——正确性优先；在出现下述"触发条件"时再做
+优先级低。最早的 [wrk 基准](../libxpp/bench/http/README.md) 在 M3 上测得单事件循环
+`GET /ping` 每秒 77,900 次请求。吞吐取决于机器、协议和并发设置。
 
 ## 动机
 
-`srv_on_request_cb`（`libxpp/xpp/http/server.h`）对**每个请求**固定执行多次堆分配：
+早期实现把请求和连接状态存在 `m_reqs`、`m_conns` 两张表里。当前
+`srv_on_request_cb` 把 `Upload` 交给 C 请求上下文，`on_close` 负责释放它。
+处理器与上传端共享 `Arc<ReqState>`，用来观察连接关闭、请求体错误和服务取消。
+`ServerHandler` 直接持有移入的 `Request`。余下的成本来自几个环节。
 
-1. `sync::mpsc::channel<Bytes>(256)` —— 每请求建一条 body channel
-2. `Own<ReqState>(new ReqState())` —— per-request 状态
-3. `impl->m_reqs.emplace(ctx_key, ...)` —— map 插入（`Own` 转移）
-4. `Router::compose(req)` —— **每次请求重新做路由匹配 + middleware 链构建**
-5. `Arc<Request>::make(std::move(req))` —— 请求本体搬上堆
-6. `Arc<ConnLifetime>::make()` + `m_conns.emplace(...)` —— UAF 修复引入的连接生命周期
-7. `xpp::spawn(...)` —— defer node 堆分配
+1. `make_request` 解析地址与请求头，为请求体创建容量为 256 块的 `mpsc` 通道。
+2. `Router::compose` 匹配路径、注入参数、组合中间件。`Dispatch` 保持被调用的闭包存活。
+3. `xpp::spawn` 调度处理器，响应写入端根据 `Body` 的存储方式发送或逐块读取数据。
 
-78k QPS ≈ 每秒 ~80 万次分配。压测结论（`libxpp/bench/http/README.md`）显示
-当前单核效率已碾压 Go（等量 QPS 下核用量约 Go 的 1/2.6），分配开销**尚未**成为
-吞吐瓶颈——但它是单核 QPS 上限（~78k）的构成因素之一，且会随路由/middleware
-复杂度线性放大。
+首版 `http::serve` 先把请求头解析进临时 `HeaderMap`，再逐项复制到 `RequestBuilder`。
+现在解析时直接调用 `RequestBuilder::header`，每个字段名只转一次小写。
+在 M4 的 HTTP/1.1 长连接上，`GET /ping`、返回 1 KiB 的 GET、回显 30 字节的 POST
+每请求调用 C++ `new` 或 `new[]` 的次数从 39、40、56 降至 31、32、45，
+分别少申请 253、253、283 字节。计数取决于客户端发送的请求头，只覆盖 C++ 分配入口。
+详见[测量方法和数据](../libxpp/bench/http/README.md)。判断 CPU 耗时占比还需要采样，
+尤其是请求体通道、头部解析和路由闭包。
 
 ## 内容
 
-- **`Router::compose` 结果缓存**：静态路由表 + 固定 middleware 链在 server 构建时
-  预组合成最终 endpoint，请求到达时免匹配直接调用。需处理动态部分（path params、
-  按请求状态变化的 layer）——只缓存结构，参数注入保留在调用时。
-- **固定尺寸对象池**：`ReqState`、`ConnLifetime`（若保留独立对象）尺寸已知，可用
-  xbase slab 池化，消除每请求 `new`/Arc 分配。
-- **请求路径分配盘点**：用 `malloc` 追踪/采样量化每请求实际分配次数与字节数，
-  找出大头，避免凭感觉优化。mpsc channel 是否可复用、`Arc<Request>` 是否可用
-  更轻的持有方式（如 arena）逐一评估。
+1. 在各路由上分别采样 C 和 C++ 分配栈，比较空请求体、上传、路径参数和多层中间件的成本。
+2. 如果组合闭包占主导，评估预组合静态层。每个请求仍要匹配路径、注入参数，并保留有状态中间件的调用语义。
+3. 如果固定大小的状态占主导，评估复用现有 xbase slab。回收 `Upload` 和 `ReqState`
+   时要分别遵守请求上下文和最后一个持有者的生命周期，并复测取消、断开与提前响应。
+4. 若开销集中在空请求的通道，评估延迟分配。保留请求体的 EOF、错误传播和队列满时的行为。
 
-### 与单核瓶颈的关系
-
-单核 ~78k 是**单事件循环**架构上限，需多进程/多 loop 才能突破——与本项正交。
-本项只压低单核内的每请求成本，不改变"单核有上限"这一事实。
-
-## 非目标
-
-- 不改单事件循环架构（多进程/多 loop 是独立的扩展方向，另立 todo）
-- 不动 handler 层 API（`route`/`layer`/`compose` 语义保持）
-- 不为优化牺牲正确性（尤其 ConnLifetime 的连接关闭防护）
-- 不引入第三方内存管理库
+这些实验沿用单事件循环、现有分配器和 `route`、`layer`、`compose` 接口。用相同并发和
+目标速率复测吞吐与 p99，单独记录分配次数和字节数。
 
 ## 触发条件
 
-- 单机吞吐真实需求逼近单核上限（>70k QPS），且实测确认分配占 CPU 大头
+- 目标工作负载下 CPU 已饱和，采样显示分配占主要成本
 - 路由表 / middleware 链变大后 QPS 明显随复杂度下降
-- 或有用户报告高 QPS 下 CPU profile 显示 `srv_on_request_cb` 分配路径为热点
-
-此时先做"分配盘点"（内容第 3 项）确定方向，再动手缓存/池化。
+- 线上 CPU 采样显示 `srv_on_request_cb` 分配路径为热点

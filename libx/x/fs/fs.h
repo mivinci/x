@@ -22,7 +22,8 @@ XDEF_HANDLE(xFile);
 
 /** Filesystem operation type. */
 XDEF_ENUM(xFsOp){
-  xFsOpOpen, xFsOpClose, xFsOpRead, xFsOpWrite, xFsOpStat, xFsOpMkdir, xFsOpRmdir, xFsOpUnlink, xFsOpRename,
+  xFsOpOpen,  xFsOpClose, xFsOpRead,   xFsOpWrite,  xFsOpStat,
+  xFsOpMkdir, xFsOpRmdir, xFsOpUnlink, xFsOpRename,
 };
 
 /** Stat result. */
@@ -76,25 +77,40 @@ struct xFsReq {
  *   Unlink: path, cb
  *   Rename: path (old), buf/offset (new name), cb
  *
- * Read/write invoke @p cb one or more times with @p done=true on the
- * final call. All callbacks run on the event loop thread.
+ * Read/write complete once with @p done=true. All callbacks run on
+ * the event loop thread. A failed submission schedules no callback.
  *
  * When @p cb is NULL, the call blocks until the operation completes
  * and the result is available in @p req.
  *
  * @param req  Request struct (must not be NULL).
- * @return     xErrno_Ok on success, xErrno_InvalidArg if req is NULL.
+ * @return     xErrno_Pending when queued, the operation result for a
+ *             synchronous call, or an error on submission failure.
  */
 XCAPI(xErrno) xFsReqSubmit(xFsReq *req);
 
 /**
+ * @brief Submit with a cleanup hook for undelivered completions.
+ *
+ * On loop destruction, @p on_cancel runs in place of the regular
+ * callback after the worker releases the request. An explicit successful
+ * xFsReqCancel suppresses both callbacks and returns ownership directly.
+ * Synchronous calls and failed submissions never invoke either callback.
+ */
+XCAPI(xErrno) xFsReqSubmitManaged(xFsReq *req, xFsFunc on_cancel);
+
+/**
  * @brief Cancel a pending or running fs operation.
  *
- * After calling, @p req->cb will NOT be invoked. The caller may safely
- * release @p req and its buffers. Delegates to xWorkCancel internally.
+ * A successful cancellation suppresses the callback. A running system
+ * call may finish first. Cancellation waits for it to stop using the
+ * request so the caller may release @p req and its buffers on success.
+ * Keep the request alive until either cancellation succeeds or the
+ * completion callback claims it. Submit each request only once at a time.
  *
- * @param req  Request struct. NULL is safe (no-op).
- * @return     xErrno_Ok on success (xWorkCancel result).
+ * @param req  Request struct.
+ * @return     xErrno_Ok on success, xErrno_InvalidState after dispatch or
+ *             a prior cancellation, xErrno_InvalidArg for NULL.
  */
 XCAPI(xErrno) xFsReqCancel(xFsReq *req);
 

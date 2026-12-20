@@ -25,6 +25,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <type_traits>
 #include <utility>
 
 namespace xpp {
@@ -51,6 +53,17 @@ template <size_t N, bool Inline = (N <= k_arena_inline_threshold)> struct ArenaS
 /** @brief Inline storage: buffer is a member. Zero heap allocation. */
 template <size_t N> struct ArenaStorage<N, true> {
   alignas(std::max_align_t) char buf[N];
+
+  ArenaStorage()                                = default;
+  ArenaStorage(const ArenaStorage &)            = delete;
+  ArenaStorage &operator=(const ArenaStorage &) = delete;
+
+  // Inline storage has no backing allocation to steal. Leave the source
+  // bytes behind; Arena itself transfers only the bump offset.
+  ArenaStorage(ArenaStorage &&) noexcept {}
+  ArenaStorage &operator=(ArenaStorage &&) noexcept {
+    return *this;
+  }
 
   char *begin() const {
     return const_cast<char *>(buf);
@@ -104,29 +117,21 @@ public:
 
   Arena() : m_pos(m_storage.begin()), m_end(m_storage.begin() + N) {}
 
-  Arena(Arena &&o) noexcept : m_storage(std::move(o.m_storage)) {
-    // For inline storage, m_pos/m_end pointed into the old buffer.
-    // Recompute relative to our buffer.
-    if (N <= k_arena_inline_threshold) {
-      size_t used = static_cast<size_t>(o.m_pos - o.m_end + N);
-      m_pos       = m_storage.begin() + used;
-      m_end       = m_storage.begin() + N;
-    } else {
-      // Heap storage: pointers are absolute, still valid after move.
-      m_pos = o.m_pos;
-      m_end = o.m_end;
-    }
+  Arena(Arena &&o) noexcept
+      : m_storage(std::move(o.m_storage)),
+        m_pos(N <= k_arena_inline_threshold ? m_storage.begin() + offset_from_begin(o) : o.m_pos),
+        m_end(N <= k_arena_inline_threshold ? m_storage.begin() + N : o.m_end) {
     o.m_pos = nullptr;
     o.m_end = nullptr;
   }
 
   Arena &operator=(Arena &&o) noexcept {
     if (this != &o) {
-      m_storage = std::move(o.m_storage);
+      size_t used = N <= k_arena_inline_threshold ? offset_from_begin(o) : 0;
+      m_storage   = std::move(o.m_storage);
       if (N <= k_arena_inline_threshold) {
-        size_t used = static_cast<size_t>(o.m_pos - (o.m_end - N));
-        m_pos       = m_storage.begin() + used;
-        m_end       = m_storage.begin() + N;
+        m_pos = m_storage.begin() + used;
+        m_end = m_storage.begin() + N;
       } else {
         m_pos = o.m_pos;
         m_end = o.m_end;
@@ -148,8 +153,9 @@ public:
    *         doesn't have enough space. Caller must check.
    */
   void *allocate(size_t size, size_t align = alignof(std::max_align_t)) {
+    if (!m_pos || !m_end) return nullptr;
     char *p = _::align_up(m_pos, align);
-    if (p + size > m_end) return nullptr;
+    if (p > m_end || size > static_cast<size_t>(m_end - p)) return nullptr;
     m_pos = p + size;
     return p;
   }
@@ -168,12 +174,14 @@ public:
 
   /** @brief True if @p p was allocated from this arena. O(1). */
   bool owns(const void *p) const {
+    if (!p || !m_pos || !m_end) return false;
     const char *cp = static_cast<const char *>(p);
     return cp >= m_storage.begin() && cp < m_end;
   }
 
   /** @brief Reset bump pointer to start. Buffer stays allocated. */
   void reset() {
+    if (!m_pos || !m_end) return;
     m_pos = m_storage.begin();
   }
 
@@ -184,15 +192,25 @@ public:
 
   /** @brief Bytes still available (before any alignment padding). */
   size_t remaining() const {
+    if (!m_end || !m_pos) return 0;
     return static_cast<size_t>(m_end - m_pos);
   }
 
   /** @brief Bytes handed out so far. */
   size_t used() const {
-    return static_cast<size_t>(m_pos - m_storage.begin());
+    if (!m_pos || !m_end) return 0;
+    char *begin = m_storage.begin();
+    if (!begin) return 0;
+    return static_cast<size_t>(m_pos - begin);
   }
 
 private:
+  static size_t offset_from_begin(const Arena &o) noexcept {
+    char *begin = o.m_storage.begin();
+    if (!o.m_pos || !o.m_end || !begin) return 0;
+    return static_cast<size_t>(o.m_pos - begin);
+  }
+
   _::ArenaStorage<N> m_storage;
   char              *m_pos;
   char              *m_end;

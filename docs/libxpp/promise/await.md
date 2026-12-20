@@ -1,102 +1,85 @@
-# `.await()` — Waiting for a Promise
+# Waiting for a promise
 
-[← Promise\<T\>](README.md)
+[← Promise](./)
 
-`.await()` is the canonical way to extract a value from a `Promise<T>`. It's context-aware — the same call behaves differently depending on where you are.
+Use `.await()` at a synchronous entry point or directly inside an `xpp::fiber`. It consumes the promise and returns its value or rethrows its exception. A ready result needs no waker or loop, provided the call site permits a synchronous wait. Calling `.await()` on an empty promise raises `std::logic_error` before any blocking-context check.
 
-```
-Outside a fiber:          Inside xpp::fiber():
-  park()                    park()
-    X_RUN_ONCE               xFiberYield()
-    (thread blocks)          (fiber suspends, event loop keeps running)
-```
+## Where a pending wait runs
 
-## Two contexts, one API
+| Caller | How it waits | Who can make progress |
+| --- | --- | --- |
+| Synchronous caller with a `WaitScope` | Repeated `X_RUN_WAIT` steps | The current loop handles tasks, I/O, timers and remote wakes |
+| `xpp::fiber` | Switch back to the current resumer | The resumer and other work on the loop |
+| Thread without a loop | Condition variable | An independent producer, such as a runtime worker |
 
-### 1. Direct (non-fiber) — drives the event loop
+A wake records that the waiter should poll again. If it arrives between registration and parking, the waiter consumes the notification immediately. Waking a fiber queues it on its owner loop. The producer finishes on its own stack.
 
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-int result = fetch_value()              // Promise<int>
-    .then([](int x) { return x * 2; })
-    .await();                           // runs X_RUN_ONCE until resolved
-```
-
-### 2. Inside a fiber — non-blocking suspend
+## Drive a loop
 
 ```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
+#include <cassert>
+#include <xpp/promise.h>
 
-xpp::fiber([]() {
-    auto a = http_get("/a").await();    // fiber suspends
-    auto b = http_get("/b").await();    // resumes when a is ready
-    return a + b;
-}).then([](int total) {
-    printf("total = %d\n", total);
-});
-
-loop.run();  // one thread drives all fibers + I/O
-```
-
-This is the key insight: `.await()` means *"wait for this Promise, letting the event loop continue in the meantime"*. Outside a fiber, **you** run the loop. Inside a fiber, you **return control** to the loop.
-
-## How it works
-
-```cpp
-// Simplified — the real implementation is in PromiseContext::park()
-T Promise<T>::await() {
-    PromiseContext cx;         // auto-detects fiber context
-    while (true) {
-        Option<T> result = m_node->poll(cx);
-        if (result.is_some()) return result.unwrap();
-        cx.park();             // fiber: xFiberYield | non-fiber: X_RUN_ONCE
-    }
-}
-```
-
-1. **Poll** — ask the promise node if the value is ready.
-2. **Park** — if not ready, let the event loop make progress:
-   - **Fiber**: suspend via `xFiberYield()`, the event loop runs on the main stack, and the waker switches back when the promise resolves.
-   - **Non-fiber**: call `xEventLoopRun(X_RUN_ONCE)` to process one batch of events (timers, I/O, done queue).
-3. **Repeat** until `poll()` returns `Some<T>`.
-
-## Nested .await() is safe
-
-A promise chain can call `.await()` on another promise — the `WaitScope` uses a thread-local pointer, so nested calls don't unbind the outer scope.
-
-```cpp
-Promise<User> fetch_user() {
-    return fetch_id().then([](int id) {
-        return fetch_from_db(id).await(); // nested await — safe
-    });
-}
-
-User u = fetch_user().await();
-```
-
-## .await() in tests
-
-Almost every test follows this pattern:
-
-```cpp
-TEST(MyTest, Example) {
+int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    my_test_coroutine().await();  // drive to completion
+    auto task = xpp::after(1).then([] { return 42; });
+    int answer = task.await();
+    assert(answer == 42);
+    assert(!task);
 }
 ```
 
-## `await()` vs `co_await`
+The scope binds the loop to the calling thread. An idle `X_RUN_WAIT` parks in the backend until an event or wake, even when the sole producer is another thread. `loop.stop()` controls a loop run. To finish a promise wait, settle the promise or cancel its enclosing task.
 
-| | `.await()` | `co_await` |
-| --- | --- | --- |
-| Available in | C++11 + fiber | C++20 |
-| Blocks thread | Yes (if not in fiber) | No (suspends coroutine) |
-| Inside fiber | Suspends fiber (non-blocking) | N/A |
-| Use case | main, tests, fibers, sync code | Inside another coroutine |
-| Mechanism | `poll()` + `park()` | `poll()` + compiler-generated state machine |
+## Suspend a fiber
 
-They're the same mechanism at different levels. `.await()` is the universal entry point — it works everywhere. `co_await` is a C++20 sugar inside coroutine functions.
+Enable the CMake option `XPP_FIBER` and link the `xpp` target. The callable begins immediately on a separate stack. A pending `.await()` returns control to whoever resumed that fiber. The loop later resumes the exact stack that parked, including when a sibling fiber produced the result.
+
+```cpp
+#include <cassert>
+#include <xpp/fiber.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto pair = xpp::async<int>();
+    auto reader = xpp::fiber([&] { return pair.first.await() + 1; });
+    auto writer = xpp::fiber([&] {
+        pair.second.resolve(41);
+        xpp::after(1).await();
+    });
+    int value = reader.await();
+    writer.await();
+    assert(value == 42);
+}
+```
+
+The returned promise receives a value or exception. Dropping that promise lets the fiber continue independently, so any references captured by the fiber must survive its execution. Loop destruction resumes parked fibers so `TaskCancelled` unwinds their stacks and runs local destructors.
+
+## Return a promise from an asynchronous task
+
+A synchronous wait occupies its caller's stack. If a producer blocks there waiting for space in a channel, the consumer that would make space may be waiting to resume on that same stack. Ordinary tasks, thread pool callbacks (`xpp::work`, `xWorkSubmit` and `xTaskSubmit`), `.then()` continuations, event callbacks and C++20 coroutine bodies reject `.await()` with `xpp::BlockingAwaitError` before the first poll. This includes ready values. A named promise stays available to return or chain.
+
+```cpp
+#include <cassert>
+#include <xpp/spawn.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto answer = xpp::spawn([] {
+        return xpp::after(1).then([] { return 42; });
+    });
+    int value = answer.await();
+    assert(value == 42);
+}
+```
+
+In C++20, use `co_await` to suspend a coroutine and give control back to its poller. For sequential C++11 code, create an independent fiber. A task can return the promise from that fiber. The C API also supports explicit nested `xEventLoopRun` calls. The C++ wait rules apply at every dispatch depth.
+
+## Wait on the owning loop
+
+Keep the owning `WaitScope` active while waiting for a local task, fiber or timer. If polling discovers a pending result that needs another loop on the calling thread, `.await()` throws `BlockingAwaitError` before sleeping. Keep a named promise to retry after re-entering its loop. A join that has already completed can be read outside that scope. A `Runtime` worker drives its own loop, so another thread can wait for its result without entering that loop.
+
+A user-supplied `async<T>()` resolver can run anywhere. Its caller must arrange for the producer to make progress. A task waiting on its own join, for example, cannot complete. See [Executors and tasks](executor.md) and [C++20 coroutines](coroutine.md).

@@ -2,7 +2,7 @@
 
 file(GLOB_RECURSE XPP_HEADERS "*.h")
 
-option(XPP_FIBER "Enable fiber scheduling for Promise::wait() (requires xbase fiber)" ON)
+option(XPP_FIBER "Enable fiber scheduling for Promise::await() (requires xbase fiber)" ON)
 
 # ── Header-only library target ──────────────────────────────────────
 add_library(xpp INTERFACE)
@@ -24,6 +24,9 @@ if(XPP_BUILD_TESTS)
   file(GLOB_RECURSE XPP_TEST_SOURCES "*_test.cpp")
   foreach(test_src ${XPP_TEST_SOURCES})
     get_filename_component(test_name ${test_src} NAME_WE)
+    if(NOT XPP_FIBER AND test_name STREQUAL "fiber_test")
+      continue()
+    endif()
 
     # Derive a globally-unique target name from the source file's parent
     # directory (relative to this CMakeLists.txt): `http/body_test.cpp` →
@@ -117,9 +120,13 @@ option(XPP_BUILD_BENCHMARKS "Build libxpp benchmarks" OFF)
 if(XPP_BUILD_BENCHMARKS)
   find_package(benchmark REQUIRED)
 
-  file(GLOB_RECURSE bench_files "sync/*_bench.cpp")
+  file(GLOB_RECURSE bench_files "*_bench.cpp")
   foreach(bench_file ${bench_files})
     get_filename_component(bench_name ${bench_file} NAME_WE)
+    # xbase also provides mpsc_bench. Keep the existing standalone names.
+    if(TARGET ${bench_name})
+      set(bench_name "xpp_${bench_name}")
+    endif()
     x_add_benchmark(${bench_name}
       SOURCES ${bench_file}
       LIBS    xpp

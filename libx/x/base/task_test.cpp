@@ -7,6 +7,8 @@
  */
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -162,6 +164,36 @@ TEST_F(TaskTest, PendingCount) {
   xTaskGroupDestroy(single);
 }
 
+TEST_F(TaskTest, OneCompletionReleasesEveryGroupWaiter) {
+  std::promise<void> release;
+  auto               gate = release.get_future();
+  ASSERT_NE(xTaskSubmit(
+              g,
+              [](void *arg) -> void * {
+                static_cast<std::future<void> *>(arg)->wait();
+                return nullptr;
+              },
+              &gate),
+            nullptr);
+
+  std::atomic<int>    entered{0};
+  std::future<xErrno> waiters[4];
+  for (auto &waiter : waiters) {
+    waiter = std::async(std::launch::async, [&] {
+      ++entered;
+      return xTaskGroupWait(g);
+    });
+  }
+  while (entered.load() != 4)
+    std::this_thread::yield();
+  release.set_value();
+  for (auto &waiter : waiters) {
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(waiter.get(), xErrno_Ok);
+  }
+  EXPECT_EQ(xTaskGroupPending(g), 0u);
+}
+
 /* ========== Concurrent Submit ========== */
 
 TEST_F(TaskTest, ConcurrentSubmits) {
@@ -221,11 +253,9 @@ TEST_F(TaskTest, QueueCapRejectsWhenFull) {
 
   /* Cleanup: unblock worker, then wait for all tasks to finish */
   unblock.store(true, std::memory_order_release);
+  EXPECT_EQ(xTaskWait(t1, nullptr), xErrno_Ok);
+  EXPECT_EQ(xTaskWait(t2, nullptr), xErrno_Ok);
   xTaskGroupWait(small);
-
-  /* Now safe to wait on individual tasks */
-  xTaskWait(t1, nullptr);
-  xTaskWait(t2, nullptr);
   xTaskGroupDestroy(small);
 }
 
@@ -316,15 +346,15 @@ TEST_F(TaskTest, CancelQueuedTask) {
   /* Cancel should succeed — task is still queued */
   EXPECT_EQ(xTaskCancel(t), xErrno_Ok);
 
+  /* Cancellation signals the handle before the worker dequeues it. */
+  EXPECT_EQ(xTaskWait(t, nullptr), xErrno_Cancelled);
+
   /* Unblock the worker and wait for everything to drain */
   unblock.store(true, std::memory_order_release);
   xTaskGroupWait(single);
 
   /* The cancelled task's fn should NOT have been called */
   EXPECT_EQ(c.value.load(), 0);
-
-  /* xTaskWait on a cancelled task should return xErrno_Cancelled */
-  EXPECT_EQ(xTaskWait(t, nullptr), xErrno_Cancelled);
 
   xTaskGroupDestroy(single);
 }
@@ -441,6 +471,7 @@ TEST_F(TaskTest, CancelMultipleQueuedTasks) {
 
   for (auto t : tasks) {
     EXPECT_EQ(xTaskCancel(t), xErrno_Ok);
+    EXPECT_EQ(xTaskWait(t, nullptr), xErrno_Cancelled);
   }
 
   unblock.store(true, std::memory_order_release);
@@ -448,10 +479,6 @@ TEST_F(TaskTest, CancelMultipleQueuedTasks) {
 
   /* None of the cancelled tasks should have run */
   EXPECT_EQ(counter.value.load(), 0);
-
-  for (auto t : tasks) {
-    EXPECT_EQ(xTaskWait(t, nullptr), xErrno_Cancelled);
-  }
 
   xTaskGroupDestroy(single);
 }

@@ -79,7 +79,8 @@ XCAPI(xTlsCtx) xTlsCtxCreate(const xTlsConf *conf);
 /**
  * @brief Destroy a TLS context.
  *
- * Releases all resources associated with the context.
+ * Releases the caller's reference. Connectors, listeners and active
+ * transports hold their own references until they finish using the context.
  * Safe to call with NULL (no-op).
  *
  * @param ctx  TLS context returned by xTlsCtxCreate(), or NULL.

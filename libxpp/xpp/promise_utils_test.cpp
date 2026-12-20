@@ -5,16 +5,65 @@
  *
  * promise_utils_test.cpp - Tests for xpp::try_next()
  */
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/promise_test_helper.h>
 #include <xpp/promise_utils.h>
+#include <xpp/spawn.h>
 
 #include <x/base/event.h>
 
 using namespace xpp;
+
+TEST(TryNextTest, EmptyInputFailsBeforeCallingFunction) {
+  int  calls = 0;
+  auto next  = xpp::try_next(std::vector<int>(), [&](int) {
+    ++calls;
+    return xpp::resolve(Result<int, int>(err, -1));
+  });
+  EXPECT_THROW(next(), std::invalid_argument);
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(TryNextTest, CopiesLvaluesAndStartsFirstAttemptImmediately) {
+  std::vector<int> items = {2, 3};
+  int              calls = 0;
+  auto             fn    = [&](int value) {
+    ++calls;
+    return xpp::resolve(Result<int, int>(err, value));
+  };
+  auto next = xpp::try_next(items, fn);
+  EXPECT_EQ(items.size(), 2u);
+  EXPECT_EQ(calls, 0);
+  auto result = next();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(result.await().unwrap_err(), 3);
+  EXPECT_EQ(calls, 2);
+}
+
+TEST(TryNextTest, LongSequenceYieldsAndSupportsMoveOnlyResults) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  using Value          = Result<std::unique_ptr<int>, int>;
+  const int attempts   = 20000;
+  int       calls      = 0;
+  auto      candidates = xpp::try_next(std::vector<int>(attempts, 7), [&](int value) {
+    if (++calls == attempts) return xpp::resolve(Value(ok, std::unique_ptr<int>(new int(value))));
+    return xpp::resolve(Value(err, calls));
+  })();
+  auto      trial      = xpp::spawn(std::move(candidates));
+  auto      sibling    = xpp::spawn([&] { return calls; });
+  int       seen       = sibling.await();
+  EXPECT_GT(seen, 1);
+  EXPECT_LT(seen, attempts);
+  auto result = trial.await().unwrap();
+  EXPECT_EQ(*result, 7);
+  EXPECT_EQ(calls, attempts);
+}
 
 /* ───────────────────── try_next: immediate ───────────────────── */
 
@@ -105,10 +154,7 @@ TEST(TryNextTest, DeferredFirstSucceeds) {
   auto t            = schedule_resolve(async_result.second, Result<int, int>(ok, 42), 10);
 
   auto result =
-    xpp::try_next(std::move(items),
-                  [p = std::move(async_result.first)](int) mutable -> Promise<Result<int, int>> {
-                    return std::move(p);
-                  })();
+    xpp::try_next(std::move(items), [&](int) { return std::move(async_result.first); })();
   EXPECT_EQ(result.await().unwrap(), 42);
 }
 
@@ -126,13 +172,10 @@ TEST(TryNextTest, DeferredSecondSucceeds) {
   auto t1 = schedule_resolve(ar1.second, Result<int, int>(err, -1), 10);
   auto t2 = schedule_resolve(ar2.second, Result<int, int>(ok, 99), 20);
 
-  auto result = xpp::try_next(std::move(items),
-                              [&, p1 = std::move(ar1.first), p2 = std::move(ar2.first)](
-                                int) mutable -> Promise<Result<int, int>> {
-                                count++;
-                                if (count == 1) return std::move(p1);
-                                return std::move(p2);
-                              })();
+  auto result = xpp::try_next(std::move(items), [&](int) -> Promise<Result<int, int>> {
+    if (++count == 1) return std::move(ar1.first);
+    return std::move(ar2.first);
+  })();
   EXPECT_EQ(result.await().unwrap(), 99);
   EXPECT_EQ(count, 2);
 }

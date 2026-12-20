@@ -1,216 +1,117 @@
-# fs.h — Async Filesystem I/O
+# Filesystem requests
 
-## Introduction
+`<x/fs/fs.h>` exposes synchronous and asynchronous filesystem operations through `xFsReq`. Initialize the structure to zero, set the operation and its inputs, then submit one request at a time. A callback selects asynchronous execution on the current event loop's worker pool.
 
-`fs.h` provides a minimal async filesystem API built on top of `task.h`'s thread pool. All I/O operations (open, close, read, write, stat, directory management, rename, unlink) are offloaded to worker threads, with completion callbacks delivered on the event loop thread. A synchronous mode is available by passing `cb = NULL` — the call blocks until the operation completes.
+## Submission and ownership
 
-## Design Philosophy
+| Call | Result | Who owns the request next |
+| --- | --- | --- |
+| `xFsReqSubmit(req)` with `cb == NULL` | The operation's `xErrno` | The caller, immediately on return |
+| `xFsReqSubmit(req)` with a callback | `xErrno_Pending` on acceptance | The loop borrows it until delivery, successful cancellation or loop destruction |
+| `xFsReqSubmitManaged(req, on_cancel)` | Same submission rules | On loop destruction, an undelivered asynchronous request reaches `on_cancel(req)` after the worker releases it |
+| `xFsReqCancel(req)` | `xErrno_Ok` if cancellation wins | The caller can reuse or release the request and its buffers on return |
 
-1. **Single Request Struct** — All operations share one `xFsReq` struct. The `op` field selects the operation; required fields depend on the op. This avoids function explosion (`xFsOpen`, `xFsRead`, …) and makes batch submission trivial.
+Enter the target loop before asynchronous submission. The worker performs the filesystem call and the owner dispatches `req->cb(req)` once. The caller supplies the request, paths, open file and I/O storage. Keep these alive and avoid modifying them while borrowed. Callback code can reuse the request for the next operation.
 
-2. **Thread Pool Offload** — Filesystem operations are blocking by nature (`pread`, `pwrite`, `stat`, `rename`). Rather than invent async filesystem syscalls, `fs.h` delegates to `task.h`'s N:M thread pool. Worker threads perform the actual syscall; the done callback fires on the event loop thread via `xEventLoopPost`.
+A failed submission schedules neither callback. `xErrno_InvalidArg` covers a null request. An allocation or work submission failure returns `xErrno_NoMemory`. Check the return code before waiting for a callback. Inspect `req->result` for the operation's outcome. A worker's thread-local `errno` is unavailable on the loop thread.
 
-3. **Dual Mode (Async / Sync)** — When `req->cb` is non-NULL, `xFsReqSubmit` returns `xErrno_Pending` and the callback is invoked on the event loop thread when the operation completes. When `cb` is NULL, the call blocks the current thread and returns the result directly — useful for scripts, tests, or startup sequences where event loop orchestration is unnecessary.
+## Operations
 
-4. **Zero-Copy Buffer Model** — The caller owns `req->buf` and `req->path`. They must remain valid until the callback fires (async mode) or the call returns (sync mode). No internal copies are made.
+| `op` | Required inputs | Outputs on success |
+| --- | --- | --- |
+| `xFsOpOpen` | `path`, `flags`, `mode` | `out_file` |
+| `xFsOpClose` | `file` | `retval` |
+| `xFsOpRead` | `file`, writable `buf`, `len`, `offset` | `retval` bytes read, `done = true` |
+| `xFsOpWrite` | `file`, readable `buf`, `len`, `offset` | `retval` bytes written, `done = true` |
+| `xFsOpStat` | `path` | `stat.size`, `stat.mode`, `stat.mtime`, `stat.ctime` |
+| `xFsOpMkdir` | `path`, `mode` | `retval` |
+| `xFsOpUnlink`, `xFsOpRmdir` | `path` | `retval` |
+| `xFsOpRename` | `path` for the original name, `buf` for the new null-terminated path | `retval` |
 
-5. **Cancellation-Aware** — `xFsReqCancel` delegates to `xWorkCancel`, which uses CAS to atomically cancel a queued-but-not-yet-running task. After cancel, the callback is NOT invoked and both `req` and its buffers can be safely released.
+`xFile` is an opaque handle. Transfers use explicit byte offsets. A single read or write can transfer fewer bytes than requested. The two `xFsStat` time fields hold milliseconds since the Unix epoch. Use `arg` for callback context and leave `_work` and `_private` to the library.
 
-## Architecture
+## Asynchronous open and close
 
+This C99 example opens its own executable on POSIX. The request and callback state live in `main` through loop destruction. If submitting the close fails, the callback closes the file synchronously.
+
+```c
+#include <fcntl.h>
+#include <x/base/event.h>
+#include <x/fs/fs.h>
+
+static void closed(xFsReq *req) {
+    int *status = req->arg;
+    *status = req->result == xErrno_Ok ? 0 : 1;
+}
+
+static void opened(xFsReq *req) {
+    if (req->result != xErrno_Ok) return;
+    req->op = xFsOpClose;
+    req->file = req->out_file;
+    req->cb = closed;
+    if (xFsReqSubmit(req) != xErrno_Pending) {
+        req->cb = NULL;
+        xFsReqSubmit(req);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 1) return 1;
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+    int status = 1;
+    xFsReq req = {0};
+    req.op = xFsOpOpen;
+    req.path = argv[0];
+    req.flags = O_RDONLY;
+    req.cb = opened;
+    req.arg = &status;
+    if (xFsReqSubmit(&req) == xErrno_Pending)
+        xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return status;
+}
 ```
-Application
-    │
-    ├── xFsReqSubmit(req) [async, cb != NULL]
-    │       │
-    │       └── xWorkSubmit(worker_pool, fs_worker, fs_done, req)
-    │               │
-    │               ├── Enqueued to thread pool
-    │               ├── Worker thread: open/read/write/stat/...
-    │               └── Done: xEventLoopPost → fs_done → req->cb(req)
-    │
-    └── xFsReqSubmit(req) [sync, cb == NULL]
-            └── fs_worker(req) on calling thread
-                   → blocks until complete
-```
 
-## API Reference
+## Cancellation and shutdown
 
-### Types
+A successful `xFsReqCancel` suppresses both completion and cleanup callbacks. A worker already in a system call can finish before cancellation returns. Cancellation waits until the worker has released the borrowed storage. A write, rename or other filesystem side effect may already have occurred. The library closes a successfully opened file whose result cannot be delivered.
 
-| Type | Description |
-| --- | --- |
-| `xFile` | Opaque file handle. On Unix: `int` cast to `xFile`. On Windows: `HANDLE`. |
-| `xFsOp` | Operation enum: `xFsOpOpen`, `xFsOpClose`, `xFsOpRead`, `xFsOpWrite`, `xFsOpStat`, `xFsOpMkdir`, `xFsOpRmdir`, `xFsOpUnlink`, `xFsOpRename` |
-| `xFsStat` | Stat result: `size` (off_t), `mode` (int), `mtime` (uint64_t ms), `ctime` (uint64_t ms) |
-| `xFsReq` | Per-operation request struct (see below) |
-| `xFsFunc` | `typedef void (*xFsFunc)(xFsReq *req)` — completion callback |
+If dispatch or a previous cancellation has claimed the request, `xFsReqCancel` returns `xErrno_InvalidState`. A racing caller must keep the request alive through the cancellation call and coordinate with the callback before freeing it. Passing `NULL` returns `xErrno_InvalidArg`.
 
-### xFsReq
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `op` | `xFsOp` | Operation to perform |
-| `path` | `const char *` | File/directory path (Open, Stat, Mkdir, Unlink, Rename, Rmdir) |
-| `buf` | `void *` | Data buffer (Read, Write). For Rename: holds the new path string |
-| `len` | `size_t` | Buffer length (Read, Write) |
-| `offset` | `off_t` | File offset (Read, Write) |
-| `flags` | `int` | Open flags: `O_RDONLY`, `O_CREAT | O_RDWR`, etc. (Open) |
-| `mode` | `int` | File/directory mode: `0644`, `0755`, etc. (Open, Mkdir) |
-| `file` | `xFile` | File handle (Close, Read, Write) |
-| `cb` | `xFsFunc` | Completion callback. NULL = synchronous blocking call |
-| `arg` | `void *` | User data passed through to callback |
-| `result` | `xErrno` | **Output.** Operation result: `xErrno_Ok` on success |
-| `retval` | `ssize_t` | **Output.** Bytes read/written, or -1 on error |
-| `done` | `bool` | **Output.** True on the last callback invocation (streaming reads) |
-| `stat` | `xFsStat` | **Output.** Stat result (xFsOpStat) |
-| `out_file` | `xFile` | **Output.** Opened file handle (xFsOpOpen) |
-
-### Required Fields Per Operation
-
-| Operation | Required Input Fields | Output Fields |
-| --- | --- | --- |
-| `xFsOpOpen` | `path`, `flags`, `mode`, `cb` | `result`, `retval`, `out_file` |
-| `xFsOpClose` | `file`, `cb` | `result`, `retval` |
-| `xFsOpRead` | `file`, `buf`, `len`, `offset`, `cb` | `result`, `retval`, `done` |
-| `xFsOpWrite` | `file`, `buf`, `len`, `offset`, `cb` | `result`, `retval`, `done` |
-| `xFsOpStat` | `path`, `cb` | `result`, `stat` |
-| `xFsOpMkdir` | `path`, `mode`, `cb` | `result`, `retval` |
-| `xFsOpUnlink` | `path`, `cb` | `result`, `retval` |
-| `xFsOpRmdir` | `path`, `cb` | `result`, `retval` |
-| `xFsOpRename` | `path` (old), `buf` (new name), `cb` | `result`, `retval` |
-
-### Functions
-
-| Function | Signature | Description |
-| --- | --- | --- |
-| `xFsReqSubmit` | `xErrno xFsReqSubmit(xFsReq *req)` | Submit an async or sync filesystem operation. Returns `xErrno_Pending` for async (callback will fire), or the result directly for sync. |
-| `xFsReqCancel` | `xErrno xFsReqCancel(xFsReq *req)` | Cancel a pending request. Callback will NOT be invoked. Safe with NULL. |
-
-## Usage Examples
-
-### Async Open / Close
+The following example submits a managed request and cancels it on the owner thread before dispatch. If cancellation succeeds, the same storage is immediately available for a synchronous stat.
 
 ```c
 #include <x/base/event.h>
 #include <x/fs/fs.h>
 
-xFsReq r = {0};
-r.op    = xFsOpOpen;
-r.path  = "/tmp/example.txt";
-r.flags = O_CREAT | O_RDWR | O_TRUNC;
-r.mode  = 0644;
-r.cb    = [](xFsReq *r) {
-    if (r->result == xErrno_Ok) {
-        // r->out_file is the open file handle
-        xFsReq close = {0};
-        close.op   = xFsOpClose;
-        close.file = r->out_file;
-        close.cb   = [](xFsReq *r) { xEventLoopStop(xEventLoopCurrent()); };
-        xFsReqSubmit(&close);
+static void record_delivery(xFsReq *req) {
+    int *count = req->arg;
+    ++*count;
+}
+
+int main(void) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+    int count = 0;
+    xFsReq req = {0};
+    req.op = xFsOpStat;
+    req.path = ".";
+    req.cb = record_delivery;
+    req.arg = &count;
+    int ok = xFsReqSubmitManaged(&req, record_delivery) == xErrno_Pending;
+    if (ok) ok = xFsReqCancel(&req) == xErrno_Ok;
+    if (ok) {
+        req.cb = NULL;
+        ok = xFsReqSubmit(&req) == xErrno_Ok;
     }
-};
-xFsReqSubmit(&r);  // returns xErrno_Pending
-xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return ok && count == 0 ? 0 : 1;
+}
 ```
 
-### Sync Write / Read
-
-```c
-xFsReq r = {0};
-
-// Open
-r.op    = xFsOpOpen;
-r.path  = "/tmp/data.bin";
-r.flags = O_CREAT | O_RDWR | O_TRUNC;
-r.mode  = 0644;
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-xFile f = r.out_file;
-
-// Write
-const char *msg = "hello fs!";
-r.op   = xFsOpWrite;
-r.file = f;
-r.buf  = (void *)msg;
-r.len  = strlen(msg);
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-
-// Read back
-char buf[64] = {0};
-r.op     = xFsOpRead;
-r.buf    = buf;
-r.len    = sizeof(buf);
-r.offset = 0;
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-assert(strcmp(buf, "hello fs!") == 0);
-
-// Close
-r.op   = xFsOpClose;
-xFsReqSubmit(&r);
-```
-
-### Stat
-
-```c
-xFsReq r = {0};
-r.op   = xFsOpStat;
-r.path = "/tmp";
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-
-printf("size: %lld, mode: %o, mtime: %llu\n",
-       r.stat.size, r.stat.mode, r.stat.mtime);
-```
-
-### Directory Operations
-
-```c
-xFsReq r = {0};
-
-// Create directory
-r.op   = xFsOpMkdir;
-r.path = "/tmp/my_dir";
-r.mode = 0755;
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-
-// Rename
-r.buf = (void *)"/tmp/my_dir_renamed";  // new path in buf
-r.op  = xFsOpRename;
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-
-// Remove directory
-r     = (xFsReq){0};
-r.op  = xFsOpRmdir;
-r.path = "/tmp/my_dir_renamed";
-assert(xFsReqSubmit(&r) == xErrno_Ok);
-```
-
-## Platform Notes
-
-| Aspect | Unix | Windows |
-| --- | --- | --- |
-| `xFile` | `int` fd cast to `xFile` | `HANDLE` from `CreateFile` |
-| Open flags | POSIX `O_CREAT | O_RDWR` etc. | Windows `_O_CREAT | _O_RDWR` etc. |
-| Stat | POSIX `stat(2)` | Windows `_stat64` |
-| Thread pool | pthread-based `task.h` worker | Same via `task.h` abstraction |
-
-## Thread Safety
-
-- `xFsReqSubmit`: **Thread-safe** — can be called from any thread. The worker executes on a pool thread; the callback fires on the event loop thread.
-- `xFsReqCancel`: **Thread-safe** — delegates to `xWorkCancel` which uses CAS.
-- **Buffers and paths**: The caller is responsible for ensuring `req->path`, `req->buf`, and the `xFsReq` itself remain valid until the callback fires (async) or the call returns (sync). No internal copies are made.
-
-## Error Handling
-
-| Return / Result | Meaning |
-| --- | --- |
-| `xErrno_Pending` | Async submission accepted. Callback will fire. |
-| `xErrno_Ok` | Operation completed successfully (sync mode) or callback reports success. |
-| `xErrno_InvalidArg` | `req` is NULL, or required fields are missing. |
-| `xErrno_SysError` | Underlying syscall failed (`open`, `read`, `write`, `stat`, etc.). Check `errno`. |
-| `xErrno_NoMemory` | Thread pool queue is full or allocation failed. |
-
-## See Also
-
-- `task.h` — Thread pool (`xWork`, `xWorkSubmit`, `xWorkCancel`) that powers the async path
-- `event.h` — Event loop where callbacks are delivered
-- `error.h` — Error code definitions (`xErrno`)
+See [Event loop and worker callbacks](../base/event.md) and [C++ filesystem promises](../../libxpp/fs.md).

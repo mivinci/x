@@ -26,6 +26,9 @@ typedef void *(*xTaskFunc)(void *arg);
 
 /**
  * @brief Opaque handle to a submitted task.
+ *
+ * Borrowed until group wait or destruction. Finish individual waits
+ * and cancellation calls before allowing the group to reclaim handles.
  */
 XDEF_HANDLE(xTask);
 
@@ -71,6 +74,9 @@ XCAPI(void) xTaskGroupDestroy(xTaskGroup g);
  */
 XCAPI(xTask) xTaskSubmit(xTaskGroup g, xTaskFunc fn, void *arg);
 
+/** True while the calling thread is a task group worker, including xWorkSubmit jobs. */
+XCAPI(bool) xTaskIsWorker(void);
+
 /**
  * @brief Wait for a specific task to complete.
  * @ingroup xTask
@@ -100,6 +106,9 @@ XCAPI(xErrno) xTaskCancel(xTask t);
 
 /**
  * @brief Wait for all pending tasks in the group to complete.
+ *
+ * Multiple threads can wait on the same group. The barrier reclaims
+ * completed task handles. Use xTaskWait first for individual results.
  * @ingroup xTask
  * @param g The task group.
  * @return xErrno_Ok on success.

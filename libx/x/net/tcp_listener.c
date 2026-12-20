@@ -10,6 +10,7 @@
  */
 
 #include "tcp_private.h"
+#include "tls_private.h"
 #include "transport_private.h"
 
 #include <arpa/inet.h>
@@ -21,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <x/base/list.h>
 #include <x/base/log.h>
 
 /* Default listen backlog */
@@ -32,6 +34,8 @@
  */
 
 XDEF_STRUCT(xTcpListener_) {
+  unsigned         refs; /**< Owner plus any active accept loops on this thread. */
+  xList            pending;
   xEventLoop       loop;
   xSocket          listen_sock;
   int              listen_fd;
@@ -48,7 +52,7 @@ XDEF_STRUCT(xTcpListener_) {
 XDEF_STRUCT(xTcpPendingConn_) {
   xTcpListener_          *listener;
   xSocket                 sock;
-  int                     fd;
+  xList                   link;
   xTransport              transport;
   struct sockaddr_storage addr;
   socklen_t               addrlen;
@@ -76,16 +80,14 @@ static void noop_sock_cb(xSocket sock, xEventMask mask, void *arg) {
 }
 
 static void pending_conn_destroy(xTcpPendingConn_ *pc) {
-  if (!pc) return;
-  if (pc->transport.destroy) {
-    pc->transport.destroy(pc->transport.ctx);
-    memset(&pc->transport, 0, sizeof(pc->transport));
-  }
-  if (pc->sock) {
-    xSocketDestroy(pc->sock);
-    pc->sock = NULL;
-  }
+  xListDel(&pc->link);
+  if (pc->transport.destroy) pc->transport.destroy(pc->transport.ctx);
+  xSocketDestroy(pc->sock);
   free(pc);
+}
+
+static void listener_release(xTcpListener_ *l) {
+  if (--l->refs == 0) free(l);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -93,57 +95,46 @@ static void pending_conn_destroy(xTcpPendingConn_ *pc) {
  * ═══════════════════════════════════════════════════════════════════
  */
 
-static void pending_conn_on_event(xSocket sock, xEventMask mask, void *arg) {
-  xTcpPendingConn_ *pc = (xTcpPendingConn_ *)arg;
-  (void)sock;
-
-  if (!(mask & (xEvent_Read | xEvent_Write))) return;
-
+static void pending_conn_handshake(xTcpPendingConn_ *pc) {
   int result = pc->transport.handshake(pc->transport.ctx);
   switch (result) {
   case xTransportResult_Done: {
-    /* Handshake complete: create xTcpConn and deliver */
-    xSocket                 s        = pc->sock;
-    xTransport              t        = pc->transport;
-    struct sockaddr_storage addr     = pc->addr;
-    socklen_t               addrlen  = pc->addrlen;
-    xTcpListener_          *listener = pc->listener;
-
-    /* Detach pending-conn callback before transferring ownership.
-     * Prevents use-after-free if a stale event fires after pc is freed. */
-    xSocketSetCallback(s, noop_sock_cb, NULL);
-    xSocketSetMask(s, 0);
-
-    /* Prevent pending_conn_destroy from closing these */
-    pc->sock = NULL;
-    memset(&pc->transport, 0, sizeof(pc->transport));
-
-    xTcpConn conn = xTcpConnCreate_(s, t);
+    xTcpListener_ *listener = pc->listener;
+    xSocketSetCallback(pc->sock, noop_sock_cb, NULL);
+    if (xSocketSetMask(pc->sock, 0) != xErrno_Ok) {
+      pending_conn_destroy(pc);
+      return;
+    }
+    xTcpConn conn = xTcpConnCreate_(pc->sock, pc->transport);
     if (!conn) {
-      /* Failed to allocate: clean up */
-      if (t.destroy) t.destroy(t.ctx);
-      xSocketDestroy(s);
-      free(pc);
+      pending_conn_destroy(pc);
       return;
     }
 
-    free(pc);
-
-    listener->callback((xTcpListener)listener, conn, (struct sockaddr *)&addr, addrlen,
+    /* The callback owns conn and may destroy the listener and all other
+     * pending handshakes. Only pc's address storage is still needed here. */
+    xListDel(&pc->link);
+    listener->callback((xTcpListener)listener, conn, (struct sockaddr *)&pc->addr, pc->addrlen,
                        listener->user_arg);
+    free(pc);
     break;
   }
   case xTransportResult_WantRead:
-    xSocketSetMask(pc->sock, xEvent_Read);
+    if (xSocketSetMask(pc->sock, xEvent_Read) != xErrno_Ok) pending_conn_destroy(pc);
     break;
   case xTransportResult_WantWrite:
-    xSocketSetMask(pc->sock, xEvent_Write);
+    if (xSocketSetMask(pc->sock, xEvent_Write) != xErrno_Ok) pending_conn_destroy(pc);
     break;
   default:
     xLog(false, "xnet: TLS handshake failed for accepted connection");
     pending_conn_destroy(pc);
     break;
   }
+}
+
+static void pending_conn_on_event(xSocket sock, xEventMask mask, void *arg) {
+  (void)sock;
+  if (mask & (xEvent_Read | xEvent_Write)) pending_conn_handshake((xTcpPendingConn_ *)arg);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -157,12 +148,15 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
 
   if (!(mask & xEvent_Read)) return;
 
-  /* Accept in a loop to drain all pending connections (edge-triggered) */
-  for (;;) {
+  /* A callback can destroy the listener, including from a nested loop.
+   * Keep the state alive until every dispatch has seen the closed socket. */
+  ++l->refs;
+  while (l->listen_sock && l->callback) {
     struct sockaddr_storage client_addr;
     socklen_t               addr_len = sizeof(client_addr);
     int client_fd = accept(l->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
     if (client_fd < 0) {
+      if (errno == EINTR || errno == ECONNABORTED) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
       if (errno == EMFILE || errno == ENFILE) {
         xLog(false, "xnet: accept() failed: %s (fd exhaustion)", strerror(errno));
@@ -180,7 +174,6 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       }
 
       pc->listener = l;
-      pc->fd       = client_fd;
       pc->addr     = client_addr;
       pc->addrlen  = addr_len;
 
@@ -203,43 +196,8 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
         continue;
       }
 
-      /* Drive the first handshake attempt */
-      int result = pc->transport.handshake(pc->transport.ctx);
-      switch (result) {
-      case xTransportResult_Done: {
-        /* Handshake completed immediately (unlikely) */
-        xSocket    s = pc->sock;
-        xTransport t = pc->transport;
-
-        /* Detach pending-conn callback before transferring ownership. */
-        xSocketSetCallback(s, noop_sock_cb, NULL);
-        xSocketSetMask(s, 0);
-
-        pc->sock = NULL;
-        memset(&pc->transport, 0, sizeof(pc->transport));
-
-        xTcpConn conn = xTcpConnCreate_(s, t);
-        if (!conn) {
-          if (t.destroy) t.destroy(t.ctx);
-          xSocketDestroy(s);
-          free(pc);
-          continue;
-        }
-        free(pc);
-        l->callback((xTcpListener)l, conn, (struct sockaddr *)&client_addr, addr_len, l->user_arg);
-        break;
-      }
-      case xTransportResult_WantRead:
-        xSocketSetMask(pc->sock, xEvent_Read);
-        break;
-      case xTransportResult_WantWrite:
-        xSocketSetMask(pc->sock, xEvent_Write);
-        break;
-      default:
-        xLog(false, "xnet: TLS handshake failed for accepted connection");
-        pending_conn_destroy(pc);
-        break;
-      }
+      xListAdd(&l->pending, &pc->link);
+      pending_conn_handshake(pc);
     } else {
       /* Plain TCP mode: create xTcpConn immediately.
        * Level-triggered: xTcpConn is driven by user callbacks that read
@@ -273,6 +231,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       l->callback((xTcpListener)l, conn, (struct sockaddr *)&client_addr, addr_len, l->user_arg);
     }
   }
+  listener_release(l);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -342,9 +301,10 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
     return NULL;
   }
 
+  xListInit(&l->pending);
+  l->refs      = 1;
   l->loop      = loop;
   l->listen_fd = fd;
-  l->tls_ctx   = conf ? conf->tls_ctx : NULL;
   l->callback  = callback;
   l->user_arg  = arg;
 
@@ -356,7 +316,22 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
     return NULL;
   }
 
+  if (conf) l->tls_ctx = xTlsCtxRetain(conf->tls_ctx);
   return (xTcpListener)l;
+}
+
+xErrno xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg) {
+  xTcpListener_ *l = (xTcpListener_ *)listener;
+  if (!l || (!callback && l->tls_ctx)) return xErrno_InvalidArg;
+  if (l->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (!l->listen_sock) return xErrno_InvalidState;
+  if ((l->callback == NULL) != (callback == NULL)) {
+    xErrno rc = xSocketSetMask(l->listen_sock, callback ? xEvent_Read : 0);
+    if (rc != xErrno_Ok) return rc;
+  }
+  l->callback = callback;
+  l->user_arg = arg;
+  return xErrno_Ok;
 }
 
 xSocket xTcpListenerSocket(xTcpListener listener) {
@@ -368,11 +343,11 @@ void xTcpListenerDestroy(xTcpListener listener) {
   if (!listener) return;
   xTcpListener_ *l = (xTcpListener_ *)listener;
 
-  if (l->listen_sock) {
-    xSocketDestroy(l->listen_sock);
-    l->listen_sock = NULL;
-    l->listen_fd   = -1; /* fd closed by xSocketDestroy */
+  xSocketDestroy(l->listen_sock);
+  l->listen_sock = NULL;
+  while (!xListEmpty(&l->pending)) {
+    pending_conn_destroy(xContainerOf(l->pending.next, xTcpPendingConn_, link));
   }
-
-  free(l);
+  xTlsCtxDestroy(l->tls_ctx);
+  listener_release(l);
 }

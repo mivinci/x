@@ -1,120 +1,121 @@
-# Error Handling
+# Error handling
 
-[← Promise\<T\>](README.md)
+[← Promise](./)
 
-Promise chains don't have built-in exceptions or a `catch` method. Instead, errors are propagated as regular values using `Result<T, E>`. The type system tracks error states through the entire chain.
+A promise can deliver a value or propagate an exception. Use `Promise<Result<T, E>>` when the caller should handle an expected domain error as part of the return type. A rejected promise raises its exception at `.await()` or at the `co_await` expression. A continuation that throws skips later success callbacks.
 
-## The pattern: Result<T, E> in chains — `.await()`
+## Handle a result in a chain
 
 ```cpp
-enum class DbError { ConnectionFailed, NotFound, Timeout };
+#include <cassert>
+#include <xpp/promise.h>
+#include <xpp/result.h>
 
-auto result = fetch_user(42).await();
-if (result.is_ok()) {
-    auto &user = result.unwrap();
-} else {
-    switch (result.unwrap_err()) {
-        case DbError::ConnectionFailed: /* retry */ break;
-        case DbError::NotFound: /* handle */ break;
+enum class LookupError { Missing };
+using Lookup = xpp::Result<int, LookupError>;
+
+xpp::Promise<Lookup> lookup(int key) {
+    if (key == 7) return xpp::resolve(Lookup(xpp::ok, 42));
+    return xpp::resolve(Lookup(xpp::err, LookupError::Missing));
+}
+
+int main() {
+    int value = lookup(8).then([](Lookup result) {
+        if (result.is_ok()) return result.unwrap();
+        assert(result.unwrap_err() == LookupError::Missing);
+        return 0;
+    }).await();
+    assert(value == 0);
+}
+```
+
+`Result::unwrap()` requires a success and `unwrap_err()` requires an error. Check the variant first. A `Result` containing an error is still a ready value, so `.then()` receives it.
+
+## Handle task exceptions
+
+```cpp
+#include <cassert>
+#include <stdexcept>
+#include <xpp/executor.h>
+
+int main() {
+    xpp::Runtime runtime(1);
+    auto task = runtime.spawn([]() -> int {
+        throw std::logic_error("invalid job");
+    });
+    try {
+        task.join().await();
+        return 1;
+    } catch (const std::logic_error &) {
+        runtime.shutdown();
     }
+    assert(runtime.executor().is_closed());
 }
 ```
 
-## The pattern: Result<T, E> in chains — `co_await` (C++20)
+| Source | What the consumer observes |
+| --- | --- |
+| Callable, continuation, coroutine, fiber or worker throws | The original exception |
+| `PromiseResolver::reject(exception)` | The exception stored in the supplied `std::exception_ptr` |
+| A synchronous wait would reenter dispatch or block its own loop | `xpp::BlockingAwaitError` |
+| A continuation returns an empty promise, or `.then()` consumes an empty source | `std::logic_error` |
+| A task is cancelled before it completes | `xpp::TaskCancelled` |
+| An executor rejects a new submission after closure | `xpp::ExecutorClosed` |
+| A timer or work submission fails, for example without a bound loop | `std::runtime_error` |
+
+A join is single-use. Dropping it detaches the task and relinquishes its result.
+
+A C++ [Timer](../timer.md) or a `PromiseWaker` callback can throw. The enclosing `EventLoop::run()` or synchronous wait rethrows the first exception after the C dispatcher finishes the batch. A runtime worker or a top-level raw C run logs the error. Callbacks supplied directly to the C API must catch their own exceptions.
+
+## Recover inside a coroutine (C++20)
 
 ```cpp
-Promise<Result<User, DbError>> fetch_user(int id) {
-    auto conn = co_await db_connect();
-    if (!conn) co_return err(DbError::ConnectionFailed);
-    auto user = co_await conn.query(id);
-    if (!user) co_return err(DbError::NotFound);
-    co_return ok(std::move(user));
-}
+#include <cassert>
+#include <stdexcept>
+#include <xpp/promise.h>
 
-auto result = fetch_user(42).await();
-if (result.is_ok()) {
-    auto &user = result.unwrap();
-} else {
-    switch (result.unwrap_err()) {
-        case DbError::ConnectionFailed: /* retry */ break;
-        case DbError::NotFound: /* handle */ break;
-    }
-}
-```
-
-## What if I don't use Result?
-
-If the async operation itself can't fail (e.g., a timer, a pure computation), just return `Promise<T>` directly:
-
-```cpp
-// .await()
-auto val = always_works().await();
-
-// co_await (C++20)
-Promise<int> always_works() { co_return 42; }
-auto val = always_works().await();
-```
-
-## Error recovery in chains — `.await()`
-
-```cpp
-auto user = fetch_user(42)
-    .then([](Result<User, DbError> r) -> User {
-        if (r.is_ok()) return r.unwrap();
-        return User::anonymous();
-    })
-    .await();
-```
-
-## Error recovery in chains — `co_await` (C++20)
-
-```cpp
-Promise<User> get_or_default(int id) {
-    return fetch_user(id)
-        .then([](Result<User, DbError> r) -> User {
-            if (r.is_ok()) return r.unwrap();
-            return User::anonymous();
+xpp::Promise<int> run_job() {
+    try {
+        co_return co_await xpp::work([]() -> int {
+            throw std::runtime_error("worker failed");
         });
+    } catch (const std::runtime_error &) {
+        co_return 0;
+    }
+}
+
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+    int value = run_job().await();
+    assert(value == 0);
 }
 ```
 
-## try_next: sequential fallback
+The coroutine awaiter saves an exception from polling and rethrows it in `await_resume()`. An enclosing `catch` in the coroutine gets the first chance to handle it.
 
-`try_next` tries multiple async operations in order, returning the first `Ok` result:
+## Try alternatives in order
 
-```cpp
-Promise<Result<User, DbError>> user = xpp::try_next(42, {
-    [](int id) { return fetch_from_primary(id); },
-    [](int id) { return fetch_from_replica(id); },
-    [](int id) { return err(DbError::NotFound); }
-});
-```
-
-If `primary` succeeds → return its result. If it fails → try `replica`. If all fail → the last error.
-
-## Error types
-
-libxpp provides `io::Error` for I/O errors — a niche-optimized 4-byte type that distinguishes between POSIX `errno` and libx `xErrno`:
+`xpp::try_next(items, fn)` creates a callable. Invoke it once with `()` to start the chain. Supply a nonempty indexed collection. The callback returns `Promise<Result<T, E>>`. The chain returns the first success or the last error.
 
 ```cpp
-// .await()
-auto file_r = xpp::fs::File::open("config.json").await();
+#include <cassert>
+#include <utility>
+#include <vector>
+#include <xpp/promise_utils.h>
+#include <xpp/result.h>
 
-// co_await (C++20)
-Promise<Result<std::string, io::Error>> read_file() {
-    auto file = co_await File::open("config.json");
-    if (!file) co_return err(file.unwrap_err());
-    auto data = co_await file->read_all();
-    co_return ok(std::move(data));
+int main() {
+    using Attempt = xpp::Result<int, int>;
+    std::vector<int> keys{1, 2};
+    auto attempt = xpp::try_next(std::move(keys), [](int key) {
+        if (key == 1) return xpp::resolve(Attempt(xpp::err, key));
+        return xpp::resolve(Attempt(xpp::ok, key));
+    });
+    auto result = attempt().await();
+    assert(result.is_ok() && result.unwrap() == 2);
 }
 ```
 
-For domain-specific errors, define your own error enum — `Result` works with any error type.
-
-## Comparison with other approaches
-
-| | libxpp | Rust | JavaScript |
-| --- | --- | --- | --- |
-| Error type | `Result<T, E>` | `Result<T, E>` | `throw` / `catch` |
-| Propagation | explicit in chain | `?` operator | implicit |
-| Type safety | compile-time (template) | compile-time | runtime |
+Check the return type of each I/O API. Some use `io::Error`, while [filesystem operations](../fs.md) expose an open flag, a byte count or a metadata sentinel.

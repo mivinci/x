@@ -9,7 +9,10 @@
  * into a std::tuple. All-void inputs return Promise<void>.
  *
  * race(Promise<T>, Promise<T>...) resolves with the first ready promise,
- * discarding all others. Homogeneous types only.
+ * discarding all others. Homogeneous types only. "First" is decided at
+ * poll time: when several inputs became ready since the last poll (e.g.
+ * resolved back-to-back before the waiter was resumed), the earliest in
+ * argument order wins — not the one resolved earliest in wall time.
  *
  * C++11-compatible. Header-only.
  */
@@ -17,6 +20,7 @@
 #define XPP_PROMISE_COMBINATORS_H
 
 #include <array>
+#include <initializer_list>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -24,6 +28,7 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
+#include <xpp/promise.h>
 #include <xpp/promise_node.h>
 #include <xpp/void.h>
 
@@ -33,9 +38,17 @@ namespace xpp {
 
 namespace _ {
 
-template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&p) {
-  return std::move(p.m_node);
-}
+template <class Expected, class... Rest> struct AllSame : std::false_type {};
+template <class Expected> struct AllSame<Expected> : std::true_type {};
+template <class Expected, class... Rest>
+struct AllSame<Expected, Expected, Rest...> : AllSame<Expected, Rest...> {};
+
+template <size_t... Indices> struct IndexSequence {};
+template <size_t Count, size_t... Indices>
+struct MakeIndexSequence : MakeIndexSequence<Count - 1, Count - 1, Indices...> {};
+template <size_t... Indices> struct MakeIndexSequence<0, Indices...> {
+  using Type = IndexSequence<Indices...>;
+};
 
 /* ── AllTuplePromiseNode<Ts...> ───────────────────────────────────── */
 /*
@@ -53,11 +66,7 @@ public:
       : m_children{_extract_node(std::move(promises))...} {}
 
   Option<ResultType> poll(const PromiseContext &cx) override {
-    poll_all(cx, std::index_sequence_for<Ts...>{});
-    if (m_remaining == 0) {
-      return Option<ResultType>(collect(std::index_sequence_for<Ts...>{}));
-    }
-    return none;
+    return poll_all(cx, typename MakeIndexSequence<N>::Type{});
   }
 
 private:
@@ -65,8 +74,13 @@ private:
   std::tuple<Option<typename FixVoid<Ts>::Type>...> m_results;
   size_t                                            m_remaining = N;
 
-  template <size_t... Is> void poll_all(const PromiseContext &w, std::index_sequence<Is...>) {
-    (poll_one<Is>(w), ...);
+  template <size_t... Is>
+  Option<ResultType> poll_all(const PromiseContext &cx, IndexSequence<Is...>) {
+    // List initialization sequences the polls in argument order in C++11.
+    static_cast<void>(std::initializer_list<int>{(poll_one<Is>(cx), 0)...});
+    if (m_remaining != 0) return none;
+    // Option<T&>::unwrap() preserves the reference even on an rvalue Option.
+    return Option<ResultType>(ResultType(std::move(std::get<Is>(m_results)).unwrap()...));
   }
 
   template <size_t I> void poll_one(const PromiseContext &w) {
@@ -77,10 +91,6 @@ private:
         m_remaining--;
       }
     }
-  }
-
-  template <size_t... Is> ResultType collect(std::index_sequence<Is...>) {
-    return ResultType(std::move(std::get<Is>(m_results).unwrap())...);
   }
 };
 
@@ -119,9 +129,9 @@ private:
 
 /* ── RacePromiseNode<T, N> ────────────────────────────────────────── */
 /*
- * Polls all children with the same waker. Returns the first Some result.
- * When one wins, the node (and all losing children) is destroyed by
- * the owning Promise.
+ * Polls all children with the same waker. A continuation can retain its
+ * dependency until a later promise resolves. Drop losing branches here
+ * so their timers and waiter registrations end before that continuation.
  */
 template <class T, size_t N> class RacePromiseNode : public PromiseNode<T> {
 public:
@@ -134,40 +144,27 @@ public:
   }
 
   Option<ValueType> poll(const PromiseContext &cx) override {
+    const bool outer        = cx.m_undriven;
+    bool       all_undriven = true;
     for (size_t i = 0; i < N; i++) {
-      auto r = m_children[i]->poll(cx);
+      // Unlike all(), a race can finish if even one branch can progress.
+      cx.m_undriven = false;
+      auto r        = m_children[i]->poll(cx);
+      all_undriven  = all_undriven && cx.m_undriven;
       if (r.is_some()) {
+        cx.m_undriven = outer;
+        for (size_t j = 0; j < N; ++j) {
+          if (j != i) m_children[j].reset();
+        }
         return r;
       }
     }
+    cx.m_undriven = outer || all_undriven;
     return none;
   }
 
 private:
   std::array<_::OwnPromiseNode<T>, N> m_children;
-};
-
-/* ── RacePromiseNode<Void, N> ─────────────────────────────────────── */
-
-template <size_t N> class RacePromiseNode<Void, N> : public PromiseNode<void> {
-public:
-  template <class... Promises>
-  explicit RacePromiseNode(Promises &&...promises)
-      : m_children{{_extract_node(std::forward<Promise<void>>(promises))...}} {
-    static_assert(sizeof...(Promises) == N, "promise count mismatch");
-  }
-
-  Option<Void> poll(const PromiseContext &cx) override {
-    for (size_t i = 0; i < N; i++) {
-      if (m_children[i]->poll(cx).is_some()) {
-        return Option<Void>(Void{});
-      }
-    }
-    return none;
-  }
-
-private:
-  std::array<_::OwnPromiseNode<void>, N> m_children;
 };
 
 } // namespace _
@@ -190,8 +187,8 @@ private:
  * @endcode
  */
 template <class... Ts>
-auto all(Promise<Ts>... promises)
-  -> std::enable_if_t<(std::is_same<Ts, void>::value && ...), Promise<void>> {
+auto all(Promise<Ts>... promises) ->
+  typename std::enable_if<_::AllSame<void, Ts...>::value, Promise<void>>::type {
   static_assert(sizeof...(Ts) > 0, "all() requires at least one promise");
   constexpr size_t N = sizeof...(Ts);
   auto *node = _::promise::allocate<_::AllVoidPromiseNode<N>>(nullptr, std::move(promises)...);
@@ -199,9 +196,9 @@ auto all(Promise<Ts>... promises)
 }
 
 template <class... Ts>
-auto all(Promise<Ts>... promises)
-  -> std::enable_if_t<!((std::is_same<Ts, void>::value && ...)),
-                      Promise<std::tuple<typename FixVoid<Ts>::Type...>>> {
+auto all(Promise<Ts>... promises) ->
+  typename std::enable_if<!_::AllSame<void, Ts...>::value,
+                          Promise<std::tuple<typename FixVoid<Ts>::Type...>>>::type {
   static_assert(sizeof...(Ts) > 0, "all() requires at least one promise");
   auto *node = _::promise::allocate<_::AllTuplePromiseNode<Ts...>>(nullptr, std::move(promises)...);
   return Promise<std::tuple<typename FixVoid<Ts>::Type...>>(
@@ -222,12 +219,11 @@ auto all(Promise<Ts>... promises)
  * @endcode
  */
 template <class T, class... Rest> Promise<T> race(Promise<T> first, Promise<Rest>... rest) {
-  static_assert(sizeof...(Rest) >= 0, "race() requires at least one promise");
-  static_assert((std::is_same<Rest, T>::value && ...),
+  static_assert(_::AllSame<T, Rest...>::value,
                 "race() requires all promises to have the same type");
-  constexpr size_t N    = 1 + sizeof...(Rest);
-  auto            *node = _::promise::allocate<_::RacePromiseNode<typename FixVoid<T>::Type, N>>(
-    nullptr, std::move(first), std::move(rest)...);
+  constexpr size_t N = 1 + sizeof...(Rest);
+  auto            *node =
+    _::promise::allocate<_::RacePromiseNode<T, N>>(nullptr, std::move(first), std::move(rest)...);
   return Promise<T>(_::OwnPromiseNode<T>(node));
 }
 

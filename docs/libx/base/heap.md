@@ -110,11 +110,9 @@ int main(void) {
 
 ## Use Cases
 
-1. **Timer Subsystem** — [`timer.h`](timer.md) uses the min-heap to order timer entries by deadline. The timer thread peeks at the minimum to determine how long to sleep, then pops expired entries.
+1. **Event loop timers** — The [event loop](event.md#timers) uses a min-heap to order timers by deadline. The earliest deadline bounds the I/O wait. The loop moves expired entries to its ready list before invoking callbacks.
 
-2. **Event Loop Timers** — The event loop's builtin timer heap ([`event.h`](event.md)) uses the same pattern to integrate timer dispatch with I/O polling.
-
-3. **Custom Priority Queues** — Any scenario requiring efficient insert/extract-min with O(log n) removal by index.
+2. **Custom Priority Queues** — Any scenario requiring efficient insert/extract-min with O(log n) removal by index.
 
 ## Best Practices
 

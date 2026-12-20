@@ -96,9 +96,8 @@ struct xWsConn_ *xWsConnCreate(struct xHttpServer_ *server, xEventLoop loop, xSo
   return conn;
 }
 
-void xWsConnDestroy(struct xWsConn_ *conn) {
-  if (!conn) return;
-
+static void ws_disconnect(struct xWsConn_ *conn) {
+  conn->close_state = xWsCloseState_Closed;
   /* Remove from server's WS connection list */
   if (conn->prev) {
     conn->prev->next = conn->next;
@@ -121,10 +120,16 @@ void xWsConnDestroy(struct xWsConn_ *conn) {
   }
 
   /* Destroy socket */
-  if (conn->sock) {
-    xSocketDestroy(conn->sock);
-    conn->sock = NULL;
-  }
+  xSocketDestroy(conn->sock);
+  conn->sock = NULL;
+}
+
+void xWsConnDestroy(struct xWsConn_ *conn) {
+  if (!conn) return;
+  /* Detach immediately, even if the server is being destroyed from a
+   * callback. The outermost dispatch still owns the frame and buffers. */
+  if (conn->sock) ws_disconnect(conn);
+  if (conn->dispatch_depth) return;
 
 #ifdef XHTTP_WS_DEFLATE
   /* Destroy deflate context */
@@ -152,13 +157,13 @@ void xWsConnClose(struct xWsConn_ *conn, uint16_t code, const char *reason, size
   conn->close_code  = code;
 
   xWsFrameEncodeClose(&conn->write_buf, code, reason, len, conn->is_client);
-  ws_try_flush(conn);
-
   /* Set a timeout for the peer's Close response */
   if (conn->idle_timer) {
     xTimerStop(conn->idle_timer);
   }
   conn->idle_timer = xTimerStart(ws_idle_timeout, conn, NULL, 5000, 0);
+  /* A write error can synchronously invoke the user's close callback. */
+  ws_try_flush(conn);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -290,11 +295,9 @@ static void ws_idle_timeout(void *arg) {
     xWsConnClose(conn, XWS_CLOSE_GOING_AWAY, NULL, 0);
   } else {
     /* Timeout waiting for peer's Close response */
+    ++conn->dispatch_depth;
     ws_fire_close(conn, conn->close_code, NULL, 0);
-    /* When called directly as a timer callback (not via ws_on_event),
-     * we must destroy the connection here since ws_fire_close no
-     * longer does it. When called from ws_on_event's Timeout branch,
-     * the caller checks close_state and handles destroy via goto. */
+    --conn->dispatch_depth;
     xWsConnDestroy(conn);
   }
 }
@@ -478,20 +481,23 @@ static void ws_on_event(xSocket sock, xEventMask mask, void *arg) {
   struct xWsConn_ *conn = (struct xWsConn_ *)arg;
   (void)sock;
 
-  if (conn->close_state == xWsCloseState_Closed) goto destroy;
-
-  /* Timeout */
-  if (mask & xEvent_Timeout) {
-    ws_idle_timeout(conn);
-    /* ws_idle_timeout handles its own destroy when needed,
-     * so we must not fall through to the destroy label. */
+  if (conn->close_state == xWsCloseState_Closed) {
+    xWsConnDestroy(conn);
     return;
   }
 
+  /* Timeout */
+  if (mask & xEvent_Timeout) {
+    if (conn->idle_timer) xTimerStop(conn->idle_timer);
+    ws_idle_timeout(conn);
+    return;
+  }
+
+  ++conn->dispatch_depth;
   /* Writable: flush pending data */
   if (mask & xEvent_Write) {
     ws_try_flush(conn);
-    if (conn->close_state == xWsCloseState_Closed) goto destroy;
+    if (conn->close_state == xWsCloseState_Closed) goto done;
   }
 
   /* Readable: read data and parse frames.
@@ -511,11 +517,11 @@ static void ws_on_event(xSocket sock, xEventMask mask, void *arg) {
           break;
         }
         ws_fire_close(conn, XWS_CLOSE_ABNORMAL, NULL, 0);
-        goto destroy;
+        goto done;
       }
       if (n == 0) {
         ws_fire_close(conn, XWS_CLOSE_ABNORMAL, NULL, 0);
-        goto destroy;
+        goto done;
       }
     }
 
@@ -543,11 +549,9 @@ static void ws_on_event(xSocket sock, xEventMask mask, void *arg) {
       xWsConnClose(conn, XWS_CLOSE_PROTOCOL_ERR, NULL, 0);
       break;
     }
-    if (conn->close_state == xWsCloseState_Closed) goto destroy;
   }
 
-  return;
-
-destroy:
-  xWsConnDestroy(conn);
+done:
+  --conn->dispatch_depth;
+  if (conn->close_state == xWsCloseState_Closed) xWsConnDestroy(conn);
 }

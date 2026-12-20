@@ -6,35 +6,49 @@
 </p>
 
 ```cpp
-auto [tx, rx] = xpp::sync::mpsc::channel<int>(8);
+#include <cstdio>
+#include <utility>
 
-// Consumer task — drains the channel, prints sum
-auto consumer = xpp::spawn([rx = std::move(rx)]() -> xpp::Promise<void> {
-  int sum = 0;
-  while (auto val = co_await rx.recv()) {
-    sum += val.unwrap();           // suspends until data arrives
-  }
-  printf("sum: %d\n", sum);        // 210
-});
+#include <xpp/event.h>
+#include <xpp/promise.h>
+#include <xpp/spawn.h>
+#include <xpp/sync/mpsc.h>
 
-// Two producer tasks send concurrently over the same channel
-auto p1 = xpp::spawn([tx]() -> xpp::Promise<void> {
-  for (int i =  1; i <= 10; i++) co_await tx.send(i);
-});
-auto p2 = xpp::spawn([tx]() -> xpp::Promise<void> {
-  for (int i = 11; i <= 20; i++) co_await tx.send(i);
-});
+int main() {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
 
-// Wait for producers, then signal consumer
-xpp::all(std::move(p1), std::move(p2))
-    .then([tx = std::move(tx)]() mutable { tx.close(); })
-    .await();
+  auto [tx, rx] = xpp::sync::mpsc::channel<int>(8);
 
-consumer.await();
+  // Consumer task — drains the channel, prints sum
+  auto consumer = xpp::spawn([rx = std::move(rx)]() mutable -> xpp::Promise<void> {
+    int sum = 0;
+    while (auto val = co_await rx.recv()) {
+      sum += val.unwrap();           // suspends until data arrives
+    }
+    printf("sum: %d\n", sum);        // 210
+  });
+
+  // Two producer tasks send concurrently over the same channel
+  auto p1 = xpp::spawn([tx]() mutable -> xpp::Promise<void> {
+    for (int i =  1; i <= 10; i++) co_await tx.send(i);
+  });
+  auto p2 = xpp::spawn([tx]() mutable -> xpp::Promise<void> {
+    for (int i = 11; i <= 20; i++) co_await tx.send(i);
+  });
+
+  // Wait for producers, then signal consumer
+  xpp::all(std::move(p1), std::move(p2))
+      .then([tx = std::move(tx)]() mutable { tx.close(); })
+      .await();
+
+  consumer.await();
+}
 ```
 
-`co_await` suspends the spawned task — waker-driven, so the event loop keeps churning.  
-Prefer `.then()` chains (C++11)?  Prefer fibers + `.await()`?  Same `Promise<T>`, your call.
+Inside a task, return a `Promise` or a `.then()` chain in C++11, or use `co_await` in C++20. Synchronous `.await()` belongs at the application entry point or inside an independent `xpp::fiber`. It throws `xpp::BlockingAwaitError` inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, even for a ready promise.
+
+See [Waiting for a promise](docs/libxpp/promise/await.md) and [Executors and tasks](docs/libxpp/promise/executor.md).
 
 ## Libraries
 
@@ -66,9 +80,8 @@ cd build && ctest
 | `X_BUILD_TESTS` | `ON` | Build tests |
 | `X_TLS_BACKEND` | `auto` | TLS backend: `auto`, `openssl`, `mbedtls`, `none` |
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
-| `XPP_MT` | `ON` | Multi-threading support (`Shared` → `Arc`, atomic channels) |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |
-| `CMAKE_CXX_STANDARD` | `20` | C++ standard (`11` for pure callback/fiber, `20` for `co_await`) |
+| `CMAKE_CXX_STANDARD` | not set | Optional C++ standard override; `xpp` requires C++11, and `co_await` examples/tests need C++20 (test scripts pass `20`) |
 
 ## Documentation
 

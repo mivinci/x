@@ -12,6 +12,7 @@
 #define XPP_OPTION_H
 
 #include <new> // IWYU pragma: keep  (placement new: `new (ptr) T(...)`)
+#include <type_traits>
 #include <utility>
 
 #include <xpp/panic.h>
@@ -53,7 +54,7 @@ public:
     new (&m_storage) T(val);
   }
 
-  Option(T &&val) noexcept : m_has_value(true) {
+  Option(T &&val) noexcept(std::is_nothrow_move_constructible<T>::value) : m_has_value(true) {
     new (&m_storage) T(std::move(val));
   }
 
@@ -63,7 +64,8 @@ public:
   }
 
   /** @brief Move constructor. Source is left empty. */
-  Option(Option &&o) noexcept : m_has_value(o.m_has_value) {
+  Option(Option &&o) noexcept(std::is_nothrow_move_constructible<T>::value)
+      : m_has_value(o.m_has_value) {
     if (m_has_value) {
       new (&m_storage) T(std::move(o.unwrap()));
       o.clear();
@@ -79,19 +81,21 @@ public:
   Option &operator=(const Option &o) {
     if (this != &o) {
       clear();
-      m_has_value = o.m_has_value;
-      if (m_has_value) new (&m_storage) T(o.unwrap());
+      if (o.m_has_value) {
+        new (&m_storage) T(o.unwrap());
+        m_has_value = true;
+      }
     }
     return *this;
   }
 
   /** @brief Move assignment. Source is left empty. */
-  Option &operator=(Option &&o) noexcept {
+  Option &operator=(Option &&o) noexcept(std::is_nothrow_move_constructible<T>::value) {
     if (this != &o) {
       clear();
-      m_has_value = o.m_has_value;
-      if (m_has_value) {
+      if (o.m_has_value) {
         new (&m_storage) T(std::move(o.unwrap()));
+        m_has_value = true;
         o.clear();
       }
     }

@@ -1,15 +1,17 @@
 # Internals
 
-[← Promise](README.md)
+[← Promise](./)
 
 ## PromiseNode Hierarchy
 
-All async computations implement `PromiseNode<T>` — a virtual interface with one method:
+All async computations implement the internal `xpp::_::PromiseNode<T>` interface. Its poll contract is shown here in simplified form.
 
 ```cpp
 template <class T> class PromiseNode {
-  using ValueType = typename FixVoid<T>::Type;
-  virtual Option<ValueType> poll(const PromiseContext &cx) = 0;
+public:
+  using ValueType = typename xpp::FixVoid<T>::Type;
+  virtual ~PromiseNode() = default;
+  virtual xpp::Option<ValueType> poll(const xpp::PromiseContext &cx) = 0;
 };
 ```
 
@@ -21,164 +23,83 @@ template <class T> class PromiseNode {
 
 | Node Type | Purpose | poll() Behavior |
 | ----------- | --------- | ----------------- |
-| `ImmediatePromiseNode<T>` | `Promise::resolve(v)` | Returns `Some(v)` — ignores waker |
-| `TransformPromiseNode<U, T, F>` | `.then(fn)` | Polls dependency; if `Some`, applies `fn` |
-| `ChainPromiseNode<T>` | Auto-flatten `Promise<Promise<T>>` | Polls outer; when ready, switches to inner |
+| `ImmediatePromiseNode<T>` | `resolve(v)`, `resolve()` and `yield()` | Returns the value or `Void{}` immediately |
+| `LazyPromiseNode<U, F>` | `lazy(fn)` and callable tasks | Calls `fn` on the first poll |
+| `TransformPromiseNode<U, T, F>` | `.then(fn)` | Applies `fn` when the dependency is ready |
+| `ChainPromiseNode<T, Outer>` | A callable returns `Promise<T>` | Polls the producer once it can run, then drives the child |
+| `CoroutinePromiseNode<T>` | A C++20 coroutine returning `Promise<T>` | Resumes the frame on the first poll, then polls the current child before resuming again |
 | `AdapterPromiseNode<T, Adapter>` | Generic adapter pattern | Polls `ResolveState`: check resolved → register waker → double-check |
 | `ManualResolveNode<T>` | `async<T>()` factory | Same poll logic, no Adapter |
-| `YieldPromiseNode` | `yield()` | Returns `Some(Void{})` |
+| `LoopBoundNode<Node>` | Task, fiber or loop-dispatched adapter result | Records when a pending poll needs another loop on this thread |
 | `AllTuplePromiseNode<Ts...>` | `all()` combinator | Polls all children, collects tuple when all done |
 | `AllVoidPromiseNode<N>` | `all()` all-void | Countdown, returns `Some(Void{})` when all done |
 | `RacePromiseNode<T, N>` | `race()` combinator | Returns first `Some`, destroys losers |
 
 ### TransformPromiseNode
 
-Four partial specializations handle the void-unit-type mapping: `T→U`, `void→U`, `T→void`, `void→void`. Uses `_voidwrap::call` / `_voidwrap::call1` SFINAE helpers.
+When the input is `void`, the continuation takes no arguments. Otherwise it receives the dependency's value. The node stores a copy or moves in the callable and invokes it as an lvalue. The return type follows that same overload. The `_voidwrap::call` helper represents a `void` return as `Void{}`.
 
 ### ChainPromiseNode
 
-Uses `m_inner != nullptr` as a state machine: `nullptr` = polling outer, non-null = polling inner. No enum, no extra branch.
+The chain stores a lazy or transform node inline. Once that producer returns a promise, subsequent polls go directly to the child. The child is destroyed first, including when a task is cancelled. This lets a suspended coroutine lambda safely borrow its closure and captures.
 
-## poll_state() — Shared Poll Logic
+Each promise owns a node through an allocator-aware pointer. A header before the node identifies the backing allocation. Small `.then()` nodes can share a 256-byte arena. The chain tail owns that arena and destroys its dependencies before releasing storage. Large captures, over-aligned nodes and arena overflow use their own heap allocation.
 
-`AdapterPromiseNode` and `ManualResolveNode` share the same poll implementation via `poll_state()`:
+### CoroutinePromiseNode
 
-```cpp
-template <class T>
-Option<T> poll_state(ResolveState<T> &s, const PromiseContext &cx) {
-    if (s.resolved.load(std::memory_order_acquire))
-        return std::move(s.value);           // Fast path
-    s.waker.register_by_ref(cx.waker());     // May race with resolve
-    if (s.resolved.load(std::memory_order_acquire)) {
-        s.waker.wake();                      // Self-wake
-        return std::move(s.value);
-    }
-    return none;
-}
-```
+The node owns the suspended frame. Each `co_await` moves its input into a `PromiseAwaiter` in that frame. The node polls the awaiter with the same context that a chain would pass to its child. A ready child can resume the coroutine within the same poll. A pending child uses the caller's waker. A child exception is rethrown at the `co_await` expression, where the coroutine can catch it. Destroying the node releases the frame and its current awaiter.
 
-Void specialization returns `Some(Void{})` when resolved (void `resolve()` doesn't set `value`).
+## Publishing a result
 
-## ResolveState + PromiseResolver
+`async<T>()` and `adapt<T, Adapter>()` use a shared `ResolveState`. The consumer owns a strong `Arc` and each resolver holds an `ArcWeak`. A callback first upgrades the weak reference. If the consumer has gone away, the callback can release its own resources and return.
 
-```cpp
-struct ResolveState<T> {
-  Option<T>          value;
-  AtomicPromiseWaker waker;
-  std::atomic<bool>  resolved{false};
-};
-```
+| State | Writer | Reader |
+| --- | --- | --- |
+| `Waiting` | Claim with a compare-and-exchange | Register a waker and check again |
+| `Resolving` | Store the value or exception | Treat as pending |
+| `Ready` | Publish with a release store, then wake | Acquire the state before reading the payload |
 
-**PromiseResolver::resolve()** — thread-safe, safe after node destruction:
+Only one call to `resolve` or `reject` can claim the result. A `void` success stores `Void{}`. The poller checks readiness both before and after registration. If the second check sees `Ready`, it takes out the stale registration and consumes the result. This covers completion between the initial check and registration.
 
-```cpp
-void resolve(ValueType &&value) {
-    auto s = m_weak.upgrade();               // ArcWeak → Option<Arc<State>>
-    if (s.is_some()) {                       // Node still alive?
-        auto &state = *s.unwrap();
-        if (state.resolved.compare_exchange_strong(false, true, acq_rel)) {
-            state.value = Option<T>(std::move(value));
-            state.waker.wake();
-        }
-    }
-    // else: node destroyed — silently drop
-}
-```
+## AtomicPromiseWaker
 
-## AtomicPromiseWaker — Lock-Free 2-Bit State Machine
+The single poller installs a copy of `cx.waker()`. A producer takes the registration and reopens the cell before delivering the wake. A subsequent pending poll registers again. Taking the waker releases old references and avoids repeatedly scheduling a busy receiver.
 
-Coordinates `register_by_ref()` (poll side) and `wake()` (resolve side) without a mutex:
+| State | Bits | Behavior |
+| --- | --- | --- |
+| Waiting | `00` | Either side may claim the slot |
+| Registering | `01` | The poller is replacing the stored waker |
+| Waking | `10` | A producer is taking the stored waker. A racing poller wakes its own handle |
+| Both | `11` | The producer leaves delivery to the poller, which takes the waker before reopening the slot |
 
-| State | Bits | Meaning |
-| ------- | ------ | --------- |
-| WAITING | `00` | Idle |
-| REGISTERING | `01` | poll side storing waker |
-| WAKING | `10` | resolve side waking |
-| RACE | `11` | Both collided — registerer self-wakes |
+## Ready tasks and loop ownership
 
-```text
-register_by_ref(new_waker):
-    CAS(00 → 01)
-    ├─ success → store waker → exchange(01 → 00)
-    │            ├─ prev == 00 → done
-    │            └─ prev == 11 → self-wake
-    └─ failure →
-         ├─ prev == 10 → wake(new_waker)
-         └─ prev == 11 → spin/CAS again
+The first scheduled operation on an entered loop installs a scheduler in `xEventLoopGetScheduler()` and records the owner thread. A thread-local loop binding alone gives no authority to poll that scheduler. Each executor holds a reference to the shared loop state. A cross-thread submission locks the admission gate through queue publication and the last backend wake. The owner can enqueue directly. If a host poller uses `xEventLoopFd()`, local submissions also signal the backend.
 
-wake():
-    fetch_or(10)
-    ├─ prev == 00 → exclusive → wake stored waker → store(00)
-    └─ prev == 01 → race → set WAKING bit
-        └─ registerer's exchange sees 11 → self-wakes
-```
+A spawned task is owned by its initial queue entry and then tracked by the loop through completion. Its waker owns a separate notification state with an embedded queue entry. Multiple wakes coalesce until dequeue. The queue holds a strong reference across that interval. Before dispatch the owner removes the entry and reopens the slot, so a wake during a poll can schedule another turn. If a nested run reaches an already active poll, the driver defers that poll until the outer call returns pending.
 
-Three atomic operations total. No spin loops, no mutex. Memory ordering: `store(release)` on resolve, `load(acquire)` on poll, `fetch_or(acq_rel)` on wake.
+On completion the owner disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, unwinds parked fibers, cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.
 
-## PromiseWaker — Same-Thread vs Cross-Thread
+## Synchronous wait checks
 
-`PromiseWaker` wraps an `Arc<_::WakeState>` — the inner state `{loop, woken, fiber}` allocated on the heap and shared via atomic refcount. All copies share the same state.
+`AwaitGuard` checks the thread's C dispatch depth, its task pool status and the active wait on the current stack before `.await()` takes the promise. Each fiber records its own depth at resume. This allows a fiber launched inside a task to suspend while rejecting a recursive wait from a callback on that stack. Rebinding `WaitScope` preserves both the dispatch depth and the worker flag.
 
-```cpp
-void wake() const {
-    if (m_state->loop == xEventLoopCurrent()) {
-        if (m_state->fiber) {
-            xFiberSwitch(m_state->fiber);   // Fiber: direct switch, no flag
-        } else {
-            m_state->woken = true;          // Non-fiber: set flag
-        }
-    } else {
-        xEventLoopPost(m_state->loop,       // Cross-thread — MPSC enqueue
-            &on_wake, &(*m_state));
-    }
-}
-```
+A pending loop-bound node records a dependency on the poll context if its owner is this thread and a different loop is current. The synchronous driver checks this before parking and restores the pending chain for retry. A winning `race()` removes dependencies of discarded branches. Scheduled tasks return control to their driver on a pending poll, so the same thread can drive two loops in turn.
 
-`sizeof(PromiseWaker) = sizeof(Arc<_::WakeState>) = 8B`. Same-thread fiber: direct `xFiberSwitch`. Same-thread non-fiber: flag set. Cross-thread: `xEventLoopPost` (lock-free MPSC).
+## Wait steps and fairness
 
-`PromiseContext` is the non-cloneable poll handle that owns a `PromiseWaker`. It provides `park()` (fiber: single `xFiberYield()`; non-fiber: `xEventLoopRun(X_RUN_ONCE)` loop on `woken` flag) and `waker()` (returns `const PromiseWaker&` for resolvers to clone and store).
+`PromiseContext` constructs a waker on demand. A waiting fiber reuses its own waker and switches to its actual resumer. An ordinary loop waiter rechecks its notification after each `X_RUN_WAIT` step. A waiter with no bound loop sleeps on a condition variable.
 
-## Nested wait() Correctness
+When a pending operation needs loop dispatch, the waiter goes directly to the loop. For an independent producer, an idle loop with no timer deadline first checks the notification up to 256 times. This brief check runs once per park and can avoid a kernel wake if the producer is already running.
 
-`xEventLoopRun` does **not** call `xEventLoopLeave` on return. Enter/Leave is scoped to `WaitScope`:
+| Notification | Action |
+| --- | --- |
+| `Idle` | The producer can publish `Notified` before the waiter arms. The waiter observes that value and skips the blocking step |
+| `Armed` | The waiter may sleep. A remote producer exchanges the state for `Notified` and signals the backend when it observes `Armed` |
+| `Notified` | The waiter consumes the notification, returns to `Idle` and polls the promise again |
 
-```cpp
-class WaitScope {
-public:
-    explicit WaitScope(const EventLoop &loop) : m_loop(loop.handle()) {
-        if (m_loop) xEventLoopEnter(m_loop);
-    }
-    ~WaitScope() {
-        if (m_loop) xEventLoopLeave();
-    }
-};
-```
+The transition from `Idle` to `Armed` uses compare-and-exchange. An unrelated event can return control while the waiter is still armed. The next step can sleep again without repeating the handoff checks. Spawned tasks and fibers use their own coalesced queue entries.
 
-Call stack for nested `wait()`:
+Each ready wait step dispatches one task. The first 15 return immediately. The 16th also drains posted work, polls for I/O and services timers. The poll uses a zero timeout even if that task emptied the queue. Nested waits share the same counter. The loop publishes complete batches of I/O events and due timers before invoking callbacks so an explicit nested C run can process the next entry. Deleted sources are reclaimed after the outer dispatch finishes.
 
-```text
-wait()  (outer)
-  poll()  →  None
-  xEventLoopRun()  →  timer fires → resolve → then() callback
-    .then(fn)  →  fn calls inner_promise.await()
-      wait()  (inner)
-        poll()  →  Some(result)  →  return
-    fn returns result
-  woken==true  →  poll  →  Some  →  return
-```
-
-Both `xEventLoopRun` calls see the same thread-local loop handle. Neither inner `Run` exit unbinds it.
-
-## Integration Status
-
-| Consumer | Node Type | Reason |
-| ---------- | ----------- | -------- |
-| `async<T>()` | `ManualResolveNode<T>` | Deferred resolve (ArcWeak, safe after destruction) |
-| `Promise::resolve(v)` | `ImmediatePromiseNode` | Immediate completion |
-| `Promise<void>::after(ms)` | `AdapterPromiseNode<void, TimerAdapter>` | Timer-based delay |
-| `Promise<T>::work(fn)` | `AdapterPromiseNode<T, WorkAdapter<T, F>>` | Thread-pool work |
-| `Promise<T>::adapt<Adapter>(args)` | `AdapterPromiseNode<T, Adapter>` | Custom adapter |
-| `.then(fn)` | `TransformPromiseNode` / `ChainPromiseNode` | Transform / auto-flatten |
-| `yield()` | `YieldPromiseNode` | Chain entry point |
-| `all(...)` | `AllTuplePromiseNode` / `AllVoidPromiseNode` | Concurrent — wait for all |
-| `race(...)` | `RacePromiseNode` | Concurrent — first wins |
+See the [C event loop](../../libx/base/event.md) and [Executors and tasks](executor.md).

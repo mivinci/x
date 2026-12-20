@@ -20,6 +20,8 @@
 #include <cerrno>
 #include <cstring>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -81,6 +83,12 @@ public:
   MockStunServer(uint16_t base_port, int increment = 0)
       : base_port_(base_port), increment_(increment), fd_(-1), wake_rfd_(-1), wake_wfd_(-1),
         running_(false), request_count_(0) {}
+
+  /** A scripted sequence repeats its last port on subsequent requests. */
+  explicit MockStunServer(std::vector<uint16_t> ports)
+      : MockStunServer(ports.empty() ? 0 : ports.back()) {
+    ports_ = std::move(ports);
+  }
 
   ~MockStunServer() {
     Stop();
@@ -193,7 +201,9 @@ private:
       if (!xStunMsgIsRequest(req.type)) continue;
 
       int      idx  = request_count_.fetch_add(1);
-      uint16_t port = static_cast<uint16_t>(base_port_ + idx * increment_);
+      uint16_t port = idx < static_cast<int>(ports_.size())
+                        ? ports_[idx]
+                        : static_cast<uint16_t>(base_port_ + idx * increment_);
 
       uint8_t resp_buf[XSTUN_MAX_MSG_SIZE];
       int     resp_len = build_stun_response(req.txn_id, port, resp_buf, sizeof(resp_buf));
@@ -204,15 +214,16 @@ private:
     }
   }
 
-  uint16_t          base_port_;
-  int               increment_;
-  int               fd_;
-  int               wake_rfd_;
-  int               wake_wfd_;
-  uint16_t          local_port_ = 0;
-  std::atomic<bool> running_;
-  std::atomic<int>  request_count_;
-  std::thread       thread_;
+  std::vector<uint16_t> ports_;
+  uint16_t              base_port_;
+  int                   increment_;
+  int                   fd_;
+  int                   wake_rfd_;
+  int                   wake_wfd_;
+  uint16_t              local_port_ = 0;
+  std::atomic<bool>     running_;
+  std::atomic<int>      request_count_;
+  std::thread           thread_;
 };
 
 /**
@@ -588,91 +599,6 @@ TEST(NatProbeIntegration, SymmetricRandom) {
  *  Phase 2 ports have genuinely different deltas.
  * ═══════════════════════════════════════════════════════════════════ */
 
-/**
- * @brief A mock STUN server that returns ports from a predefined list.
- */
-class ScriptedStunServer {
-public:
-  ScriptedStunServer(std::vector<uint16_t> ports)
-      : ports_(std::move(ports)), fd_(-1), running_(false), request_count_(0) {}
-
-  ~ScriptedStunServer() {
-    Stop();
-  }
-
-  uint16_t Start() {
-    fd_ = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd_ < 0) return 0;
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port        = 0;
-
-    if (bind(fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
-      close(fd_);
-      fd_ = -1;
-      return 0;
-    }
-
-    socklen_t len = sizeof(addr);
-    getsockname(fd_, reinterpret_cast<struct sockaddr *>(&addr), &len);
-    local_port_ = ntohs(addr.sin_port);
-
-    running_ = true;
-    thread_  = std::thread([this]() { Run(); });
-    return local_port_;
-  }
-
-  void Stop() {
-    running_ = false;
-    if (fd_ >= 0) {
-      shutdown(fd_, SHUT_RDWR);
-      close(fd_);
-      fd_ = -1;
-    }
-    if (thread_.joinable()) thread_.join();
-  }
-
-private:
-  void Run() {
-    uint8_t                 buf[XSTUN_MAX_MSG_SIZE];
-    struct sockaddr_storage from;
-    socklen_t               from_len;
-
-    while (running_) {
-      from_len = sizeof(from);
-      ssize_t n =
-        recvfrom(fd_, buf, sizeof(buf), 0, reinterpret_cast<struct sockaddr *>(&from), &from_len);
-      if (n <= 0) break;
-
-      if (!xStunMsgIsStun(buf, static_cast<size_t>(n))) continue;
-
-      xStunMsg req;
-      if (xStunMsgDecode(&req, buf, static_cast<size_t>(n)) != xErrno_Ok) continue;
-      if (!xStunMsgIsRequest(req.type)) continue;
-
-      int      idx  = request_count_.fetch_add(1);
-      uint16_t port = (idx < static_cast<int>(ports_.size())) ? ports_[idx] : ports_.back();
-
-      uint8_t resp_buf[XSTUN_MAX_MSG_SIZE];
-      int     resp_len = build_stun_response(req.txn_id, port, resp_buf, sizeof(resp_buf));
-      if (resp_len < 0) continue;
-
-      sendto(fd_, resp_buf, static_cast<size_t>(resp_len), 0,
-             reinterpret_cast<struct sockaddr *>(&from), from_len);
-    }
-  }
-
-  std::vector<uint16_t> ports_;
-  int                   fd_;
-  uint16_t              local_port_ = 0;
-  std::atomic<bool>     running_;
-  std::atomic<int>      request_count_;
-  std::thread           thread_;
-};
-
 TEST(NatProbeIntegration, SymmetricRandomNonUniformDeltas) {
   /*
    * Server1 scripted responses:
@@ -682,8 +608,8 @@ TEST(NatProbeIntegration, SymmetricRandomNonUniformDeltas) {
    *   Phase 2 (idx=3): port 5020  (delta=7)
    * d1=3, d2=7 → non-uniform → SymmetricRandom.
    */
-  ScriptedStunServer server1({5000, 5010, 5013, 5020});
-  MockStunServer     server2(6000, 0);
+  MockStunServer server1({5000, 5010, 5013, 5020});
+  MockStunServer server2(6000, 0);
 
   uint16_t port1 = server1.Start();
   uint16_t port2 = server2.Start();
@@ -866,8 +792,8 @@ TEST(NatProbeIntegration, SymmetricSequentialDelta1) {
    *   Phase 2 (idx=3): port 10003
    * d1=1, d2=1 → Sequential with delta=1.
    */
-  ScriptedStunServer server1({10000, 10001, 10002, 10003});
-  MockStunServer     server2(20000, 0);
+  MockStunServer server1({10000, 10001, 10002, 10003});
+  MockStunServer server2(20000, 0);
 
   uint16_t port1 = server1.Start();
   uint16_t port2 = server2.Start();
@@ -915,8 +841,8 @@ TEST(NatProbeIntegration, SymmetricSequentialNegativeDelta) {
    *   Phase 2 (idx=3): port 9991
    * d1=-3, d2=-3 → Sequential with delta=-3.
    */
-  ScriptedStunServer server1({10000, 9997, 9994, 9991});
-  MockStunServer     server2(20000, 0);
+  MockStunServer server1({10000, 9997, 9994, 9991});
+  MockStunServer server2(20000, 0);
 
   uint16_t port1 = server1.Start();
   uint16_t port2 = server2.Start();

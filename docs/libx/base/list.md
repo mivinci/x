@@ -102,8 +102,9 @@ int main(void) {
   xListAddTail(&head, &t3.list);
 
   /* Iterate: 1, 2, 3 */
-  struct Task *pos;
-  xListForEachEntry(pos, &head, list) {
+  xList *node;
+  xListForEach(node, &head) {
+    struct Task *pos = xContainerOf(node, struct Task, list);
     printf("task id = %d\n", pos->id);
   }
 
@@ -111,7 +112,8 @@ int main(void) {
   xListDel(&t2.list);
 
   /* Iterate: 1, 3 */
-  xListForEachEntry(pos, &head, list) {
+  xListForEach(node, &head) {
+    struct Task *pos = xContainerOf(node, struct Task, list);
     printf("task id = %d\n", pos->id);
   }
 
@@ -120,6 +122,8 @@ int main(void) {
 ```
 
 ### Safe Deletion During Iteration
+
+The typed entry macros use `typeof` with GCC and Clang. Compile this example as GNU C99, or use `xListForEachSafe` with `xContainerOf` in C99.
 
 ```c
 #include <x/base/list.h>
@@ -184,7 +188,7 @@ struct Entry *queue_pop(xList *queue) {
 
 ## Use Cases
 
-1. **Timer Entry Queue** — [`timer.h`](timer.md) links timer entries via an embedded `xList` node for O(1) insertion and removal of timer callbacks.
+1. **Ready timers** — The [event loop](event.md#timers) links expired timers through an embedded `xList` node. Stopping a timer before its callback runs removes it from this list in O(1) time.
 
 2. **Connection List** — Async socket implementations can chain active connections in a list, enabling O(1) connect/disconnect without external allocation.
 

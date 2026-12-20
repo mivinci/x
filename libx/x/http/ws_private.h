@@ -68,8 +68,9 @@ XDEF_STRUCT(xWsConn_) {
   void        *user_arg;
 
   /* Connection state */
-  int is_client; /**< Non-zero for client-side connection */
-  int writing;   /**< Whether we are flushing writes      */
+  int      is_client;      /**< Non-zero for client-side connection */
+  int      writing;        /**< Whether we are flushing writes      */
+  unsigned dispatch_depth; /**< Upgrade and callbacks still using the connection */
 
 #ifdef XHTTP_WS_DEFLATE
   /* permessage-deflate state */

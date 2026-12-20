@@ -11,6 +11,9 @@
 #ifndef XPP_PROMISE_UTILS_H
 #define XPP_PROMISE_UTILS_H
 
+#include <cstddef>
+#include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <xpp/promise.h>
@@ -25,55 +28,67 @@ namespace xpp {
  * fn(item) must return `Promise<Result<T,E>>` where Result has `.is_ok()`.
  * Returns the first ok result, or the last error if all fail.
  *
- * Uses `std::move(*this)` ownership transfer through the .then() chain.
- * Items and fn are stored by value — zero heap allocation in the combinator
- * itself (only what the Promise internals need).
- *
- * @code
- *   // Try each resolved DNS address until one connects
- *   auto r = xpp::try_next(std::move(addrs), [&](const SocketAddr& a) {
- *     return connect_with_conf(a.ip().c_str(), a.port(), conf.get());
- *   })();
- * @endcode
+ * Calling the returned object starts the first attempt immediately. The
+ * promise owns the items and function for the duration of every attempt.
+ * An empty sequence has no error to return and throws std::invalid_argument.
  */
 template <class Items, class Func> struct TryNext {
-  using Item = decltype(std::declval<Items &>()[0]);
-  using P    = decltype(std::declval<Func &>()(std::declval<Item>()));
+  using Item  = decltype(std::declval<Items &>()[0]);
+  using P     = decltype(std::declval<Func &>()(std::declval<Item>()));
+  using Value = typename P::ValueType;
 
   Items  items;
   size_t idx;
   Func   fn;
 
-  // .then() callback — template operator() avoids spelling Result<T,E>
-  struct Then {
-    TryNext next; ///< std::move(*this) — carries ownership through chain
-
-    template <class R> P operator()(R &&r) {
-      if (r.is_ok()) return xpp::resolve(std::forward<R>(r));
-      if (next.idx >= next.items.size()) {
-        return xpp::resolve(std::forward<R>(r)); // last one failed
-      }
-      return next(); // tail-recursive via Promise chain
-    }
-  };
-
   P operator()() {
-    if (idx >= items.size()) {
-      // Shouldn't reach here if caller checks for non-empty; return last item's
-      // result as error fallback
-      return fn(items[items.size() - 1]);
-    }
-    return fn(items[idx++]).then(Then{std::move(*this)});
+    if (idx >= items.size()) throw std::invalid_argument("try_next requires a candidate");
+    size_t first = idx;
+    idx          = items.size();
+    auto *node   = _::promise::allocate<Attempts>(nullptr, std::move(items), first, std::move(fn));
+    return P(_::OwnPromiseNode<Value>(node));
   }
+
+private:
+  // Keep the callable and its arguments at stable addresses. A deferred
+  // attempt can borrow either one, including a coroutine lambda's closure.
+  class Attempts final : public _::PromiseNode<Value> {
+  public:
+    Attempts(Items &&items, size_t first, Func &&fn)
+        : m_items(std::move(items)), m_index(first), m_fn(std::move(fn)) {
+      start();
+    }
+
+    Option<Value> poll(const PromiseContext &cx) override {
+      for (unsigned count = 0; count < 64; ++count) {
+        if (!m_current) start();
+        auto result = m_current->poll(cx);
+        if (!result || result.unwrap().is_ok() || m_index == m_items.size()) return result;
+        m_current.reset();
+      }
+      // A long list of immediately failing candidates must give other
+      // scheduled tasks a turn, including a caller cancelling this one.
+      cx.waker().wake();
+      return none;
+    }
+
+  private:
+    void start() {
+      m_current = _::_extract_node(m_fn(m_items[m_index++]), "try_next received an empty promise");
+    }
+
+    Items                    m_items;
+    size_t                   m_index;
+    Func                     m_fn;
+    _::OwnPromiseNode<Value> m_current;
+  };
 };
 
-/// Factory for automatic type deduction.
+/// Copy lvalues, or transfer ownership of rvalues into the operation.
 template <class Items, class Func>
 TryNext<typename std::decay<Items>::type, typename std::decay<Func>::type> try_next(Items &&items,
                                                                                     Func  &&fn) {
-  using I = typename std::decay<Items>::type;
-  using F = typename std::decay<Func>::type;
-  return {std::forward<I>(items), 0, std::forward<F>(fn)};
+  return {std::forward<Items>(items), 0, std::forward<Func>(fn)};
 }
 
 } // namespace xpp

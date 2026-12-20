@@ -30,17 +30,36 @@ xpp provides five channel primitives in `xpp::sync`, plus the `Notify` notificat
 - **broadcast**: Every consumer sees every value. Think "event stream".
 - **mpsc**: Each value consumed exactly once. Think "work queue".
 
-All channels work with `.await()` (C++11 + fiber), `co_await` (C++20), and `.then()` (C++11 callback chains).
+The headers and the `.await()`/`.then()` APIs are C++11-compatible. Stackful
+`xpp::fiber()` requires `XPP_FIBER`, and `co_await` requires C++20. The C++11
+examples below avoid structured bindings so they compile as documented.
+
+Value requirements:
+
+- `broadcast::channel` and `watch::channel` require a copy-constructible `T`;
+  `watch` copies its initial value into shared storage and `broadcast` copies
+  each retained value out to its receivers.
+- `oneshot` and `mpsc` require move-constructible `T`; no copy is required.
+- `Notify` carries no value.
 
 ## Thread safety
 
 All channels support both single-threaded and multi-threaded usage — shared
-state always uses `Arc<T>` (atomic refcount); the old `XPP_MT` switch was removed.
+state uses `Arc<T>` (atomic refcount); the old `XPP_MT` switch was removed.
+`mpsc`, `broadcast`, and `watch` senders are copyable and may be shared across
+threads. `oneshot` is move-only (the sender can move to another thread), and
+`Notify` can be shared across threads. `mpsc`, `broadcast`, and `watch`
+receivers are single-consumer and move-only.
 
-Multi-threaded tests exist for all channels (`*_mt_test.cpp`).
+Multi-threaded test groups exist in each primitive's `*_test.cpp` file.
 
 ## RAII close
 
-All channels use RAII close: when the last `Sender` handle is dropped, the channel
-automatically closes, notifying any blocked receivers. Explicit `close()` is also
-available for early shutdown.
+`mpsc`, `broadcast`, and `watch` close when the last sender handle is dropped
+and wake blocked receivers; bounded `mpsc` also wakes blocked senders. For
+`watch`, this closes the value stream, while `is_closed()` reports only whether
+the active receiver count is zero (see [watch](watch.md)).
+`broadcast` and `mpsc` expose `close()` for explicit shutdown. `oneshot` is
+single-use and has no close operation: dropping its sender leaves a pending
+receive unresolved. `Notify` is not a channel and has no sender or close
+operation.

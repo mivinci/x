@@ -17,7 +17,14 @@ namespace xpp {
 
 /** Schedule a one-shot timer that resolves a PromiseResolver<T> with a value. */
 template <class T> Timer schedule_resolve(PromiseResolver<T> &r, T value, uint64_t delay_ms) {
-  return Timer(delay_ms, 0, [&r, v = std::move(value)]() mutable { r.resolve(std::move(v)); });
+  struct Resolve {
+    PromiseResolver<T> &resolver;
+    T                   value;
+    void                operator()() {
+      resolver.resolve(std::move(value));
+    }
+  };
+  return Timer(delay_ms, 0, Resolve{r, std::move(value)});
 }
 
 /** Void overload — no value parameter. */

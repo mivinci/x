@@ -5,11 +5,11 @@
  *
  * watch_test.cpp — Tests for xpp::sync::watch.
  */
-#include <chrono>
 #include <thread>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
+#include <xpp/spawn.h>
 #include <xpp/sync/watch.h>
 
 using namespace xpp::sync::watch;
@@ -130,21 +130,79 @@ TEST(WatchMtTest, WorkerSendLoopChanged) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
+  auto pending = xpp::spawn(rx.changed());
+  loop.run(xpp::RunMode::NoWait);
   std::thread worker([&tx] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     tx.send(1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     tx.send(2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     tx.send(3);
   });
-
-  auto recver = [&]() -> xpp::Promise<void> {
-    co_await rx.changed(); // 1
-    co_await rx.changed(); // 2
-    co_await rx.changed(); // 3
-    co_return;
-  };
-  recver().await();
   worker.join();
+  // Watch coalesces updates made before the receiver polls again.
+  EXPECT_TRUE(pending.await().is_ok());
+  EXPECT_EQ(*rx.borrow(), 3);
+  EXPECT_FALSE(rx.has_changed().unwrap());
+}
+
+TEST(WatchTest, BorrowSurvivesDroppingBothHandles) {
+  auto borrow = [] {
+    auto [tx, rx] = channel(42);
+    return rx.borrow_and_update();
+  }();
+  EXPECT_EQ(*borrow, 42);
+}
+
+TEST(WatchTest, DropWakesRegisteredChangeAndClose) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel(1);
+  auto changed  = xpp::spawn(rx.changed());
+  auto closed   = xpp::spawn(tx.closed());
+  loop.run(xpp::RunMode::NoWait);
+  { auto dropped = std::move(rx); }
+  EXPECT_TRUE(changed.await().is_err());
+  closed.await();
+  EXPECT_TRUE(tx.is_closed());
+  auto receiver = tx.subscribe();
+  EXPECT_FALSE(tx.is_closed());
+  EXPECT_TRUE(tx.send(2).is_ok());
+  EXPECT_TRUE(receiver.changed().await().is_ok());
+}
+
+TEST(WatchTest, ManyUnobservedUpdatesDoNotCreateStaleWakeups) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel(0);
+  for (int i = 1; i <= 10000; ++i)
+    tx.send(i);
+  EXPECT_TRUE(rx.changed().await().is_ok());
+  auto pending = xpp::spawn(rx.changed());
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
+  tx.send(10001);
+  EXPECT_TRUE(pending.await().is_ok());
+}
+
+TEST(WatchTest, PendingChangedFollowsMovedReceiver) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel(1);
+  auto pending  = rx.changed();
+  auto moved    = std::move(rx);
+  tx.send(2);
+  EXPECT_TRUE(pending.await().is_ok());
+  EXPECT_FALSE(moved.has_changed().unwrap());
+}
+
+TEST(WatchTest, PendingChangedEndsWhenReceiverDropped) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel(1);
+  xpp::Promise<xpp::Result<void, RecvError>> pending;
+  {
+    auto dropped = tx.subscribe();
+    pending      = dropped.changed();
+  }
+  tx.send(2);
+  EXPECT_TRUE(pending.await().is_err());
 }

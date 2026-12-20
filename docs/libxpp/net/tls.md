@@ -1,26 +1,63 @@
 # TLS
 
-## Introduction
+`xpp::net::TlsConfig` owns the configuration strings and `TlsContext` owns a reference to the underlying TLS context. Pass the context to `TcpStream::connect()` to request a TLS handshake. A successful result contains a move-only stream. Its `read()` and `write()` methods use the negotiated transport.
 
-`xpp::net::TlsConfig` and `TlsContext` provide RAII TLS configuration. Pass a `TlsContext` to `TcpStream::connect()` to enable TLS — the handshake is transparent.
+## Connect from a synchronous caller
 
-## Example — `.await()`
+This C++11 program takes a `host:port` argument and an optional path to a trusted CA file. Use the hostname on the certificate so the connector can pass it to the TLS backend for name verification and SNI.
 
 ```cpp
+#include <utility>
+#include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-xpp::net::TlsContext ctx(xpp::net::TlsConfig::client());
-auto conn = xpp::net::TcpStream::connect("example.com:443", ctx).await();
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    xpp::EventLoop loop;
+    if (!loop) return 2;
+    xpp::WaitScope scope(loop);
+    auto config = xpp::net::TlsConfig::client();
+    if (argc > 2) config.with_ca(argv[2]);
+    xpp::net::TlsContext tls(config);
+    if (!tls) return 3;
+    auto result = xpp::net::TcpStream::connect(argv[1], tls).await();
+    if (result.is_err()) return 4;
+    auto stream = std::move(result).unwrap();
+    return stream.is_open() ? 0 : 5;
+}
 ```
 
-## Example — `co_await` (C++20)
+## Connect from a C++20 coroutine
+
+`co_await` yields `io::Result<TcpStream>`. Check the result before moving out the stream. The C++ wrapper below goes out of scope after submission. The connector retains the underlying context during resolution and the handshake. The established transport holds its own reference until close.
 
 ```cpp
-xpp::net::TlsContext ctx(xpp::net::TlsConfig::client());
-auto conn = co_await xpp::net::TcpStream::connect("example.com:443", ctx);
+#include <string>
+#include <utility>
+#include <xpp/net/tcp.h>
+#include <xpp/net/tls.h>
+
+xpp::Promise<xpp::io::Result<xpp::net::TcpStream>>
+start_connection(const char *address, const char *ca) {
+    auto config = xpp::net::TlsConfig::client().with_ca(ca);
+    xpp::net::TlsContext tls(config);
+    return xpp::net::TcpStream::connect(address, tls);
+}
+
+xpp::Promise<bool> connect_and_check(std::string address, std::string ca) {
+    auto result = co_await start_connection(address.c_str(), ca.c_str());
+    if (result.is_err()) co_return false;
+    auto stream = std::move(result).unwrap();
+    co_return stream.is_open();
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    xpp::EventLoop loop;
+    if (!loop) return 2;
+    xpp::WaitScope scope(loop);
+    return connect_and_check(argv[1], argv[2]).await() ? 0 : 3;
+}
 ```
 
 ## API Reference
@@ -32,7 +69,7 @@ auto conn = co_await xpp::net::TcpStream::connect("example.com:443", ctx);
 | `client()` | `TlsConfig` | Client defaults (system CA, verify on) |
 | `client_insecure()` | `TlsConfig` | Client that skips peer verification |
 | `server(cert, key)` | `TlsConfig` | Server config with cert + key paths |
-| `server(cert, key, ca)` | `TlsConfig` | Server config with CA (for mTLS) |
+| `server(cert, key, ca)` | `TlsConfig` | Server config with a CA for client verification |
 | `with_cert(path)` | `TlsConfig&` | Builder: set cert path |
 | `with_key(path)` | `TlsConfig&` | Builder: set key path |
 | `with_ca(path)` | `TlsConfig&` | Builder: set CA path |
@@ -41,17 +78,21 @@ auto conn = co_await xpp::net::TcpStream::connect("example.com:443", ctx);
 | `with_skip_verify(bool)` | `TlsConfig&` | Builder: toggle verification |
 | `raw()` | `const xTlsConf*` | Underlying libx config |
 
-Each `with_*` builder has two overloads, selected by ref-qualifier:
-- `with_*(...) &`  → returns `TlsConfig&`, modifies in-place (lvalue chain)
-- `with_*(...) &&` → returns `TlsConfig&&`, enables move (rvalue chain)
+Each builder updates a named configuration in place. On a temporary, it returns `TlsConfig&&` so the result can move into a variable. `with_alpn` copies an `xpp::Vec<std::string>` of application protocols.
 
 ```cpp
-// Rvalue chain: temporary factory → && overloads → move at end
-auto conf = TlsConfig::client().with_cert(...).with_key(...);
+#include <string>
+#include <xpp/net/tls.h>
+#include <xpp/vec.h>
 
-// Lvalue chain: named variable → & overloads → modify in-place
-TlsConfig conf = TlsConfig::client();
-conf.with_ca("/custom/ca.pem").with_alpn({"h2", "http/1.1"});
+int main() {
+    xpp::Vec<std::string> protocols;
+    protocols.push(std::string("h2"));
+    protocols.push(std::string("http/1.1"));
+    auto config = xpp::net::TlsConfig::client().with_alpn(protocols);
+    xpp::net::TlsContext tls(config);
+    return tls.is_valid() ? 0 : 1;
+}
 ```
 
 ### TlsContext
@@ -59,85 +100,25 @@ conf.with_ca("/custom/ca.pem").with_alpn({"h2", "http/1.1"});
 | Method | Returns | Description |
 | -------- | --------- | ------------- |
 | `TlsContext(conf)` | `TlsContext` | Create context from TlsConfig |
-| `TlsContext(xTlsConf*)` | `TlsContext` | Create from raw libx config |
+| `TlsContext(const xTlsConf*)` | `TlsContext` | Create from raw libx config |
 | `reload(conf)` | `int` | Hot-reload certificates (0 = success) |
 | `raw()` | `xTlsCtx` | Underlying libx context |
 | `is_valid()` | `bool` | Construction succeeded |
 | `operator bool()` | `bool` | Same as `is_valid()` |
 
-## How it works
+## Server credentials
 
-`TlsConfig` is a builder that owns the string storage (cert path, key path, CA path, key password, ALPN protocols). It wraps `xTlsConf` (a POD of pointers).
-
-`TlsContext` calls `xTlsCtxCreate` in its constructor and `xTlsCtxDestroy` in its destructor. The mode (client or server) is determined automatically by libx: if both `cert` and `key` are set, server mode; otherwise client mode.
-
-When passed to `TcpStream::connect()`, the `xTlsCtx` handle is set in `xTcpConnectConf::tls_ctx`. libx's `xTcpConnect` does the TLS handshake transparently.
-
-## Usage Examples
-
-### Client with system CA — `.await()`
+libx selects server mode when the configuration contains both a certificate and a private key. For server-side client certificate verification, pass the trusted CA file as the third argument. Supplying both certificate and key through the builder also selects server mode.
 
 ```cpp
-xpp::net::TlsContext tls(xpp::net::TlsConfig::client());
-auto conn = xpp::net::TcpStream::connect("example.com:443", tls).await();
-conn.write("GET / HTTP/1.0\r\n\r\n", 18).await();
-```
+#include <xpp/net/tls.h>
 
-### Client with system CA — `co_await` (C++20)
-
-```cpp
-xpp::Promise<void> https_fetch() {
-    xpp::net::TlsContext tls(xpp::net::TlsConfig::client());
-    auto conn = co_await xpp::net::TcpStream::connect("example.com:443", tls);
-    co_await conn.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n", 40);
-    char buf[4096];
-    ssize_t n = co_await conn.read(buf, sizeof(buf));
-    printf("%.*s\n", (int)n, buf);
+int main(int argc, char **argv) {
+    if (argc != 4) return 1;
+    auto config = xpp::net::TlsConfig::server(argv[1], argv[2], argv[3]);
+    xpp::net::TlsContext server(config);
+    return server.is_valid() ? 0 : 2;
 }
 ```
 
-### Server with certificate
-
-```cpp
-xpp::net::TlsContext tls(xpp::net::TlsConfig::server("cert.pem", "key.pem"));
-```
-
-### Builder pattern
-
-```cpp
-xpp::net::TlsConfig conf = xpp::net::TlsConfig::client()
-    .with_ca("/custom/ca.pem")
-    .with_alpn({"h2", "http/1.1"});
-xpp::net::TlsContext ctx(conf);
-```
-
-### mTLS (mutual TLS)
-
-```cpp
-xpp::net::TlsContext server_tls(
-    xpp::net::TlsConfig::server("server.pem", "server.key", "ca.pem"));
-
-xpp::net::TlsConfig client_conf = xpp::net::TlsConfig::client()
-    .with_cert("client.pem").with_key("client.key");
-xpp::net::TlsContext client_tls(client_conf);
-```
-
-### Connect with error handling — `.await()`
-
-```cpp
-xpp::net::TlsContext tls(xpp::net::TlsConfig::client());
-auto conn = xpp::net::TcpStream::connect("example.com:443", tls).await();
-if (!conn.is_open()) { /* handle failure */ }
-conn.write("hello", 5).await();
-```
-
-### Connect with error handling — `co_await` (C++20)
-
-```cpp
-xpp::Promise<void> connect_or_fallback() {
-    xpp::net::TlsContext tls(xpp::net::TlsConfig::client());
-    auto conn = co_await xpp::net::TcpStream::connect("example.com:443", tls);
-    if (!conn.is_open()) { co_return; }
-    co_await conn.write("hello", 5);
-}
-```
+`TlsConfig::raw()` borrows storage owned by the configuration. Use it while the configuration is alive and stable. `TlsContext::raw()` returns a borrowed libx handle. See [TCP](tcp.md) for stream ownership and the [libx TCP listener](../../libx/net/tcp.md) for server setup.

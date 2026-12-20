@@ -18,9 +18,8 @@
  *                                             about framing)
  *
  * Construction starts the server (bind 127.0.0.1:0 + listen synchronously
- * — port() is valid immediately); RAII destructor stops and drains. Bind
- * failure aborts: the environment is broken and the test cannot proceed
- * (mirrors Go httptest.NewServer panicking on listen failure).
+ * — port() is valid immediately). Destruction closes the listener and
+ * active connections on the owning loop, including inside async tests.
  *
  * Test-only. NOT part of any public umbrella — include explicitly:
  *   #include <xpp/http/test/server.h>
@@ -127,10 +126,6 @@ public:
   Server(const Server &)                = delete;
   Server &operator=(const Server &)     = delete;
 
-  ~Server() {
-    close();
-  }
-
   /**
    * @brief Builder-configurator constructor (multi-route).
    *
@@ -171,25 +166,24 @@ public:
     return m_server.is_some() ? m_server.unwrap().port() : 0;
   }
 
-  /** @brief Stop the server and drain. Idempotent. */
+  /** @brief Release the listener and active connections. Idempotent. */
   void close() {
-    if (m_server.is_some()) {
-      m_server.unwrap().stop();
-      if (m_running.is_some()) {
-        m_running.unwrap().await();
-        m_running = none;
-      }
-      m_server = none;
-    }
+    m_server = none;
   }
 
 private:
+  void start(ServerBuilder &builder) {
+    m_server = some(builder.bind("127.0.0.1", 0).build().unwrap());
+    // serve() listens synchronously. The fixture owns the server and has
+    // no consumer for the stop notification.
+    m_server.unwrap().serve();
+  }
+
   template <class F> void init_dispatch(F &&configure, std::true_type) {
     // Builder-configurator: (ServerBuilder&) → void
     ServerBuilder builder;
     configure(builder);
-    m_server  = some(builder.bind("127.0.0.1", 0).build().unwrap());
-    m_running = some(m_server.unwrap().serve());
+    start(builder);
   }
 
   template <class H> void init_dispatch(H &&handler, std::false_type) {
@@ -198,14 +192,12 @@ private:
     Router        r;
     r.fallback(std::forward<H>(handler));
     builder.router(std::move(r));
-    m_server  = some(builder.bind("127.0.0.1", 0).build().unwrap());
-    m_running = some(m_server.unwrap().serve());
+    start(builder);
   }
 
   static void build_spec_routes(ServerBuilder &b, const TestResponseSpec &spec);
 
-  Option<http::Server>          m_server;
-  Option<Promise<Result<void>>> m_running;
+  Option<http::Server> m_server;
 };
 
 /* ── Spec → Router compilation ─────────────────────────────────────── */

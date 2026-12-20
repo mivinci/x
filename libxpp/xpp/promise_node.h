@@ -15,6 +15,7 @@
 #ifndef XPP_PROMISE_NODE_H
 #define XPP_PROMISE_NODE_H
 
+#include <type_traits>
 #include <utility>
 
 #include <xpp/compiler.h>
@@ -32,20 +33,25 @@ template <class T> class Promise;
 
 namespace _ {
 
-/* ── ReturnType helper ──────────────���────────────────────────────── */
-
-template <class Func, class Arg>
-using ReturnType = decltype(std::declval<Func>()(std::declval<Arg>()));
-
-template <class Func> using ReturnTypeVoid = decltype(std::declval<Func>()());
+// A node owns a decayed copy and invokes it as an lvalue, even when
+// submission received a temporary or a const reference.
+template <class Func, class... Args>
+using StoredResult =
+  decltype(std::declval<typename std::decay<Func>::type &>()(std::declval<Args>()...));
 
 /* ── ReducePromise ───────────────────────────────────────────────── */
 
+template <class T, class Outer> class ChainPromiseNode;
+
+// Both lazy() and then() flatten exactly one level. Only a callable
+// returning a promise needs storage for a suspended child.
 template <class T> struct ReducePromise {
-  using Type = T;
+  using Type                        = T;
+  template <class Outer> using Node = Outer;
 };
 template <class U> struct ReducePromise<Promise<U>> {
-  using Type = U;
+  using Type                        = U;
+  template <class Outer> using Node = ChainPromiseNode<U, Outer>;
 };
 
 /* ── PromiseNode<T> ──────────────────────────────────────────────── */
@@ -147,21 +153,12 @@ public:
   virtual Option<ValueType> poll(const PromiseContext &cx) = 0;
 };
 
-/**
- * @brief void specialization — same contract as PromiseNode<T>, but the
- *        result carries no value (`Option<Void>`).
- */
-template <> class PromiseNode<void> {
-public:
-  using ValueType = Void;
-
-  virtual ~PromiseNode() = default;
-
-  virtual Option<Void> poll(const PromiseContext &cx) = 0;
-};
-
 /* ── Convenience typedef: arena-aware Own for PromiseNode ─────────── */
 template <class T> using OwnPromiseNode = Own<PromiseNode<T>, _::PromiseNodeAllocator>;
+
+template <class T>
+OwnPromiseNode<T> _extract_node(Promise<T> &&p,
+                                const char  *error = "cannot consume an empty promise");
 
 /* ── ImmediatePromiseNode ────────────────────────────────────── */
 
@@ -169,10 +166,10 @@ template <class T> class ImmediatePromiseNode final : public PromiseNode<T> {
 public:
   using ValueType = typename PromiseNode<T>::ValueType;
 
-  explicit ImmediatePromiseNode(T &&value) : m_val(std::move(value)) {}
+  explicit ImmediatePromiseNode(T &&value) : m_val(std::forward<T>(value)) {}
 
   Option<ValueType> poll(const PromiseContext &) override {
-    return Option<ValueType>(std::move(m_val));
+    return Option<ValueType>(std::forward<ValueType>(m_val));
   }
 
 private:
@@ -186,19 +183,36 @@ public:
   }
 };
 
+/* ── LazyPromiseNode ─────────────────────────────────────────── */
+
+template <class U, class Func> class LazyPromiseNode final : public PromiseNode<U> {
+public:
+  using OutputType = typename PromiseNode<U>::ValueType;
+
+  template <class F> explicit LazyPromiseNode(F &&fn) : m_fn(std::forward<F>(fn)) {}
+
+  Option<OutputType> poll(const PromiseContext &) override {
+    return Option<OutputType>(::xpp::_voidwrap::call<U>(m_fn));
+  }
+
+private:
+  Func m_fn;
+};
+
 /* ── TransformPromiseNode ────────────────────────────────────── */
 
 template <class U, class T, class Func> class TransformPromiseNode final : public PromiseNode<U> {
 public:
   using OutputType = typename PromiseNode<U>::ValueType;
 
-  TransformPromiseNode(_::OwnPromiseNode<T> dep, Func &&func)
-      : m_dep(std::move(dep)), m_fn(std::move(func)) {}
+  template <class F>
+  TransformPromiseNode(OwnPromiseNode<T> dep, F &&func)
+      : m_dep(std::move(dep)), m_fn(std::forward<F>(func)) {}
 
   Option<OutputType> poll(const PromiseContext &cx) override {
     auto r = m_dep->poll(cx);
     if (r.is_none()) return none;
-    return Option<OutputType>(::xpp::_voidwrap::call1<U>(m_fn, std::move(r).unwrap()));
+    return Option<OutputType>(::xpp::_voidwrap::call<U>(m_fn, std::move(r).unwrap()));
   }
 
 private:
@@ -211,51 +225,13 @@ class TransformPromiseNode<U, void, Func> final : public PromiseNode<U> {
 public:
   using OutputType = typename PromiseNode<U>::ValueType;
 
-  TransformPromiseNode(_::OwnPromiseNode<void> dep, Func &&func)
-      : m_dep(std::move(dep)), m_fn(std::move(func)) {}
+  template <class F>
+  TransformPromiseNode(OwnPromiseNode<void> dep, F &&func)
+      : m_dep(std::move(dep)), m_fn(std::forward<F>(func)) {}
 
   Option<OutputType> poll(const PromiseContext &cx) override {
-    auto r = m_dep->poll(cx);
-    if (r.is_none()) return none;
-    std::move(r).unwrap(); // consume the Void
+    if (m_dep->poll(cx).is_none()) return none;
     return Option<OutputType>(::xpp::_voidwrap::call<U>(m_fn));
-  }
-
-private:
-  _::OwnPromiseNode<void> m_dep;
-  Func                    m_fn;
-};
-
-template <class T, class Func>
-class TransformPromiseNode<void, T, Func> final : public PromiseNode<void> {
-public:
-  TransformPromiseNode(_::OwnPromiseNode<T> dep, Func &&func)
-      : m_dep(std::move(dep)), m_fn(std::move(func)) {}
-
-  Option<Void> poll(const PromiseContext &cx) override {
-    auto r = m_dep->poll(cx);
-    if (r.is_none()) return none;
-    ::xpp::_voidwrap::call1<void>(m_fn, std::move(r).unwrap());
-    return Option<Void>(Void{});
-  }
-
-private:
-  _::OwnPromiseNode<T> m_dep;
-  Func                 m_fn;
-};
-
-template <class Func>
-class TransformPromiseNode<void, void, Func> final : public PromiseNode<void> {
-public:
-  TransformPromiseNode(_::OwnPromiseNode<void> dep, Func &&func)
-      : m_dep(std::move(dep)), m_fn(std::move(func)) {}
-
-  Option<Void> poll(const PromiseContext &cx) override {
-    auto r = m_dep->poll(cx);
-    if (r.is_none()) return none;
-    std::move(r).unwrap();
-    ::xpp::_voidwrap::call<void>(m_fn);
-    return Option<Void>(Void{});
   }
 
 private:
@@ -265,50 +241,27 @@ private:
 
 /* ── ChainPromiseNode ────────────────────────────────────────────── */
 
-/**
- * @brief Flattens Promise<Promise<T>> into Promise<T>.
- *
- * Polls the outer node. When the outer returns Some(Promise<T>),
- * extracts the inner node and polls it.
- *
- * Uses m_inner != nullptr instead of an enum state machine:
- *   m_inner == nullptr → still polling outer
- *   m_inner != nullptr → outer done, polling inner
- */
-template <class T> class ChainPromiseNode final : public PromiseNode<T> {
+template <class T, class Outer> class ChainPromiseNode final : public PromiseNode<T> {
 public:
   using ValueType = typename PromiseNode<T>::ValueType;
 
-  explicit ChainPromiseNode(_::OwnPromiseNode<Promise<T>> outer) : m_outer(std::move(outer)) {}
+  template <class... Args>
+  explicit ChainPromiseNode(Args &&...args) : m_outer(std::forward<Args>(args)...) {}
 
   Option<ValueType> poll(const PromiseContext &cx) override {
-    if (m_inner) {
-      return m_inner->poll(cx);
+    if (!m_inner) {
+      auto outer = m_outer.poll(cx);
+      if (outer.is_none()) return none;
+      m_inner = _extract_node(std::move(outer).unwrap(), "continuation returned an empty promise");
     }
-    auto outer = m_outer->poll(cx);
-    if (outer.is_none()) return none;
-    m_inner = std::move(std::move(outer).unwrap().m_node);
-    // Keep m_outer alive (not re-polled — m_inner guards above): the
-    // flattened inner promise may still reference state owned by the
-    // outer node, e.g. a lambda coroutine whose frame stores the
-    // closure pointer (`this`) of the Func held in a
-    // TransformPromiseNode. Destroying m_outer here would destruct the
-    // closure (dropping RAII captures) while the inner chain runs.
     return m_inner->poll(cx);
   }
 
 private:
-  _::OwnPromiseNode<Promise<T>> m_outer;
-  _::OwnPromiseNode<T>          m_inner;
-};
-
-/* ── YieldPromiseNode ────────────────────────────────────────────── */
-
-class YieldPromiseNode final : public PromiseNode<void> {
-public:
-  Option<Void> poll(const PromiseContext &) override {
-    return Option<Void>(Void{});
-  }
+  // A coroutine lambda can borrow its closure across suspensions. Keep
+  // the producer inline and destroy the child frame before its captures.
+  Outer             m_outer;
+  OwnPromiseNode<T> m_inner;
 };
 
 } // namespace _

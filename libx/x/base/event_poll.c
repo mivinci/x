@@ -63,7 +63,7 @@ static int pfd_grow(struct xEventLoopPoll_ *loop) {
 }
 
 /* Rebuild pollfds array from sources list + wake pipe + signal pipes */
-static void pfd_rebuild(struct xEventLoopPoll_ *loop) {
+static int pfd_rebuild(struct xEventLoopPoll_ *loop) {
   /* Count active signal pipes */
   size_t nsig = 0;
   for (int i = 1; i < X_SIGNAL_MAX; i++) {
@@ -71,8 +71,9 @@ static void pfd_rebuild(struct xEventLoopPoll_ *loop) {
   }
 
   size_t needed = 1 + loop->base.sources.len + nsig; /* wake + sources + signals */
-  while (loop->pfd_cap < needed)
-    pfd_grow(loop);
+  while (loop->pfd_cap < needed) {
+    if (pfd_grow(loop) != 0) return -1;
+  }
 
   /* Slot 0: wake pipe */
   loop->pollfds[0].fd      = loop->base.wake_rfd;
@@ -81,7 +82,7 @@ static void pfd_rebuild(struct xEventLoopPoll_ *loop) {
 
   for (size_t i = 0; i < loop->base.sources.len; i++) {
     struct xEventSource_ *src    = loop->base.sources.items[i];
-    loop->pollfds[1 + i].fd      = src->fd;
+    loop->pollfds[1 + i].fd      = src->deleted || !src->mask ? -1 : src->fd;
     loop->pollfds[1 + i].events  = mask_to_poll(src->mask);
     loop->pollfds[1 + i].revents = 0;
   }
@@ -97,6 +98,7 @@ static void pfd_rebuild(struct xEventLoopPoll_ *loop) {
     }
   }
   loop->pfd_len = needed;
+  return 0;
 }
 
 /* ───────────────────── Backend vtable implementations ───────────────────── */
@@ -164,7 +166,7 @@ static int poll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int m
                      int timeout_ms) {
   struct xEventLoopPoll_ *pl = (struct xEventLoopPoll_ *)loop;
 
-  pfd_rebuild(pl);
+  if (pfd_rebuild(pl) != 0) return -1;
 
   int n = poll(pl->pollfds, (nfds_t)pl->pfd_len, timeout_ms);
   if (n < 0) n = 0;
@@ -174,13 +176,7 @@ static int poll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int m
   /* Check wake pipe (slot 0) */
   if (pl->pollfds[0].revents & POLLIN) {
     loop_drain_wake(loop);
-    loop_clear_wake_pending(loop);
-    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-    events[count].type      = X_POLL_WAKE;
-    events[count].fd        = 0;
-    events[count].mask      = 0;
-    events[count].user_data = NULL;
-    count++;
+    loop_record_wake(loop);
   }
 
   /* Check sources (slots 1..sources.len) */
@@ -194,43 +190,11 @@ static int poll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int m
     xEventMask ready = 0;
     if (pfd->revents & POLLIN) ready |= xEvent_Read;
     if (pfd->revents & POLLOUT) ready |= xEvent_Write;
+    /* A failed connect or a closed pipe can report only an error/hangup.
+     * Wake the requested operations so they can observe the error or EOF. */
+    if (pfd->revents & (POLLERR | POLLHUP | POLLNVAL)) ready |= src->mask;
 
-    if (ready) {
-      if (!src->level_triggered) {
-        /* Edge-triggered: disable mask to prevent level-triggered re-fire */
-        xEventMask orig_mask = src->mask;
-        src->mask            = 0;
-
-        events[count].type      = X_POLL_FD;
-        events[count].fd        = src->fd;
-        events[count].mask      = ready;
-        events[count].user_data = src;
-        count++;
-
-        /* Re-arm the source if the fd was fully drained. */
-        if (!src->deleted && src->mask == 0) {
-          xEventMask restore = 0;
-          if (orig_mask & xEvent_Read) {
-            int avail = 0;
-            if (ioctl(src->fd, FIONREAD, &avail) == 0 && avail == 0) {
-              restore |= (orig_mask & xEvent_Read);
-            }
-          }
-          if (orig_mask & xEvent_Write) {
-            restore |= (orig_mask & xEvent_Write);
-          }
-          src->mask = restore;
-        }
-      } else {
-        /* Level-triggered: poll naturally reports ready fds every time.
-         * No mask manipulation needed — just report the event. */
-        events[count].type      = X_POLL_FD;
-        events[count].fd        = src->fd;
-        events[count].mask      = ready;
-        events[count].user_data = src;
-        count++;
-      }
-    }
+    if (ready) poll_record_fd(&events[count++], src, ready, pfd->revents & (POLLHUP | POLLNVAL));
   }
 
   /* Check signal pipes */
@@ -257,6 +221,13 @@ static int poll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int m
   return count;
 }
 
+static int poll_read_drained(int fd) {
+  /* Linux listening sockets reject FIONREAD. Only suppress another
+   * read when the descriptor actually reports unread bytes. */
+  int avail = 0;
+  return ioctl(fd, FIONREAD, &avail) != 0 || avail == 0;
+}
+
 static void poll_wake(struct xEventLoop_ *loop) {
   char    c = 1;
   ssize_t r;
@@ -277,7 +248,8 @@ static xErrno poll_add(struct xEventLoop_ *loop, struct xEventSource_ *src) {
 
 static xErrno poll_mod(struct xEventLoop_ *loop, struct xEventSource_ *src, xEventMask mask) {
   (void)loop;
-  src->mask = mask;
+  src->rearm_mask = 0;
+  src->mask       = mask;
   return xErrno_Ok;
 }
 
@@ -339,16 +311,17 @@ static xErrno poll_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
 /* ───────────────────── Backend vtable ───────────────────── */
 
 const struct xEventBackend_ g_poll_backend = {
-  .size    = sizeof(struct xEventLoopPoll_),
-  .init    = poll_init,
-  .destroy = poll_destroy,
-  .poll    = poll_poll,
-  .wake    = poll_wake,
-  .fd      = poll_fd,
-  .add     = poll_add,
-  .mod     = poll_mod,
-  .del     = poll_del,
-  .signal  = poll_signal,
+  .size         = sizeof(struct xEventLoopPoll_),
+  .init         = poll_init,
+  .destroy      = poll_destroy,
+  .poll         = poll_poll,
+  .read_drained = poll_read_drained,
+  .wake         = poll_wake,
+  .fd           = poll_fd,
+  .add          = poll_add,
+  .mod          = poll_mod,
+  .del          = poll_del,
+  .signal       = poll_signal,
 };
 
 #endif /* !X_HAS_KQUEUE && !X_HAS_EPOLL */

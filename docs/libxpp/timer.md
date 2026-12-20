@@ -3,13 +3,13 @@
 ## Introduction
 
 `timer.h` provides `xpp::Timer`, a move-only RAII wrapper around
-`xTimerStart` / `xTimerStop`. It supports both **one-shot** and
+`xTimerStartManaged` / `xTimerStop`. It supports both **one-shot** and
 **repeating** timers via a callback API, with `stop()` / `start()` for
 pause/resume.
 
-`Timer` complements `Promise<void>::after(ms)`:
+The free function `xpp::after(ms)` returns a `Promise<void>`.
 
-| | `Promise<void>::after(ms)` | `xpp::Timer` |
+| | `xpp::after(ms)` | `xpp::Timer` |
 |---|---|---|
 | Style | Promise-based (poll/wait) | Callback-based |
 | Modes | One-shot only | One-shot + repeating |
@@ -43,24 +43,33 @@ pause/resume.
 - **Move-only**: copy is deleted. Move transfers ownership of the
   internal `State`.
 - **RAII**: destructor calls `stop()` if the timer is active.
-- **WaitScope contract**: must be constructed within a `WaitScope`.
-  The callback runs on the `WaitScope` thread.
+- Construct or restart the timer inside a `WaitScope`. The callback runs on
+  that loop's owner thread. A failed registration leaves the timer inactive.
+- On the owner thread, `stop()` removes the current registration immediately.
+  A remote stop invalidates its ID in the wrapper and requests removal on
+  the owner loop. A callback that already started can finish. Keep borrowed
+  captures alive through that callback and serialize start, move and destruction.
 
 ## Usage Examples
 
 ### Repeating timer
 
 ```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
+#include <cassert>
+#include <xpp/timer.h>
 
-int ticks = 0;
-xpp::Timer t(100, [&]() {
-  if (++ticks >= 5) loop.stop();
-});
-
-loop.run();
-// 5 ticks, ~500ms
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+    int ticks = 0;
+    xpp::Timer timer(10, [&] {
+        if (++ticks == 5) timer.stop();
+    });
+    if (!timer) return 2;
+    loop.run();
+    assert(ticks == 5 && !timer.is_active());
+}
 ```
 
 ### One-shot delayed callback
@@ -109,9 +118,15 @@ a valid timer in the heap and removes it.
 
 ### Callback exceptions
 
-If the callback throws, the exception propagates through
-`xEventLoopRun` to the caller of `loop.run()`. Throwing callbacks are
-the user's responsibility.
+A throwing callback stops its current repeating registration. A new
+registration started inside the callback keeps its own lifetime. The C++
+wrapper saves the first exception for `EventLoop::run()` or the synchronous
+`.await()` driving the loop to rethrow after batch cleanup. A runtime
+worker or a top-level raw C run logs the exception and can continue.
+
+A timer callback runs on the dispatch stack. Calling `.await()` there
+throws `BlockingAwaitError` even for a ready value. Schedule a task or
+resolve a waiting promise from the callback.
 
 ### No deadline preservation on resume
 
@@ -119,20 +134,20 @@ the user's responsibility.
 timer with the original `timeout_ms` / `repeat_ms`. The next fire is
 `timeout_ms` away, regardless of when `stop()` was called.
 
-This matches libuv's `uv_timer_stop` / `uv_timer_start` semantics.
-
 ### Loop-destroy cleanup
 
-When the host event loop is destroyed with the timer still pending,
-libx invokes the `on_cancel` hook (added in the `x-timer-on-cancel`
-change). The hook nulls the stored handle, so `~Timer` skips
-`xTimerStop`. The user callback is NOT invoked on this path.
+Each registration retains the callable through expiry or cancellation.
+The managed cancellation hook releases the registration on an explicit
+stop or during loop destruction. It clears the stored handle only when the
+ID still matches, so a deferred stop can safely arrive after a restart.
+A one-shot clears its ID before calling user code. You can restart or
+destroy the timer inside that callback.
 
-## Comparison with `Promise<void>::after(ms)`
+## Compose a delay with a promise
 
 ```cpp
 // Promise-based (use for Promise composition):
-Promise<void>::after(100).then([]() {
+xpp::after(100).then([]() {
   return compute_result();
 }).await();
 

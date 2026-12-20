@@ -6,6 +6,8 @@
  * promise_adapter_timer_test.cpp - Tests for TimerAdapter / Promise::after()
  */
 #include <chrono>
+#include <stdexcept>
+#include <thread>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
@@ -30,6 +32,48 @@ TEST(TimerAdapterTest, AfterZeroDelay) {
   WaitScope scope(loop);
   after(0).await();
   SUCCEED();
+}
+
+TEST(TimerAdapterTest, RejectsWhenNoLoopIsBound) {
+  ASSERT_EQ(xEventLoopCurrent(), nullptr);
+  EXPECT_THROW(after(0).await(), std::runtime_error);
+}
+
+TEST(TimerAdapterTest, UnboundWaitCanResumeAfterReenteringTheTimerLoop) {
+  EventLoop     loop;
+  Promise<void> timer;
+  {
+    WaitScope scope(loop);
+    timer = after(0);
+  }
+  EXPECT_THROW(timer.await(), BlockingAwaitError);
+  ASSERT_TRUE(timer);
+  WaitScope scope(loop);
+  timer.await();
+}
+
+TEST(TimerAdapterTest, LoopShutdownSettlesSurvivingPromise) {
+  Promise<void> pending;
+  {
+    EventLoop loop;
+    WaitScope scope(loop);
+    pending = after(60000);
+  }
+  EXPECT_THROW(pending.await(), TaskCancelled);
+}
+
+TEST(TimerAdapterTest, RemoteDropBeforeFireOrDeferredStop) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  for (int delay : {0, 60000}) {
+    auto        pending = after(delay);
+    std::thread drop([&] { pending = {}; });
+    drop.join();
+    // Default runs due timers before posted stops. Either callback may
+    // win, and only the winner should release the argument.
+    loop.run();
+    EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
+  }
 }
 
 TEST(TimerAdapterTest, AfterThenChain) {

@@ -89,7 +89,7 @@ Asymmetric `unwrap()`: `const&` returns `T*` (borrow), `&&` returns `Box<T>` (co
 auto raw = new Connection("localhost:8080");
 auto box = xpp::Box<Connection>::from_raw(raw);
 box->send("hello");
-// box.into_raw() release; or let destructor run
+// To transfer ownership, call std::move(box).into_raw().
 ```
 
 ### Checked construction (nullable source)
@@ -97,7 +97,7 @@ box->send("hello");
 ```cpp
 Connection* maybe = pool.acquire();
 auto opt = xpp::Box<Connection>::try_from_raw(maybe);
-opt.inspect([](auto conn) { conn->send("acquired"); });
+opt.inspect([](xpp::NonNull<Connection> conn) { conn->send("acquired"); });
 // If maybe was null, opt is None — no panic, no UB.
 ```
 
@@ -111,9 +111,9 @@ xpp::Box<Stream>     base    = std::move(derived);  // implicit upcast
 ### Option\<Box\> combinators
 
 ```cpp
-auto maybe_box = xpp::Box<int>::try_from_raw(raw);
+auto maybe_box = xpp::Box<int>::try_from_raw(new int(21));
 auto doubled = std::move(maybe_box)
-    .map([](auto nn) { return *nn * 2; })   // nn is NonNull<int>
+    .map([](xpp::Box<int> value) { return *value * 2; })
     .unwrap_or(0);
 ```
 
@@ -121,19 +121,17 @@ auto doubled = std::move(maybe_box)
 
 ```cpp
 struct FreeAlloc {
-    void operator()(void* p) const noexcept { free(p); }
+    void deallocate(void* p, xpp::Layout) const noexcept { std::free(p); }
 };
-void* buf = malloc(4096);
-auto box = xpp::Box<void, FreeAlloc>::from_raw(
-    buf, FreeAlloc{});
+auto box = xpp::Box<void, FreeAlloc>::try_from_raw(std::malloc(4096), FreeAlloc{});
 // sizeof(Box<void, FreeAlloc>) == sizeof(void*)  (FreeAlloc is empty → EBO)
 ```
 
 ## Compile-Time Size Guarantees
 
 ```cpp
-static_assert(sizeof(Box<int>) == sizeof(int*));
-static_assert(sizeof(Option<Box<int>>) == sizeof(int*));
+static_assert(sizeof(Box<int>) == sizeof(int*), "one pointer");
+static_assert(sizeof(Option<Box<int>>) == sizeof(int*), "one pointer");
 ```
 
 ## Comparison
@@ -155,44 +153,28 @@ static_assert(sizeof(Option<Box<int>>) == sizeof(int*));
 
 ### CompressedPair
 
-Two specializations based on whether the allocator is empty and non-final:
+`_::CompressedPair<T*, Allocator>` stores the pointer and its allocator.
+An empty, non-final allocator can occupy the base subobject. Other
+allocators use a separate member.
+
+### Borrowing and consuming an optional box
+
+`Option<Box<T>>` uses the same storage as `Box<T>`. A null pointer
+encodes `None`. With the default allocator this takes one pointer.
 
 ```cpp
-// Empty + non-final → inherit privately (EBO)
-template <class T, class D> struct CompressedPair<T, D, true> : private D {
-    T* p;
-};
-
-// Stateful → store as member
-template <class T, class D> struct CompressedPair<T, D, false> {
-    T* p;
-    D  d;
-};
+auto opt = xpp::Box<int>::try_from_raw(new int(21));
+auto doubled = opt.map([](xpp::NonNull<int> n) { return 2 * *n; });
+int* borrowed = opt.unwrap();
+auto owned = std::move(opt).unwrap();
 ```
 
-`__is_final` detection supports C++11 toolchains that lack `std::is_final` (C++14). On truly ancient toolchains, the check degrades to "assume not final" — a size-not-correctness issue.
+Calling `map` on the lvalue borrows a `NonNull<int>`. The rvalue
+overload passes the owning `Box<int>` to the callback. The final
+`unwrap()` moves the owner out of `opt`. The pointer `borrowed` remains
+valid while `owned` holds that same allocation.
 
-### Option\<Box\> Niche Optimization
-
-```cpp
-template <class T, class Allocator>
-class Option<Box<T, Allocator>> {
-    CompressedPair<T, Allocator> m_storage;
-};
-```
-
-`Option<Box<T>>` stores the same `CompressedPair<T*, Allocator>` as `Box<T>`. `nullptr` in `m_storage.p` represents `None`. Since `Box` guarantees non-null, `nullptr` is free to repurpose. No bool tag — `sizeof(Option<Box<int>>) == sizeof(int*)`.
-
-The asymmetric `unwrap()` is necessary because `Box` is move-only: `const&` cannot move out, so it returns `T*` (a borrow). `&&` consumes the Option and returns `Box<T>` by move.
-
-### Post-move husk
-
-After `Box(Box&&)` or `Option<Box>(Box&&)`, the source's `m_storage.p` is set to `nullptr`. The destructor guards:
-
-```cpp
-~Box() {
-    if (m_storage.p) m_storage.allocator()(m_storage.p);
-}
-```
-
-This allows the defaulted move operations (no custom cleanup needed for the source) while keeping size minimal.
+When the owner is destroyed, it calls the value's destructor for
+non-void types and then calls `allocator.deallocate(ptr, layout)`.
+Moving the owner clears the source pointer, so the source destructor
+can skip both steps.

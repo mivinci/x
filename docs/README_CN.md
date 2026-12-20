@@ -1,6 +1,6 @@
 # X 项目设计哲学
 
-[English](README.md)
+[English](./)
 
 ## 为什么要做这个项目
 
@@ -31,7 +31,7 @@ Rust 接过了这个理念并把它做成了语言的基础——每个值有且
 
 扎实的值类型是必要的，但还不够。一门现代语言还需要一个好的**异步 I/O** 叙事。C/C++ 生态不缺事件库——libevent、libev，以及我个人最爱的 libuv——但这些是*事件通知*库，不是*异步编程*框架。它们告诉你某个 socket 可读了，但不给你 Go 或 Rust 那种体验：写一段看起来是顺序执行的代码，在 I/O 边界处自动挂起和恢复。
 
-要从"事件循环告诉我来数据了"走到"我写下 `.await()` 它就自己跑起来了"，需要构建的东西包括：一个能挂起和恢复任务的调度器、一种让出执行权并等待被重新 poll 的机制、一套串联异步操作的标准 API、能并发执行或竞速超时的组合器、与事件循环的 I/O 多路复用的集成，以及——最关键的是——在不丢失类型信息的前提下把错误沿着异步链路传播出去的方式。这些东西，就是区分一个裸事件库和一个异步运行时的"非常多的东西"。
+我们希望只写一次 socket 读取接口，让调用方选择怎样使用结果。C++11 可以用 `.then()` 接上下一步，C++20 协程可以对同一个操作使用 `co_await`。两种写法都要能在等待读取时挂起，在归属循环上恢复，并把结果或错误传给调用方。同一个读取操作还应当能与定时器组合来设置超时，或与另一个读取操作并发推进。
 
 也许有人会问：为什么不直接用 Boost.Asio？Asio 确实是 C++ 生态里最成熟的异步库，但它的问题在于设计时 C++11 还没普及，整个库建立在一个庞大的回调链和 `io_service` 调度模型上，类型系统参与感很弱，错误处理几乎全靠 `error_code`。Coroutine 支持是后期用宏和模板"粘"上去的，而非原生设计。我们想要的是一个从头开始就把类型安全、移动语义和多种 await 方式作为一等公民来设计的异步栈。
 
@@ -39,55 +39,91 @@ Rust 接过了这个理念并把它做成了语言的基础——每个值有且
 
 Rust 的 `Future` trait 是蓝图：一个异步操作就是一个状态机，被 poll 的时候要么返回 `Poll::Ready(value)`，要么返回 `Poll::Pending` 并注册一个 waker 以便在有进展时被唤醒。执行器通过循环调用 `poll()` 来驱动状态机，直到 future 完成。
 
-C++ 没有这个 trait 作为语言特性，但它给了我们实现它的工具。我们的 `Promise<T>` 是一个具体模板，提供 `poll(waker) → Option<T>` 的 polling 接口——它内部持有一个类型擦除后的节点（协程帧、适配器或链），但从使用者角度看，`Promise<T>` 始终是完整类型的，编译器在每一个调用点都会检查。
+在 libxpp 里，`Promise<T>` 持有一个类型擦除的节点。协程帧、适配器和回调链都通过节点的 `poll(context)` 推进。`context` 提供可复制的 `PromiseWaker`。节点在等待期间保存它，等 I/O 完成、定时器触发或通道收到消息后再通知调用方。
 
-当你对一个 Promise 调用 `.await()` 时，它进入一个 polling 循环：先尝试 `poll()`，如果值还没就绪，就 park 当前上下文让事件循环推进进度。一旦 Promise 被 resolve——某个 I/O 完成、定时器触发、channel 收到值——waker 被调用，polling 循环解除 park，`poll()` 返回值。这就是驱动 `tokio` 的核心机制，只不过我们是在库层面实现的，而不是在语言运行时里。完整设计见 [Promise 章节](libxpp/promise/)。
+每个事件循环都有一个就绪队列。`Executor` 绑定一个循环，`Runtime` 管理多个工作线程，每个线程驱动自己的循环。其他线程可以提交任务和发出唤醒通知，任务的轮询、恢复和销毁都由归属线程执行。详见 [执行器与任务](libxpp/promise/executor.md)。
 
 ## 如何使用
 
-因为一切最终都收敛到 `poll()` 上，`Promise<T>` 支持三种编码风格——每种同等有效，共用同一套底层机制：
+库作者只需提供一套返回 `Promise<T>` 的异步接口。下面两个例子中，`fetch_value()` 的实现、`compute()` 的签名和调用方代码都相同。C++11 用 `.then()` 表达拿到值之后的操作，C++20 可以直接在协程中用 `co_await` 取值。
 
-### 1. `.await()` —— 任意 C++11 编译器
-
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-int result = fetch_value()              // Promise<int>
-    .then([](int x) { return x * 2; })
-    .await();                           // 驱动事件循环直到 resolved
-```
-
-`.await()` *自己驱动事件循环*——它在一个循环里调用 `xEventLoopRun(X_RUN_ONCE)`，直到 Promise resolve。这是最通用的入口：`main()` 里能用，测试里能用，任何有 `WaitScope` 的地方都能用。
-
-### 2. `.await()` + fiber —— 非阻塞并发
+### C++11 用 `.then()` 组合操作
 
 ```cpp
-xpp::fiber([]() {
-    auto a = http_get("/a").await();    // fiber 挂起，事件循环继续
-    auto b = http_get("/b").await();    // a 就绪后恢复
-    return a + b;
-}).then([](int total) {
-    printf("total = %d\n", total);
-});
-```
+#include <cassert>
 
-把代码包进 `xpp::fiber()`，`.await()` 就*自动*变成非阻塞的。fiber 有自己的 64 KiB `mmap` 栈（带 guard page）。当 `.await()` 需要等待时，它调用 `swapcontext` 切回事件循环——fiber 原地冻结，线程可以跑其他 fiber 或处理 I/O。Promise resolve 时，waker 切回 fiber，精确地从断点继续执行。
+#include <xpp/promise.h>
 
-这是 libxpp 的主打特性：**C++11，不需要 `co_await` 语法，不需要给函数染色，不需要编译器支持。** 你得到的是和 Rust `.await`、Go goroutine 一样的线性代码体验，用在任何 C++11 工具链上。
+xpp::Promise<int> fetch_value() {
+    return xpp::after(1).then([] { return 21; });
+}
 
-### 3. `co_await` / `co_return` —— C++20 协程
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    return input.then([](int x) { return x * 2; });
+}
 
-```cpp
-xpp::Promise<int> compute() {
-    int x = co_await fetch_value();
-    co_return x * 2;
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = compute(fetch_value()).await();
+    assert(result == 42);
 }
 ```
 
-如果你有 C++20 编译器，`Promise<T>` 直接就是协程返回类型。`co_await` 编译到同样的 `poll()` / waker 机制上——不需要独立的运行时，不需要 `Task<T>` 包装。
+`.then()` 消耗原 Promise，输入就绪时执行回调。回调可以返回一个值，也可以返回下一步的 `Promise<U>`。两者都能组成一条返回 `Promise<U>` 的链。
 
-三种风格可以自由混用。`.then()` 链返回的 `Promise<T>` 可以在 fiber 里 `.await()`，协程可以 `co_await` 一个由回调链构建的 Promise，`.then()` 也可以接在协程返回的 Promise 后面。库不关心你选哪种风格——底层都是同样的 `poll()`。
+### C++20 用 `co_await` 等待同一个接口
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/promise.h>
+
+xpp::Promise<int> fetch_value() {
+    return xpp::after(1).then([] { return 21; });
+}
+
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    int x = co_await std::move(input);
+    co_return x * 2;
+}
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = compute(fetch_value()).await();
+    assert(result == 42);
+}
+```
+
+`std::move(input)` 将具名 Promise 交给协程等待。协程可以等待回调链返回的 Promise，C++11 风格的调用者也能在协程的返回值上继续调用 `.then()`。两种写法共用轮询和唤醒机制，组合操作时无需创建独立任务。
+
+### 同步入口和 fiber 中的 `.await()`
+
+上面的 `main()` 在同步入口驱动事件循环。普通任务、事件回调、线程池工作函数、`.then()` 回调和协程调用同步 `.await()` 时，即使结果已经就绪，也会在首次轮询前抛出 `xpp::BlockingAwaitError`，具名 Promise 仍可交给合法的调用方等待。详见 [等待 Promise](libxpp/promise/await.md)。
+
+启用 `XPP_FIBER` 后，`xpp::fiber()` 会在独立的栈上立即开始执行。遇到挂起的 `.await()` 时，控制权交还给本次恢复它的调用方。生产者发出唤醒通知后，归属循环会从就绪队列中取出这个 fiber，继续执行原来的栈。
+
+```cpp
+#include <cassert>
+
+#include <xpp/fiber.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+
+    auto total = xpp::fiber([] {
+        int a = xpp::after(1).then([] { return 20; }).await();
+        int b = xpp::after(1).then([] { return 22; }).await();
+        return a + b;
+    });
+
+    int result = total.await();
+    assert(result == 42);
+}
+```
 
 ## 构建异步技术栈
 
@@ -102,23 +138,23 @@ xpp::Promise<int> compute() {
 
 ## 底层基础：libx
 
-所有这一切都运行在 **libx** 之上，一个 C99 库，提供了事件循环、非阻塞 I/O、定时器、无锁 MPSC 队列，以及（自 `xbase/fiber.h` 起）跨平台有栈 fiber（`xFiberCreate` / `xFiberSwitch`）。libx 建基于同样的理念：给 C 开发者一个开箱即用的异步运行时——没有回调地狱，不需要手动管理 fd，只需要 `xTcpConnect()` 和一个 promise 式的回调。libxpp 是在此之上的 C++ 层，增加了类型安全、移动语义、`.await()` 易用性，以及 `xpp::fiber()` 集成——名字本身就是这个关系：底层 C 库叫 **libx**，上层 C++ 库自然就叫 **libxpp**。
+底层的 C99 库 **libx** 提供事件循环、非阻塞 I/O、定时器、无锁 MPSC 队列和跨平台有栈 fiber。C 接口通过回调通知操作完成。**libxpp** 将这些操作封装为有明确结果类型、只能移动的 Promise，供调用方用 `.then()` 或 `co_await` 组合。
 
 ## 走进设计
 
 如果上面的内容让你想进一步了解每个模块的细节，以下是各部分的入口：
 
 - **[类型系统](libxpp/smart-pointers/)** — `Own<T>`、`Box<T>`、`Rc<T>`、`Arc<T>`、`NonNull<T>` 如何在库层面实现 Rust 风格的所有权，以及和编译器强制 borrow checker 相比的边界在哪
-- **[Promise 模型](libxpp/promise/)** — poll-waker 状态机，`.await()` 语义（fiber 挂起 + 直接驱动事件循环），C++20 协程帧如何映射到 `Promise<T>`，串联、取消和错误传播的内部机制
+- **[Promise 模型](libxpp/promise/)** — `.then()` 和 `co_await` 如何共用 poll 和唤醒机制，错误与取消如何传播，以及哪些地方可以同步调用 `.await()`
 - **[异步 I/O](libxpp/io/)** — 从原始 `AsyncFd` 往上经过 `BufReader`/`BufWriter` 到类型安全的 `TcpStream` 和 `File` 的分层架构，以及 `io::copy`、`Duplex`/`Simplex` 等工具
 - **[Channel](libxpp/channels/)** — 完整的 Tokio 对齐套件：`oneshot`、`mpsc`（有界用无锁环形缓冲区，无界用无锁链表）、带滞后恢复的 `broadcast`、版本追踪"已读"语义的 `watch`，以及可复用的唤醒原语 `Notify`
-- **[线程模型](libxpp/promise/#thread-safety)** — 所有共享库状态统一使用 `Arc<T>`（原子引用计数）——旧的 `XPP_MT` 开关和 `Shared<T>` 别名已移除，`Rc<T>` 保留给显式单线程使用；`loom` 模块提供可替换的并发原语用于未来的并发测试，以及所有 channel 的 RAII close 语义
+- **[线程模型](libxpp/promise/executor.md)** — 通过 `Executor` 和 `Runtime` 提交任务，使用 `JoinHandle` 获取结果或请求取消。
 - **[Network](libxpp/net/)** — 异步 TCP、UDP、DNS、TLS，全部建立在同一个 `Promise<T>` 基础上
 - **[Filesystem](libxpp/fs.md)** — 异步文件 I/O，带游标追踪，支持 stat、目录操作等
-- **[Time](libxpp/time.md)(TODO)** — Tokio 风格的时间原语 — `Instant`、`Duration`、`sleep`、`interval`、`timeout` — 全部基于 `Promise<T>`
+- **[定时器与超时](libxpp/promise/timers.md)** — 用 `after()` 延时，用 `race()` 为操作设置时限。
 
 贯穿始终的设计哲学是同一个：善用 C++ 已经给我们的东西（移动语义、RAII、协程代码生成），构建一个用起来像 Rust + Tokio 的异步体验，底层跑在 C 的基础上，能融入现有 C++ 项目而无需语言分支或自定义编译器。
 
 ---
 
-最终形成的技术栈让 C 和 C++ 各自获得它们应得的异步体验：libx 给需要结构化并发的系统程序员，libxpp 给可以选用 `xpp::fiber([]() { auto v = promise.await(); ... })`（C++11）、`Promise<T>::then([](auto v){...})`（回调链）或 `co_await promise`（C++20 协程）的应用开发者——没有裸指针，没有泄漏的抽象，没有回调金字塔。
+应用可以逐个将函数实现从 C++11 的 `.then()` 链迁移到 C++20 协程。函数仍然返回 `Promise<T>`，调用方可以沿用原来的代码。

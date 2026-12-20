@@ -5,11 +5,14 @@
  *
  * notify_test.cpp — Tests for xpp::sync::Notify.
  */
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <thread>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
+#include <xpp/spawn.h>
 #include <xpp/sync/notify.h>
 
 // ── N-1: basic notify_one → notified resolves ──────────────────────
@@ -54,18 +57,51 @@ TEST(NotifyTest, Reusable) {
   p2.await();
 }
 
-// ── N-4: notify before notified is no-op ────────────────────────────
+// ── N-4: notify before notified stores a permit ────────────────────
 
 TEST(NotifyTest, NotifyBeforeNotified) {
   xpp::EventLoop    loop;
   xpp::WaitScope    scope(loop);
   xpp::sync::Notify n;
 
-  n.notify_one(); // no waiters — no-op
-
-  auto p = n.notified();
   n.notify_one();
-  p.await();
+  n.notified().await();
+}
+
+TEST(NotifyTest, DiscardedWaiterDoesNotConsumeNotification) {
+  xpp::sync::Notify n;
+  auto              pending = n.notified();
+  n.notified();
+  n.notify_one();
+  pending.await();
+}
+
+TEST(NotifyMtTest, ConcurrentWaitersShareOnePendingPermit) {
+  xpp::EventLoop                    loop;
+  xpp::WaitScope                    scope(loop);
+  xpp::sync::Notify                 n;
+  std::array<xpp::Promise<void>, 8> pending;
+  std::array<std::thread, 8>        workers;
+  std::atomic<size_t>               ready{0};
+  n.notify_one();
+  for (size_t i = 0; i < workers.size(); ++i) {
+    workers[i] = std::thread([&, i] {
+      ++ready;
+      while (ready.load() < workers.size())
+        std::this_thread::yield();
+      pending[i] = n.notified();
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+  size_t count = 0;
+  for (auto &p : pending)
+    xpp::spawn(p.then([&] { ++count; }));
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_EQ(count, 1u);
+  n.notify_waiters();
+  loop.run();
+  EXPECT_EQ(count, pending.size());
 }
 
 // ── Multi-threaded tests ──────────────────────────────────────────

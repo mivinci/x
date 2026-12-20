@@ -39,31 +39,22 @@
  *   - `Arc<T, MyAlloc>::make(alloc, args...)` — uses provided alloc instance
  *   - `Arc<T, MyAlloc>::make_in(alloc, args...)` — explicit (no SFINAE)
  *
- * Memory order discipline (matches Rust libstd / triomphe / boost):
+ * Memory order discipline:
  *
  *   strong clone (fetch_add(1)):   memory_order_relaxed
  *     The new owner does not synchronise with anything by virtue of
  *     incrementing; only side-effects through the value need
  *     ordering, and that's the caller's responsibility.
  *
- *   strong drop (fetch_sub(1)):    memory_order_release
- *     The dropping thread "releases" all writes it made to the
- *     pointee, so a thread that eventually destroys T can observe
- *     them after acquiring.
- *
- *   When strong hits 0:            atomic_thread_fence(acquire)
- *     Pair with the release above so the destruction sees writes
- *     from every previous owner. Cheaper than acq_rel on every
- *     drop — only the destroying thread pays.
+ *   strong drop (fetch_sub(1)):    memory_order_acq_rel
+ *     Publish prior writes and acquire the preceding owners' releases.
+ *     The last strong owner destroys T before dropping the implicit weak.
  *
  *   weak clone (fetch_add(1)):     memory_order_relaxed
  *     Same reasoning as strong clone.
  *
- *   weak drop (fetch_sub(1)):      memory_order_release
- *     Pair with the acquire fence in the deallocator.
- *
- *   When weak hits 0:              atomic_thread_fence(acquire)
- *     Same pattern as for strong; the freeing thread acquires.
+ *   weak drop (fetch_sub(1)):      memory_order_acq_rel
+ *     The last weak owner acquires prior releases before freeing the block.
  *
  *   ArcWeak::upgrade:              CAS loop on strong
  *     Naïve "if strong > 0, ++strong" races with another thread's
@@ -468,10 +459,16 @@ public:
     Layout layout = Layout::of<_::ArcInner<T, Allocator>>();
     auto   r      = alloc.allocate(layout);
     XPP_ASSERT(r.is_ok(), "Arc::make_in: allocation failed");
-    void                      *mem   = r.unwrap().data();
-    _::ArcInner<T, Allocator> *inner = ::new (mem)
-      _::ArcInner<T, Allocator>(std::forward<AllocArg>(alloc), std::forward<Args>(args)...);
-    return Arc(inner);
+    void *mem = r.unwrap().data();
+    try {
+      auto *inner = ::new (mem)
+        _::ArcInner<T, Allocator>(std::forward<AllocArg>(alloc), std::forward<Args>(args)...);
+      return Arc(inner);
+    } catch (...) {
+      // Placement new unwinds constructed members, but the block is still ours.
+      alloc.deallocate(mem, layout);
+      throw;
+    }
   }
 };
 

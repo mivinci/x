@@ -13,7 +13,7 @@
  * Channel drains buffered chunks first, then awaits the receiver.
  *   - If a chunk is larger than the requested buffer, only len bytes are
  *     copied out and the remainder is kept in m_pending for the next read.
- *   - channel close (recv() returns None) is treated as EOF.
+ *   - channel close reports EOF or a recorded transfer failure.
  *
  * Convenience aggregators:
  *   bytes() → Promise<Result<Bytes>>   — io::read_all + Bytes::from
@@ -58,26 +58,24 @@ namespace http {
  *   Body b = Body::from(Bytes::from("hello"));
  *
  *   // From a streaming source (e.g. xHttpClient on_data callback)
- *   auto [tx, rx] = sync::mpsc::channel<Bytes>(64);
- *   Body  b = Body::from_channel(std::move(rx));
- *   // push chunks from another fiber:
- *   //   tx.try_send(Bytes::copy(p, n));
- *   //   tx.close();  // signals EOF
+ *   auto channel = sync::mpsc::channel<Bytes>(64);
+ *   Body stream = Body::from_channel(std::move(channel.second));
+ *   channel.first.try_send(Bytes::from("chunk")).unwrap();
+ *   channel.first.close();
  *
  *   // Read it
  *   char  buf[1024];
- *   ssize_t n = b.read(buf, sizeof(buf)).await();
+ *   ssize_t n = stream.read(buf, sizeof(buf)).await();
  *   // n == 0 means EOF
  *
- *   // Or consume all at once
- *   Bytes bytes = b.bytes().await().unwrap();
+ *   // Consume the separate static body as UTF-8 text
  *   String text = b.text().await().unwrap();
  * @endcode
  */
 class Body {
 public:
   /** @brief Construct an empty body (EOF on first read). */
-  Body() : m_xfer_error(Arc<Option<Error>>::make()) {} // m_storage = None
+  Body()                        = default;
   Body(const Body &)            = delete;
   Body &operator=(const Body &) = delete;
 
@@ -115,13 +113,11 @@ public:
    * @brief A streaming body fed by an mpsc::Receiver<Bytes>.
    *
    * The receiver returns Bytes chunks. When the channel closes
-   * (recv() returns None), read() returns 0 (EOF).
+   * (recv() returns None), read() returns 0 for EOF or -1 on transfer failure.
    *
    * @param on_drain Optional callback invoked each time a chunk is
-   *        successfully pulled from the channel. Used for backpressure:
-   *        the producer (e.g. xHttpClient's on_data) can pause when the
-   *        channel is full and resume from this callback once the
-   *        consumer drains a slot.
+   *        successfully pulled from the channel. Runs on the reader's
+   *        thread, so the callback must be valid there.
    * @param xfer_error Optional shared error flag written by the transfer
    *        owner (e.g. xHttpClient's on_done) when the connection fails
    *        mid-body; the Body reports it as a read error instead of a
@@ -152,16 +148,15 @@ public:
    * Returns a Promise<ssize_t>:
    *   - n > 0: n bytes were read into @p buf.
    *   - n == 0: EOF (no more data).
-   *   - n < 0: error (reserved — current implementation never returns this).
+   *   - n < 0: the transfer ended with an error.
    *
    * The promise may be Pending if the Channel has no buffered chunk yet;
    * the calling fiber/coroutine is suspended until a chunk arrives or
    * the sender closes the channel.
    *
-   * @warning The Body must outlive the returned Promise. Reading from a
-   * temporary (`resp.into_body().read(buf, n).await()`) is undefined
-   * behavior — unlike bytes()/text(), read() does not extend the Body's
-   * lifetime. Keep the Body in a named variable while awaiting.
+   * The first poll starts the read. Dropping an unpolled read leaves the
+   * body and destination untouched. Keep both alive and in place until
+   * completion or cancellation. bytes() and text() take ownership instead.
    */
   Promise<ssize_t> read(void *buf, size_t len);
 
@@ -170,10 +165,8 @@ public:
   /**
    * @brief Consume the entire body into a single Bytes.
    *
-   * Uses io::read_all internally. The current implementation cannot fail
-   * (read() never returns negative), so the result is always Ok. The
-   * Result<Bytes> return type is reserved for future I/O error surfacing
-   * (e.g. connection reset mid-stream).
+   * Uses io::read_all internally and returns the recorded body error
+   * if the stream failed before EOF.
    *
    * After this call, the Body is consumed (reads will return 0).
    */
@@ -198,9 +191,7 @@ public:
    * Returns Err(Error{Kind::Body, ...}) if the body is not valid UTF-8.
    */
   Promise<http::Result<String>> text() {
-    // bytes() moves *this into a shared_ptr internally; the returned
-    // Promise chain holds that shared_ptr, keeping the Body alive until
-    // the chain completes.
+    // bytes() keeps the body alive until the read chain completes.
     return bytes().then([](http::Result<Bytes> r) -> http::Result<String> {
       return r.and_then([](Bytes b) {
         return b.to_string().map_err([](Utf8Error) {
@@ -249,8 +240,8 @@ private:
 
   // Transfer-error flag (shared via Arc, see from_channel). Written by the transfer
   // owner; read at channel EOF. When set, read() returns -1 instead of 0.
-  Arc<Option<Error>> m_xfer_error;
-  Option<Error>      m_error; // surfaced to bytes()/text()
+  Option<Arc<Option<Error>>> m_xfer_error;
+  Option<Error>              m_error; // surfaced to bytes()/text()
 
   // In Channel mode: leftover bytes from a chunk larger than the read
   // buffer. Drained first on the next read() before consulting m_rx.
@@ -261,16 +252,13 @@ private:
    * transfer-error flag was set (recording the error for bytes()/text()).
    */
   ssize_t channel_eof() noexcept {
-    if (m_xfer_error.get() && m_xfer_error->is_some()) {
-      m_error = xpp::some(m_xfer_error->unwrap());
+    const auto *error = m_xfer_error.as_deref();
+    if (error && error->is_some()) {
+      m_error = xpp::some(error->unwrap());
       return -1;
     }
     return 0;
   }
-
-  /* ── Synchronous helpers shared by all three read() implementations.
-   *    The async-await mechanism (co_await / .await() / .then()) is the
-   *    only thing that differs between C++20, fiber, and C++11 builds. */
 
   /// Copy up to @p len bytes from a Once body, advancing its cursor.
   ssize_t read_once(Bytes &once, void *buf, size_t len) noexcept {
@@ -285,13 +273,8 @@ private:
     return static_cast<ssize_t>(n);
   }
 
-  /// Sentinel: drain_pending found no leftover bytes.
-  static constexpr ssize_t kNoPending = -2;
-
   /// Drain leftover bytes from a chunk larger than the read buffer.
-  /// Returns bytes copied, or kNoPending if there was nothing pending.
   ssize_t drain_pending(void *buf, size_t len) noexcept {
-    if (m_pending.size() == 0) return kNoPending;
     size_t n = m_pending.size() < len ? m_pending.size() : len;
     std::memcpy(buf, m_pending.data(), n);
     m_pending = m_pending.slice_from(n);
@@ -310,94 +293,36 @@ private:
   }
 };
 
-/* ── Body::read() — three implementations ─────────────────────────── */
-
-#if XPP_HAS_COROUTINES
-
-/* ═══ C++20 coroutine version ═══════════════════════════════════════ */
-
 inline Promise<ssize_t> Body::read(void *buf, size_t len) {
-  if (len == 0) co_return 0;
-  if (m_storage.is_none()) co_return 0;
+  if (len == 0 || m_storage.is_none()) return xpp::resolve<ssize_t>(0);
 
-  Storage &s = m_storage.unwrap();
-  if (s.is<Bytes>()) {
-    Bytes &once = s.get<Bytes>();
-    co_return read_once(once, buf, len);
-  }
+  struct Read final : xpp::_::PromiseNode<ssize_t> {
+    Read(Body &body, void *buf, size_t len) : body(body), buf(buf), len(len) {}
 
-  // Channel
-  auto   &rx = s.get<sync::mpsc::Receiver<Bytes>>();
-  ssize_t n  = drain_pending(buf, len);
-  if (n != kNoPending) co_return n;
-  auto opt = co_await rx.recv();
-  if (opt.is_none()) co_return channel_eof(); // closed = EOF or error
-  co_return take_chunk(opt.unwrap(), buf, len);
+    Option<ssize_t> poll(const PromiseContext &cx) override {
+      if (!pending) {
+        if (!body.m_storage) return 0;
+        auto &source = body.m_storage.unwrap();
+        if (source.is<Bytes>()) return body.read_once(source.get<Bytes>(), buf, len);
+        if (body.m_pending.size()) return body.drain_pending(buf, len);
+        auto &rx = source.get<sync::mpsc::Receiver<Bytes>>();
+        pending  = xpp::_::_extract_node(rx.recv());
+      }
+      auto next = pending->poll(cx);
+      if (!next) return none;
+      auto &chunk = next.unwrap();
+      if (!chunk) return body.channel_eof();
+      return body.take_chunk(chunk.unwrap(), buf, len);
+    }
+
+    Body                                 &body;
+    void                                 *buf;
+    size_t                                len;
+    xpp::_::OwnPromiseNode<Option<Bytes>> pending;
+  };
+
+  return io::_::operation<ssize_t, Read>(*this, buf, len);
 }
-
-#else // !XPP_HAS_COROUTINES
-
-#if XPP_FIBER
-
-/* ═══ C++11 + fiber: linear .await() ═══════════════════════════════ */
-
-inline Promise<ssize_t> Body::read(void *buf, size_t len) {
-  if (len == 0) return xpp::resolve(static_cast<ssize_t>(0));
-  if (m_storage.is_none()) return xpp::resolve(static_cast<ssize_t>(0));
-
-  Storage &s = m_storage.unwrap();
-  if (s.is<Bytes>()) {
-    Bytes &once = s.get<Bytes>();
-    return xpp::resolve(read_once(once, buf, len));
-  }
-
-  // Channel
-  auto   &rx = s.get<sync::mpsc::Receiver<Bytes>>();
-  ssize_t n  = drain_pending(buf, len);
-  if (n != kNoPending) return xpp::resolve(n);
-  auto opt = rx.recv().await();
-  if (opt.is_none()) return xpp::resolve(channel_eof()); // closed = EOF or error
-  return xpp::resolve(take_chunk(opt.unwrap(), buf, len));
-}
-
-#else // !XPP_FIBER
-
-/* ═══ C++11 only: .then() chain for Channel ═════════════════════════
- *
- * Empty and Once are synchronous — they return immediately-resolved
- * promises. Channel's recv() returns Promise<Option<Bytes>>, so we
- * chain a .then() to handle the result.
- *
- * The "drain pending" path is synchronous; only the "await receiver"
- * path uses .then(). This keeps the common case (chunks are usually
- * larger than the read buffer, so we mostly drain m_pending) fast.
- */
-
-inline Promise<ssize_t> Body::read(void *buf, size_t len) {
-  if (len == 0) return xpp::resolve(static_cast<ssize_t>(0));
-  if (m_storage.is_none()) return xpp::resolve(static_cast<ssize_t>(0));
-
-  Storage &s = m_storage.unwrap();
-  if (s.is<Bytes>()) {
-    Bytes &once = s.get<Bytes>();
-    return xpp::resolve(read_once(once, buf, len));
-  }
-
-  // Channel. Drain pending first — synchronous; only the "await receiver"
-  // path uses .then(). Capture buf + this by pointer — the caller's
-  // fiber/stack holds them alive while awaiting.
-  auto   &rx = s.get<sync::mpsc::Receiver<Bytes>>();
-  ssize_t n  = drain_pending(buf, len);
-  if (n != kNoPending) return xpp::resolve(n);
-  return rx.recv().then([this, buf, len](Option<Bytes> opt) {
-    if (opt.is_none()) return xpp::resolve(channel_eof()); // closed = EOF or error
-    return xpp::resolve(take_chunk(opt.unwrap(), buf, len));
-  });
-}
-
-#endif // XPP_FIBER
-
-#endif // XPP_HAS_COROUTINES
 
 } // namespace http
 } // namespace xpp

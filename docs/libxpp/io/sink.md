@@ -71,18 +71,23 @@ xpp::Promise<void> parse_request(xpp::net::TcpStream conn) {
 }
 ```
 
-### As default writer parameter
+### As a default writer in C++20
 
 ```cpp
-// .await()
-auto s = xpp::io::sink();
-xpp::io::copy(reader, s).await();
+#include <xpp/io/simplex.h>
+#include <xpp/io/sink.h>
+#include <xpp/io/utils.h>
 
-// co_await (C++20)
-template <AsyncWriter W>
+template <xpp::io::AsyncWriter W>
 xpp::Promise<void> log_or_discard(xpp::io::AsyncReader auto &reader, W &writer) {
     co_await xpp::io::copy(reader, writer);
 }
-auto s = xpp::io::sink();
-log_or_discard(reader, s).await();
+
+int main() {
+    auto pipe = xpp::io::simplex(64);
+    pipe.second.write("entry", 5).await();
+    pipe.second.close();
+    auto s = xpp::io::sink();
+    log_or_discard(pipe.first, s).await();
+}
 ```

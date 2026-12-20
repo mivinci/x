@@ -13,12 +13,15 @@
 #ifndef XPP_PROMISE_COROUTINE_H
 #define XPP_PROMISE_COROUTINE_H
 
+#include <xpp/compiler.h>
+
 #if !XPP_HAS_COROUTINES
 #error "promise_coroutine.h requires C++20 coroutine support"
 #endif
 
 #include <coroutine>
 #include <exception>
+#include <type_traits>
 #include <utility>
 
 #include <xpp/option.h>
@@ -43,36 +46,6 @@ struct AwaitState {
   virtual bool poll(const PromiseContext &cx) = 0;
 };
 
-template <class U> struct AwaitStateImpl : AwaitState {
-  _::OwnPromiseNode<U> m_node;
-  Option<U>           *m_value_ptr;
-
-  AwaitStateImpl(_::OwnPromiseNode<U> n, Option<U> *vp) : m_node(std::move(n)), m_value_ptr(vp) {}
-
-  bool poll(const PromiseContext &cx) override {
-    auto r = m_node->poll(cx);
-    if (r.is_none()) return false;
-    *m_value_ptr = std::move(r);
-    return true;
-  }
-};
-
-/* Void specialization: PromiseNode<void> returns Option<Void>,
- * but we just need a "ready" flag, not a value. */
-struct VoidAwaitState : AwaitState {
-  _::OwnPromiseNode<void> m_node;
-  bool                   *m_ready_ptr;
-
-  VoidAwaitState(_::OwnPromiseNode<void> n, bool *rp) : m_node(std::move(n)), m_ready_ptr(rp) {}
-
-  bool poll(const PromiseContext &cx) override {
-    auto r = m_node->poll(cx);
-    if (r.is_none()) return false;
-    *m_ready_ptr = true;
-    return true;
-  }
-};
-
 /* ── CoroutinePromiseNode<T> ─────────────────────────────────────── */
 
 template <class T> class CoroutinePromiseNode : public PromiseNode<T> {
@@ -83,36 +56,18 @@ public:
   Option<ValueType>       m_result;
   bool                    m_done = false;
   std::exception_ptr      m_exception;
-  Own<AwaitState>         m_await_state;
+  // The suspended frame owns its awaiter, including the child node and
+  // result. The pointer is borrowed only until the next resume().
+  AwaitState *m_await_state = nullptr;
 
   Option<ValueType> poll(const PromiseContext &cx) override {
-    while (true) {
-      if (m_done) {
-        if (m_exception) std::rethrow_exception(m_exception);
-        return std::move(m_result);
-      }
-
-      if (m_await_state) {
-        /* Poll the awaited promise. If not ready, return None. */
-        if (!m_await_state->poll(cx)) return none;
-        /* Ready — clear await state and resume coroutine. */
-        m_await_state.reset();
-        m_handle.resume();
-        /* Loop: coroutine may have co_returned or co_awaited again. */
-      } else {
-        /* No await state — start or resume the coroutine. */
-        m_handle.resume();
-        /* Loop: check m_done or new m_await_state. */
-      }
+    while (!m_done) {
+      if (m_await_state && !m_await_state->poll(cx)) return none;
+      m_await_state = nullptr;
+      m_handle.resume();
     }
-  }
-
-  template <class U> void set_await(_::OwnPromiseNode<U> node, Option<U> *value_ptr) {
-    m_await_state = Own<AwaitState>(new AwaitStateImpl<U>(std::move(node), value_ptr));
-  }
-
-  void set_await_void(_::OwnPromiseNode<void> node, bool *ready_ptr) {
-    m_await_state = Own<AwaitState>(new VoidAwaitState(std::move(node), ready_ptr));
+    if (m_exception) std::rethrow_exception(m_exception);
+    return std::move(m_result);
   }
 
   ~CoroutinePromiseNode() {
@@ -144,7 +99,7 @@ public:
   }
 
   void return_value(T v) {
-    m_node->m_result = Option<T>(std::move(v));
+    m_node->m_result = Option<T>(std::forward<T>(v));
     m_node->m_done   = true;
   }
 
@@ -195,50 +150,46 @@ public:
 
 } // namespace _
 
-/* ── PromiseAwaiter<T> (T != void) ───────────────────────────────── */
+/* ── PromiseAwaiter<T> ───────────────────────────────────────────── */
 
-template <class T> class PromiseAwaiter {
+template <class T> class PromiseAwaiter final : private _::AwaitState {
 public:
-  PromiseAwaiter(Promise<T> &&p) : m_promise(std::move(p)) {}
+  explicit PromiseAwaiter(Promise<T> &&p)
+      : m_node(_::_extract_node(std::move(p), "co_await on empty promise")) {}
 
   bool await_ready() const noexcept {
     return false;
   }
 
-  template <class Promise> void await_suspend(std::coroutine_handle<Promise> h) {
-    auto node = _::_extract_node(std::move(m_promise));
-    h.promise().m_node->template set_await<T>(std::move(node), &m_value);
+  template <class P> void await_suspend(std::coroutine_handle<P> h) noexcept {
+    h.promise().m_node->m_await_state = this;
   }
 
   T await_resume() {
-    return std::move(m_value).unwrap();
+    if (m_exception) std::rethrow_exception(m_exception);
+    if constexpr (!std::is_void<T>::value) return std::move(m_value).unwrap();
   }
 
 private:
-  Promise<T> m_promise;
-  Option<T>  m_value;
-};
-
-/* ── PromiseAwaiter<void> ────────────────────────────────────────── */
-
-template <> class PromiseAwaiter<void> {
-public:
-  PromiseAwaiter(Promise<void> &&p) : m_promise(std::move(p)) {}
-
-  bool await_ready() const noexcept {
-    return false;
+  bool poll(const PromiseContext &cx) override {
+    const bool outer = cx.m_undriven;
+    try {
+      m_value = m_node->poll(cx);
+      return m_value.is_some();
+    } catch (...) {
+      // A failed child has no further dependencies, even if a sibling
+      // inside its all() had already returned pending.
+      cx.m_undriven = outer;
+      // Resume at the co_await expression so a surrounding catch in the
+      // coroutine gets the first chance to handle the failure.
+      m_exception = std::current_exception();
+      return true;
+    }
   }
 
-  template <class Promise> void await_suspend(std::coroutine_handle<Promise> h) {
-    auto node = _::_extract_node(std::move(m_promise));
-    h.promise().m_node->set_await_void(std::move(node), &m_ready);
-  }
-
-  void await_resume() {}
-
-private:
-  Promise<void> m_promise;
-  bool          m_ready = false;
+  _::OwnPromiseNode<T>              m_node;
+  Option<typename FixVoid<T>::Type> m_value;
+  std::exception_ptr                m_exception;
 };
 
 /* ── operator co_await (ADL, rvalue) ─────────────────────────────── */

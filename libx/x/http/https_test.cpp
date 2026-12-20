@@ -24,13 +24,13 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <curl/curl.h>
 #include <gtest/gtest.h>
 
 #include <x/http/client.h>
@@ -50,15 +50,18 @@
  */
 
 TEST(HttpsClientConfig, CreateWithTlsConfigDoesNotCrash) {
-  /* With the new API, xHttpClientCreate() uses xEventLoopCurrent(),
-   * which falls back to the global loop.  Creation with a TLS config
-   * should succeed (no crash). */
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
   xHttpClientConf conf = {};
   xTlsConf        tls  = {};
   tls.skip_verify      = 1;
   conf.tls             = &tls;
   xHttpClient c        = xHttpClientCreate(&conf);
-  (void)c;
+  EXPECT_NE(c, nullptr);
+  xHttpClientDestroy(c);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
 }
 
 TEST(HttpsClientConfig, SetTlsNullConfResetsToDefaults) {
@@ -232,57 +235,32 @@ xHttpCtxEndStream(ctx);
 
 /* ── Test fixture ──────────────────────────────────────────────────────── */
 
-class HttpsIntegrationTest : public ::testing::Test {
+class HttpsLoopTest : public ::testing::Test {
 protected:
   xEventLoop  server_loop = nullptr;
   xHttpServer server      = nullptr;
   xHttpMux    mux         = nullptr;
   uint16_t    tls_port    = 0;
-
-  std::string cert_path;
-  std::string key_path;
-  std::string ca_cert_path; /* same as cert for self-signed */
-
-  std::atomic<bool> loop_running{false};
-  std::thread       loop_thread;
-
-  /* Client-side */
+  std::thread loop_thread;
   xEventLoop  client_loop = nullptr;
   xHttpClient client      = nullptr;
 
   void SetUp() override {
-    /* ── Server setup ── */
     server_loop = xEventLoopCreate();
     ASSERT_NE(server_loop, nullptr);
-    xEventLoopEnter(server_loop);
-
     mux = xHttpMuxCreate();
     ASSERT_NE(mux, nullptr);
 
     xHttpServerConf sconf = {};
     sconf.resolve         = xHttpMuxResolve;
     sconf.router          = mux;
-    sconf.idle_timeout_ms = 60000;
-
+    xEventLoopEnter(server_loop);
     server = xHttpServerCreate(&sconf);
-    ASSERT_NE(server, nullptr);
     xEventLoopLeave();
+    ASSERT_NE(server, nullptr);
 
     tls_port = find_free_port();
     ASSERT_NE(tls_port, 0);
-
-    /* Generate self-signed certificate (use PID suffix to avoid conflicts) */
-    std::string suffix = std::to_string(getpid());
-    cert_path          = "/tmp/xhttps_test_cert_" + suffix + ".pem";
-    key_path           = "/tmp/xhttps_test_key_" + suffix + ".pem";
-    ca_cert_path       = cert_path; /* self-signed: CA = cert itself */
-
-    std::string cmd = "openssl req -x509 -newkey rsa:2048 -keyout " + key_path + " -out " +
-                      cert_path + " -days 1 -nodes -subj '/CN=localhost' 2>/dev/null";
-    int ret = system(cmd.c_str());
-    ASSERT_EQ(ret, 0) << "Failed to generate self-signed certificate";
-
-    /* ── Client setup ── */
     client_loop = xEventLoopCreate();
     ASSERT_NE(client_loop, nullptr);
     xEventLoopEnter(client_loop);
@@ -290,18 +268,41 @@ protected:
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    stop_server_loop();
-    if (client) xHttpClientDestroy(client);
-    if (server) xHttpServerDestroy(server);
-    if (mux) xHttpMuxDestroy(mux);
+  void start_server(const xTlsConf &config) {
+    // Socket registration uses the current loop. Restore the client's
+    // binding before submitting requests from the test thread.
+    xEventLoopEnter(server_loop);
+    xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &config);
     xEventLoopLeave();
-    if (client_loop) xEventLoopDestroy(client_loop);
-    if (server_loop) xEventLoopDestroy(server_loop);
+    ASSERT_EQ(err, xErrno_Ok) << "Failed to listen TLS on port " << tls_port;
+    run_server();
+  }
 
-    unlink(cert_path.c_str());
-    unlink(key_path.c_str());
+  void run_server() {
+    loop_thread = std::thread([this] {
+      xEventLoopEnter(server_loop);
+      xEventLoopRun(server_loop, X_RUN_DEFAULT);
+      xHttpServerDestroy(server);
+      xEventLoopLeave();
+    });
+  }
+
+  void TearDown() override {
+    if (loop_thread.joinable()) {
+      xEventLoopStop(server_loop);
+      loop_thread.join();
+    } else if (server) {
+      xEventLoopEnter(server_loop);
+      xHttpServerDestroy(server);
+      xEventLoopLeave();
+    }
+    if (client) xHttpClientDestroy(client);
+    if (mux) xHttpMuxDestroy(mux);
+    if (client_loop) {
+      xEventLoopLeave();
+      xEventLoopDestroy(client_loop);
+    }
+    if (server_loop) xEventLoopDestroy(server_loop);
   }
 
   void route(const char *pattern, xHttpDoneFunc on_done, void *arg = nullptr) {
@@ -310,6 +311,41 @@ protected:
     conf.on_done        = on_done;
     conf.arg            = arg;
     ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  }
+
+  std::string url(const std::string &path) {
+    return "https://localhost:" + std::to_string(tls_port) + path;
+  }
+};
+
+class HttpsIntegrationTest : public HttpsLoopTest {
+protected:
+  std::string cert_path;
+  std::string key_path;
+  std::string ca_cert_path;
+  EchoBodyCtx echo_ctx;
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(HttpsLoopTest::SetUp());
+
+    /* Generate self-signed certificate (use PID suffix to avoid conflicts) */
+    std::string suffix = std::to_string(getpid());
+    cert_path          = "/tmp/xhttps_test_cert_" + suffix + ".pem";
+    key_path           = "/tmp/xhttps_test_key_" + suffix + ".pem";
+    ca_cert_path       = cert_path; /* self-signed: CA = cert itself */
+
+    std::string cmd = "openssl req -x509 -newkey rsa:2048 -keyout " + key_path + " -out " +
+                      cert_path +
+                      " -days 1 -nodes -subj '/CN=localhost' "
+                      "-addext subjectAltName=DNS:localhost 2>/dev/null";
+    int ret = system(cmd.c_str());
+    ASSERT_EQ(ret, 0) << "Failed to generate self-signed certificate";
+  }
+
+  void TearDown() override {
+    HttpsLoopTest::TearDown();
+    unlink(cert_path.c_str());
+    unlink(key_path.c_str());
   }
 
   void route_with_data(const char *pattern, xHttpDataFunc on_data, xHttpDoneFunc on_done,
@@ -322,22 +358,6 @@ protected:
     ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
   }
 
-  void start_server_loop() {
-    loop_running = true;
-    loop_thread  = std::thread([this]() {
-      xEventLoopEnter(server_loop);
-      while (loop_running.load()) {
-        xEventLoopRun(server_loop, X_RUN_ONCE);
-      }
-      xEventLoopLeave();
-    });
-  }
-
-  void stop_server_loop() {
-    loop_running = false;
-    if (loop_thread.joinable()) loop_thread.join();
-  }
-
   /** Start TLS server and background event loop. */
   void listen_tls_and_start(int verify_client = 0) {
     xTlsConf config = {};
@@ -346,15 +366,7 @@ protected:
     if (verify_client == 0) config.skip_verify = 1;
     if (verify_client > 0) config.ca = ca_cert_path.c_str();
 
-    xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &config);
-    ASSERT_EQ(err, xErrno_Ok) << "Failed to listen TLS on port " << tls_port;
-    start_server_loop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-
-  /** Build the HTTPS URL for a given path. */
-  std::string url(const std::string &path) {
-    return "https://localhost:" + std::to_string(tls_port) + path;
+    start_server(config);
   }
 
   /** Create (or recreate) the client with the given TLS config. */
@@ -388,7 +400,7 @@ protected:
 
 TEST_F(HttpsIntegrationTest, GetWithSkipVerify) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   RespCtx          ctx{};
@@ -408,12 +420,60 @@ TEST_F(HttpsIntegrationTest, GetWithSkipVerify) {
   EXPECT_EQ(ctx.body, "Hello HTTPS!");
 }
 
+TEST_F(HttpsIntegrationTest, AdoptTlsListenerAndDrainFromRequestHandler) {
+  route(
+    "GET /finish",
+    [](xHttpCtx *ctx, void *arg) {
+      EXPECT_EQ(xHttpServerShutdown(static_cast<xHttpServer>(arg), nullptr, nullptr), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxSend(ctx, "finished", 8), xErrno_Ok);
+    },
+    server);
+
+  const char *protocols[] = {"h2", "http/1.1", nullptr};
+  xTlsConf    config      = {};
+  config.cert             = cert_path.c_str();
+  config.key              = key_path.c_str();
+  config.skip_verify      = 1; // One-way TLS. The client verifies the local server certificate.
+  config.alpn             = protocols;
+  xTcpListenerConf conf   = {};
+  conf.tls_ctx            = xTlsCtxCreate(&config);
+  ASSERT_NE(conf.tls_ctx, nullptr);
+  xEventLoopEnter(server_loop);
+  auto unexpected = [](xTcpListener, xTcpConn tcp, const sockaddr *, socklen_t, void *) {
+    xTcpConnClose(tcp);
+    ADD_FAILURE() << "HTTP should own the listener";
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, &conf, unexpected, nullptr);
+  xTlsCtxDestroy(conf.tls_ctx);
+  EXPECT_EQ(xTcpListenerSetCallback(listener, nullptr, nullptr), xErrno_InvalidArg);
+  auto rc = xHttpServerListenOn(server, listener);
+  if (rc != xErrno_Ok) xTcpListenerDestroy(listener);
+  tls_port = xHttpServerPort(server);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+  ASSERT_GT(tls_port, 0);
+  run_server();
+
+  client_set_ca(ca_cert_path);
+  RespCtx          response{};
+  auto             target = url("/finish");
+  xHttpRequestConf req    = {};
+  req.url                 = target.c_str();
+  req.on_data             = on_data_collect;
+  req.on_done             = on_resp;
+  ASSERT_EQ(xHttpClientGet(client, &req, &response), xErrno_Ok);
+  run_until(client_loop, response.done, 5000);
+  ASSERT_TRUE(response.done);
+  EXPECT_EQ(response.curl_code, 0);
+  EXPECT_EQ(response.status_code, 200);
+  EXPECT_EQ(response.body, "finished");
+}
+
 /* ── HTTPS POST with skip_verify ───────────────────────────────────────── */
 
 TEST_F(HttpsIntegrationTest, PostWithSkipVerify) {
-  EchoBodyCtx echo_ctx;
   route_with_data("POST /echo", echo_on_data, echo_handler, &echo_ctx);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   RespCtx     ctx{};
@@ -440,9 +500,8 @@ TEST_F(HttpsIntegrationTest, PostWithSkipVerify) {
 /* ── HTTPS Do (generic) with custom headers ────────────────────────────── */
 
 TEST_F(HttpsIntegrationTest, DoWithCustomHeaders) {
-  EchoBodyCtx echo_ctx;
   route_with_data("PUT /data", echo_on_data, echo_handler, &echo_ctx);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   RespCtx     ctx{};
@@ -482,7 +541,7 @@ TEST_F(HttpsIntegrationTest, DoWithCustomHeaders) {
 #if 0  /* disabled: server TLS streaming not yet supported */
 TEST_F(HttpsIntegrationTest, SseOverHttps) {
   route("GET /events", sse_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   SseCtx ctx;
@@ -509,7 +568,7 @@ TEST_F(HttpsIntegrationTest, SseOverHttps) {
 /* ── HTTPS with correct CA path (no skip_verify) ────────────────────── */
 TEST_F(HttpsIntegrationTest, GetWithCorrectCaPath) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   /* Use the self-signed cert as CA — should pass verification */
   client_set_ca(ca_cert_path);
@@ -535,7 +594,7 @@ TEST_F(HttpsIntegrationTest, GetWithCorrectCaPath) {
 
 TEST_F(HttpsIntegrationTest, SelfSignedCertRejectedWithoutSkipVerify) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   /* Default TLS config: verify enabled, system CA bundle.
    * Self-signed cert won't be in system CA → handshake should fail.
@@ -563,7 +622,7 @@ TEST_F(HttpsIntegrationTest, SelfSignedCertRejectedWithoutSkipVerify) {
 
 TEST_F(HttpsIntegrationTest, WrongCaPathFails) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   /* Point to a non-existent CA file */
   xTlsConf tls = {};
@@ -590,7 +649,7 @@ TEST_F(HttpsIntegrationTest, WrongCaPathFails) {
 
 TEST_F(HttpsIntegrationTest, ConcurrentHttpsRequests) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   constexpr int    N = 5;
@@ -641,13 +700,8 @@ TEST_F(HttpsIntegrationTest, ConcurrentHttpsRequests) {
 
 /* ── mTLS: server requires client cert, client provides it ─────────────── */
 
-class HttpsMtlsTest : public ::testing::Test {
+class HttpsMtlsTest : public HttpsLoopTest {
 protected:
-  xEventLoop  server_loop = nullptr;
-  xHttpServer server      = nullptr;
-  xHttpMux    mux         = nullptr;
-  uint16_t    tls_port    = 0;
-
   /* Server cert/key */
   std::string server_cert;
   std::string server_key;
@@ -659,30 +713,8 @@ protected:
   /* CA cert (used by both sides) */
   std::string ca_cert;
 
-  std::atomic<bool> loop_running{false};
-  std::thread       loop_thread;
-
-  xEventLoop  client_loop = nullptr;
-  xHttpClient client      = nullptr;
-
   void SetUp() override {
-    server_loop = xEventLoopCreate();
-    ASSERT_NE(server_loop, nullptr);
-    xEventLoopEnter(server_loop);
-
-    mux = xHttpMuxCreate();
-    ASSERT_NE(mux, nullptr);
-
-    xHttpServerConf sconf = {};
-    sconf.resolve         = xHttpMuxResolve;
-    sconf.router          = mux;
-    sconf.idle_timeout_ms = 60000;
-    server                = xHttpServerCreate(&sconf);
-    ASSERT_NE(server, nullptr);
-    xEventLoopLeave();
-
-    tls_port = find_free_port();
-    ASSERT_NE(tls_port, 0);
+    ASSERT_NO_FATAL_FAILURE(HttpsLoopTest::SetUp());
 
     /* Generate CA key + cert (use PID suffix to avoid conflicts) */
     std::string suffix = std::to_string(getpid());
@@ -707,8 +739,9 @@ protected:
     ret = system(cmd.c_str());
     ASSERT_EQ(ret, 0) << "Failed to generate server CSR";
 
-    cmd = "openssl x509 -req -in " + server_csr + " -CA " + ca_cert + " -CAkey " + ca_key +
-          " -CAcreateserial -out " + server_cert + " -days 1 2>/dev/null";
+    cmd = "echo subjectAltName=DNS:localhost | openssl x509 -req -in " + server_csr + " -CA " +
+          ca_cert + " -CAkey " + ca_key + " -CAcreateserial -out " + server_cert +
+          " -extfile /dev/stdin -days 1 2>/dev/null";
     ret = system(cmd.c_str());
     ASSERT_EQ(ret, 0) << "Failed to sign server certificate";
 
@@ -727,13 +760,6 @@ protected:
     ret = system(cmd.c_str());
     ASSERT_EQ(ret, 0) << "Failed to sign client certificate";
 
-    /* Client setup */
-    client_loop = xEventLoopCreate();
-    ASSERT_NE(client_loop, nullptr);
-    xEventLoopEnter(client_loop);
-    client = xHttpClientCreate(nullptr);
-    ASSERT_NE(client, nullptr);
-
     /* Clean up temp files */
     unlink(ca_key.c_str());
     unlink(server_csr.c_str());
@@ -743,47 +769,12 @@ protected:
   }
 
   void TearDown() override {
-    /* Give the server loop time to finish processing any pending events
-     * (e.g. TLS handshake failure cleanup) before stopping. */
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    loop_running = false;
-    if (loop_thread.joinable()) loop_thread.join();
-    if (client) xHttpClientDestroy(client);
-    /* Destroy server BEFORE loops — xHttpServerDestroy may stop timers */
-    if (server) xHttpServerDestroy(server);
-    if (mux) xHttpMuxDestroy(mux);
-    xEventLoopLeave();
-    if (client_loop) xEventLoopDestroy(client_loop);
-    if (server_loop) xEventLoopDestroy(server_loop);
-
+    HttpsLoopTest::TearDown();
     unlink(server_cert.c_str());
     unlink(server_key.c_str());
     unlink(client_cert.c_str());
     unlink(client_key.c_str());
     unlink(ca_cert.c_str());
-  }
-
-  void route(const char *pattern, xHttpDoneFunc on_done, void *arg = nullptr) {
-    xHttpRouteConf conf = {};
-    conf.pattern        = pattern;
-    conf.on_done        = on_done;
-    conf.arg            = arg;
-    ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
-  }
-
-  void start_server_loop() {
-    loop_running = true;
-    loop_thread  = std::thread([this]() {
-      xEventLoopEnter(server_loop);
-      while (loop_running.load()) {
-        xEventLoopRun(server_loop, X_RUN_ONCE);
-      }
-      xEventLoopLeave();
-    });
-  }
-
-  std::string url(const std::string &path) {
-    return "https://localhost:" + std::to_string(tls_port) + path;
   }
 };
 
@@ -796,10 +787,7 @@ TEST_F(HttpsMtlsTest, MtlsWithClientCert) {
   srv_conf.key      = server_key.c_str();
   srv_conf.ca       = ca_cert.c_str();
 
-  xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &srv_conf);
-  ASSERT_EQ(err, xErrno_Ok);
-  start_server_loop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_NO_FATAL_FAILURE(start_server(srv_conf));
 
   /* Client provides cert + key + CA */
   xTlsConf cli_tls         = {};
@@ -818,7 +806,7 @@ TEST_F(HttpsMtlsTest, MtlsWithClientCert) {
   conf.url              = u.c_str();
   conf.on_data          = on_data_collect;
   conf.on_done          = on_resp;
-  err                   = xHttpClientGet(client, &conf, &ctx);
+  xErrno err            = xHttpClientGet(client, &conf, &ctx);
   ASSERT_EQ(err, xErrno_Ok);
 
   run_until(client_loop, ctx.done, 5000);
@@ -838,10 +826,7 @@ TEST_F(HttpsMtlsTest, MtlsMissingClientCertFails) {
   srv_conf.key      = server_key.c_str();
   srv_conf.ca       = ca_cert.c_str();
 
-  xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &srv_conf);
-  ASSERT_EQ(err, xErrno_Ok);
-  start_server_loop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_NO_FATAL_FAILURE(start_server(srv_conf));
 
   /* Client provides CA but NO client cert */
   xTlsConf cli_tls         = {};
@@ -858,7 +843,7 @@ TEST_F(HttpsMtlsTest, MtlsMissingClientCertFails) {
   conf.url              = u.c_str();
   conf.on_data          = on_data_collect;
   conf.on_done          = on_resp;
-  err                   = xHttpClientGet(client, &conf, &ctx);
+  xErrno err            = xHttpClientGet(client, &conf, &ctx);
   ASSERT_EQ(err, xErrno_Ok);
 
   run_until(client_loop, ctx.done, 5000);
@@ -872,17 +857,17 @@ TEST_F(HttpsMtlsTest, MtlsMissingClientCertFails) {
 /* ── HTTPS with per-request timeout ────────────────────────────────────── */
 
 TEST_F(HttpsIntegrationTest, HttpsRequestTimeout) {
-  listen_tls_and_start();
+  // Complete the local handshake but leave the response pending.
+  route("GET /timeout", [](xHttpCtx *, void *) {});
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   RespCtx ctx{};
 
-  /* Connect to a non-routable IP address to trigger a connect timeout.
-   * 10.255.255.1 is a non-routable address per RFC 1918 that will
-   * cause the TCP SYN to be silently dropped, triggering a timeout. */
+  std::string      endpoint = url("/timeout");
   xHttpRequestConf config;
   memset(&config, 0, sizeof(config));
-  config.url        = "https://10.255.255.1:443/timeout";
+  config.url        = endpoint.c_str();
   config.method     = xHttpMethod_GET;
   config.timeout_ms = 500; /* 500ms timeout */
   config.on_data    = on_data_collect;
@@ -894,7 +879,7 @@ TEST_F(HttpsIntegrationTest, HttpsRequestTimeout) {
   run_until(client_loop, ctx.done, 3000);
 
   ASSERT_TRUE(ctx.done.load()) << "Request did not time out as expected";
-  EXPECT_NE(ctx.curl_code, 0); /* should have timed out */
+  EXPECT_EQ(ctx.curl_code, CURLE_OPERATION_TIMEDOUT);
 }
 
 /* ── HTTPS DoSse (POST SSE) ───────────────────────────────────────────── */
@@ -902,7 +887,7 @@ TEST_F(HttpsIntegrationTest, HttpsRequestTimeout) {
 #if 0  /* disabled: server TLS streaming not yet supported */
 TEST_F(HttpsIntegrationTest, DoSseOverHttps) {
   route("POST /sse", sse_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   SseCtx ctx;
@@ -936,7 +921,7 @@ TEST_F(HttpsIntegrationTest, DoSseOverHttps) {
 /* ── Destroy client with in-flight HTTPS request ────────────────────── */
 TEST_F(HttpsIntegrationTest, DestroyWithInflightHttpsRequest) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
   client_skip_verify();
 
   std::atomic<bool> cb_called{false};
@@ -964,7 +949,7 @@ TEST_F(HttpsIntegrationTest, DestroyWithInflightHttpsRequest) {
 
 TEST_F(HttpsIntegrationTest, ResetTlsConfigBetweenRequests) {
   route("GET /hello", echo_handler, nullptr);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   /* First request: skip verify → should succeed */
   {

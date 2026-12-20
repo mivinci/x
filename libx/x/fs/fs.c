@@ -7,6 +7,8 @@
  */
 #include "fs.h"
 
+#include "fs_private.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,14 +16,11 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <x/base/event.h>
-
 /* ───────────────────── Worker ───────────────────── */
 
-static void *fs_worker(void *arg) {
-  xFsReq *r = (xFsReq *)arg;
-  int     fd;
-  char   *npath = NULL; /* for rename: new path */
+void fs_execute(xFsReq *r) {
+  int   fd;
+  char *npath = NULL; /* for rename: new path */
 
   switch (r->op) {
   case xFsOpOpen:
@@ -31,6 +30,7 @@ static void *fs_worker(void *arg) {
     break;
 
   case xFsOpClose:
+    r->done = true;
     if (r->file) {
       fd        = (int)(intptr_t)r->file;
       r->retval = close(fd);
@@ -120,36 +120,4 @@ static void *fs_worker(void *arg) {
     r->retval = -1;
     break;
   }
-  return NULL;
-}
-
-/* ───────────────────── Async done callback ───────────────────── */
-
-static void fs_done(void *arg, void *result) {
-  (void)result;
-  xFsReq *r = (xFsReq *)arg;
-  if (r->cb) r->cb(r);
-}
-
-/* ───────────────────── Public API ───────────────────── */
-
-xErrno xFsReqSubmit(xFsReq *req) {
-  if (!req) return xErrno_InvalidArg;
-
-  if (!req->cb) {
-    /* Synchronous: run directly on calling thread */
-    fs_worker(req);
-    return req->result;
-  }
-
-  /* Async: offload to thread pool */
-  xWork w = xWorkSubmit(NULL, fs_worker, fs_done, NULL, req);
-  if (!w) return xErrno_NoMemory;
-  req->_work = w;
-  return xErrno_Pending;
-}
-
-xErrno xFsReqCancel(xFsReq *req) {
-  if (!req || !req->_work) return xErrno_InvalidArg;
-  return xWorkCancel((xWork)req->_work);
 }

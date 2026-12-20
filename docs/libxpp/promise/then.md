@@ -1,113 +1,105 @@
-# then() — Chaining & Auto-Flatten
+# Chaining promises with `then()`
 
-[← Promise\<T\>](README.md)
+[← Promise\<T\>](./)
 
-`then()` is the primary chaining mechanism for `Promise<T>`. It transforms a resolved value into a new `Promise`, with automatic flattening.
+`then(fn)` consumes its input promise and returns a new promise for the result of `fn`. The callback runs when a consumer polls the chain and the input is ready. Drive the chain with `.await()` at a synchronous entry point, return it from a task, pass it to `xpp::spawn` or use `co_await` in C++20.
 
-## Basic chaining — `.await()`
+## Transform a value
+
+The callback receives the input value. For a `Promise<void>` it takes no arguments. A `Promise<xpp::Void>` carries an explicit `xpp::Void` value, so its callback takes one argument. A callback that returns `void` produces a `Promise<void>` that signals completion.
 
 ```cpp
-xpp::resolve(10)
-    .then([](int x) { return x * 2; })   // Promise<int>
-    .then([](int x) { return x + 1; })   // Promise<int>
-    .then([](int x) {                     // Promise<void>
-        printf("result: %d\n", x);
+#include <cassert>
+#include <string>
+#include <xpp/promise.h>
+
+int main() {
+    std::string message;
+    xpp::Promise<void> done = xpp::resolve(10)
+        .then([](int x) { return x * 2; })
+        .then([](int x) { return std::to_string(x + 1); })
+        .then([&message](std::string text) { message = text; });
+    assert(message.empty());
+    done.await();
+    assert(message == "21");
+}
+```
+
+Use `.discard()` when only completion and exceptions matter. It consumes the source and returns a `Promise<void>`, including when the source already has type `Promise<void>`.
+
+## Return another promise
+
+A callback returning `Promise<U>` produces a chain of type `Promise<U>`. The chain polls the inner promise until it completes. This lets the owner loop run other work while the inner operation is pending.
+
+```cpp
+#include <cassert>
+#include <xpp/promise.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    xpp::Promise<int> answer = xpp::resolve(21).then([](int x) {
+        return xpp::after(1).then([x] { return 2 * x; });
     });
-// final chain: Promise<void>
+    int value = answer.await();
+    assert(value == 42);
+}
 ```
 
-Each `.then()` adds one link to the chain. The chain only starts running when the root promise (here `resolve(10)`) is polled by the event loop.
+A synchronous `.await()` inside the callback throws `xpp::BlockingAwaitError` before polling. See [Waiting for a promise](await.md).
 
-## Auto-Flatten
+## Derive two values from one input
 
-If a `.then()` callback returns a `Promise<U>`, the result is flattened to `Promise<U>` — not `Promise<Promise<U>>`. This is the same behavior as Rust's `Future::and_then` and JavaScript's `Promise.then`.
+Each promise has a single consumer. After `root.then(...)`, `root` is empty. Compute both results in one callback if they share the same input.
 
 ```cpp
-Promise<User> fetch_user(int id) { /* ... */ }
-Promise<Order> fetch_order(User &u) { /* ... */ }
+#include <cassert>
+#include <utility>
+#include <xpp/promise.h>
 
-Promise<Order> order = resolve(42)
-    .then([](int id) { return fetch_user(id); })   // → Promise<User> (flattened)
-    .then([](User u) { return fetch_order(u); });   // → Promise<Order> (flattened)
+int main() {
+    auto root = xpp::resolve(7);
+    auto both = root.then([](int x) { return std::make_pair(2 * x, 3 * x); });
+    assert(!root);
+    auto values = both.await();
+    assert(values.first == 14 && values.second == 21);
+}
 ```
 
-Without auto-flatten, the result would be `Promise<Promise<User>>` — requiring `.then().then()` to unwrap. With it, you write a flat chain.
+Calling `.then()` on an empty promise throws `std::logic_error` immediately. Returning an empty promise from a callback raises `std::logic_error` when the chain reaches that callback.
 
-## Type transformations
+## Handle a domain error
+
+A `Result<T, E>` reaches the next callback as a value. The last callback below handles both outcomes and returns an `int`.
 
 ```cpp
-Promise<std::string> msg = resolve(10)
-    .then([](int x)  { return x * 2; })            // Promise<int>
-    .then([](int x)  { return std::to_string(x); }); // Promise<std::string>
+#include <cassert>
+#include <xpp/promise.h>
+#include <xpp/result.h>
+
+enum class MathError { DivideByZero };
+using Quotient = xpp::Result<int, MathError>;
+
+xpp::Promise<int> compute(int divisor) {
+    return xpp::resolve(divisor)
+        .then([](int x) -> Quotient {
+            if (x == 0) return Quotient(xpp::err, MathError::DivideByZero);
+            return Quotient(xpp::ok, 100 / x);
+        })
+        .then([](Quotient result) {
+            return result.is_ok() ? result.unwrap() * 2 : 0;
+        });
+}
+
+int main() {
+    int value = compute(4).await();
+    int fallback = compute(0).await();
+    assert(value == 50 && fallback == 0);
+}
 ```
 
-Each `.then(fn)` turns `Promise<T>` into `Promise<decltype(fn(T))>`. The compiler tracks types through the entire chain.
+A thrown exception skips later callbacks and reaches the consumer. See [Error handling](error.md).
 
-## Void handling
+## Allocation
 
-```cpp
-Promise<> p = resolve(10)
-    .then([](int x) { printf("%d\n", x); });
-// p is Promise<void>
-```
-
-## then() is non-mutating
-
-Each `.then()` call returns a **new** `Promise` — the original is untouched. This means you can fork a chain into multiple consumers:
-
-```cpp
-auto root     = fetch_value();
-auto doubled  = root.then([](int x) { return x * 2; });
-auto tripled  = root.then([](int x) { return x * 3; });
-```
-
-## Error handling
-
-There's no built-in `catch` method. Errors are propagated through the chain as regular values using `Result<T, E>`:
-
-```cpp
-Promise<Result<int, MyError>> compute = resolve(42)
-    .then([](int x) -> Result<int, MyError> {
-        if (x == 0) return err(MyError::DivideByZero);
-        return ok(100 / x);
-    })
-    .then([](Result<int, MyError> r) {
-        return r.is_ok() ? r.unwrap() * 2 : 0;
-    });
-```
-
-## Arenas: allocation model
-
-Each `.then()` chain shares a 256-byte bump allocator (arena). Promise nodes are allocated from this arena, not individually heap-allocated. This means a 10-link chain is a single `malloc` (the arena) rather than 10 separate allocations. Nodes that overflow the arena fall back to heap transparently.
-
-## Driving the chain
-
-Chains are lazy — nothing runs until polled. Use `.await()` to drive the chain to completion on the current thread:
-
-```cpp
-int result = resolve(10)
-    .then([](int x) { return x * 2; })
-    .await();
-// result == 20
-```
-
-## then() vs .await() vs co_await
-
-These three are equivalent:
-
-```cpp
-// C++11: then() + .await()
-Promise<int> p = fetch_value()
-    .then([](int x) { return x * 2; });
-
-// C++11 + fiber: .await()
-int val = xpp::fiber([]() {
-    int x = fetch_value().await();
-    return x * 2;
-}).await();
-
-// C++20: co_await
-Promise<int> p = async_compute();  // inside: int x = co_await fetch_value(); co_return x * 2;
-```
-
-All produce the same `Promise<int>` backed by the same `poll()` mechanism.
+The initial node has its own heap allocation. Small continuation nodes can share a 256-byte arena. A node that exceeds the available space or requires stronger alignment gets a separate allocation. The chain owns its dependencies through completion or cancellation. See [Promise internals](internals.md#chainpromisenode).

@@ -20,9 +20,9 @@ Key properties:
 
 1. **Same shape as Rc.** `Arc<T>` mirrors `Rc<T>` in API and layout. The only difference is `std::atomic<size_t>` instead of plain `size_t`, plus the atomic operations with the memory order discipline below.
 
-2. **Proven memory order.** The acquire/release pattern is the same one used by Rust's libstd, `triomphe`, and `boost::atomic_shared_ptr` — battle-tested across millions of crates and deployments.
+2. **Reference counts.** Strong owners keep the value alive. Weak owners keep the control block alive after the final strong owner destroys the value.
 
-3. **Fence-on-drop, not fence-everywhere.** Clone uses `memory_order_relaxed` (no synchronisation needed for mere ownership transfer). Only the thread that actually destroys `T` or frees the inner pays the `acquire` fence cost. All other threads pay only `fetch_add`/`fetch_sub` — the cheapest atomic RMW the hardware offers.
+3. **Ordering on drop.** Clones increment their count with `memory_order_relaxed`. Drops decrement it with `memory_order_acq_rel`, so the final owner observes prior releases before destroying the value or freeing the control block.
 
 4. **CAS upgrade.** `ArcWeak::upgrade()` uses a compare-exchange loop rather than a check-then-increment (which would race with another thread's drop). This is the canonical lock-free pattern for weak-to-strong conversion.
 
@@ -35,12 +35,12 @@ graph TD
     subgraph "Thread A"
         A1["Arc&lt;T&gt;::make()"]
         A2["Arc&lt;T&gt; clone — fetch_add(1, relaxed)"]
-        A3["Arc&lt;T&gt; drop — fetch_sub(1, release)"]
+        A3["Arc&lt;T&gt; drop — fetch_sub(1, acq_rel)"]
     end
 
     subgraph "Thread B"
         B1["Arc&lt;T&gt; clone — fetch_add(1, relaxed)"]
-        B2["Arc&lt;T&gt; drop — fetch_sub(1, release)"]
+        B2["Arc&lt;T&gt; drop — fetch_sub(1, acq_rel)"]
         B3["ArcWeak::upgrade() — CAS loop on strong"]
     end
 
@@ -62,12 +62,10 @@ graph TD
     B3 --> S
 
     subgraph "Final Drop (either thread)"
-        D["strong.fetch_sub(1, release) == 1"]
-        F1["atomic_thread_fence(acquire)"]
+        D["strong.fetch_sub(1, acq_rel) == 1"]
         DT["~T()"]
-        DW["weak -= 1 → if 0: ::operator delete"]
-        D --> F1
-        F1 --> DT
+        DW["Drop implicit weak reference and free block if last"]
+        D --> DT
         DT --> DW
     end
 
@@ -80,11 +78,9 @@ graph TD
 | Operation | Ordering | Rationale |
 | --- | --- | --- |
 | `strong.fetch_add(1)` (clone) | `relaxed` | No synchronisation; ownership alone carries no happens-before |
-| `strong.fetch_sub(1)` (drop) | `release` | All previous writes to `T` must be visible to the destroying thread |
-| When `strong` hits 0 | `atomic_thread_fence(acquire)` | Pair with every prior owner's release so `~T()` sees all writes |
+| `strong.fetch_sub(1)` (drop) | `acq_rel` | The last owner acquires prior releases before calling `~T()` |
 | `weak.fetch_add(1)` (clone) | `relaxed` | Same as strong clone |
-| `weak.fetch_sub(1)` (drop) | `release` | Pair with acquire fence in deallocator |
-| When `weak` hits 0 | `atomic_thread_fence(acquire)` | Pair with every prior weak drop |
+| `weak.fetch_sub(1)` (drop) | `acq_rel` | The last weak owner acquires prior releases before deallocation |
 | `ArcWeak::upgrade()` CAS | `acquire` on success, `relaxed` on failure | Success must sync with prior strong drops |
 
 ## API Reference
@@ -125,10 +121,13 @@ Same niche optimization as `Option<Rc<T>>`: `nullptr` = `None`, `sizeof == sizeo
 | Category | Signature | Description |
 | --- | --- | --- |
 | **From Arc** | `Option(const Arc<T>&)`, `Option(Arc<T>&&)` | Some, +1 strong or move |
-| **Unwrap** | `opt.unwrap()` → `Arc<T>` (rvalue) | Takes ownership; panics on None |
+| **Unwrap** | `std::move(opt).unwrap()` → `Arc<T>` | Takes ownership; panics on None |
 | **Take** | `opt.take()` → `Arc<T>` | Moves value out, leaves None |
 
 ## Usage Examples
+
+The examples use `<xpp/arc.h>`, `<cassert>`, `<functional>`, `<mutex>`,
+`<string>`, `<thread>`, `<vector>` and `using namespace xpp;`.
 
 ### Cross-thread ownership
 
@@ -136,19 +135,18 @@ Same niche optimization as `Option<Rc<T>>`: `nullptr` = `None`, `sizeof == sizeo
 auto shared = Arc<std::string>::make("hello");
 
 std::thread t([shared]() {               // copy — strong += 1 (relaxed)
-    EXPECT_EQ(*shared, "hello");
-    // shared dropped here — strong -= 1 (release)
+    assert(*shared == "hello");
 });
 
 t.join();
-EXPECT_EQ(shared.strong_count(), 1);     // only the outer handle remains
+assert(shared.strong_count() == 1);
 ```
 
 ### Publisher-subscriber with ArcWeak (the canonical use)
 
 ```cpp
 struct Subscriber {
-    virtual void on_event(const std::string&) = 0;
+    std::function<void(const std::string&)> on_event;
 };
 
 class Publisher {
@@ -157,47 +155,54 @@ class Publisher {
 
 public:
     void subscribe(const Arc<Subscriber>& s) {
-        std::lock_guard lk(m_lock);
+        std::lock_guard<std::mutex> lk(m_lock);
         m_subs.push_back(Arc<Subscriber>::downgrade(s));
     }
 
     void publish(const std::string& event) {
-        std::lock_guard lk(m_lock);
-        auto write = m_subs.begin();
-        for (auto& w : m_subs) {
-            if (auto s = w.upgrade()) {
-                s.unwrap()->on_event(event);     // safe — own a strong ref
-                *write++ = std::move(w);
+        std::vector<Arc<Subscriber>> live;
+        {
+            std::lock_guard<std::mutex> lk(m_lock);
+            auto write = m_subs.begin();
+            for (auto it = m_subs.begin(); it != m_subs.end(); ++it) {
+                if (auto s = it->upgrade()) {
+                    live.push_back(std::move(s).unwrap());
+                    if (write != it) *write = std::move(*it);
+                    ++write;
+                }
             }
-            // else: subscriber already dropped — skip and compact
+            m_subs.erase(write, m_subs.end());
         }
-        m_subs.erase(write, m_subs.end());
+        // A callback can subscribe again without holding the mutex.
+        for (auto& s : live) s->on_event(event);
     }
 };
 ```
 
-### ArcWeak::upgrade races correctly
+### Upgrading a weak reference
+
+An upgrade that wins the race with the last strong release keeps the
+object alive. Once the strong count reaches zero, `upgrade()` returns
+`None`. A scope makes that ordering deterministic.
 
 ```cpp
-// Thread A                               // Thread B
-auto s = Arc<int>::make(42);              
-auto w = Arc<int>::downgrade(s);
-                                          // last Arc drops here:
-                                          //   strong goes 1→0 → ~T()
-                                          //   inner stays (weak > 0)
-auto opt = w.upgrade();                   
-// opt is None ✓ — the CAS saw strong==0 before bumping
-// No use-after-free because the inner block is still live
+ArcWeak<int> weak;
+{
+    auto owner = Arc<int>::make(42);
+    weak = Arc<int>::downgrade(owner);
+    assert(weak.upgrade().is_some());
+}
+assert(weak.upgrade().is_none());
 ```
 
 ### Niche-optimized Option
 
 ```cpp
-static_assert(sizeof(Option<Arc<int>>) == sizeof(int*));
+static_assert(sizeof(Option<Arc<int>>) == sizeof(int*), "one pointer");
 
 Option<Arc<int>> opt = Arc<int>::make(42);
 Arc<int> taken = std::move(opt).unwrap();          // move out, no double-count
-EXPECT_TRUE(opt.is_none());
+assert(opt.is_none());
 ```
 
 ## Comparison
@@ -221,16 +226,17 @@ EXPECT_TRUE(opt.is_none());
 ### ArcInner layout
 
 ```cpp
-template <class T, class Allocator, bool UseEbo = /* is_empty<Allocator> && !is_final */>
+template <class T, class Allocator,
+          bool UseEbo = std::is_empty<Allocator>::value && !xpp::_::is_final<Allocator>::value>
 struct ArcInner {
     std::atomic<size_t> strong;
     std::atomic<size_t> weak;
     T                   value;
-    Allocator               alloc;     // non-EBO: stored as member
+    Allocator           alloc;
 };
 
 template <class T, class Allocator>
-struct ArcInner<T, Allocator, /* UseEbo = */ true> : private Allocator {
+struct ArcInner<T, Allocator, true> : private Allocator {
     std::atomic<size_t> strong;
     std::atomic<size_t> weak;
     T                   value;     // EBO: Allocator inherited as base, 0 bytes
@@ -245,18 +251,21 @@ The `Allocator` is stored in `ArcInner` (not in the `Arc` handle) so `sizeof(Arc
 
 When thread A clones an Arc and sends it to thread B via a channel (or any synchronized handoff), the channel itself provides the happens-before — not the clone's `fetch_add`. The relaxed increment is therefore safe: no thread reads `T` until it has received the Arc through a properly synchronized channel, at which point the channel's release/acquire pair (or mutex unlock/lock) has already established visibility of all prior writes to `T`.
 
-The only thread that needs `acquire` on the *count* is the one that destroys `T` — because it must see writes from every prior owner, and those writes were released via the counter's `fetch_sub(release)` on drop, not via any external channel.
+Each decrement uses `fetch_sub(1, std::memory_order_acq_rel)`. This orders the final destruction after earlier owners' accesses and makes the synchronization visible to ThreadSanitizer.
 
 ### CAS in upgrade()
 
 ```cpp
-Option<Arc<T>> upgrade() const noexcept {
-    if (!m_inner) return Option<Arc<T>>();
-    size_t s = m_inner->strong.load(relaxed);
+Option<Arc<T, Allocator>> upgrade() const noexcept {
+    if (!m_inner) return none;
+    size_t s = m_inner->strong.load(std::memory_order_relaxed);
     for (;;) {
-        if (s == 0) return Option<Arc<T>>();
-        if (m_inner->strong.compare_exchange_weak(s, s+1, acquire, relaxed)) {
-            // ...construct Some(Arc) directly...
+        if (s == 0) return none;
+        if (m_inner->strong.compare_exchange_weak(s, s + 1, std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+            Option<Arc<T, Allocator>> out;
+            out.m_inner = m_inner;
+            return out;
         }
     }
 }
@@ -271,9 +280,9 @@ The CAS loop is necessary because between the load and the increment, another th
 ### Sized asserts
 
 ```cpp
-static_assert(sizeof(Arc<int>)           == sizeof(int*));
-static_assert(sizeof(Option<Arc<int>>)    == sizeof(int*));
-static_assert(sizeof(ArcWeak<int>)        == sizeof(int*));
+static_assert(sizeof(Arc<int>)           == sizeof(int*), "one pointer");
+static_assert(sizeof(Option<Arc<int>>)    == sizeof(int*), "one pointer");
+static_assert(sizeof(ArcWeak<int>)        == sizeof(int*), "one pointer");
 ```
 
-All three collapsed to a single pointer — no hidden allocations, no control block indirection.
+Each handle stores a single pointer to the shared allocation.

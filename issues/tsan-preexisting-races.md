@@ -1,6 +1,6 @@
 # Issue: libx C 层预存数据竞争 —— TSan lane 首次全量运行暴露（timer / xnet / xp2p）
 
-> 状态：open（未修复；TSan CI lane 已限定 `-L xpp` 范围规避，见 `.github/workflows/ci.yml` tsan job）
+> 2026-12-20 更新。#1、#2 和 #4 已修复，#3 在本轮两平台复测中未复现。Linux 和 macOS 的 TSan CI 已改为运行完整测试集。
 > 来源：2026-08-24 TSan 首次接入（`scripts/test-mac.sh --tsan` / CI tsan lane）后的全量运行
 > 关联：`issues/mpsc-single-slot-waiter-race.md`（同日已修：xpp sync 模块 + promise 核心 + Enter/Leave 嵌套链，全部清零）
 
@@ -27,9 +27,15 @@ xpp 层问题外，libx C 层暴露以下**预存**竞争（均非本次改动�
 - `mpsc.c` 发布点、`done_head`/`loop_alive` 读、`list.h` Node::next——
   见 mpsc issue 修复记录。
 
-## 未修复清单
+## 逐项记录
 
-### 1. `loop->stopped` 普通字段（小修）
+### 1. `loop->stopped` 普通字段（已修复）
+
+2026-12-19 更新：`xEventLoopStop` 以 release 写入停止标志并唤醒后端，驱动循环以 acquire 读取。
+只有最外层的普通运行会交换并清除停止标志。嵌套 `X_RUN_WAIT` 留给外层消费。
+绑定栈也补齐了超过 32 层的恢复路径，97 层交替绑定的回归在修复前首次退出就会恢复错误的 loop。
+
+原始记录如下。
 
 `xEventLoopStop`（任意线程，event_run.c:267 写）vs `xEventLoopRun`
 （loop 线程，:233/:238/:255 读 + :256 复位）。原子化（xAtomicLoad/Store）
@@ -37,7 +43,14 @@ xpp 层问题外，libx C 层暴露以下**预存**竞争（均非本次改动�
 注：无符号构建时期归到 "timer 内部" 的部分警告实为此项（`xEventLoopStop`
 vs `Run`），修复此项预计可清 xbase 大部分剩余警告。
 
-### 2. timer 跨线程 stop 的判断缺陷（设计级）
+### 2. timer 跨线程 stop 的判断缺陷（已修复）
+
+2026-12-19 更新：定时器记录注册线程，跨线程停止先在注册表里查找唯一 ID，
+保护 loop 直到投递和唤醒完成，随后由所属线程重新校验 ID 并操作堆或就绪链表。
+槽位复用不会让旧停止请求误删新定时器。macOS kqueue 和 Linux ARM64 epoll
+的独立 TSan 构建各通过 187 个 `Event*:BuiltinTimer*:Timer.*:Task*:Fiber*` 用例。
+
+原始记录如下。
 
 `xTimerStop` 用 `xEventLoopCurrent() != timer->loop`（**TLS 绑定**）判断
 能否走直接路径（event_timer.c:73）。worker 线程 `xEventLoopEnter(loop)` 后
@@ -47,14 +60,20 @@ timer 堆**——原子化字段不解决堆操作，需要"loop 属主线程"�
 （loop->owner tid 由 Run 设置）或强制 post 路径。
 复现：`BuiltinTimerConcurrent_CrossThreadStopStress`（xbase_test）。
 
-### 3. xnet：14 个警告（未排查）
+### 3. xnet 的 14 个历史警告（当前未复现）
 
-`./build-tsan/libx/x/net/xnet_test` 全量跑可见。预计 TCP/TLS/DNS 内部
-同类问题（普通字段跨线程 + 事件回调路径），需逐个排查。
+当前实现的 `xnet_test` 在 macOS Apple Clang、Linux GCC 14 和 Linux Clang 19
+的 TSan 全量运行中均通过。历史记录缺少原始调用栈，无法把 14 个警告逐一归因。
+保留这一记录，后续由完整测试集持续覆盖。
 
-### 4. xp2p：2 个警告（未排查）
+### 4. xp2p 的模拟服务器关闭顺序（已修复）
 
-`./build-tsan/libx/x/p2p/xp2p_test`。ICE/DTLS/SCTP 栈，未排查。
+Linux TSan 在 `nat_probe_test.cpp` 复现了同一处关闭顺序引发的 5 份报告。
+`ScriptedStunServer::Stop()` 关闭套接字并改写 `fd_` 时，接收线程仍在调用
+`recvfrom`。三个按序返回端口的测试现在复用 `MockStunServer`，通过管道唤醒
+`poll`，等待线程退出后再关闭文件描述符。端口表用尽时沿用最后一个端口。
+macOS 和 Linux 的 `xp2p_test` 都已通过 TSan。运行 ICE 用例的环境需要一个
+启用的非回环网卡，独立 Linux 虚拟机可以使用 dummy 接口。
 
 ### 5. allocator_test 与 TSan 分配器（非竞态，已处理）
 
@@ -62,21 +81,13 @@ timer 堆**——原子化字段不解决堆操作，需要"loop 属主线程"�
 abort。已在脚本 `TSAN_OPTIONS` 加 `allocator_may_return_null=1`
 （超大分配返回 null，测试按分配失败路径处理）。
 
-## 修复路径建议
-
-1. 先做 #1（原子化 stopped，xbase 里 4/5 个警告随之消失）
-2. #2 需要设计决策（owner-thread 概念 vs 一律 post），单独评估
-3. #3/#4 用 `zsh scripts/test-mac.sh -t openssl -B build-tsan --tsan` +
-   逐模块跑（构建已支持），每清零一个模块把 TSan lane 范围扩大
-4. 全部清零后移除 CI tsan job 的 `-L xpp` 过滤
-
 ## 复现
 
 ```bash
 zsh scripts/test-mac.sh -t openssl -j $(sysctl -n hw.ncpu) -B build-tsan --tsan   # 全量
-cd build-tsan && ctest -L xpp --output-on-failure                                  # 当前 lane 范围（绿）
-./libx/x/base/xbase_test 2>&1 | grep -A 12 "WARNING: ThreadSanitizer"              # #1/#2
-./libx/x/net/xnet_test 2>&1 | grep -A 12 "WARNING: ThreadSanitizer"               # #3
+export TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1
+ctest --test-dir build-tsan --output-on-failure
+ctest --test-dir build-tsan -R '^(xbase|xnet|xp2p)_test$' --output-on-failure
 ```
 
 ## CI 记录（2026-08-25）

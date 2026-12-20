@@ -5,9 +5,12 @@
  *
  * mpsc_test.cpp — Tests for xpp::sync::mpsc.
  */
+#include <future>
+#include <stdexcept>
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <xpp/executor.h>
 #include <xpp/promise.h>
 #include <xpp/spawn.h>
 #include <xpp/sync/mpsc.h>
@@ -93,6 +96,255 @@ TEST(MpscTest, BufferFullRetryValueCorrect) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   do_buffer_full_retry_value_correct().await();
+}
+
+TEST(MpscTest, AbortingNotifiedWriterReleasesNextWriter) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = xpp::sync::mpsc::channel<int>(1);
+  ASSERT_TRUE(tx.try_send(0).is_ok());
+  auto executor = xpp::Executor::current();
+  auto first    = executor.spawn([&] { return tx.send(1); });
+  auto second   = executor.spawn([&] { return tx.send(2); });
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_EQ(rx.try_recv().unwrap(), 0);
+  first.abort();
+  EXPECT_THROW(first.join().await(), xpp::TaskCancelled);
+  loop.run(xpp::RunMode::NoWait);
+  auto result = rx.try_recv();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 2);
+  second.join().await();
+}
+
+TEST(MpscTest, SenderAssignmentClosesOnlyTheReplacedChannel) {
+  auto a  = xpp::sync::mpsc::channel<int>(1);
+  auto b  = xpp::sync::mpsc::channel<int>(1);
+  a.first = std::move(b.first);
+  EXPECT_EQ(a.second.try_recv().unwrap_err(), xpp::sync::mpsc::TryRecvError::Closed);
+  EXPECT_TRUE(a.first.try_send(1).is_ok());
+  EXPECT_EQ(b.second.try_recv().unwrap(), 1);
+
+  auto c = xpp::sync::mpsc::channel<int>();
+  auto d = xpp::sync::mpsc::channel<int>();
+  { auto copy = c.first; }
+  ASSERT_TRUE(c.first.try_send(2));
+  EXPECT_EQ(c.second.try_recv().unwrap(), 2);
+  c.first = d.first;
+  EXPECT_TRUE(c.second.recv().await().is_none());
+  d.first.close();
+  EXPECT_FALSE(c.first.try_send(3));
+}
+
+TEST(MpscTest, DroppingReceiverWakesParkedSenders) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           channel = xpp::sync::mpsc::channel<int>(1);
+  ASSERT_TRUE(channel.first.try_send(1).is_ok());
+  bool finished = false;
+  auto task     = xpp::spawn(channel.first.send(2).then([&] { finished = true; }));
+  loop.run(xpp::RunMode::NoWait);
+  ASSERT_FALSE(finished);
+  { auto old_receiver = std::move(channel.second); }
+  loop.run(xpp::RunMode::NoWait);
+  ASSERT_TRUE(finished);
+  task.await();
+  auto result = channel.first.try_send(3);
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().kind, xpp::sync::mpsc::TrySendError<int>::Closed);
+}
+
+TEST(MpscTest, PendingReceiveRetainsTheReadEndUntilCompletionOrDrop) {
+  auto a       = xpp::sync::mpsc::channel<int>(1);
+  auto b       = xpp::sync::mpsc::channel<int>(1);
+  auto pending = a.second.recv();
+  a.second     = std::move(b.second);
+  ASSERT_TRUE(a.first.try_send(42).is_ok());
+  EXPECT_EQ(pending.await().unwrap(), 42);
+  EXPECT_TRUE(a.first.try_send(43).is_err());
+  EXPECT_TRUE(b.first.try_send(44).is_ok());
+
+  auto c         = xpp::sync::mpsc::channel<int>();
+  auto d         = xpp::sync::mpsc::channel<int>();
+  auto cancelled = c.second.recv();
+  c.second       = std::move(d.second);
+  ASSERT_TRUE(c.first.try_send(45));
+  cancelled = {};
+  EXPECT_FALSE(c.first.try_send(46));
+  EXPECT_TRUE(d.first.try_send(47));
+}
+
+namespace {
+
+template <class Channel> void check_receive_order(Channel channel) {
+  auto first  = channel.second.recv();
+  auto second = channel.second.recv();
+  ASSERT_TRUE(static_cast<bool>(channel.first.try_send(1)));
+  ASSERT_TRUE(static_cast<bool>(channel.first.try_send(2)));
+  // Poll order, not construction order, determines which promise receives first.
+  EXPECT_EQ(second.await().unwrap(), 1);
+  EXPECT_EQ(first.await().unwrap(), 2);
+}
+
+template <class Channel> void check_receive_exclusion(Channel channel) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto          &rx    = channel.second;
+  auto           first = xpp::spawn(rx.recv());
+  loop.run(xpp::RunMode::NoWait);
+
+  // A ready alternative bounds the test if the second poll ever suspends.
+  auto other = xpp::race(rx.recv(), xpp::resolve(xpp::Option<int>(xpp::none)));
+  ASSERT_THROW(other.await(), std::logic_error);
+  EXPECT_THROW(rx.try_recv(), std::logic_error);
+  ASSERT_TRUE(static_cast<bool>(channel.first.try_send(7)));
+  // A wake queues the original consumer. It still owns the next message.
+  EXPECT_THROW(rx.try_recv(), std::logic_error);
+  channel.first.close();
+  EXPECT_EQ(first.await().unwrap(), 7);
+  EXPECT_TRUE(rx.recv().await().is_none());
+}
+
+template <class Channel> void check_receive_cancellation(Channel channel) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto          &rx   = channel.second;
+  auto           task = xpp::Executor::current().spawn([&rx] { return rx.recv(); });
+  loop.run(xpp::RunMode::NoWait);
+  task.abort();
+  EXPECT_THROW(task.join().await(), xpp::TaskCancelled);
+
+  auto raced = xpp::race(rx.recv(), xpp::resolve(xpp::Option<int>(xpp::none)));
+  ASSERT_TRUE(raced.await().is_none());
+  ASSERT_TRUE(static_cast<bool>(channel.first.try_send(23)));
+  EXPECT_EQ(rx.recv().await().unwrap(), 23);
+}
+
+template <class Channel> void check_receive_on_two_executors(Channel channel) {
+  xpp::Runtime runtime(2);
+  auto         owner   = runtime.executor();
+  auto         other   = runtime.executor();
+  auto         first   = channel.second.recv();
+  auto         second  = channel.second.recv();
+  auto         pending = owner.spawn([&first] { return std::move(first); });
+  // The owner polls submissions in order. Wait for the first registration.
+  owner.spawn([] {}).join().await();
+  auto competing = other.spawn(
+    [&second] { return xpp::race(std::move(second), xpp::resolve(xpp::Option<int>(xpp::none))); });
+  ASSERT_THROW(competing.join().await(), std::logic_error);
+  ASSERT_TRUE(static_cast<bool>(channel.first.try_send(42)));
+  EXPECT_EQ(pending.join().await().unwrap(), 42);
+}
+
+} // namespace
+
+TEST(MpscTest, MultipleUnpolledRecvsMayBePolledInEitherOrder) {
+  check_receive_order(xpp::sync::mpsc::channel<int>(2));
+  check_receive_order(xpp::sync::mpsc::channel<int>());
+}
+
+TEST(MpscTest, PendingReceiveExcludesOtherConsumersUntilResumed) {
+  check_receive_exclusion(xpp::sync::mpsc::channel<int>(1));
+  check_receive_exclusion(xpp::sync::mpsc::channel<int>());
+}
+
+TEST(MpscTest, AbortAndRaceReturnTheReceiveSlot) {
+  check_receive_cancellation(xpp::sync::mpsc::channel<int>(1));
+  check_receive_cancellation(xpp::sync::mpsc::channel<int>());
+}
+
+TEST(MpscMtTest, ReceivesOnDifferentExecutorsExcludeEachOther) {
+  check_receive_on_two_executors(xpp::sync::mpsc::channel<int>(1));
+  check_receive_on_two_executors(xpp::sync::mpsc::channel<int>());
+}
+
+TEST(MpscMtTest, CloseWaitsForAnAdmittedUnboundedPushBeforeEndOfStream) {
+  struct Message {
+    std::promise<void> *started;
+    std::future<void>   release;
+    Message(std::promise<void> &signal, std::future<void> gate)
+        : started(&signal), release(std::move(gate)) {}
+    Message(Message &&other) : started(nullptr) {
+      if (other.started) {
+        other.started->set_value();
+        other.release.wait();
+      }
+    }
+  };
+  xpp::EventLoop     loop;
+  xpp::WaitScope     scope(loop);
+  auto               channel = xpp::sync::mpsc::channel<Message>();
+  std::promise<void> started, release;
+  std::thread        producer(
+    [&] { EXPECT_TRUE(channel.first.try_send(Message(started, release.get_future()))); });
+  started.get_future().wait();
+  channel.first.close();
+  bool finished = false;
+  auto task     = xpp::spawn(channel.second.recv().then([&](xpp::Option<Message> value) {
+    finished = true;
+    return value.is_some();
+  }));
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_FALSE(finished);
+  release.set_value();
+  producer.join();
+  EXPECT_TRUE(task.await());
+  EXPECT_TRUE(channel.second.recv().await().is_none());
+}
+
+TEST(MpscTest, ThrowingMoveReleasesBoundedCapacity) {
+  struct Message {
+    explicit Message(bool fail) : fail(fail) {}
+    Message(Message &&other) : fail(other.fail) {
+      if (fail) throw std::runtime_error("move");
+    }
+    bool fail;
+  };
+  auto channel = xpp::sync::mpsc::channel<Message>(1);
+  EXPECT_THROW(channel.first.try_send(Message(true)), std::runtime_error);
+  ASSERT_TRUE(channel.first.try_send(Message(false)).is_ok());
+  EXPECT_TRUE(channel.second.try_recv().is_ok());
+  channel.first.close();
+  EXPECT_TRUE(channel.second.recv().await().is_none());
+}
+
+TEST(MpscMtTest, FailedEarlierReservationDoesNotHideTheNextMessage) {
+  struct Message {
+    std::promise<void> *started = nullptr;
+    std::future<void>   release;
+    Message() = default;
+    Message(std::promise<void> &signal, std::future<void> gate)
+        : started(&signal), release(std::move(gate)) {}
+    Message(Message &&other) {
+      if (other.started) {
+        other.started->set_value();
+        other.release.wait();
+        throw std::runtime_error("move");
+      }
+    }
+  };
+  xpp::EventLoop     loop;
+  xpp::WaitScope     scope(loop);
+  auto               channel = xpp::sync::mpsc::channel<Message>(2);
+  std::promise<void> started, release;
+  std::thread        producer([&] {
+    EXPECT_THROW(channel.first.try_send(Message(started, release.get_future())),
+                        std::runtime_error);
+  });
+  started.get_future().wait();
+  EXPECT_TRUE(channel.first.try_send(Message()).is_ok());
+  bool received = false;
+  auto task     = xpp::spawn(
+    channel.second.recv().then([&](xpp::Option<Message> value) { received = value.is_some(); }));
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_FALSE(received);
+  release.set_value();
+  producer.join();
+  loop.run(xpp::RunMode::NoWait);
+  ASSERT_TRUE(received);
+  task.await();
+  EXPECT_TRUE(channel.first.try_send(Message()).is_ok());
+  EXPECT_TRUE(channel.first.try_send(Message()).is_ok());
 }
 
 TEST(MpscTest, TrySendSuccess) {

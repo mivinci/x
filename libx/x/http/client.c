@@ -634,9 +634,7 @@ static xErrno http_submit(struct xHttpClient_ *c, struct xHttpReq_ *req) {
   CURLMcode mc = curl_multi_add_handle(c->multi, req->easy);
   if (mc != CURLM_OK) {
     curl_easy_cleanup(req->easy);
-    xBufferDestroy(req->header_buf);
-    if (req->post_data) free(req->post_data);
-    if (req->req_headers) curl_slist_free_all(req->req_headers);
+    oneshot_on_cleanup(req);
     free(req);
     return xErrno_Unknown;
   }
@@ -720,6 +718,7 @@ xErrno xHttpClientPost(xHttpClient client, const xHttpRequestConf *conf, void *a
 xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg) {
   if (!client || !conf || !conf->url) return xErrno_Unknown;
   struct xHttpClient_ *c = (struct xHttpClient_ *)client;
+  if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
 
   struct xHttpReq_ *req = http_req_new(c, conf, arg);
   if (!req) return xErrno_Unknown;
@@ -824,6 +823,7 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
 xErrno xHttpClientResume(xHttpClient client_, void *arg) {
   struct xHttpClient_ *c = (struct xHttpClient_ *)client_;
   if (!c) return xErrno_InvalidArg;
+  if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
 
   struct xHttpReq_ *req;
   for (req = c->reqs; req; req = req->next) {

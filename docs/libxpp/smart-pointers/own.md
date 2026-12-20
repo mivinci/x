@@ -100,9 +100,9 @@ classDiagram
 
 | Method | Returns | Description |
 |---|---|---|
-| `into_nonnull()` | `Option<Box<T, Allocator>>&&` (rvalue only) | Consume Own, get nullable Box |
+| `into_nonnull()` | `Option<Box<T, Allocator>>` (called on an rvalue) | Consume Own, get nullable Box |
 
-To access the allocator, unwrap to `Box` first: `std::move(own).into_nonnull().unwrap().allocator()`. `Own` itself doesn't expose `allocator()` because an empty `Own` has no inner `Box` and thus no allocator instance.
+To access the allocator of a populated `Own`, first retain the box with `auto box = std::move(own).into_nonnull().unwrap();`. A reference returned by `box.allocator()` stays valid for the lifetime of that box.
 
 ## Usage Examples
 
@@ -119,14 +119,10 @@ if (conn) {
 ### Release and re-wrap
 
 ```cpp
-xpp::Own<Buffer> buf = allocate();
-
-// Hand raw pointer to a C API...
-c_api_process(buf.release());  // buf is now empty
-
-// ...re-wrap the result from C API
-void* raw = c_api_get_result();
-buf.reset(static_cast<Buffer*>(raw));
+xpp::Own<int> value(new int(21));
+int* raw = value.release();   // value is empty, the caller now owns raw
+*raw *= 2;
+value.reset(raw);             // value owns the allocation again
 ```
 
 ### Custom allocator
@@ -139,36 +135,46 @@ struct FileAlloc {
 };
 xpp::Own<FILE, FileAlloc> file(fopen("data.txt", "r"), FileAlloc{});
 // `FileAlloc::deallocate` called on destruction or reset.
-// sizeof(Own<FILE, FileAlloc>) == sizeof(FILE*) + sizeof(FileAlloc) (EBO if empty)
+static_assert(sizeof(file) == sizeof(FILE*), "empty allocator");
 ```
 
 ### Covariant adoption
 
 ```cpp
-xpp::Own<FileStream> stream = open_file_stream("data.bin");
-xpp::Own<Stream>     base   = std::move(stream);  // implicit upcast (same Allocator)
-base->read(buf, len);
-// Own<Base> destructor calls ~FileStream() then GlobalAllocator::deallocate.
+struct Stream {
+    virtual ~Stream() = default;
+    virtual int read() = 0;
+};
+struct FileStream : Stream {
+    int read() override { return 42; }
+};
+
+xpp::Own<FileStream> stream(new FileStream);
+xpp::Own<Stream> base = std::move(stream);
+int value = base->read();
 ```
 
 ### Bridge to Option\<Box\<T\>\> for combinators
 
 ```cpp
-xpp::Own<int> maybe_own = compute_value();
+xpp::Own<int> maybe_own(new int(21));
 
 // Convert to Option<Box<int>> and use Option combinators:
 auto result = std::move(maybe_own).into_nonnull()
-              .map([](auto &box) { return *box * 2; })
+              .map([](xpp::Box<int> box) { return *box * 2; })
               .unwrap_or(0);
 ```
 
 ### Opaque void handles
 
 ```cpp
-// Own<void> has no operator* or operator-> — just get/reset/release.
-xpp::Own<void> handle(platform_create_window());
-platform_draw(handle.get());
-// ~Own<void> calls GlobalAllocator::deallocate (which calls ::operator delete).
+struct FileClose {
+    void deallocate(void* p, xpp::Layout) const noexcept {
+        std::fclose(static_cast<std::FILE*>(p));
+    }
+};
+xpp::Own<void, FileClose> handle(std::tmpfile(), FileClose{});
+if (handle) std::fputs("hello", static_cast<std::FILE*>(handle.get()));
 ```
 
 ## Comparison
@@ -205,8 +211,8 @@ class Own {
 |---|---|
 | `Own(T* p)` | `Box<T>::try_from_raw(p)` → `Option<Box<T>>` |
 | `reset(p)` | `m_inner = Box<T>::try_from_raw(p)` |
-| `take()` | `m_inner.take().unwrap_unchecked().into_raw()` |
-| `operator*()` | `m_inner.unwrap_unchecked().operator*()` |
+| `take()` | `nullptr` if empty, otherwise `std::move(m_inner).unwrap_unchecked().into_raw()` |
+| `operator*()` | `*m_inner.unwrap_unchecked()` |
 | `if (own)` | `m_inner.is_some()` |
 | `into_nonnull()` | `std::move(m_inner)` |
 
@@ -217,7 +223,7 @@ static_assert(sizeof(Own<int>) == sizeof(int*),
               "Own<T, GlobalAllocator> must be sizeof(T*)");
 ```
 
-`GlobalAllocator` is stateless (empty class). The compiler applies EBO via `CompressedPair`, so `Box<T, GlobalAllocator>` has no extra storage cost beyond `T*`, and `Option<Box<T>>` (which uses `aligned_storage`) also collapses to `sizeof(T*)`.
+`GlobalAllocator` is stateless. `CompressedPair` uses empty base optimization to keep `Box<T, GlobalAllocator>` at one pointer. The `Option<Box<T>>` specialization uses a null pointer for `None`, so `Own<T>` also fits in one pointer.
 
 Stateful allocators (custom allocators with members) add their size on top. If the allocator itself is empty (stateless struct), EBO applies again — `sizeof(Own<T, EmptyAlloc>) == sizeof(T*)`.
 

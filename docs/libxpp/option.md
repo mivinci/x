@@ -95,7 +95,7 @@ classDiagram
 | `unwrap()` | `T&` / `const T&` / `T&&` | `XPP_ASSERT` abort |
 | `unwrap_unchecked()` | `T&` / `const T&` / `T&&` | Debug assert; UB in release |
 | `expect(msg)` | `T&` / `const T&` / `T&&` | `XPP_ASSERT` with `msg` |
-| `unwrap_or(v)` | `T` (by value) | Returns `v` |
+| `unwrap_or(v)` | `const T&` on an lvalue, `T` on an rvalue with a moved fallback | Uses `v` when empty |
 
 ### Combinators
 
@@ -140,11 +140,11 @@ auto result = maybe.map([](int x) { return x * 2; })
 
 ```cpp
 xpp::Option<User>  user  = find_user(id);
-xpp::Option<Order> order = user.and_then([](User &u) {
+xpp::Option<Order> order = user.and_then([](const User &u) {
     return u.last_order();
 });
 
-// Only runs if user was Some AND last_order() was Some.
+// A missing user skips last_order(). Either lookup can return None.
 ```
 
 ### Fallback chain with or_else
@@ -165,9 +165,9 @@ int value = std::move(maybe).unwrap_or_else([] { return compute_default(); });
 ### Side-effect inspection in a chain
 
 ```cpp
-auto result = parse(input)
-              .inspect([](auto &v) { log("parsed: {}", v); })  // log if Some
-              .map([](auto v) { return transform(v); });
+auto result = parse(input)  // returns xpp::Option<int>
+              .inspect([](int v) { log("parsed: {}", v); })
+              .map([](int v) { return transform(v); });
 ```
 
 ### Filter with predicate
@@ -188,9 +188,9 @@ if (found) {
 
 // Rebindable:
 int a = 1, b = 2;
-Option<int&> ref(a);
-ref = Option<int&>(b);  // now points to b
-ref.unwrap() = 99;      // b becomes 99, a unchanged
+xpp::Option<int&> ref(a);
+ref = xpp::Option<int&>(b);  // now points to b
+ref.unwrap() = 99;           // b becomes 99, a unchanged
 ```
 
 ### Bridge to Result
@@ -244,4 +244,4 @@ Consuming combinators (`filter`, `ok_or`, `ok_or_else`, `unwrap_or_else`) are `&
 
 ### Bridge to Result
 
-`ok_or` and `ok_or_else` are declared but **not defined** in `option.h`. Their definitions live in `result.h` via an explicit include order dependency: the user must `#include <xpp/result.h>` after `#include <xpp/option.h>`. This avoids a circular header dependency while still allowing `Option` to name `Result` via a forward declaration.
+Include `<xpp/result.h>` to use `ok_or` and `ok_or_else`. It includes `<xpp/option.h>` and defines both functions once `Result` is complete.

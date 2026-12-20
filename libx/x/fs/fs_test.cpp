@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <string>
 #include <thread>
 
 #if !defined(_WIN32)
@@ -28,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <x/base/event.h>
+#include <x/base/task.h>
 #include <x/fs/fs.h>
 
 class FsTest : public ::testing::Test {
@@ -61,6 +64,90 @@ TEST_F(FsTest, OpenCloseAsync) {
   };
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Pending);
   xEventLoopRun(loop, X_RUN_DEFAULT);
+}
+
+TEST_F(FsTest, CancelReleasesRequestAndBuffersBeforeDispatch) {
+  for (int i = 0; i < 128; ++i) {
+    auto        req  = new xFsReq{};
+    std::string path = XFS_TMPDIR;
+    req->op          = xFsOpStat;
+    req->path        = path.c_str();
+    req->cb          = [](xFsReq *) { ADD_FAILURE() << "cancelled request completed"; };
+    ASSERT_EQ(xFsReqSubmit(req), xErrno_Pending);
+    EXPECT_EQ(xFsReqCancel(req), xErrno_Ok);
+    EXPECT_EQ(xFsReqCancel(req), xErrno_InvalidState);
+    delete req;
+  }
+  xEventLoopRun(loop, X_RUN_DEFAULT);
+}
+
+TEST_F(FsTest, CompletionRetiresHandleBeforeCallbackAndReuse) {
+  xFsReq req{};
+  req.op    = xFsOpStat;
+  req.path  = XFS_TMPDIR;
+  int count = 0;
+  req.arg   = &count;
+  req.cb    = [](xFsReq *r) {
+    EXPECT_EQ(xFsReqCancel(r), xErrno_InvalidState);
+    if (++*static_cast<int *>(r->arg) == 1) EXPECT_EQ(xFsReqSubmit(r), xErrno_Pending);
+  };
+  ASSERT_EQ(xFsReqSubmit(&req), xErrno_Pending);
+  xEventLoopRun(loop, X_RUN_DEFAULT);
+  EXPECT_EQ(count, 2);
+}
+
+TEST(FsLifecycleTest, ManagedCleanupOnlyRunsForUndeliveredRequests) {
+  auto loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  int  cleaned = 0;
+  auto cleanup = [](xFsReq *req) {
+    EXPECT_EQ(xFsReqCancel(req), xErrno_InvalidState);
+    ++*static_cast<int *>(req->arg);
+  };
+  xFsReq request{};
+  request.op   = xFsOpStat;
+  request.path = XFS_TMPDIR;
+  request.cb   = [](xFsReq *) { ADD_FAILURE() << "unexpected completion"; };
+  request.arg  = &cleaned;
+  EXPECT_EQ(xFsReqSubmitManaged(&request, cleanup), xErrno_Pending);
+  EXPECT_EQ(xFsReqCancel(&request), xErrno_Ok);
+  EXPECT_EQ(xFsReqSubmitManaged(&request, cleanup), xErrno_Pending);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  EXPECT_EQ(cleaned, 1);
+}
+
+TEST(FsLifecycleTest, CancellingQueuedRequestSkipsWorkerAndCanRunOnAnotherThread) {
+  xTaskGroupConf config = {1, 0};
+  auto           group  = xTaskGroupCreate(&config);
+  ASSERT_NE(group, nullptr);
+  auto loop = xEventLoopCreateWithGroup(group);
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  std::promise<void> release;
+  auto               blocker = xTaskSubmit(
+    group,
+    [](void *arg) -> void               *{
+      static_cast<std::promise<void> *>(arg)->get_future().wait();
+      return nullptr;
+    },
+    &release);
+  ASSERT_NE(blocker, nullptr);
+  {
+    xFsReq req{};
+    req.op   = xFsOpStat;
+    req.path = XFS_TMPDIR;
+    req.cb   = [](xFsReq *) { ADD_FAILURE() << "cancelled request completed"; };
+    EXPECT_EQ(xFsReqSubmit(&req), xErrno_Pending);
+    std::thread cancel([&] { EXPECT_EQ(xFsReqCancel(&req), xErrno_Ok); });
+    cancel.join();
+  }
+  release.set_value();
+  xEventLoopRun(loop, X_RUN_DEFAULT);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  xTaskGroupDestroy(group);
 }
 
 TEST_F(FsTest, OpenCloseSync) {
@@ -182,7 +269,7 @@ TEST_F(FsTest, RmdirEmptyDir) {
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Remove it */
-  r = {};
+  r      = {};
   r.op   = xFsOpRmdir;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir";
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
@@ -202,7 +289,7 @@ TEST_F(FsTest, RmdirNonEmptyDirFails) {
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Create a file inside it */
-  r = {};
+  r       = {};
   r.op    = xFsOpOpen;
   r.path  = XFS_TMPDIR "/__xfs_test_rmdir_ne/child.tmp";
   r.flags = O_CREAT | O_RDWR;
@@ -211,18 +298,18 @@ TEST_F(FsTest, RmdirNonEmptyDirFails) {
   XFS_CLOSE((int)(intptr_t)r.out_file);
 
   /* Rmdir should fail — directory not empty */
-  r = {};
+  r      = {};
   r.op   = xFsOpRmdir;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne";
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Cleanup: remove child then dir */
-  r = {};
+  r      = {};
   r.op   = xFsOpUnlink;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne/child.tmp";
   xFsReqSubmit(&r);
 
-  r = {};
+  r      = {};
   r.op   = xFsOpRmdir;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne";
   xFsReqSubmit(&r);
@@ -230,8 +317,8 @@ TEST_F(FsTest, RmdirNonEmptyDirFails) {
 
 TEST_F(FsTest, RmdirNonexistentFails) {
   xFsReq r = {};
-  r.op   = xFsOpRmdir;
-  r.path = XFS_TMPDIR "/__xfs_no_such_dir_XXXXXX";
+  r.op     = xFsOpRmdir;
+  r.path   = XFS_TMPDIR "/__xfs_no_such_dir_XXXXXX";
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 }
 
@@ -247,13 +334,13 @@ TEST_F(FsTest, RmdirOnFileFails) {
   XFS_CLOSE((int)(intptr_t)r.out_file);
 
   /* Rmdir on a file should fail */
-  r = {};
+  r      = {};
   r.op   = xFsOpRmdir;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir_file.tmp";
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Cleanup */
-  r = {};
+  r      = {};
   r.op   = xFsOpUnlink;
   r.path = XFS_TMPDIR "/__xfs_test_rmdir_file.tmp";
   xFsReqSubmit(&r);

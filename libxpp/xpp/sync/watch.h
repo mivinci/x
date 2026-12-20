@@ -8,9 +8,11 @@
  * Only the latest value is retained. Receivers independently track which
  * version they have "seen" via changed() or borrow_and_update().
  *
- * Uses xpp::loom::Mutex<T> — the Rust-style Mutex that owns its data.
+ * Aligned with tokio::sync::watch. The receiver's seen version and active
+ * state live in shared ReceiverState so a pending wait survives moving or
+ * destroying the Receiver handle.
  *
- * Aligned with tokio::sync::watch.
+ * C++11-compatible. Header-only.
  */
 
 #ifndef XPP_SYNC_WATCH_H
@@ -30,78 +32,73 @@ namespace watch {
 
 namespace _ {
 
-// ── Shared state ─────────────────────────────────────────────────────
-
 template <class T> struct Value {
-  T                              m_value;
-  xpp::loom::_::Atomic<uint64_t> m_version{0};
-  xpp::loom::_::Atomic<uint64_t> m_receiver_count{1};
-  xpp::loom::_::Atomic<bool>     m_closed{false};
+  T        m_value;
+  uint64_t m_version = 0;
 
   template <typename... Args>
   explicit Value(Args &&...args) : m_value(std::forward<Args>(args)...) {}
+};
+
+// Dropping an endpoint must not reacquire the value lock. A Ref can be
+// the last owner of the storage while the endpoint counts reach zero.
+template <class T> struct State {
+  xpp::loom::Mutex<Value<T>>     m_value;
+  xpp::loom::_::Atomic<uint64_t> m_sender_count{1};
+  xpp::loom::_::Atomic<uint64_t> m_receiver_count{1};
+  xpp::sync::_::WaitList         m_notify;
+  explicit State(const T &init) : m_value(init) {}
+};
+
+template <class T> struct ReceiverState {
+  xpp::loom::_::Atomic<uint64_t> m_seen{0};
+  xpp::loom::_::Atomic<bool>     m_active{true};
 };
 
 } // namespace _
 
 // ── Error types ──────────────────────────────────────────────────────
 
-/**
- * @brief Error returned by Sender::send().
- *
- * Indicates that the send failed — typically because all receivers
- * had already been dropped when send() was called.
- *
- * @tparam T The value type of the channel.
- */
 template <typename T> struct SendError {
-  /** The error kind. */
   enum Kind {
-    NoReceiver ///< All receivers have been dropped; no one will see the value.
+    NoReceiver
   };
-  Kind kind;  ///< The kind of error that occurred.
-  T    value; ///< The value that was being sent, returned to the caller.
+  Kind kind;
+  T    value;
 };
 
-/** @brief Empty error type for Receiver::changed(). Indicates the channel is closed. */
 struct RecvError {};
 
-/**
- * @brief Read guard returned by borrow() / borrow_and_update().
- *
- * Holds an exclusive lock on the shared value, preventing concurrent
- * writes. In single-threaded builds the lock is a no-op.
- */
 template <class T> class Ref {
 public:
-  Ref(Ref &&) noexcept            = default;
-  Ref &operator=(Ref &&) noexcept = default;
-  Ref(const Ref &)                = delete;
-  Ref &operator=(const Ref &)     = delete;
+  Ref(Ref &&) noexcept = default;
+  Ref &operator=(Ref &&other) noexcept {
+    if (this != &other) {
+      m_guard = std::move(other.m_guard);
+      m_state = std::move(other.m_state);
+    }
+    return *this;
+  }
+  Ref(const Ref &)            = delete;
+  Ref &operator=(const Ref &) = delete;
 
-  /** @brief Dereference the read guard to access the borrowed value. */
   const T &operator*() const noexcept {
     return (*m_guard).m_value;
   }
-  /** @brief Arrow operator for direct member access on the borrowed value. */
   const T *operator->() const noexcept {
     return &(*m_guard).m_value;
   }
 
-  explicit Ref(xpp::loom::MutexGuard<_::Value<T>> g) : m_guard(std::move(g)) {}
+  Ref(Arc<_::State<T>> state, xpp::loom::MutexGuard<_::Value<T>> g)
+      : m_state(std::move(state)), m_guard(std::move(g)) {}
 
 private:
+  Arc<_::State<T>>                   m_state;
   xpp::loom::MutexGuard<_::Value<T>> m_guard;
 };
 
 template <class T> class Receiver;
 
-/**
- * @brief Sending half of a watch channel.
- *
- * Cloneable. Each send() replaces the stored value and wakes all
- * receivers. RAII close when the last Sender drops.
- */
 template <class T> class Sender {
 public:
   Sender(Sender &&) noexcept = default;
@@ -127,369 +124,175 @@ public:
     drop();
   }
 
-  /**
-   * @brief Send a new value, replacing the old one.
-   * @return Ok(old) on success, Err(SendError) if no receivers.
-   */
   xpp::Result<T, SendError<T>> send(T value);
 
-  /// Lock and peek the current value.
   Ref<T> borrow() {
-    return Ref<T>(m_state->m_value.lock());
+    return Ref<T>(m_state, m_state->m_value.lock());
   }
 
-  /**
-   * @brief Create a new Receiver subscribed to this channel.
-   *
-   * The new receiver sees the current value immediately and starts
-   * tracking from the current version.
-   *
-   * @return A new Receiver<T> bound to the same shared state.
-   */
   Receiver<T> subscribe();
 
-  /**
-   * @brief Number of active receivers.
-   *
-   * @return The current receiver count.
-   */
   size_t receiver_count() const {
-    return m_state ? m_state->m_value.lock()->m_receiver_count.load(std::memory_order_relaxed) : 0;
+    return m_state ? m_state->m_receiver_count.load(std::memory_order_acquire) : 0;
   }
 
-  /**
-   * @brief Check whether the channel has been closed.
-   *
-   * @return true if the last Sender has been dropped.
-   */
   bool is_closed() const {
-    return m_state && m_state->m_value.lock()->m_closed.load(std::memory_order_acquire);
+    return receiver_count() == 0;
   }
 
-  /**
-   * @brief Await until all receivers are dropped.
-   *
-   * Resolves when the receiver count drops to zero or the channel
-   * is closed. Useful for graceful shutdown.
-   */
   xpp::Promise<void> closed();
 
 private:
   template <class U> friend class Receiver;
   template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(const U &);
-  struct State {
-    xpp::loom::Mutex<_::Value<T>>  m_value;
-    xpp::loom::_::Atomic<uint64_t> m_sender_count{1};
-    Notify                         m_notify;
-    explicit State(const T &init) : m_value(init) {}
-  };
+
+  using State = _::State<T>;
   Arc<State> m_state;
 
   explicit Sender(Arc<State> s) : m_state(std::move(s)) {}
-
   void drop();
 };
 
-/**
- * @brief Receiving half of a watch channel.
- *
- * Each receiver independently tracks which version it has "seen".
- */
 template <class T> class Receiver {
 public:
-  Receiver(Receiver &&) noexcept            = default;
-  Receiver &operator=(Receiver &&) noexcept = default;
-  Receiver(const Receiver &)                = delete;
-  Receiver &operator=(const Receiver &)     = delete;
+  Receiver(Receiver &&o) noexcept
+      : m_state(std::move(o.m_state)), m_receiver(std::move(o.m_receiver)) {}
+
+  Receiver &operator=(Receiver &&o) noexcept {
+    if (this != &o) {
+      if (m_state) deactivate_state();
+      m_state    = std::move(o.m_state);
+      m_receiver = std::move(o.m_receiver);
+    }
+    return *this;
+  }
+  Receiver(const Receiver &)            = delete;
+  Receiver &operator=(const Receiver &) = delete;
 
   ~Receiver() {
-    if (!m_state) return;
-    m_state->m_value.lock()->m_receiver_count.fetch_sub(1, std::memory_order_relaxed);
-    m_state->m_notify.notify_waiters();
+    if (m_state) deactivate_state();
   }
 
-  /**
-   * @brief Wait for an unseen value.
-   *
-   * @return Ok if a new value arrived, Err(RecvError) if closed AND seen.
-   */
   xpp::Promise<xpp::Result<void, RecvError>> changed();
-
-  /// Synchronous check: is there an unseen value?
-  xpp::Result<bool, RecvError> has_changed();
-
-  /// Peek WITHOUT marking seen.
-  Ref<T> borrow() {
-    return Ref<T>(m_state->m_value.lock());
+  xpp::Result<bool, RecvError>               has_changed();
+  Ref<T>                                     borrow() {
+    return Ref<T>(m_state, m_state->m_value.lock());
   }
-
-  /// Peek AND mark seen.
   Ref<T> borrow_and_update();
 
 private:
   template <class U> friend class Sender;
   template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(const U &);
   using State = typename Sender<T>::State;
-  Arc<State> m_state;
-  uint64_t   m_seen_version = 0;
-  explicit Receiver(Arc<State> s) : m_state(std::move(s)) {}
+
+  Arc<State>               m_state;
+  Arc<_::ReceiverState<T>> m_receiver;
+
+  Receiver(Arc<State> s, Arc<_::ReceiverState<T>> r)
+      : m_state(std::move(s)), m_receiver(std::move(r)) {}
+
+  void deactivate_state() {
+    m_receiver->m_active.store(false, std::memory_order_release);
+    auto *s = m_state.get();
+    s->m_receiver_count.fetch_sub(1, std::memory_order_acq_rel);
+    s->m_notify.wake_all();
+  }
 };
 
-// ── Deferred ─────────────────────────────────────────────────────────
-
 template <class T> Receiver<T> Sender<T>::subscribe() {
-  auto g = m_state->m_value.lock();
-  g->m_receiver_count.fetch_add(1, std::memory_order_relaxed);
-  auto rx           = Receiver<T>(m_state);
-  rx.m_seen_version = g->m_version.load(std::memory_order_acquire);
-  return rx;
+  auto g  = m_state->m_value.lock();
+  auto rs = Arc<_::ReceiverState<T>>::make();
+  m_state->m_receiver_count.fetch_add(1, std::memory_order_relaxed);
+  rs->m_seen.store(g->m_version, std::memory_order_relaxed);
+  return Receiver<T>(m_state, std::move(rs));
 }
-
-/* ── closed() / changed() method bodies ────────────────────────────── */
-
-#if XPP_HAS_COROUTINES
-
-template <class T> xpp::Promise<void> Sender<T>::closed() {
-  if (!m_state) co_return;
-
-  // Check once under a single lock acquisition.
-  {
-    auto g = m_state->m_value.lock();
-    if (g->m_receiver_count.load(std::memory_order_acquire) == 0) co_return;
-    if (g->m_closed.load(std::memory_order_acquire)) co_return;
-  }
-
-  while (true) {
-    {
-      auto g = m_state->m_value.lock();
-      if (g->m_receiver_count.load(std::memory_order_acquire) == 0) co_return;
-      if (g->m_closed.load(std::memory_order_acquire)) co_return;
-    }
-    co_await m_state->m_notify.notified();
-  }
-}
-
-template <class T> xpp::Promise<xpp::Result<void, RecvError>> Receiver<T>::changed() {
-  if (!m_state) co_return xpp::err(RecvError{});
-
-  // Fast path: already have an unseen value
-  {
-    auto     g       = m_state->m_value.lock();
-    uint64_t current = g->m_version.load(std::memory_order_acquire);
-    if (current != m_seen_version) {
-      m_seen_version = current;
-      co_return xpp::ok;
-    }
-  }
-
-  while (true) {
-    uint64_t current;
-    {
-      auto g = m_state->m_value.lock();
-      if (g->m_closed.load(std::memory_order_acquire)) co_return xpp::err(RecvError{});
-      current = g->m_version.load(std::memory_order_acquire);
-    }
-    if (current != m_seen_version) {
-      m_seen_version = current;
-      co_return xpp::ok;
-    }
-    co_await m_state->m_notify.notified();
-  }
-}
-
-#else // !XPP_HAS_COROUTINES
-
-#if XPP_FIBER
-
-/* ═══ C++11 + fiber: linear while + .await() ═════════════════════════ */
-
-template <class T> xpp::Promise<void> Sender<T>::closed() {
-  if (!m_state) return xpp::resolve();
-
-  {
-    auto g = m_state->m_value.lock();
-    if (g->m_receiver_count.load(std::memory_order_acquire) == 0) return xpp::resolve();
-    if (g->m_closed.load(std::memory_order_acquire)) return xpp::resolve();
-  }
-
-  while (true) {
-    {
-      auto g = m_state->m_value.lock();
-      if (g->m_receiver_count.load(std::memory_order_acquire) == 0) return xpp::resolve();
-      if (g->m_closed.load(std::memory_order_acquire)) return xpp::resolve();
-    }
-    m_state->m_notify.notified().await();
-  }
-}
-
-template <class T> xpp::Promise<xpp::Result<void, RecvError>> Receiver<T>::changed() {
-  if (!m_state) return xpp::resolve(xpp::err(RecvError{}));
-
-  uint64_t current = m_state->m_value.lock()->m_version.load(std::memory_order_acquire);
-  if (current != m_seen_version) {
-    m_seen_version = current;
-    return xpp::resolve(xpp::ok);
-  }
-
-  while (true) {
-    if (m_state->m_value.lock()->m_closed.load(std::memory_order_acquire))
-      return xpp::resolve(xpp::err(RecvError{}));
-    m_state->m_notify.notified().await();
-    current = m_state->m_value.lock()->m_version.load(std::memory_order_acquire);
-    if (current != m_seen_version) {
-      m_seen_version = current;
-      return xpp::resolve(xpp::ok);
-    }
-  }
-}
-
-#else // !XPP_FIBER
-
-/**
- * C++11 closed(): lock-check-wait loop via recursive .then().
- *
- * Mutex is NOT held during notify waits — each iteration locks,
- * checks the condition, unlocks, then chains onto notified().
- * The guard is a stack variable, naturally dropped at scope exit.
- *
- * No extra heap allocation. Promise chain nodes use arena bump alloc.
- */
-template <class T> xpp::Promise<void> Sender<T>::closed() {
-  if (!m_state) return xpp::resolve();
-
-  {
-    auto g = m_state->m_value.lock();
-    if (g->m_receiver_count.load(std::memory_order_acquire) == 0) return xpp::resolve();
-    if (g->m_closed.load(std::memory_order_acquire)) return xpp::resolve();
-  } // mutex released
-
-  struct ClosedLoop {
-    Arc<State> state;
-
-    Promise<void> operator()() {
-      {
-        auto g = state->m_value.lock();
-        if (g->m_receiver_count.load(std::memory_order_acquire) == 0) return xpp::resolve();
-        if (g->m_closed.load(std::memory_order_acquire)) return xpp::resolve();
-      }
-      return state->m_notify.notified().then(
-        [self = std::move(*this)](Void) mutable { return self(); });
-    }
-  };
-
-  return ClosedLoop{m_state}();
-}
-
-/**
- * C++11 changed(): wait for a version bump via recursive .then().
- *
- * The seen version is stored in Arc<uint64_t> so it can survive
- * across .then() callback boundaries. After the chain resolves,
- * the final .then() writes the version back to m_seen_version.
- *
- * Extra allocation: 1 Arc<uint64_t> (8 bytes heap refcount).
- */
-template <class T> xpp::Promise<xpp::Result<void, RecvError>> Receiver<T>::changed() {
-  if (!m_state) return xpp::resolve(xpp::err(RecvError{}));
-
-  // Fast path: already have an unseen value
-  uint64_t current = m_state->m_value.lock()->m_version.load(std::memory_order_acquire);
-  if (current != m_seen_version) {
-    m_seen_version = current;
-    return xpp::resolve(xpp::ok);
-  }
-
-  // Slow path: wait loop. Version is shared so the struct can update it.
-  auto pver = Arc<uint64_t>::make(m_seen_version);
-
-  struct ChangedLoop {
-    Arc<State>    state;
-    Arc<uint64_t> pver;
-
-    xpp::Promise<xpp::Result<void, RecvError>> operator()() {
-      uint64_t current;
-      {
-        auto g  = state->m_value.lock();
-        current = g->m_version.load(std::memory_order_acquire);
-        if (current != *pver) {
-          *pver = current;
-          return xpp::resolve(xpp::ok);
-        }
-        if (g->m_closed.load(std::memory_order_acquire)) return xpp::resolve(xpp::err(RecvError{}));
-      }
-      return state->m_notify.notified().then(
-        [self = std::move(*this)](Void) mutable { return self(); });
-    }
-  };
-
-  return ChangedLoop{m_state, pver}().then([this, pver](xpp::Result<void, RecvError> r) {
-    m_seen_version = *pver; // sync back the may-have-changed version
-    return xpp::resolve(std::move(r));
-  });
-}
-
-#endif // XPP_FIBER
-
-#endif // XPP_HAS_COROUTINES
-
-/* ── Synchronous methods (C++11, no coroutine dependency) ──────────── */
 
 template <class T> xpp::Result<T, SendError<T>> Sender<T>::send(T value) {
   if (!m_state) return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
 
-  auto  g = m_state->m_value.lock();
-  auto &v = *g;
-  if (v.m_closed.load(std::memory_order_acquire))
-    return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
-  if (v.m_receiver_count.load(std::memory_order_acquire) == 0)
-    return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
+  xpp::Option<T> old;
+  {
+    auto  g = m_state->m_value.lock();
+    auto &v = *g;
+    if (is_closed()) return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
 
-  T old     = std::move(v.m_value);
-  v.m_value = std::move(value);
-  v.m_version.fetch_add(1, std::memory_order_release);
-  // g drops here → mutex unlocked
-
-  m_state->m_notify.notify_waiters();
-  return xpp::ok(std::move(old));
+    old       = xpp::some(std::move(v.m_value));
+    v.m_value = std::move(value);
+    ++v.m_version;
+  }
+  m_state->m_notify.wake_all();
+  return xpp::ok(std::move(old).unwrap());
 }
 
 template <class T> void Sender<T>::drop() {
   if (!m_state) return;
   if (m_state->m_sender_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    {
-      auto g = m_state->m_value.lock();
-      g->m_closed.store(true, std::memory_order_release);
-    }
-    m_state->m_notify.notify_waiters();
+    m_state->m_notify.wake_all();
   }
 }
 
 template <class T> xpp::Result<bool, RecvError> Receiver<T>::has_changed() {
-  if (!m_state) return xpp::err(RecvError{});
-  auto g = m_state->m_value.lock();
-  if (g->m_closed.load(std::memory_order_acquire)) return xpp::err(RecvError{});
-  return xpp::ok(g->m_version.load(std::memory_order_acquire) != m_seen_version);
+  if (!m_state || !m_receiver->m_active.load(std::memory_order_acquire))
+    return xpp::err(RecvError{});
+  auto     g       = m_state->m_value.lock();
+  uint64_t current = g->m_version;
+  if (current != m_receiver->m_seen.load(std::memory_order_acquire)) return xpp::ok(true);
+  if (!m_state->m_sender_count.load(std::memory_order_acquire)) return xpp::err(RecvError{});
+  return xpp::ok(false);
 }
 
 template <class T> Ref<T> Receiver<T>::borrow_and_update() {
-  auto g         = m_state->m_value.lock();
-  m_seen_version = g->m_version.load(std::memory_order_acquire);
-  return Ref<T>(std::move(g));
+  auto g = m_state->m_value.lock();
+  m_receiver->m_seen.store(g->m_version, std::memory_order_release);
+  return Ref<T>(m_state, std::move(g));
 }
 
-/**
- * @brief Create a new watch channel initialized with the given value.
- *
- * Each send() replaces the stored value and increments a version counter.
- * Receivers independently track which version they've last seen.
- *
- * @tparam T The value type. Must be copy-constructible for the initial value.
- * @param init The initial value placed into the channel.
- * @return A pair of Sender<T> (cloneable) and Receiver<T> (move-only).
- */
+template <class T> xpp::Promise<xpp::Result<void, RecvError>> Receiver<T>::changed() {
+  using ChangeResult = xpp::Result<void, RecvError>;
+  if (!m_state || !m_receiver->m_active.load(std::memory_order_acquire))
+    return xpp::resolve<ChangeResult>(xpp::err(RecvError{}));
+
+  auto state    = m_state;
+  auto receiver = m_receiver;
+  return xpp::sync::_::wait_for<ChangeResult>(
+    [state, receiver](xpp::sync::_::WaitList::Listener &listener,
+                      const PromiseContext             &cx) -> Option<ChangeResult> {
+      auto g = state->m_value.lock();
+      if (!receiver->m_active.load(std::memory_order_acquire))
+        return ChangeResult(xpp::err(RecvError{}));
+      uint64_t current = g->m_version;
+      if (current != receiver->m_seen.load(std::memory_order_acquire)) {
+        receiver->m_seen.store(current, std::memory_order_release);
+        return ChangeResult(xpp::ok);
+      }
+      state->m_notify.listen(listener, cx);
+      // Endpoint drops do not take the value lock. Check both predicates
+      // after registering to cover a concurrent drop before listen().
+      if (!state->m_sender_count.load(std::memory_order_acquire) ||
+          !receiver->m_active.load(std::memory_order_acquire))
+        return ChangeResult(xpp::err(RecvError{}));
+      return none;
+    });
+}
+
+template <class T> xpp::Promise<void> Sender<T>::closed() {
+  if (!m_state) return xpp::resolve();
+
+  auto state = m_state;
+  return xpp::sync::_::wait_for<void>(
+    [state](xpp::sync::_::WaitList::Listener &listener, const PromiseContext &cx) -> Option<Void> {
+      state->m_notify.listen(listener, cx);
+      if (!state->m_receiver_count.load(std::memory_order_acquire) ||
+          !state->m_sender_count.load(std::memory_order_acquire))
+        return Void{};
+      return none;
+    });
+}
+
 template <class T> std::pair<Sender<T>, Receiver<T>> channel(const T &init) {
-  auto s = Arc<typename Sender<T>::State>::make(init);
-  return {Sender<T>(s), Receiver<T>(std::move(s))};
+  auto s  = Arc<typename Sender<T>::State>::make(init);
+  auto rs = Arc<_::ReceiverState<T>>::make();
+  return {Sender<T>(s), Receiver<T>(s, std::move(rs))};
 }
 
 } // namespace watch

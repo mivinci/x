@@ -6,7 +6,10 @@
  * server_h1_test.cpp - HTTP/1.1 unit tests for xhttp (async HTTP server)
  */
 
+#include "server_private.h"
 #include "server_test_helper.h"
+
+#include <poll.h>
 
 /* ───────────────────── Lifecycle tests ───────────────────── */
 
@@ -39,6 +42,8 @@ TEST(HttpServerLifecycle, DestroyNullIsNoop) {
 TEST_F(HttpServerTest, ListenOnFreePort) {
   xErrno err = xHttpServerListen(server, "127.0.0.1", port);
   EXPECT_EQ(err, xErrno_Ok);
+  EXPECT_EQ(xHttpServerListen(server, "127.0.0.1", 0), xErrno_InvalidState);
+  EXPECT_EQ(xHttpServerPort(server), port);
 }
 
 TEST_F(HttpServerTest, ListenNullServerReturnsError) {
@@ -49,6 +54,27 @@ TEST_F(HttpServerTest, ListenNullServerReturnsError) {
 TEST_F(HttpServerTest, ListenInvalidHostReturnsError) {
   xErrno err = xHttpServerListen(server, "not.an.ip.address", port);
   EXPECT_EQ(err, xErrno_InvalidArg);
+}
+
+TEST_F(HttpServerTest, ListenerTransferRequiresTheSameLoopAndLeavesFailedTransfersOwned) {
+  auto accepted = [](xTcpListener, xTcpConn conn, const sockaddr *, socklen_t, void *) {
+    xTcpConnClose(conn);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accepted, nullptr);
+  ASSERT_NE(listener, nullptr);
+  auto other = xEventLoopCreate();
+  xEventLoopEnter(other);
+  auto remote = xHttpServerCreate(nullptr);
+  EXPECT_EQ(xHttpServerListenOn(remote, listener), xErrno_InvalidContext);
+  xHttpServerDestroy(remote);
+  xEventLoopLeave();
+  xEventLoopDestroy(other);
+  ASSERT_EQ(xHttpServerListenOn(server, listener), xErrno_Ok);
+  EXPECT_NE(xHttpServerPort(server), 0);
+  auto extra = xTcpListenerCreate("127.0.0.1", 0, nullptr, accepted, nullptr);
+  ASSERT_NE(extra, nullptr);
+  EXPECT_EQ(xHttpServerListenOn(server, extra), xErrno_InvalidState);
+  xTcpListenerDestroy(extra);
 }
 
 /* ───────────────────── Configuration tests ───────────────────── */
@@ -234,9 +260,129 @@ TEST_F(HttpServerTest, KeepAliveConnectionReuse) {
   close(fd);
 }
 
-/* ───────────────────── Default 200 OK when handler doesn't respond ──── */
+TEST_F(HttpServerTest, NextRequestArrivesBeforeReadCallbackReturns) {
+  struct Client {
+    int              fd = -1;
+    std::atomic<int> replies{0};
+  } client;
+  route(
+    "GET /next",
+    [](xHttpCtx *ctx, void *arg) {
+      auto *peer = static_cast<Client *>(arg);
+      EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok);
+      if (++peer->replies == 1) {
+        // New bytes are already readable when the loop checks the first read.
+        EXPECT_TRUE(send_str(peer->fd, "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+      }
+    },
+    &client);
+  listen_and_pump();
 
-TEST_F(HttpServerTest, DefaultResponseWhenHandlerDoesNotSend) {
+  client.fd = connect_to(port);
+  ASSERT_GE(client.fd, 0);
+  EXPECT_TRUE(send_str(client.fd, "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+  run_until_count(loop, client.replies, 2, 1000);
+  close(client.fd);
+  EXPECT_EQ(client.replies.load(), 2);
+}
+
+TEST_F(HttpServerTest, EarlyReplyKeepsTheUploadAliveAndClosesEachRequestOnce) {
+  struct State {
+    xHttpServer     *owner;
+    std::atomic<int> started{0};
+    std::atomic<int> closed{0};
+    std::string      body;
+    int              done = 0;
+  } state;
+  state.owner         = &server;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /early";
+  conf.arg            = &state;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    EXPECT_EQ(xHttpCtxUser(ctx), nullptr);
+    EXPECT_EQ(xHttpCtxSetUser(ctx, &s), xErrno_Ok);
+    ++s.started;
+    EXPECT_EQ(xHttpCtxSend(ctx, "accepted", 8), xErrno_Ok);
+    return 0;
+  };
+  conf.on_data = [](const char *chunk, size_t len, void *arg) {
+    static_cast<State *>(arg)->body.append(chunk, len);
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *arg) { ++static_cast<State *>(arg)->done; };
+  conf.on_close = [](xHttpCtx *ctx, void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    EXPECT_EQ(xHttpCtxUser(ctx), arg);
+    EXPECT_EQ(s.done, ++s.closed);
+    if (s.closed == 2) {
+      xHttpServerDestroy(*s.owner);
+      *s.owner = nullptr;
+    }
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  std::string headers = "POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n";
+  ASSERT_TRUE(send_str(fd, headers + "a"));
+  run_until_count(loop, state.started, 1, 1000);
+  EXPECT_NE(recv_all(fd).find("accepted"), std::string::npos);
+  EXPECT_EQ(state.closed, 0);
+  ASSERT_TRUE(send_str(fd, "bc" + headers + "def"));
+  run_until_count(loop, state.closed, 2, 1000);
+  EXPECT_EQ(state.body, "abcdef");
+  EXPECT_EQ(state.closed, 2);
+  EXPECT_EQ(server, nullptr);
+  close(fd);
+}
+
+TEST_F(HttpServerTest, ShutdownKeepsReadingAnUploadAfterADeferredEarlyReply) {
+  struct Upload {
+    std::atomic<int> started{0};
+    std::atomic<int> drained{0};
+    xHttpCtx        *request = nullptr;
+    std::string      events;
+  } upload;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /early";
+  conf.arg            = &upload;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    auto &state   = *static_cast<Upload *>(arg);
+    state.request = ctx;
+    ++state.started;
+    return 0;
+  };
+  conf.on_data = [](const char *data, size_t len, void *arg) {
+    static_cast<Upload *>(arg)->events.append(data, len);
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *arg) { static_cast<Upload *>(arg)->events += " done"; };
+  conf.on_close = [](xHttpCtx *, void *arg) { static_cast<Upload *>(arg)->events += " close"; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(
+    send_str(fd, "POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\na"));
+  run_until_count(loop, upload.started, 1, 1000);
+  auto drained = [](void *arg) { ++static_cast<Upload *>(arg)->drained; };
+  EXPECT_EQ(xHttpServerShutdown(server, drained, &upload), xErrno_Ok);
+  EXPECT_EQ(xHttpCtxSend(upload.request, "accepted", 8), xErrno_Ok);
+  auto response = recv_all(fd);
+  EXPECT_NE(response.find("Connection: close"), std::string::npos);
+  EXPECT_NE(response.find("accepted"), std::string::npos);
+  EXPECT_EQ(upload.drained, 0);
+  EXPECT_TRUE(send_str(fd, "bc"));
+  run_until_count(loop, upload.drained, 1, 1000);
+  EXPECT_EQ(upload.events, "abc done close");
+  EXPECT_EQ(upload.drained, 1);
+  close(fd);
+  xHttpServerDestroy(server);
+  server = nullptr;
+}
+
+TEST_F(HttpServerTest, ExplicitEmptyResponseDefaultsTo200) {
   route("GET /noop", dummy_handler);
   listen_and_pump();
 
@@ -273,6 +419,32 @@ TEST_F(HttpServerTest, BadRequestOnParseError) {
   close(fd);
 
   EXPECT_NE(response.find("400 Bad Request"), std::string::npos);
+}
+
+TEST_F(HttpServerTest, HeaderFragmentsPreserveFieldAndValueBoundaries) {
+  HandlerCtx seen;
+  route(
+    "POST /headers",
+    [](xHttpCtx *ctx, void *arg) {
+      auto &state = *static_cast<HandlerCtx *>(arg);
+      state.last_body.assign(ctx->headers, ctx->headers_len);
+      ++state.call_count;
+      xHttpCtxSend(ctx, nullptr, 0);
+    },
+    &seen);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "POST /headers HTTP/1.1\r\nHost: local\r\nX-Te"));
+  run_for(loop, 20);
+  ASSERT_TRUE(send_str(fd, "st: fi"));
+  run_for(loop, 20);
+  ASSERT_TRUE(send_str(fd, "rst\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           "3\r\nabc\r\n0\r\nX-Trailer: end\r\n\r\n"));
+  run_until_count(loop, seen.call_count, 1, 1000);
+  EXPECT_EQ(seen.call_count, 1);
+  EXPECT_EQ(seen.last_body, "Host: local\r\nX-Test: first\r\nTransfer-Encoding: chunked\r\n");
+  close(fd);
 }
 
 /* ───────────────────── Header too large → 431 ───────────────────── */
@@ -410,37 +582,38 @@ TEST_F(HttpServerTest, StreamingResponse) {
   EXPECT_EQ(response.find("Content-Length"), std::string::npos);
 }
 
-/* ───────────────────── Streaming auto-end on handler return ─────────── */
-
-static void stream_no_end_handler(xHttpCtx *ctx, void *arg) {
-  auto *c = static_cast<HandlerCtx *>(arg);
-  c->call_count.fetch_add(1, std::memory_order_release);
-
-  xHttpCtxSetHeader(ctx, "Content-Type", "text/plain");
-  xHttpCtxWrite(ctx, "chunk1", 6);
-  xHttpCtxWrite(ctx, "chunk2", 6);
-}
-
-TEST_F(HttpServerTest, StreamingAutoEnd) {
-  HandlerCtx ctx;
-  route("GET /stream-auto", stream_no_end_handler, &ctx);
+TEST_F(HttpServerTest, StreamingResponseCanFinishAfterTheHandlerReturns) {
+  struct Stream {
+    xHttpCtx         *pending = nullptr;
+    std::atomic<bool> started{false};
+  } stream;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /stream";
+  conf.arg            = &stream;
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    auto &state = *static_cast<Stream *>(arg);
+    EXPECT_EQ(xHttpCtxWrite(ctx, "chunk1", 6), xErrno_Ok);
+    state.pending = ctx;
+    state.started = true;
+  };
+  conf.on_close = [](xHttpCtx *, void *arg) { static_cast<Stream *>(arg)->pending = nullptr; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
   listen_and_pump();
-
   int fd = connect_to(port);
   ASSERT_GE(fd, 0);
-
-  std::string request = "GET /stream-auto HTTP/1.1\r\nHost: localhost\r\n\r\n";
-  ASSERT_TRUE(send_str(fd, request));
-
-  run_for(loop, 100);
-
-  std::string response = recv_all(fd);
+  ASSERT_TRUE(send_str(fd, "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+  run_until(loop, stream.started, 1000);
+  EXPECT_NE(stream.pending, nullptr);
+  EXPECT_EQ(xHttpCtxWrite(stream.pending, "chunk2", 6), xErrno_Ok);
+  EXPECT_EQ(xHttpCtxEndStream(stream.pending), xErrno_Ok);
+  EXPECT_EQ(stream.pending, nullptr);
+  auto response = recv_all(fd);
+  if (response.find("chunk2") == std::string::npos) response += recv_all(fd);
   close(fd);
-
-  EXPECT_EQ(ctx.call_count.load(), 1);
   EXPECT_NE(response.find("HTTP/1.1 200 OK"), std::string::npos);
-  EXPECT_NE(response.find("chunk1"), std::string::npos);
-  EXPECT_NE(response.find("chunk2"), std::string::npos);
+  EXPECT_NE(response.find("\r\n\r\nchunk1chunk2"), std::string::npos);
+  xHttpServerDestroy(server);
+  server = nullptr;
 }
 
 /* ───────────────────── Write and Send are mutually exclusive ─────────── */
@@ -765,6 +938,90 @@ TEST_F(HttpServerTest, DeferredResponseSend) {
   EXPECT_NE(response.find("200"), std::string::npos);
   EXPECT_NE(response.find("hello from deferred"), std::string::npos);
   EXPECT_NE(response.find("Connection: close"), std::string::npos);
+}
+
+TEST_F(HttpServerTest, ShutdownStopsAdmissionClosesIdleAndFinishesDeferredResponse) {
+  YieldCtx ctx;
+  ctx.response_body = "finished";
+  route("GET /later", yield_handler, &ctx);
+  listen_and_pump();
+  int idle = connect_to(port);
+  int busy = connect_to(port);
+  ASSERT_GE(idle, 0);
+  ASSERT_GE(busy, 0);
+  ASSERT_TRUE(send_str(busy, "GET /later HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+  run_until_count(loop, ctx.call_count, 1, 2000);
+  ASSERT_NE(ctx.stored_ctx, nullptr);
+
+  auto destroy = [](void *arg) {
+    auto &owner = *static_cast<xHttpServer *>(arg);
+    xHttpServerDestroy(owner);
+    owner = nullptr;
+  };
+  ASSERT_EQ(xHttpServerShutdown(server, destroy, &server), xErrno_Ok);
+  ASSERT_NE(server, nullptr);
+  EXPECT_EQ(xHttpServerPort(server), 0);
+  EXPECT_EQ(xHttpServerListen(server, "127.0.0.1", port), xErrno_InvalidState);
+  EXPECT_EQ(xHttpServerShutdown(server, nullptr, nullptr), xErrno_InvalidState);
+  pollfd closed{idle, POLLIN, 0};
+  ASSERT_GT(poll(&closed, 1, 1000), 0);
+  char byte;
+  EXPECT_EQ(recv(idle, &byte, 1, MSG_DONTWAIT), 0);
+  ASSERT_TRUE(send_str(busy, "GET /later HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(ctx.call_count.load(), 1);
+  deferred_send(&ctx);
+  EXPECT_EQ(server, nullptr);
+  auto response = recv_all(busy);
+  EXPECT_NE(response.find("Connection: close"), std::string::npos);
+  EXPECT_NE(response.find("finished"), std::string::npos);
+  close(idle);
+  close(busy);
+}
+
+TEST_F(HttpServerTest, FailedDeferredWriteReleasesADrainingConnection) {
+  YieldCtx ctx;
+  route("GET /later", yield_handler, &ctx);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "GET /later HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+  run_until_count(loop, ctx.call_count, 1, 2000);
+  ASSERT_NE(ctx.stored_ctx, nullptr);
+
+  int  drained = 0;
+  auto done    = [](void *arg) { ++*static_cast<int *>(arg); };
+  ASSERT_EQ(xHttpServerShutdown(server, done, &drained), xErrno_Ok);
+  EXPECT_EQ(drained, 0);
+  // End the local write side to make the next send fail deterministically.
+  auto *stream = static_cast<xHttpStream_ *>(ctx.stored_ctx->internal_);
+  ASSERT_EQ(shutdown(xSocketFd(stream->conn->sock), SHUT_WR), 0);
+  EXPECT_EQ(xHttpCtxSend(ctx.stored_ctx, "finished", 8), xErrno_SysError);
+  EXPECT_EQ(drained, 1);
+  close(fd);
+}
+
+TEST_F(HttpServerTest, PipelinedRequestWaitsUntilTheDeferredResponseIsSent) {
+  YieldCtx first;
+  first.response_body = "first";
+  HandlerCtx second;
+  route("GET /first", yield_handler, &first);
+  route("GET /second", echo_handler, &second);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+  run_until_count(loop, first.call_count, 1, 1000);
+  EXPECT_EQ(second.call_count.load(), 0);
+  ASSERT_NE(first.stored_ctx, nullptr);
+  deferred_send(&first);
+  run_until_count(loop, second.call_count, 1, 1000);
+  EXPECT_EQ(second.call_count.load(), 1);
+  std::string data = recv_all(fd);
+  if (data.find("firstHTTP/1.1") == std::string::npos) data += recv_all(fd);
+  EXPECT_NE(data.find("firstHTTP/1.1 200"), std::string::npos);
+  close(fd);
 }
 
 TEST_F(HttpServerTest, DeferredResponseMultipleConcurrent) {

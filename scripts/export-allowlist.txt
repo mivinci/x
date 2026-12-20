@@ -122,6 +122,7 @@ xDnsClientDestroy
 xDnsClientDo
 xDnsClientReloadHosts
 xDnsResolve
+xDnsResolveManaged
 xDnsResultFree
 xDnsServerAddZone
 xDnsServerCreate
@@ -153,10 +154,12 @@ xEventLoopDestroy
 xEventLoopEnter
 xEventLoopFd
 xEventLoopGlobal
+xEventLoopGetScheduler
 xEventLoopLeave
 xEventLoopNextTimeout
 xEventLoopPost
 xEventLoopRun
+xEventLoopRunDepth
 xEventLoopStop
 xEventLoopWake
 xEventMod
@@ -187,6 +190,7 @@ xFiberProcArg
 xFree
 xFsReqCancel
 xFsReqSubmit
+xFsReqSubmitManaged
 xHashVtableMd5
 xHashVtableSha1
 xHashVtableSha256
@@ -232,9 +236,11 @@ xHttpProtoH2Init
 xHttpServerCreate
 xHttpServerDestroy
 xHttpServerListen
-xHttpServerPort
+xHttpServerListenOn
 xHttpServerListenTls
+xHttpServerPort
 xHttpServerSetMaxHeaderSize
+xHttpServerShutdown
 xIOBlockAcquire
 xIOBlockPoolDrain
 xIOBlockPoolWarmup
@@ -511,6 +517,7 @@ xTaskGroupGlobal
 xTaskGroupPending
 xTaskGroupThreads
 xTaskGroupWait
+xTaskIsWorker
 xTaskSubmit
 xTaskWait
 xTcpConnClose
@@ -524,12 +531,15 @@ xTcpConnTakeTransport
 xTcpConnTransport
 xTcpConnWriter
 xTcpConnect
+xTcpConnectManaged
 xTcpListenerCreate
 xTcpListenerDestroy
+xTcpListenerSetCallback
 xTcpListenerSocket
 xThreadCreate
 xThreadJoin
 xTimerStart
+xTimerStartManaged
 xTimerStop
 xTlsCtxCreate
 xTlsCtxDestroy

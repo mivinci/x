@@ -68,6 +68,7 @@ int xBase58Encode(const uint8_t *src, size_t src_len, char *dst, size_t *dst_len
   size_t encoded_len = zeros + (buf_size - start);
 
   if (*dst_len < encoded_len + 1) {
+    free(buf);
     return -1;
   }
 
@@ -110,6 +111,7 @@ int xBase58Decode(const char *src, size_t src_len, uint8_t *dst, size_t *dst_len
   for (size_t i = zeros; i < src_len; i++) {
     unsigned char ch = (unsigned char)src[i];
     if (ch >= 128 || kAlphabetMap[ch] == -1) {
+      free(buf);
       return -1; /* Invalid character */
     }
     int carry = kAlphabetMap[ch];
@@ -130,6 +132,7 @@ int xBase58Decode(const char *src, size_t src_len, uint8_t *dst, size_t *dst_len
   size_t decoded_len = zeros + (buf_size - start);
 
   if (*dst_len < decoded_len) {
+    free(buf);
     return -1;
   }
 

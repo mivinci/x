@@ -1,80 +1,60 @@
-# Timers & Timeouts
+# Timers and timeouts
 
-[← Promise](README.md)
+[← Promise](./)
 
-## When to Use
+`xpp::after(ms)` is a free function in `<xpp/promise.h>`. It returns a `Promise<void>` and registers a one-shot timer immediately on the current loop. Enter the loop with a `WaitScope` before creating the promise. A delay of zero still goes through the timer queue.
 
-You need a delay, a timeout, or want to race a Promise against a timer.
-
-## `after(ms)`
-
-Resolves after `ms` milliseconds. Available only on `Promise<void>`. Chain with `.then()` to run code after the delay.
+## Apply a timeout
 
 ```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-xpp::after(100)
-    .then([]() { printf("100ms elapsed\n"); })
-    .await();
-```
-
-Internally uses `AdapterPromiseNode<void, TimerAdapter>`. The `TimerAdapter` owns an `xTimer` handle:
-
-- **Timer fires** → callback calls `m_resolver.resolve()` → sets `resolved=true`, wakes poller
-- **Promise destroyed early** → `~TimerAdapter()` calls `xTimerStop` (if not yet fired, checked via `m_fired` atomic flag)
-- **Loop destroyed** → `on_cancel` callback nulls `m_handle`, sets `m_fired=true`
-
-The promise must be destroyed on the same WaitScope thread.
-
-## Timeout Pattern with `race`
-
-Combine `after()` with `race()` to implement timeouts:
-
-```cpp
+#include <cassert>
 #include <xpp/promise_combinators.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-// Fetch takes 100ms, timeout is 10ms → timeout wins
-int result = xpp::race(
-    xpp::after(100).then([] { return 200; }),  // "fetch"
-    xpp::after(10).then([] { return -1; })     // timeout
-).await();
-// result == -1 (timeout)
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+    auto pending = xpp::async<int>();
+    int result = xpp::race(
+        std::move(pending.first),
+        xpp::after(5).then([] { return -1; })
+    ).await();
+    assert(result == -1);
+    pending.second.resolve(42);  // The consumer has already gone away.
+}
 ```
 
-When `race` resolves, the losing branch is destroyed. `TimerAdapter`'s destructor calls `xTimerStop` — the 100ms timer is cancelled, no callback fires after destruction.
+`race` polls in argument order. If both inputs are ready on the same poll, the first argument wins. Destroying the losing timer promise requests a stop. If the other branch is a task's join promise, discarding it detaches the task. Keep its [join handle](executor.md) to request cooperative cancellation with `abort()`.
 
-## Sequential Delays
+## Sequence delays
 
 ```cpp
 xpp::after(10)
-    .then([]() { return xpp::after(20); })  // auto-flattened
-    .then([]() { printf("30ms total\n"); })
+    .then([] { return xpp::after(20); })
     .await();
 ```
 
-## Void Promise Chains
+The second timer starts when the first continuation runs. To start two timers together, create both before waiting and pass them to `xpp::all`. For periodic callbacks, use [Timer](../timer.md).
+
+## Timer lifetime
+
+`TimerAdapter` gives each `xTimerStartManaged` registration its own resolver. The registration keeps that resolver alive until the owner dispatches the timer or cancels it.
+
+| Event | Effect |
+| --- | --- |
+| Expiry | The callback resolves the promise and releases the resolver |
+| Early promise destruction on the owner | The adapter stops the timer and the cancellation hook releases the resolver |
+| Destruction on another thread | The adapter requests a stop on the owner. A late callback can safely observe that the consumer has gone away |
+| Loop destruction with a pending timer | The cancellation hook rejects a surviving promise with `xpp::TaskCancelled` |
+| Registration failure, including a missing loop | The promise reports `std::runtime_error` at the consuming poll |
+
+A remote stop can race with expiry. The owner checks the registration ID before removing a timer, so a stale request cannot stop the next timer that reuses its storage.
+
+## Deferred computation
+
+`xpp::yield()` returns an immediately ready unit promise. `xpp::lazy(fn)` runs `fn` on its first poll. Use `after(0)` when the continuation should wait for a timer dispatch.
 
 ```cpp
-int counter = 0;
-xpp::yield()
-    .then([&]() { counter++; })
-    .then([&]() { counter++; })
-    .await();
-// counter == 2
-```
-
-## `lazy()` and `yield()`
-
-```cpp
-// defer: wrap a sync function as a promise
 int result = xpp::lazy([] { return 42; }).await();
-// result == 42
-
-// yield: immediately-resolved Promise<void>, chain entry point
-int val = xpp::yield().then([] { return 1; }).await();
-// val == 1
+int value = xpp::yield().then([] { return 1; }).await();
 ```

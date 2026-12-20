@@ -3,40 +3,23 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_waker.h - WakeState + PromiseWaker + AtomicPromiseWaker
- *
- * _::WakeState is the inner shared state {loop, woken, fiber} allocated
- * on the heap and shared via Arc.  PromiseWaker wraps the Arc and is
- * the cloneable, storable wake handle (Rust's Waker).
- *
- * In fiber mode (XPP_FIBER), the Arc is allocated *once* per fiber
- * (by xpp::fiber()) and stored in _::fiber::Context.  Every await()
- * clones it — zero heap allocation, just an atomic fetch_add.
- * xFiberProcArg() + _::fiber::Context::waker provide direct access
- * (no offset tricks, no TLS registry).
- *
- * Non-fiber mode allocates a new Arc per await() (the pre-existing
- * behaviour — this is rarely used and acceptable).
- *
- * Naming (aligned with Rust):
- *   _::WakeState       — inner state {loop, woken, fiber}
- *   PromiseWaker       — public cloneable handle           (Rust: Waker)
- *   PromiseContext     — non-cloneable poll handle          (Rust: Context)
- *                        (see <xpp/promise_context.h>)
- *
- * sizeof(PromiseWaker) = sizeof(Arc<WakeState>) = 8B.
- *
- * C++11-compatible.
+ * promise_waker.h - Thread-safe notification for blocking waiters, fibers
+ * and poll-driven tasks. Only the loop owner resumes a scheduled task.
  */
 
 #ifndef XPP_PROMISE_WAKER_H
 #define XPP_PROMISE_WAKER_H
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 
 #include <xpp/arc.h>
-#include <xpp/event.h>
 #include <xpp/option.h>
+#include <xpp/scheduler.h>
 
 #if XPP_FIBER
 #include <x/base/fiber.h>
@@ -52,64 +35,117 @@ class PromiseContext; // forward — friend declaration
 
 namespace _ {
 
-struct WakeState {
-  xEventLoop loop;
-  bool       woken = false;
-  /* Optional wake callback (used by xpp::spawn): invoked (via
-   * xEventLoopPost) whenever wake() fires, so a poll-driven promise
-   * chain can be re-polled without a blocking await loop. NULL for
-   * regular await() users — behaviour unchanged.
-   *
-   * Ownership protocol (makes late/duplicate wakes safe):
-   * - wake_retain/wake_release, when set, manage the lifetime of
-   *   wake_arg: do_wake() retains before posting, the posted callback
-   *   releases when done, and ~WakeState releases the reference the
-   *   waker itself holds. A wake aimed at an already-completed chain
-   *   is then a harmless no-op instead of a use-after-free. */
+template <class T> struct SpawnState;
+
+// Allocated only for a wait on a thread without an event loop.
+struct ThreadWait {
+  std::mutex              mutex;
+  std::condition_variable changed;
+};
+
+struct WakeState : ReadyTask {
+  Option<LoopRef>             loop;
+  std::unique_ptr<ThreadWait> waiter;
+  // A loop waiter arms only when it may enter a blocking poll. Publication
+  // before arming is consumed directly, without a redundant kernel wake.
+  enum Notification : uint8_t {
+    Idle,
+    Armed,
+    Notified
+  };
+  std::atomic<Notification> notification{Idle};
+
+  // A single embedded queue entry holds a strong reference from publication
+  // until pop. Only the owner reads or clears target after publication.
+  void (*resume)(void *)        = nullptr;
+  void                  *target = nullptr;
+  std::atomic<bool>      queued{false};
+  Option<Arc<WakeState>> queued_ref;
+  std::atomic<bool>      aborted{false};
+
+  explicit WakeState(xEventLoop handle) {
+    if (handle)
+      loop = LoopState::get(handle);
+    else
+      waiter.reset(new ThreadWait);
+  }
+
+  WakeState(const LoopRef &owner, void (*fn)(void *), void *arg)
+      : loop(owner), resume(fn), target(arg) {
+    dispatch = &dequeue;
+  }
+
+  void detach() {
+    // Close the queue slot permanently. Late aborts and stale copies of the
+    // waker cannot schedule another turn for a completed task.
+    target = nullptr;
+    queued.store(true, std::memory_order_release);
+  }
+
+  static void dequeue(ReadyTask *task, bool closing) {
+    auto *s          = static_cast<WakeState *>(task);
+    auto  keep_alive = s->queued_ref.take();
+    if (closing || !s->target) return;
+    // Reopen the slot before running user code. Acquire all coalesced
+    // wakes, including one racing with the pop above.
+    s->queued.exchange(false, std::memory_order_acq_rel);
+    s->resume(s->target);
+  }
+
+  // Public callback wakers preserve one invocation per wake, as well as
+  // the existing retain/release handoff to each callback.
   void (*wake_cb)(void *)      = nullptr;
   void (*wake_retain)(void *)  = nullptr;
   void (*wake_release)(void *) = nullptr;
-  std::atomic<void *> wake_arg{nullptr};
+  void *wake_arg               = nullptr;
 
-  WakeState() = default;
-  explicit WakeState(xEventLoop l) : loop(l) {}
-  WakeState(xEventLoop l, void (*cb)(void *), void *arg) : loop(l), wake_cb(cb), wake_arg(arg) {}
   ~WakeState() {
-    if (wake_release) wake_release(wake_arg.load(std::memory_order_acquire));
+    if (wake_release) wake_release(wake_arg);
   }
 
 #if XPP_FIBER
-  xFiber fiber = nullptr;
-  WakeState(xEventLoop l, xFiber f) : loop(l), fiber(f) {}
+  xFiber   fiber     = nullptr;
+  xFiber   resumer   = nullptr;
+  bool     parked    = false;
+  bool     awaiting  = false;
+  unsigned run_depth = 0;
 #endif
 };
 
-} // namespace _
+struct CallbackTask : ReadyTask {
+  explicit CallbackTask(Option<Arc<WakeState>> state) : waker(std::move(state).unwrap()) {
+    dispatch = &invoke;
+    if (waker->wake_retain) waker->wake_retain(waker->wake_arg);
+  }
 
-/* ═══════════════════════════════════════════════════════════════════════
- *  _::fiber::Context — per-fiber execution context header
- * ═══════════════════════════════════════════════════════════════════════ */
+  static void invoke(ReadyTask *task, bool closing) {
+    std::unique_ptr<CallbackTask> entry(static_cast<CallbackTask *>(task));
+    auto                         &s = *entry->waker;
+    if (closing) {
+      if (s.wake_release) s.wake_release(s.wake_arg);
+      return;
+    }
+    try {
+      s.wake_cb(s.wake_arg);
+    } catch (...) {
+      LoopDispatch::callback_failed();
+    }
+  }
+
+  Arc<WakeState> waker;
+};
 
 #if XPP_FIBER
-namespace _ {
 namespace fiber {
-
-/**
- * @brief Per-fiber execution context.  Lives on the heap, allocated once
- *        by xpp::fiber().  The waker field carries the per-fiber
- *        PromiseWaker — every await() inside the fiber clones its Arc
- *        (1 fetch_add, 0 heap alloc).
- */
-struct Context {
-  void (*run)(void *state);
-  void (*destroy)(void *state);
-  xFiber            handle;
-  Arc<_::WakeState> waker;
-};
-
+// Never interpret the opaque proc argument of a foreign C fiber.
+inline Arc<WakeState> *&current_waker() {
+  static thread_local Arc<WakeState> *current = nullptr;
+  return current;
+}
 } // namespace fiber
-} // namespace _
 #endif
+
+} // namespace _
 
 /* ═══════════════════════════════════════════════════════════════════════
  *  PromiseWaker — declaration
@@ -123,7 +159,7 @@ struct Context {
  * PromiseContext is what awaiters construct and park on (PromiseContext
  * owns a PromiseWaker, exposes it via waker()).
  *
- * In fiber mode, PromiseWaker::make() reuses the per-fiber Arc allocated
+ * In fiber mode, PromiseWaker::create() reuses the per-fiber Arc allocated
  * by xpp::fiber() — 0 heap alloc per await(), just 1 fetch_add clone.
  */
 class PromiseWaker {
@@ -135,6 +171,10 @@ public:
 
   /** @brief Notify the waiter that the promise may be ready. */
   void wake() const;
+  /** @brief True when this handle owns a wake state. */
+  explicit operator bool() const noexcept {
+    return static_cast<bool>(m_state);
+  }
 
   /**
    * @brief Construct a PromiseWaker bound to the current event loop
@@ -146,41 +186,47 @@ public:
   static PromiseWaker create();
 
   /**
-   * @brief Create a waker that re-posts @p cb to the event loop on every
-   *        wake (in addition to setting the woken flag). Used by xpp::spawn
-   *        to drive a promise chain without a blocking await loop.
+   * @brief Queue @p cb on the current loop for every wake, in addition
+   *        to notifying a caller of PromiseContext::park().
    */
   static PromiseWaker create_with_wake_cb(void (*cb)(void *), void *arg);
 
   /**
-   * @brief Attach an owned wake-callback argument (used by spawn to point
-   *        the callback at its driver state).
+   * @brief Attach an owned callback argument before sharing this waker.
    *
    * Takes over @p arg: this waker holds one reference (released when the
    * last copy of the shared WakeState dies, via @p release), and every
    * posted callback invocation holds one (@p retain is taken before each
-   * post; the callback releases when done). Makes late/duplicate wakes
-   * safe: a callback posted for an already-completed chain is a no-op.
+   * post, the callback releases when done). The scheduler releases the
+   * callback's share if shutdown prevents delivery.
    */
   void attach_wake_arg(void *arg, void (*retain)(void *), void (*release)(void *)) {
-    m_state->wake_retain  = retain;
-    m_state->wake_release = release;
-    m_state->wake_arg.store(arg, std::memory_order_release);
+    auto *s = state();
+    if (!s) throw std::logic_error("cannot attach an argument to an empty waker");
+    s->wake_retain  = retain;
+    s->wake_release = release;
+    s->wake_arg     = arg;
     retain(arg); // the waker's own ownership reference
   }
 
   /** @brief Drop this handle's share of the shared state (keeps copies). */
-  void reset() {
-    Arc<_::WakeState> released(
-      std::move(m_state)); // m_state is now null; `released` frees on scope exit
+  void reset() noexcept {
+    m_state = none;
   }
 
 private:
+  PromiseWaker() = default;
   explicit PromiseWaker(Arc<_::WakeState> state) : m_state(std::move(state)) {}
-  Arc<_::WakeState> m_state;
+  _::WakeState *state() const noexcept {
+    return m_state.as_deref();
+  }
 
-  static void on_wake(void *arg);
-  static void on_wake_owned(void *arg);
+  // Option retains Arc's one-word layout and supports copying a reset handle.
+  // A const wake handle can still notify the shared state.
+  mutable Option<Arc<_::WakeState>> m_state;
+
+  template <class T> friend struct _::SpawnState;
+  template <class T> friend class JoinHandle;
 
   friend class PromiseContext;
   friend class AtomicPromiseWaker;
@@ -190,81 +236,46 @@ private:
  *  PromiseWaker — implementation
  * ═══════════════════════════════════════════════════════════════════════ */
 
-namespace _ {
-/// Heap token for a cross-thread wake post: owns one PromiseWaker (an
-/// Arc copy) so the shared WakeState outlives the queued callback even
-/// if every other copy is dropped in the meantime.
-struct WakeToken {
-  PromiseWaker waker;
-};
-} // namespace _
-
 inline PromiseWaker PromiseWaker::create_with_wake_cb(void (*cb)(void *), void *arg) {
-  return PromiseWaker(Arc<_::WakeState>::make(xEventLoopCurrent(), cb, arg));
+  auto s      = Arc<_::WakeState>::make(xEventLoopCurrent());
+  s->wake_cb  = cb;
+  s->wake_arg = arg;
+  return PromiseWaker(std::move(s));
 }
 
 inline PromiseWaker PromiseWaker::create() {
 #if XPP_FIBER
-  auto f = xFiberCurrent();
-  if (f) {
-    void *raw = xFiberProcArg(f);
-    if (raw) {
-      return PromiseWaker(static_cast<_::fiber::Context *>(raw)->waker);
-    }
-  }
+  auto *current = _::fiber::current_waker();
+  if (current && (*current)->fiber == xFiberCurrent()) return PromiseWaker(*current);
 #endif
   return PromiseWaker(Arc<_::WakeState>::make(xEventLoopCurrent()));
 }
 
-/// Unified wake action: set the woken flag (for await's park loop) and,
-/// if a wake callback is registered (for spawn), re-post it to the loop.
-/// The post owns a reference to the callback argument (retain/release
-/// protocol), so a callback arriving after its chain completed is safe.
-static inline void do_wake(_::WakeState *s) {
-  s->woken = true;
-  if (s->wake_cb) {
-    void *arg = s->wake_arg.load(std::memory_order_acquire);
-    if (s->wake_retain) s->wake_retain(arg);
-    if (xEventLoopPost(s->loop, s->wake_cb, arg) != xErrno_Ok) {
-      if (s->wake_release) s->wake_release(arg);
-    }
-  }
-}
-
 inline void PromiseWaker::wake() const {
-  if (m_state->loop == xEventLoopCurrent()) {
-#if XPP_FIBER
-    if (m_state->fiber) {
-      xFiberSwitch(m_state->fiber);
-      return;
+  auto *s = state();
+  if (!s) return;
+  auto *loop = s->loop.as_deref();
+  if (s->resume) {
+    s->notification.store(_::WakeState::Notified, std::memory_order_release);
+    if (s->queued.exchange(true, std::memory_order_acq_rel)) return;
+    s->queued_ref = m_state;
+    if (!loop->enqueue(s)) {
+      s->queued_ref = none;
+      s->queued.store(false, std::memory_order_release);
     }
-#endif
-    do_wake(m_state.get());
+  } else if (loop) {
+    auto previous = s->notification.exchange(_::WakeState::Notified, std::memory_order_acq_rel);
+    if (s->wake_cb) {
+      auto *entry = new _::CallbackTask(m_state);
+      if (!loop->enqueue(entry)) entry->dispatch(entry, true);
+    } else if (previous == _::WakeState::Armed) {
+      loop->wake();
+    }
   } else {
-    // Cross-thread wake: the post must own a reference to the shared
-    // state — the awaiting side may drop all its copies before the
-    // target loop runs the callback. Pack this handle (an Arc copy)
-    // into a small token that the callback deletes after firing.
-    auto *tok = new _::WakeToken{*this};
-    if (xEventLoopPost(m_state->loop, &PromiseWaker::on_wake_owned, tok) != xErrno_Ok) delete tok;
+    std::lock_guard<std::mutex> lock(s->waiter->mutex);
+    s->notification.store(_::WakeState::Notified, std::memory_order_release);
+    s->waiter->changed.notify_one();
   }
-}
-
-inline void PromiseWaker::on_wake(void *arg) {
-  auto *c = static_cast<_::WakeState *>(arg);
-#if XPP_FIBER
-  if (c->fiber) {
-    xFiberSwitch(c->fiber);
-    return;
-  }
-#endif
-  do_wake(c);
-}
-
-inline void PromiseWaker::on_wake_owned(void *arg) {
-  auto *tok = static_cast<_::WakeToken *>(arg);
-  on_wake(static_cast<void *>(&*tok->waker.m_state));
-  delete tok;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -301,23 +312,39 @@ public:
     uint8_t expected = WAITING;
     if (m_state.compare_exchange_strong(expected, REGISTERING, std::memory_order_acquire,
                                         std::memory_order_relaxed)) {
-      m_waker      = w;
-      uint8_t prev = m_state.exchange(WAITING, std::memory_order_acq_rel);
-      if (prev == (REGISTERING | WAKING)) {
-        m_waker.unwrap().wake();
+      m_waker           = w;
+      uint8_t expected2 = REGISTERING;
+      if (!m_state.compare_exchange_strong(expected2, WAITING, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        // A wake() raced with us (state is REGISTERING|WAKING) and left
+        // delivery to the registerer. Take the waker out *before*
+        // releasing the cell (as tokio does): once the state is WAITING
+        // again, a second wake() may take m_waker concurrently.
+        Option<PromiseWaker> taken = m_waker.take();
+        m_state.store(WAITING, std::memory_order_release);
+        if (taken.is_some()) taken.unwrap().wake();
       }
     } else if (expected == WAKING) {
       w.wake();
     }
   }
 
+  /**
+   * @brief Fire and clear the registered waker, if any.
+   *
+   * The waker is *taken* out of the cell (tokio's AtomicWaker::take):
+   * a delivered wake leaves no stored reference behind. Keeping it
+   * would pin whatever the waker owns — e.g. a spawned task's driver
+   * state, which in turn owns this cell: a reference cycle that leaks
+   * the task after it completes. The waker is fired after the cell is
+   * released, so a re-registration from inside wake() is safe.
+   */
   void wake() {
     uint8_t prev = m_state.fetch_or(WAKING, std::memory_order_acq_rel);
     if (prev == WAITING) {
-      if (m_waker.is_some()) {
-        m_waker.unwrap().wake();
-      }
+      Option<PromiseWaker> taken = m_waker.take();
       m_state.store(WAITING, std::memory_order_release);
+      if (taken.is_some()) taken.unwrap().wake();
     }
   }
 
@@ -338,16 +365,15 @@ public:
                                          std::memory_order_relaxed)) {
       return none; // WAKING in flight (REGISTERING impossible: single poller)
     }
-    Option<PromiseWaker> w = m_waker;
-    m_waker                = none;
+    Option<PromiseWaker> w = m_waker.take();
     m_state.store(WAITING, std::memory_order_release);
     return w;
   }
 
 private:
   static constexpr uint8_t WAITING     = 0;
-  static constexpr uint8_t REGISTERING = 0b01;
-  static constexpr uint8_t WAKING      = 0b10;
+  static constexpr uint8_t REGISTERING = 1;
+  static constexpr uint8_t WAKING      = 2;
 
   std::atomic<uint8_t> m_state{WAITING};
   Option<PromiseWaker> m_waker;

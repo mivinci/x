@@ -16,8 +16,12 @@
 #ifndef XPP_PROMISE_ADAPTER_WORK_H
 #define XPP_PROMISE_ADAPTER_WORK_H
 
+#include <exception>
+#include <mutex>
+#include <stdexcept>
 #include <utility>
 
+#include <xpp/arc.h>
 #include <xpp/promise_adapter.h>
 
 #include <x/base/event.h>
@@ -28,22 +32,29 @@ namespace _ {
 
 /* ── WorkAdapter<T, Func> ────────────────────────────────────────── */
 
+/**
+ * Runs `fn` on the thread pool and resolves the promise with its result.
+ *
+ * The loop owns Ctx after submission. The adapter can die before either
+ * callback, or outlive the loop itself. Share just the cancellation handle
+ * so completion can release the function's captures in either order.
+ */
 template <class T, class Func> class WorkAdapter {
 public:
-  WorkAdapter(PromiseResolver<T> &&r, Func &&fn) : m_ctx(new Ctx{std::move(r), std::move(fn)}) {
-    m_work = xWorkSubmit(
-      nullptr,
-      [](void *a) -> void * {
-        auto *ctx = static_cast<Ctx *>(a);
-        ctx->resolver.resolve(ctx->func());
-        return nullptr;
-      },
-      [](void *a, void *) { delete static_cast<Ctx *>(a); },
-      [](void *a, void *) { delete static_cast<Ctx *>(a); }, m_ctx);
+  WorkAdapter(PromiseResolver<T> &&r, Func &&fn) : m_handle(Arc<Handle>::make()) {
+    auto                       *ctx = new Ctx{std::move(r), std::move(fn), m_handle};
+    std::lock_guard<std::mutex> lock(m_handle->mutex);
+    m_handle->work = xWorkSubmit(nullptr, &run, &finish, &finish, ctx);
+    if (!m_handle->work) {
+      ctx->resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
+      delete ctx;
+    }
   }
 
   ~WorkAdapter() {
-    if (m_work) xWorkCancel(m_work);
+    // Keep the slot from being recycled between checking it and cancelling.
+    std::lock_guard<std::mutex> lock(m_handle->mutex);
+    if (m_handle->work) xWorkCancel(m_handle->work);
   }
 
   WorkAdapter(const WorkAdapter &)            = delete;
@@ -52,47 +63,37 @@ public:
   WorkAdapter &operator=(WorkAdapter &&)      = delete;
 
 private:
+  struct Handle {
+    std::mutex mutex;
+    xWork      work = nullptr;
+  };
+
   struct Ctx {
     PromiseResolver<T> resolver;
     Func               func;
+    Arc<Handle>        handle;
   };
-  Ctx  *m_ctx;
-  xWork m_work;
-};
 
-/* ── WorkAdapter<void, Func> — void specialization ─────────────────── */
-
-template <class Func> class WorkAdapter<void, Func> {
-public:
-  WorkAdapter(PromiseResolver<void> &&r, Func &&fn) : m_ctx(new Ctx{std::move(r), std::move(fn)}) {
-    m_work = xWorkSubmit(
-      nullptr,
-      [](void *a) -> void * {
-        auto *ctx = static_cast<Ctx *>(a);
-        ctx->func();
-        ctx->resolver.resolve();
-        return nullptr;
-      },
-      [](void *a, void *) { delete static_cast<Ctx *>(a); },
-      [](void *a, void *) { delete static_cast<Ctx *>(a); }, m_ctx);
+  static void *run(void *a) {
+    auto *ctx = static_cast<Ctx *>(a);
+    try {
+      invoke_and_resolve(ctx->resolver, ctx->func);
+    } catch (...) {
+      // Never let a user exception escape through the C thread entry point.
+      ctx->resolver.reject(std::current_exception());
+    }
+    return nullptr;
+  }
+  static void finish(void *a, void *) {
+    auto *ctx = static_cast<Ctx *>(a);
+    {
+      std::lock_guard<std::mutex> lock(ctx->handle->mutex);
+      ctx->handle->work = nullptr;
+    }
+    delete ctx;
   }
 
-  ~WorkAdapter() {
-    if (m_work) xWorkCancel(m_work);
-  }
-
-  WorkAdapter(const WorkAdapter &)            = delete;
-  WorkAdapter &operator=(const WorkAdapter &) = delete;
-  WorkAdapter(WorkAdapter &&)                 = delete;
-  WorkAdapter &operator=(WorkAdapter &&)      = delete;
-
-private:
-  struct Ctx {
-    PromiseResolver<void> resolver;
-    Func                  func;
-  };
-  Ctx  *m_ctx;
-  xWork m_work;
+  Arc<Handle> m_handle;
 };
 
 } // namespace _

@@ -1,80 +1,98 @@
 # libxpp
 
-C++11 bindings for libx — stackful fibers, smart pointers, async primitives, and type utilities. Header-only.
+libxpp is a header-only C++11 binding for libx. Asynchronous operations return `Promise<T>`. Use `.then()` in C++11 or `co_await` in C++20 to compose the same operations.
 
 ## At a Glance
 
+The example uses the same worker operation and result type with both language standards. The optional fiber section runs when `XPP_FIBER` is enabled.
+
 ```cpp
+#include <cassert>
+#include <string>
+#include <utility>
+
 #include <xpp/arc.h>
-#include <xpp/box.h>
-#include <xpp/option.h>
-#include <xpp/result.h>
-#include <xpp/promise.h>
 #include <xpp/fiber.h>
+#include <xpp/option.h>
+#include <xpp/promise.h>
+#include <xpp/result.h>
 
-// .await() — THE way to wait for a Promise.  Works everywhere:
-//   outside a fiber: drives xEventLoopRun directly (blocking)
-//   inside a fiber:  suspends via xFiberYield (non-blocking)
-int result = xpp::resolve(42)
-    .then([](int x) { return x * 2; })
-    .await();
-// result == 84
+using Count = xpp::Result<int, std::string>;
 
-// Coalesce many concurrent I/O calls with xpp::fiber():
-xpp::fiber([]() {
-    auto a = http_get("/a").await();  // fiber suspends, event loop keeps running
-    auto b = http_get("/b").await();  // resumes when a is ready
-    return a + b;
-}).then([](int total) {
-    printf("total = %d\n", total);
-});
+Count checked_count(int value) {
+    if (value < 0) return Count(xpp::err, "negative count");
+    return Count(xpp::ok, value);
+}
 
-// Also supports C++20 coroutines (co_await / co_return):
+xpp::Promise<int> fetch_value() {
+    return xpp::work([] { return 21; });
+}
+
+xpp::Promise<int> compute(xpp::Promise<int> input) {
 #if XPP_HAS_COROUTINES
-xpp::Promise<Stats> fetch() {
-    auto raw = co_await http_get("/api/stats");
-    co_return parse_stats(raw);
-}
+    int raw = co_await std::move(input);
+    co_return raw * 2;
+#else
+    return input.then([](int raw) { return raw * 2; });
 #endif
-
-// Result<T, E> — explicit error handling, no exceptions
-xpp::Result<int, std::string> parse(std::string_view s) {
-    if (s.empty()) return xpp::err("empty input");
-    return xpp::ok(std::stoi(std::string(s)));
 }
 
-// Option<T> — nullptr == None, sizeof == sizeof(T*)
-xpp::Option<xpp::Arc<Config>> cached = lookup(key);
-if (cached) use(**cached);
+int main() {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+
+    int result = compute(fetch_value()).await();
+    assert(result == 42);
+    auto count = checked_count(result);
+    if (count.is_err()) return 2;
+    xpp::Option<xpp::Arc<int>> cached(xpp::Arc<int>::make(count.unwrap()));
+    assert(cached && *cached.as_deref() == 42);
+
+#if XPP_FIBER
+    int sum = xpp::fiber([]() -> int {
+        int a = xpp::work([] { return 10; }).await();
+        int b = xpp::work([] { return 32; }).await();
+        return a + b;
+    }).await();
+    assert(sum == result);
+#endif
+}
 ```
 
-**Design philosophy:**
+`fetch_value()` submits the worker before either version of `compute` receives its promise. The chain runs its callback once the input is ready. The coroutine starts on its first poll and suspends if it needs to wait for the input.
 
-- **`.await()` first — fiber + event loop** — `.await()` is the canonical way to wait. Outside a fiber it drives `xEventLoopRun` directly. Inside a fiber (via `xpp::fiber()`) it suspends via `xFiberYield` — non-blocking, stackful, M:N concurrency without `co_await` syntax. C++20 coroutines are a first-class option too.
-- **Rust-inspired, C++11-compatible** — `Result`/`Option`/`Arc`/`Box` with the same semantics as their Rust counterparts, but portable to any C++11 toolchain.
-- **Zero overhead** — every smart pointer is `sizeof(T*)`. `Option<Arc<T>>` is also `sizeof(T*)` via niche optimization (`nullptr = None`). Empty allocators vanish via EBO.
+Use synchronous `.await()` at the application entry point or directly in an independent fiber. Ordinary tasks return a promise or a `.then()` chain. Coroutines use `co_await`. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
+
+## Design
+
+- **Scheduling** — Each event loop owns a ready queue shared by fibers and spawned promises. `Runtime` runs multiple loops. A task stays on the loop that accepted it.
+- **Ownership** — `Result`, `Option`, `Arc` and `Box` use C++11 value and move semantics. The caller controls the lifetime of borrowed references.
+- **Storage** — With the default allocator, `Own<T>`, `Box<T>`, `Rc<T>` and `Arc<T>` each fit in one pointer. `Option<Arc<T>>` uses a null pointer for `None`. A stateful allocator can increase the size of `Own<T>` and `Box<T>`.
 - **Single allocation** — `Arc::make()` allocates the control block and value together in one heap block, matching Rust's `Arc::new`.
 
 ## Modules
 
 - [EventLoop & WaitScope](event.md) — RAII wrappers for the libx event loop
-- [Fiber](promise/fiber.md) — Stackful coroutines via `xpp::fiber()` + `.await()`
-- [Promise](promise/README.md) — Composable deferred values
-  - [.await() & Waiting](promise/await.md) — `.await()` semantics (fiber + blocking), event loop integration
+- [Promise](promise/) — Composable deferred values
+  - [Chaining](promise/then.md) — `.then()` with a value or another promise in C++11
+  - [C++20 Coroutines](promise/coroutine.md) — `co_await` and `co_return` with the same promises
+  - [Waiting](promise/await.md) — `.await()` at synchronous entry points and in fibers
+  - [Executors and tasks](promise/executor.md) — `Executor`, `Runtime`, joining and cancellation
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
   - [Timers & Timeouts](promise/timers.md) — `after()`, timeout pattern
   - [Combinators (all/race)](promise/combinators.md) — `all()`, `race()`, waker sharing
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
-  - [C++20 Coroutines](promise/coroutine.md) — `co_await`/`co_return` (optional)
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model
 - [Allocator](allocator.md) — Allocator protocol, GlobalAllocator, custom allocators
 - [Arena](arena.md) — Bump allocator for short-lived objects (`Arena<N>`)
-- [Smart Pointers](smart-pointers/README.md) — `Own`, `Box`, `Rc`/`Weak`, `Arc`/`ArcWeak`, `NonNull`
+- [Smart Pointers](smart-pointers/) — `Own`, `Box`, `Rc`/`Weak`, `Arc`/`ArcWeak`, `NonNull`
   - [Own](smart-pointers/own.md) — Nullable unique ownership
   - [Box](smart-pointers/box.md) — Non-null unique ownership
   - [Rc & Weak](smart-pointers/rc.md) — Single-thread shared ownership
   - [Arc & ArcWeak](smart-pointers/arc.md) — Thread-safe shared ownership
+  - [Sharing across tasks](smart-pointers/shared.md) — Captures, thread boundaries and cancellation
   - [NonNull](smart-pointers/nonnull.md) — Non-owning, non-null reference
 - [Result](result.md) — Success or error (Rust Result)
 - [Option](option.md) — A value or nothing (Rust Option)
@@ -83,8 +101,9 @@ if (cached) use(**cached);
 - [Enum](enum.md) — Type-safe tagged union
 - [Timer](timer.md) — Callback-based timer with pause/resume
 - [Filesystem](fs.md) — Async file I/O (`File`, `stat`, `exists`, `create_dir`, `rename`)
-- [I/O](io/README.md) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
-- [Net](net/README.md) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
+- [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
+- [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
+- [HTTP](http/) — Serve a router on a bound TCP listener, stream bodies and send client requests
 - [Panic](panic.md) — Assert macros
 - [Compiler Macros](compiler.md) — Attribute/deprecation helpers
 - [Opaque Handle Wrapper](handle.md) — RAII for `XDEF_HANDLE` typedefs

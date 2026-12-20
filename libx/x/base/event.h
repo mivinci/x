@@ -10,8 +10,9 @@
  *   kqueue   (macOS / BSD)   — selected when X_HAS_KQUEUE is defined
  *   epoll    (Linux)         — selected when X_HAS_EPOLL  is defined
  *   poll     (POSIX fallback)— used when neither of the above is available
+ *   WSAPoll  (Windows)       — Winsock backend
  *
- * All backends operate in edge-triggered mode. Callers must drain the fd
+ * All backends default to edge-triggered mode. Callers must drain the fd
  * completely on each notification or re-arm explicitly.
  */
 
@@ -29,8 +30,7 @@
  * @brief Bitmask of I/O events.
  */
 XDEF_ENUM(xEventMask){
-  xEvent_Read           = 1 << 0,
-  xEvent_Write          = 1 << 1,
+  xEvent_Read = 1 << 0, xEvent_Write = 1 << 1,
   xEvent_Timeout        = 1 << 2, /* Used by higher-level modules (e.g., xSocket) */
   xEvent_LevelTriggered = 1 << 3, /* Registration flag: use level-triggered
                                      instead of edge-triggered.  Pass this in
@@ -62,17 +62,16 @@ XDEF_HANDLE(xEventSource);
 /**
  * @brief Opaque handle to a builtin event timer.
  *
- * Returned by xTimerStart.
- * Valid until the timer fires or is stopped.
+ * Valid until a one-shot fires, the timer is stopped, or its loop is destroyed.
  */
 XDEF_HANDLE(xTimer);
 
 /**
  * @brief Opaque handle to a submitted offload work item.
  *
- * Returned by xWorkSubmit() when a non-NULL @p out parameter is
- * provided. Can be passed to xWorkCancel() to attempt
- * cancellation.
+ * Borrowed from the current loop. Valid until the loop dispatches the
+ * completion or cancellation, even when the corresponding callback is
+ * NULL. The loop may immediately reuse the slot for another item.
  */
 XDEF_HANDLE(xWork);
 
@@ -132,17 +131,19 @@ XCAPI(xEventLoop) xEventLoopCreateWithGroup(xTaskGroup group);
 /**
  * @brief Destroy an event loop.
  *
- * All registered sources are implicitly removed. The caller is still
- * responsible for closing the underlying file descriptors.
+ * Call on the owner after the last run returns and external callers have
+ * stopped using the handle. Cleanup callbacks run with this loop current.
+ * New submissions are rejected before the scheduler and backend shut down.
+ * Registered sources are removed. The caller owns the underlying fds.
+ * Pair every Enter with a Leave, even if the bound loop is destroyed first.
  *
  * @param loop The event loop to destroy.
  */
 XCAPI(void) xEventLoopDestroy(xEventLoop loop);
 
 /**
- * @brief Register a file descriptor with the event loop.
+ * @brief Register a file descriptor with the current event loop.
  *
- * @param loop  The event loop.
  * @param fd    File descriptor to monitor.
  * @param mask  Events to watch for (xEvent_Read, xEvent_Write, or both).
  * @param fn    Callback invoked when the fd is ready (must not be NULL).
@@ -154,7 +155,6 @@ XCAPI(xEventSource) xEventAdd(int fd, xEventMask mask, xEventFunc fn, void *arg)
 /**
  * @brief Modify the watched events for an existing source.
  *
- * @param loop  The event loop.
  * @param src   Source handle returned by xEventAdd().
  * @param mask  New event mask.
  * @return      xErrno_Ok on success.
@@ -167,7 +167,6 @@ XCAPI(xErrno) xEventMod(xEventSource src, xEventMask mask);
  * After this call the source handle is invalid. The underlying fd is NOT
  * closed.
  *
- * @param loop  The event loop.
  * @param src   Source handle to remove.
  * @return      xErrno_Ok on success.
  */
@@ -185,7 +184,7 @@ XCAPI(xErrno) xEventDel(xEventSource src);
 XCAPI(xErrno) xEventLoopWake(xEventLoop loop);
 
 /**
- * @brief Start (or restart) a timer on the current event loop.
+ * @brief Start a timer on the current event loop.
  *
  * Must be called from the event loop thread.
  *
@@ -201,23 +200,19 @@ XCAPI(xErrno) xEventLoopWake(xEventLoop loop);
  *
  * @par on_cancel semantics
  * - @b Loop destroy: @p on_cancel is invoked exactly once per pending
- *   timer, from the event loop thread, before the timer struct is
- *   recycled. This is the only path that triggers @p on_cancel.
- * - @b xTimerStop(): @p on_cancel is NOT invoked. Stop is
- *   user-initiated; ownership of @p arg returns to the caller, who may
- *   free it, reuse it, or pass it to a new xTimerStart().
+ *   timer, from the event loop thread, after the handle is retired.
+ *   This is the only path that triggers @p on_cancel.
+ * - @b xTimerStop(): @p on_cancel is NOT invoked. After a successful
+ *   synchronous stop the caller may reuse @p arg once any running
+ *   callback has returned. A posted stop alone does not release @p arg.
  * - @b Fire: @p on_cancel is NOT invoked. @p fn is the only callback
  *   on the fire path.
  *
- * @p fn and @p on_cancel are mutually exclusive: for any single timer
- * lifetime, exactly one of them is invoked (assuming the timer is
- * reclaimed via fire or loop destroy).
+ * For a one-shot timer, fire and destroy are mutually exclusive. A
+ * repeating timer may fire multiple times before its final cancellation.
  *
- * @warning @p on_cancel runs during loop destruction. The loop's
- * internal structures (heap, freelist, backend fd) are being torn down.
- * Calling any loop APIs (xTimerStart, xEventLoopPost, xTimerStop,
- * xEventLoopRun, etc.) from within @p on_cancel results in undefined
- * behavior.
+ * @warning Use @p on_cancel to release the registration's resources.
+ * During destruction the loop rejects new registrations, posts and work.
  *
  * @par Divergence from xWorkSubmit
  * Unlike xWorkSubmit's @c on_cancel, which fires on user-initiated
@@ -230,55 +225,71 @@ XCAPI(xTimer) xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64
                           uint64_t repeat_ms);
 
 /**
+ * @brief Start a timer whose cancellation callback also runs on explicit stop.
+ *
+ * Follows xTimerStart() with one additional cleanup path. When xTimerStop()
+ * removes the timer, the owner invokes @p on_cancel once with @p arg. A
+ * deferred stop runs this cleanup only if it wins the race with expiry or
+ * loop destruction. A one-shot that fires transfers @p arg to @p fn instead.
+ * A repeating callback that stops itself must finish using @p arg before
+ * calling xTimerStop(). If submission fails, the caller retains @p arg.
+ */
+XCAPI(xTimer) xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel,
+                                 uint64_t timeout_ms, uint64_t repeat_ms);
+
+/**
  * @brief Stop a pending timer.
  *
  * Safe to call from any thread. If called from outside the event loop
  * thread, the stop is deferred via xEventLoopPost().
  *
  * @param timer Timer handle to stop.
- * @return      xErrno_Ok if stopped before firing, xErrno_Unknown otherwise.
+ * @return      xErrno_Ok on success, xErrno_InvalidArg for NULL,
+ *              xErrno_InvalidState if the handle is no longer active,
+ *              or the error returned by xEventLoopPost() when deferring.
+ *
+ * On the owner thread, xErrno_Ok means the timer was removed synchronously.
+ * From another thread, xErrno_Ok means the stop request was posted. The
+ * loop-thread callback revalidates the handle, so a timer that fires or is
+ * stopped before the callback runs makes the deferred stop a silent no-op.
  */
 XCAPI(xErrno) xTimerStop(xTimer timer);
 
 /**
  * @brief Callback invoked on the event loop thread when offloaded work
  *        completes.
- * @param arg     User-provided argument (same as passed to xEventLoopSubmit).
+ * @param arg     User-provided argument passed to xWorkSubmit().
  * @param result  Return value of the work function.
  */
 typedef void (*xWorkDoneFunc)(void *arg, void *result);
 
 /**
- * @brief Callback invoked on the event loop thread when cancelled work
- *        is cleaned up by loop_run_done. Used to free worker-allocated
- *        results that would otherwise leak.
+ * @brief Release the argument and any worker result after cancellation.
  * @param arg     User-provided argument.
- * @param result  Return value of the work function, or NULL.
+ * @param result  Return value of the work function, or NULL if it never ran.
  */
 typedef void (*xWorkCancelFunc)(void *arg, void *result);
 
 /**
- * @brief Submit work to a thread pool; run @p done_fn on the loop thread
- *        when finished.
+ * @brief Submit work to a thread pool for the current event loop.
  *
- * The @p work_fn is executed on a worker thread from @p group. Once it
- * returns, @p done_fn is queued to the event loop and will be dispatched
- * during the next iteration, serialised with I/O and timer callbacks.
+ * A worker runs @p work_fn. The loop dispatches @p done_fn after it returns.
+ * Successful xWorkCancel() or loop destruction before dispatch selects
+ * @p on_cancel instead. Each accepted item takes exactly one of these paths
+ * and calls the selected callback once if provided. Submission failure
+ * leaves the argument with the caller and invokes no callbacks.
  *
- * If the work is cancelled via xWorkCancel(), @p done_fn is NOT invoked.
- * Instead, @p on_cancel is called from the event loop thread to free any
- * worker-allocated results. @p on_cancel may be NULL.
+ * Callbacks run on the loop thread, including during xEventLoopDestroy().
+ * A destroy-time cleanup must not call back into the loop being destroyed.
  *
- * @param loop       The event loop (must not be NULL).
- * @param group      Task group (thread pool). NULL = use xTaskGroupGlobal().
+ * @param group      Task group, or NULL for the loop's default group
+ *                   (falling back to xTaskGroupGlobal()).
  * @param work_fn    Function executed on a worker thread (must not be NULL).
  * @param done_fn    Completion callback on the loop thread, or NULL for
  *                   fire-and-forget.
  * @param on_cancel  Cleanup callback invoked when work is cancelled, or NULL.
  * @param arg        User-provided argument forwarded to all callbacks.
- * @return           An xWork handle, or NULL on failure.
- * @param arg      Argument forwarded to both @p work_fn and @p done_fn.
- * @return         An xWork handle, or NULL on failure.
+ * @return           A borrowed xWork handle, or NULL on failure.
  */
 XCAPI(xWork) xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
                          xWorkCancelFunc on_cancel, void *arg);
@@ -286,16 +297,17 @@ XCAPI(xWork) xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done
 /**
  * @brief Cancel a previously submitted offload work item.
  *
- * Sets a cancelled flag that prevents @p done_fn from being invoked,
- * regardless of whether the task was queued or already executing.
- * After a successful cancel, the caller may safely release the
- * argument immediately — @p done_fn will never fire.
+ * Suppresses the completion callback and attempts to skip queued work.
+ * A running worker continues to use its argument until it returns.
+ * Keep the argument alive through the cancellation callback, which
+ * receives the worker result even if cancellation followed completion.
  *
- * Thread-safe: may be called from any thread.
+ * The owning loop must be current. Use the handle before dispatch begins.
  *
  * @param work  Work handle returned by xWorkSubmit(). NULL is safe.
  * @return      xErrno_Ok on success, xErrno_InvalidArg if work is NULL,
- *              xErrno_InvalidContext if work belongs to a different loop.
+ *              xErrno_InvalidContext if the owning loop is not current,
+ *              xErrno_InvalidState if dispatch has already claimed the item.
  */
 XCAPI(xErrno) xWorkCancel(xWork work);
 
@@ -323,24 +335,64 @@ typedef void (*xEventLoopPostFunc)(void *arg);
 XCAPI(xErrno) xEventLoopPost(xEventLoop loop, xEventLoopPostFunc fn, void *arg);
 
 /**
+ * Optional scheduler owned by the loop. Install on the loop thread before
+ * publishing work. ready() reports runnable tasks, run() dispatches up to
+ * budget tasks and returns the number run. destroy() releases queued and
+ * suspended tasks before the loop tears down timers and I/O sources.
+ * Readers of the backend fd need a wake even for locally submitted work.
+ */
+XDEF_STRUCT(xEventLoopScheduler) {
+  void *context;                         /**< Opaque state passed to the callbacks. */
+  bool (*ready)(void *context);          /**< Reports whether runnable tasks exist. */
+  int (*run)(void *context, int budget); /**< Runs up to @p budget tasks. */
+  void (*destroy)(void *context);        /**< Releases queued and suspended tasks. */
+  bool external_poll;                    /**< Set when xEventLoopFd() exposes a backend fd. */
+};
+
+/** Loop-thread only. Returns NULL for a missing loop or during destruction. */
+XCAPI(xEventLoopScheduler *) xEventLoopGetScheduler(xEventLoop loop);
+
+/**
  * @brief Run modes for xEventLoopRun().
  */
 #define X_RUN_DEFAULT (-1) /**< Block until xEventLoopStop() or no active handles. */
-#define X_RUN_ONCE    (-2) /**< Single iteration, block until at least one event. */
-#define X_RUN_NOWAIT  (-3) /**< Single iteration, non-blocking poll. */
+#define X_RUN_ONCE                                                                           \
+  (-2)                    /**< Single iteration. Blocks until the next timer deadline (or an \
+                               earlier event); does NOT block when no timer is pending. */
+#define X_RUN_NOWAIT (-3) /**< Single iteration, non-blocking poll. */
+#define X_RUN_WAIT                                                        \
+  (-4) /**< Single iteration that blocks until at least one I/O event,    \
+            timer deadline, or wake (xEventLoopPost / xEventLoopWake) — \
+            even when the loop has no active handles. For waiters whose   \
+            wake source may be another thread; see xEventLoopRun(). */
 
 /**
  * @brief Run the event loop.
  *
- * Dispatches I/O, timers, and done-queue callbacks in a platform-agnostic
- * loop.  Returns 1 if the loop still has active handles, 0 if it exited
- * because all handles were closed (no more work to do).
+ * Dispatches I/O, timers, submitted work and ready scheduler tasks. Bind
+ * the loop with xEventLoopEnter() before using current-loop APIs. Run
+ * and destroy a loop on its owner thread. Reentrant runs on that thread
+ * share the pending I/O and timer batches.
+ *
+ * X_RUN_WAIT performs one wait step. It may dispatch one ready task
+ * directly, with regular poll iterations to service other event sources.
+ * An idle step can block indefinitely until another thread posts or wakes
+ * the loop. It leaves stop requests for the outermost non-wait run.
  *
  * @param loop The event loop.
- * @param mode X_RUN_DEFAULT, X_RUN_ONCE, or X_RUN_NOWAIT.
+ * @param mode X_RUN_DEFAULT, X_RUN_ONCE, X_RUN_NOWAIT, or X_RUN_WAIT.
  * @return    1 if alive, 0 if no more work.
  */
 XCAPI(int) xEventLoopRun(xEventLoop loop, int mode);
+
+/**
+ * @brief Dispatch depth on the calling thread.
+ *
+ * Counts active runs and destruction callbacks across all loops, including
+ * a run entered from another loop's callback.
+ * Changing the thread's loop binding does not change the dispatch depth.
+ */
+XCAPI(unsigned) xEventLoopRunDepth(void);
 
 /**
  * @brief Stop a running event loop.
@@ -385,13 +437,11 @@ XCAPI(xErrno) xSignal(int signo, xSignalFunc fn, void *arg);
  * is restored from the previous loop in the chain (or cleared if
  * there is none).
  *
- * xEventLoopRun() calls this internally, so code
- * that uses those functions rarely needs to call xEventLoopEnter()
- * directly. The primary use-case is integrating the libx event loop
- * into an external run loop (e.g. iOS CFRunLoop or Android Looper),
- * to pump the event loop manually in small bursts.
+ * The binding spans registration and dispatch. xEventLoopRun() preserves
+ * the caller's binding. Entering a loop on a worker thread gives access to
+ * current-loop APIs such as xWorkSubmit(), without transferring ownership.
  *
- * @param loop  The event loop to register, or NULL to unregister.
+ * @param loop  The event loop to register. NULL is ignored.
  */
 XCAPI(void) xEventLoopEnter(xEventLoop loop);
 
@@ -409,8 +459,7 @@ XCAPI(void) xEventLoopLeave(void);
 /**
  * @brief Return the event loop registered on the current thread.
  *
- * Returns NULL if no loop has been registered via xEventLoopEnter(),
- * xEventLoopRun().
+ * Returns NULL if no loop has been registered via xEventLoopEnter().
  *
  * Use this inside callbacks (I/O, timer, offload completion) to
  * obtain the loop handle without storing it in user-provided context.
@@ -450,11 +499,12 @@ XCAPI(int) xEventLoopFd(xEventLoop loop);
 /**
  * @brief Return the timeout for the next poll, in milliseconds.
  *
- * Returns the time until the next timer fires, or -1 if no timers
- * are pending (poll can block indefinitely in X_RUN_DEFAULT).
+ * Returns zero for pending I/O, ready timers, posts, work completions or
+ * scheduler tasks. Otherwise reports the delay to the next timer, or -1
+ * if an external poller can wait indefinitely. Call on the loop thread.
  *
  * @param loop The event loop.
- * @return     Milliseconds until next timer, or -1.
+ * @return     Suggested poll timeout in milliseconds, or -1.
  */
 XCAPI(int) xEventLoopNextTimeout(xEventLoop loop);
 

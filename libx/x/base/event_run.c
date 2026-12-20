@@ -13,8 +13,11 @@
 #include "event_private.h"
 
 #include <limits.h>
+#ifndef _WIN32
 #include <pthread.h>
 #include <signal.h>
+#endif
+#include <stdlib.h>
 #include <string.h>
 
 /* ───────────────── Backend selection ───────────────── */
@@ -33,8 +36,10 @@
 
 #ifdef _WIN32
 static __declspec(thread) xEventLoop tl_loop;
+static __declspec(thread) unsigned   tl_run_depth;
 #else
 static __thread xEventLoop tl_loop;
+static __thread unsigned   tl_run_depth;
 #endif
 
 /* Nesting chain ("which loop to restore on Leave") is per-THREAD state,
@@ -43,27 +48,45 @@ static __thread xEventLoop tl_loop;
  * posting), and multiple threads entering the same loop would clobber
  * each other's chain — restoring a wrong (or NULL) previous loop, plus
  * an unsynchronized shared write (TSan-visible data race). */
-#define X_LOOP_NEST_MAX 32
+/* Keep ordinary enters allocation-free. A deeper nesting level must
+ * still save the binding that its matching Leave will restore. */
+#define X_LOOP_INLINE_DEPTH 32
+struct LoopBinding {
+  xEventLoop          loop;
+  struct LoopBinding *previous;
+};
+
 #ifdef _WIN32
-static __declspec(thread) xEventLoop tl_loop_stack[X_LOOP_NEST_MAX];
-static __declspec(thread) int        tl_loop_depth;
+static __declspec(thread) xEventLoop          tl_loop_stack[X_LOOP_INLINE_DEPTH];
+static __declspec(thread) int                 tl_loop_depth;
+static __declspec(thread) struct LoopBinding *tl_overflow;
 #else
-static __thread xEventLoop tl_loop_stack[X_LOOP_NEST_MAX];
-static __thread int        tl_loop_depth;
+static __thread xEventLoop          tl_loop_stack[X_LOOP_INLINE_DEPTH];
+static __thread int                 tl_loop_depth;
+static __thread struct LoopBinding *tl_overflow;
 #endif
+
+static void loop_push_binding(xEventLoop loop) {
+  if (tl_loop_depth < X_LOOP_INLINE_DEPTH) {
+    tl_loop_stack[tl_loop_depth++] = tl_loop;
+  } else {
+    struct LoopBinding *binding = malloc(sizeof(*binding));
+    /* Enter has no failure return. Silently skipping a push would cause
+     * Leave to pop a different scope's binding. */
+    if (!binding) abort();
+    binding->loop     = tl_loop;
+    binding->previous = tl_overflow;
+    tl_overflow       = binding;
+  }
+  tl_loop = loop;
+}
 
 void xEventLoopEnter(xEventLoop loop) {
   struct xEventLoop_ *l = (struct xEventLoop_ *)loop;
-  if (l) {
-    /* Save the PRE-Enter binding (the restore target, like the old
-     * per-loop `prev` field) — not the entered loop itself, or Leave
-     * would re-bind to the loop it just left. */
-    if (tl_loop_depth < X_LOOP_NEST_MAX) tl_loop_stack[tl_loop_depth++] = tl_loop;
-    tl_loop = loop;
-  }
-
+  if (!l) return;
+  loop_push_binding(loop);
   /* Set OS thread name if the loop has one configured */
-  if (l && l->name[0]) {
+  if (l->name[0]) {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), l->name);
 #elif defined(__APPLE__)
@@ -72,20 +95,23 @@ void xEventLoopEnter(xEventLoop loop) {
   }
 }
 
-void xEventLoopLeave(void) {
-  struct xEventLoop_ *cur = (struct xEventLoop_ *)tl_loop;
-  if (!cur) return;
-
-  struct xEventLoop_ *prev = NULL;
-  if (tl_loop_depth > 0) {
-    prev    = (struct xEventLoop_ *)tl_loop_stack[--tl_loop_depth];
-    tl_loop = (xEventLoop)prev;
+static void loop_pop_binding(void) {
+  if (tl_overflow) {
+    struct LoopBinding *binding = tl_overflow;
+    tl_loop                     = binding->loop;
+    tl_overflow                 = binding->previous;
+    free(binding);
   } else {
-    tl_loop = NULL;
+    tl_loop = tl_loop_stack[--tl_loop_depth];
   }
+}
 
+void xEventLoopLeave(void) {
+  if (!tl_loop_depth) return;
+  loop_pop_binding();
   /* Restore thread name from the previous loop in the chain */
 #if defined(__linux__) || defined(__APPLE__)
+  struct xEventLoop_ *prev = (struct xEventLoop_ *)tl_loop;
   if (prev && prev->name[0]) {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), prev->name);
@@ -113,7 +139,9 @@ xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf) {
   struct xEventLoop_          *loop = (struct xEventLoop_ *)calloc(1, be->size);
   if (!loop) return NULL;
 
-  loop->backend = be;
+  loop->backend      = be;
+  loop->timer_bucket = (unsigned)((uintptr_t)loop >> 6);
+  xListInit(&loop->ready_timers);
 
   /* Set the loop name: use user-provided name, or default to "xEventLoop" */
   if (conf && conf->name && conf->name[0]) {
@@ -124,14 +152,11 @@ xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf) {
     loop->name[sizeof(loop->name) - 1] = '\0';
   }
 
-  if (conf) {
-    loop->task_group = conf->group;
-  }
-
   if (be->init(loop) != xErrno_Ok) {
     free(loop);
     return NULL;
   }
+  if (conf) loop->task_group = conf->group;
   return (xEventLoop)loop;
 }
 
@@ -146,72 +171,119 @@ xEventLoop xEventLoopCreateWithGroup(xTaskGroup group) {
 
 void xEventLoopDestroy(xEventLoop loop_) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
-  if (!loop) return;
+  if (!loop || xAtomicXchg(&loop->closing, 1, xAtomicAcqRel)) return;
+  xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
+  /* Cleanup can release registered sockets, including during timer
+   * teardown after the original WaitScope has already been left. */
+  loop_push_binding(loop_);
+  ++tl_run_depth;
+  if (loop->scheduler.destroy) {
+    loop->scheduler.destroy(loop->scheduler.context);
+    memset(&loop->scheduler, 0, sizeof(loop->scheduler));
+  }
   loop->backend->destroy(loop);
+  --tl_run_depth;
+  /* An owning handle can be released while its WaitScope still exists.
+   * Preserve the matching Leave calls without restoring a retired loop. */
+  for (int i = 0; i < tl_loop_depth; ++i) {
+    if (tl_loop_stack[i] == loop_) tl_loop_stack[i] = NULL;
+  }
+  for (struct LoopBinding *b = tl_overflow; b; b = b->previous) {
+    if (b->loop == loop_) b->loop = NULL;
+  }
+  loop_pop_binding();
   free(loop);
 }
 
 /* ───────────────── Run modes ───────────────── */
 
-#define X_RUN_DEFAULT (-1)
-#define X_RUN_ONCE    (-2)
-#define X_RUN_NOWAIT  (-3)
+xEventLoopScheduler *xEventLoopGetScheduler(xEventLoop loop_) {
+  struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
+  return loop && !loop_closing(loop) ? &loop->scheduler : NULL;
+}
 
-static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int can_sleep) {
-  if (mode == X_RUN_NOWAIT) return 0;
-  if (mode == X_RUN_ONCE && !can_sleep) return 0;
+static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched) {
+  /* A pre-poll callback may have consumed the last wake in a nested run,
+   * or drained the last post from an earlier, coalesced batch. */
+  if (mode == X_RUN_NOWAIT || dispatched || !xListEmpty(&loop->ready_timers) ||
+      loop_has_ready_tasks(loop))
+    return 0;
+  if (mode != X_RUN_WAIT && xAtomicLoad(&loop->stopped, xAtomicAcquire)) return 0;
 
+  /* No pending timer: X_RUN_ONCE returns without blocking; X_RUN_DEFAULT
+   * and X_RUN_WAIT block until an I/O event, signal, or wake. */
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
   if (!top) return (mode == X_RUN_ONCE) ? 0 : -1;
 
+  loop_update_time(loop);
   int64_t wait = (int64_t)(top->deadline - loop->time);
   if (wait < 0) wait = 0;
   return (wait > INT_MAX) ? INT_MAX : (int)wait;
 }
 
-static int loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms) {
+static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms) {
   struct xPollEvent_ events[X_EVENT_IO_BATCH_MAX];
-  int                n = loop->backend->poll(loop, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
-  if (n < 0) return 0;
+  if (!loop->events_left) {
+    int count = loop->backend->poll(loop, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
+    if (count < 0) return;
+    loop->next_event  = events;
+    loop->events_left = count;
+    /* Keep wake callbacks ahead of I/O, independent of kernel event order.
+     * Publish the entire batch first so a nested wait can make progress. */
+    if (loop->wake_received) {
+      loop->wake_received = 0;
+      loop_run_done(loop, EVENT_DONE_BATCH_MAX);
+    }
+  }
 
-  int dispatched = 0;
-  for (int i = 0; i < n; i++) {
-    switch (events[i].type) {
-    case X_POLL_WAKE:
-      break;
+  while (loop->events_left) {
+    struct xPollEvent_ event = *loop->next_event++;
+    loop->events_left--;
+    switch (event.type) {
     case X_POLL_SIGNAL: {
-      int signo = events[i].fd;
+      int signo = event.fd;
       if (signo > 0 && signo < X_SIGNAL_MAX && loop->signal_watches[signo].fn) {
         loop->signal_watches[signo].fn(signo, loop->signal_watches[signo].arg);
-        dispatched++;
       }
       break;
     }
     case X_POLL_FD: {
-      struct xEventSource_ *src = events[i].user_data;
+      struct xEventSource_ *src = event.user_data;
       if (src && !src->deleted) {
         /* Strip LevelTriggered — it's a registration flag, not an event. */
-        src->fn(src->fd, events[i].mask & ~xEvent_LevelTriggered, src->arg);
-        dispatched++;
+        src->fn(src->fd, event.mask & ~xEvent_LevelTriggered, src->arg);
+        /* Only the callback can drain a readable fd. A modification made
+         * during dispatch cancels the saved poll/WSAPoll interests. */
+        if (!src->deleted && src->rearm_mask) {
+          src->mask       = src->rearm_mask;
+          src->rearm_mask = 0;
+          if ((event.mask & xEvent_Read) && !loop->backend->read_drained(src->fd))
+            src->mask &= ~xEvent_Read;
+        }
       }
       break;
     }
     }
   }
-  return dispatched;
+  loop->next_event = NULL;
 }
 
 /* ───────────────── Backend fd / timeout ───────────────── */
 
 int xEventLoopFd(xEventLoop loop_) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
-  if (!loop) return -1;
-  return loop->backend->fd(loop);
+  if (!loop || loop_closing(loop)) return -1;
+  int fd = loop->backend->fd(loop);
+  if (fd >= 0) loop->scheduler.external_poll = true;
+  return fd;
 }
 
 int xEventLoopNextTimeout(xEventLoop loop_) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
-  if (!loop) return -1;
+  if (!loop || loop_closing(loop)) return -1;
+  if (loop->events_left || !xListEmpty(&loop->ready_timers) || !xMpscEmpty(&loop->done_head) ||
+      loop_has_ready_tasks(loop))
+    return 0;
 
   loop_update_time(loop);
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
@@ -224,40 +296,78 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
 
 /* ───────────────── xEventLoopRun ───────────────── */
 
+#define EVENT_READY_BATCH_MAX 16
+
+unsigned xEventLoopRunDepth(void) {
+  return tl_run_depth;
+}
+
 int xEventLoopRun(xEventLoop loop_, int mode) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
-  if (!loop) return 0;
+  if (!loop || loop_closing(loop)) return 0;
+  ++tl_run_depth;
+  ++loop->run_depth;
+  /* A C loop can be prepared on one thread and then run on another.
+   * Its driver must be able to retire a timer before freeing its argument. */
+  if (loop->run_depth == 1) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
+  /* A waiter runs one ready task per step. Charge it before dispatch so
+   * nested waits share the limit. The last step also polls, without
+   * granting a second batch of tasks ahead of I/O and timers. */
+  int ran_ready = 0;
+  if (mode == X_RUN_WAIT && loop->ready_steps < EVENT_READY_BATCH_MAX &&
+      loop_has_ready_tasks(loop)) {
+    loop->ready_steps++;
+    ran_ready = loop->scheduler.run(loop->scheduler.context, 1);
+    if (loop->ready_steps < EVENT_READY_BATCH_MAX) {
+      int alive = loop_alive(loop);
+      --loop->run_depth;
+      --tl_run_depth;
+      return alive;
+    }
+  }
+
+  /* Refresh the clock on every entry: callers (e.g. an await park loop)
+   * may do arbitrary work between runs, and a stale loop->time would
+   * overestimate the poll timeout and fire due timers late. */
+  loop_update_time(loop);
+
+  if (mode == X_RUN_DEFAULT && !xAtomicLoad(&loop->stopped, xAtomicAcquire)) {
+    loop_run_timers(loop);
+  }
   int alive = loop_alive(loop);
-  if (!alive) {
-    loop_update_time(loop);
-  }
 
-  if (mode == X_RUN_DEFAULT && alive && loop->stopped == 0) {
+  /* X_RUN_WAIT always runs exactly one iteration — even when the loop is
+   * not alive (its caller waits for a wake another thread will post) and
+   * even when a stop is pending: it is a waiter's single step, not a run
+   * of the loop, so it neither honours nor consumes xEventLoopStop. The
+   * stop stays pending for the enclosing (or next) run. */
+  int force = (mode == X_RUN_WAIT);
+
+  while (force || (alive && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
+    int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
+    if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) {
+      dispatched += loop->scheduler.run(loop->scheduler.context, EVENT_READY_BATCH_MAX);
+    }
+    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched || ran_ready));
+    loop->ready_steps = 0;
+    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
+
     loop_update_time(loop);
     loop_run_timers(loop);
-  }
-
-  while (alive && !loop->stopped) {
-    /* Atomic load: producers on other threads push to done_head via
-     * xEventLoopPost concurrently with this read. */
-    int can_sleep = xMpscEmpty(&loop->done_head);
-
-    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, can_sleep));
-    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-
-    loop_update_time(loop);
-    loop_run_timers(loop);
-    loop_sweep(loop);
+    if (loop->run_depth == 1) loop_sweep(loop);
 
     alive = loop_alive(loop);
-    if (mode == X_RUN_ONCE || mode == X_RUN_NOWAIT) break;
+    if (mode == X_RUN_ONCE || mode == X_RUN_NOWAIT || mode == X_RUN_WAIT) break;
   }
 
-  if (loop->stopped != 0) {
-    loop->stopped = 0;
+  /* Consume a stop only in the outermost run: a nested run that reset
+   * it would swallow a stop aimed at the run that is driving the loop. */
+  if (loop->run_depth == 1 && mode != X_RUN_WAIT) {
+    xAtomicXchg(&loop->stopped, 0, xAtomicAcqRel);
   }
+  --loop->run_depth;
+  --tl_run_depth;
 
   return alive;
 }
@@ -267,8 +377,8 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
 void xEventLoopStop(xEventLoop loop_) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop) return;
-  loop->stopped = 1;
-  loop->backend->wake(loop);
+  xAtomicStore(&loop->stopped, 1, xAtomicRelease);
+  xEventLoopWake(loop_);
 }
 
 xErrno xEventLoopWake(xEventLoop loop_) {
@@ -288,7 +398,7 @@ xErrno xEventLoopWake(xEventLoop loop_) {
 
 xEventSource xEventAdd(int fd, xEventMask mask, xEventFunc fn, void *arg) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
-  if (!loop || !fn) return NULL;
+  if (!loop || !fn || loop_closing(loop)) return NULL;
 
   /* Extract the LevelTriggered flag and store it on the source. */
   int level_triggered = (mask & xEvent_LevelTriggered) ? 1 : 0;
@@ -329,7 +439,10 @@ xErrno xEventDel(xEventSource src_) {
 xErrno xSignal(int signo, xSignalFunc fn, void *arg) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
   if (!loop || signo < 1 || signo >= X_SIGNAL_MAX) return xErrno_InvalidArg;
+  if (fn && loop_closing(loop)) return xErrno_InvalidState;
+#ifndef _WIN32
   if (signo == SIGKILL || signo == SIGSTOP) return xErrno_InvalidArg;
+#endif
 
   int is_new = (loop->signal_watches[signo].fn == NULL);
 

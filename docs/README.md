@@ -32,7 +32,7 @@ Rust took this idea and made it the foundation of the language — every value h
 
 Solid value types are necessary but not sufficient. A modern language also needs a good story for **asynchronous I/O**. The C/C++ ecosystem has no shortage of event libraries — libevent, libev, and my personal favorite, libuv — but these are *event notification* libraries, not *async programming* frameworks. They tell you that a socket became readable, but they don't give you the experience you get in Go or Rust: writing sequential-looking code that suspends and resumes across I/O boundaries.
 
-To go from "the event loop told me there's data" to "I wrote `.await()` and it just worked" requires building: a scheduler that can park and resume tasks, a mechanism to yield and be re-polled, a standard API for chaining async operations, combinators for running tasks concurrently or racing them against timeouts, integration with the event loop's I/O multiplexing, and — crucially — a way to propagate errors through the async chain without losing type information. This is the sheer amount of infrastructure that separates a raw event library from an async runtime.
+We want to write a socket read once and let callers choose how to use its result. A C++11 caller can attach the next step with `.then()`. A C++20 coroutine can use `co_await` on the same operation. Both need a way to suspend until the socket is ready, resume on the owning loop and propagate the value or error to the caller. The same operations should also compose with a timer for a timeout or with another read for concurrent progress.
 
 A natural question: why not just use Boost.Asio? Asio is the most mature async library in the C++ ecosystem, but it was designed before C++11 was widespread. It's built on a callback chain and `io_service` scheduling model where the type system plays a minimal role and error handling is almost entirely `error_code`. Coroutine support was retrofitted with macros and templates — it wasn't designed in from the start. We wanted an async stack where type safety, move semantics, and multiple await styles are first-class citizens from day one.
 
@@ -40,55 +40,91 @@ A natural question: why not just use Boost.Asio? Asio is the most mature async l
 
 Rust's `Future` trait is the blueprint: an async operation is a state machine that, when polled, either returns `Poll::Ready(value)` or `Poll::Pending` and registers a waker to be called when progress can be made. The executor drives the state machine by calling `poll()` in a loop until the future completes.
 
-C++ doesn't have this trait as a language feature, but it gives us the tools to build it. Our `Promise<T>` is a concrete template with the polling interface `poll(waker) → Option<T>` — it holds a type-erased node (coroutine frame, adapter, or chain), but from the user's perspective, `Promise<T>` is always fully typed and the compiler checks every call site.
+C++ doesn't have this trait as a language feature, but it gives us the tools to build it. Our `Promise<T>` is a concrete template with the polling interface `poll(context) → Option<T>` — the context carries a cloneable `PromiseWaker` and the parking policy. It holds a type-erased node (coroutine frame, adapter, or chain), but from the user's perspective, `Promise<T>` is always fully typed and the compiler checks every call site.
 
-When you call `.await()` on a Promise, it enters a polling loop: try `poll()`, and if the value isn't ready, park the current context so the event loop can make progress. Once the Promise resolves — an I/O completes, a timer fires, a channel receives — the waker fires, the polling loop un-parks, and `poll()` returns the value. This is the same core mechanism that powers `tokio`, just implemented at the library level rather than in the language runtime. The full design is documented in the [Promise chapter](libxpp/promise/).
+Both a chain and a coroutine poll their current input with the caller's waker. When the input becomes ready, the chain invokes its callback or the coroutine resumes at the `co_await` expression. Each event loop has a ready queue. An `Executor` submits tasks to one loop, and a `Runtime` manages a set of loop threads. Other threads can submit work and send wake notifications. The owning thread polls, resumes and destroys its tasks. See [Executors and tasks](libxpp/promise/executor.md).
 
 ## How to Use It
 
-Because everything converges on `poll()`, `Promise<T>` supports three coding styles — each equally valid, each using the same underlying machinery:
+An asynchronous library function returns a single `Promise<T>` type. Both programs below use the same `fetch_value()`, the same `compute()` signature and the same calling code. Only the body of `compute()` changes.
 
-### 1. `.await()` — any C++11 compiler
-
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-int result = fetch_value()              // Promise<int>
-    .then([](int x) { return x * 2; })
-    .await();                           // runs event loop until resolved
-```
-
-`.await()` *drives the event loop itself* — it calls `xEventLoopRun(X_RUN_ONCE)` in a loop until the Promise resolves. This is the universal entry point: it works in `main()`, in tests, anywhere a `WaitScope` is active.
-
-### 2. `.await()` + fiber — non-blocking concurrency
+### C++11 with `.then()`
 
 ```cpp
-xpp::fiber([]() {
-    auto a = http_get("/a").await();    // fiber suspends, event loop continues
-    auto b = http_get("/b").await();    // resumes when a is ready
-    return a + b;
-}).then([](int total) {
-    printf("total = %d\n", total);
-});
-```
+#include <cassert>
 
-Wrap your code in `xpp::fiber()` and `.await()` *automatically* becomes non-blocking. The fiber gets its own 64 KiB `mmap`'d stack with a guard page. When `.await()` needs to wait, it calls `swapcontext` to switch back to the event loop — the fiber freezes in place, and the thread can run other fibers or handle I/O. When the Promise resolves, the waker switches back to the fiber exactly where it left off.
+#include <xpp/promise.h>
 
-This is the headline feature of libxpp: **C++11, no `co_await` syntax, no colored functions, no compiler support needed.** You get the same linear-code experience as Rust's `.await` or Go's goroutines, on any C++11 toolchain.
+xpp::Promise<int> fetch_value() {
+    return xpp::after(1).then([] { return 21; });
+}
 
-### 3. `co_await` / `co_return` — C++20 coroutines
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    return input.then([](int x) { return x * 2; });
+}
 
-```cpp
-xpp::Promise<int> compute() {
-    int x = co_await fetch_value();
-    co_return x * 2;
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = compute(fetch_value()).await();
+    assert(result == 42);
 }
 ```
 
-If you have a C++20 compiler, `Promise<T>` is directly a coroutine return type. `co_await` compiles into the same `poll()` / waker mechanism as `.then()` chains — no separate runtime, no `Task<T>` wrapper.
+`.then()` consumes the input promise. The callback runs when the input is ready. It can return a value of type `U` or the next `Promise<U>`. The caller gets a `Promise<U>` in either case.
 
-All three styles interoperate freely. A `Promise<T>` returned by `.then()` can be `.await()`'d in a fiber, a coroutine can `co_await` a Promise built from a callback chain, and `.then()` can append a callback to a Promise returned by a coroutine. The library doesn't care which style you choose — it's the same `poll()` underneath.
+### C++20 with `co_await`
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/promise.h>
+
+xpp::Promise<int> fetch_value() {
+    return xpp::after(1).then([] { return 21; });
+}
+
+xpp::Promise<int> compute(xpp::Promise<int> input) {
+    int x = co_await std::move(input);
+    co_return x * 2;
+}
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = compute(fetch_value()).await();
+    assert(result == 42);
+}
+```
+
+`std::move(input)` transfers the named promise to the awaiter. A coroutine can await a chain, and a chain can continue from a coroutine's return value. Both use the caller's poll and wake mechanism. Use `spawn` when the operation needs its own task.
+
+### Synchronous entry points and fibers
+
+Both programs use `.await()` in `main()` to drive the loop. Calling it in an ordinary task, continuation, event callback, worker function or coroutine throws `xpp::BlockingAwaitError` before the first poll, even for an immediately ready value. A named promise remains available to a valid caller. See [Waiting for a promise](libxpp/promise/await.md).
+
+With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack. A pending `.await()` suspends that fiber and returns control to its resumer. The owner loop resumes the stack when the producer wakes it.
+
+```cpp
+#include <cassert>
+
+#include <xpp/fiber.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+
+    auto total = xpp::fiber([] {
+        int a = xpp::after(1).then([] { return 20; }).await();
+        int b = xpp::after(1).then([] { return 22; }).await();
+        return a + b;
+    });
+
+    int result = total.await();
+    assert(result == 42);
+}
+```
 
 ## Building the Async Stack
 
@@ -103,23 +139,23 @@ We deliberately align our API with both the STL (naming conventions, iterator pa
 
 ## The Foundation: libx
 
-All of this runs on top of **libx**, a C99 library that provides the event loop, non-blocking I/O, timers, lock-free queue primitives, and (since `xbase/fiber.h`) cross-platform stackful fibers with `xFiberCreate` / `xFiberSwitch`. libx was built with the same philosophy: give C developers an async runtime they can start using immediately — no callback hell, no manual fd management, just `xTcpConnect()` and a promise-like callback. libxpp is the C++ layer that adds type safety, move semantics, `.await()` ergonomics, and `xpp::fiber()` integration on top — the name says it directly: the C core is **libx**, the C++ binding is **libxpp**.
+All of this runs on top of **libx**, a C99 library that provides the event loop, non-blocking I/O, timers, lock-free queue primitives and cross-platform stackful fibers. The C API reports completion through callbacks. **libxpp** wraps those operations in typed, move-only promises that callers can compose with `.then()` and `co_await`.
 
 ## Into the Design
 
 If you want to dive into the details behind each piece:
 
 - **[Type System](libxpp/smart-pointers/)** — how `Own<T>`, `Box<T>`, `Rc<T>`, `Arc<T>`, and `NonNull<T>` implement Rust-style ownership in a library, and where the limits are compared to a compiler-enforced borrow checker.
-- **[Promise Model](libxpp/promise/)** — the poll-and-waker state machine, `.await()` semantics (fiber suspend + direct event loop drive), C++20 coroutine frame mapping, and the internals of chaining, cancellation, and error propagation.
+- **[Promise Model](libxpp/promise/)** — how `.then()` and `co_await` share a poll-and-waker state machine, how errors and cancellation propagate, and where synchronous `.await()` is allowed.
 - **[Async I/O](libxpp/io/)** — the layering from raw `AsyncFd` up through `BufReader`/`BufWriter` to type-safe `TcpStream` and `File`, plus utilities like `io::copy` and in-process `Duplex`/`Simplex` pipes.
 - **[Channels](libxpp/channels/)** — the full Tokio-aligned suite: `oneshot`, `mpsc` (bounded via lock-free ring buffer, unbounded via lock-free linked list), `broadcast` with lag recovery, `watch` with version-tracked "seen" semantics, and `Notify` as a reusable wake primitive.
-- **[Threading Model](libxpp/promise/#thread-safety)** — `Arc<T>` (atomic refcount) for all shared library state — the old `XPP_MT` switch and `Shared<T>` alias were removed, `Rc<T>` remains for explicit single-threaded use — the `loom` module of swappable primitives for future concurrency testing, and RAII close semantics across all channels.
+- **[Threading Model](libxpp/promise/executor.md)** — `Executor` and `Runtime` pin tasks to their owning event loops; `Arc<T>` (atomic refcount) backs all shared library state while `Rc<T>` remains for explicit single-threaded use; the `loom` module provides swappable primitives for future concurrency testing, with RAII close semantics across all channels.
 - **[Network](libxpp/net/)** — async TCP, UDP, DNS, and TLS, all built on the same `Promise<T>` foundation.
 - **[Filesystem](libxpp/fs.md)** — async file I/O with cursor tracking, `stat`, and directory operations.
-- **[Time](libxpp/time.md)(TODO)** — tokio-style time primitives — `Instant`, `Duration`, `sleep`, `interval`, `timeout` — built on `Promise<T>`.
+- **[Timers and timeouts](libxpp/promise/timers.md)** — use `after()` for a delay and `race()` to set a deadline.
 
 The design philosophy throughout is the same: leverage what C++ gives us (move semantics, RAII, coroutine code generation) to build an async experience that feels like Rust with Tokio, still runs on a C foundation, and fits into existing C++ codebases without requiring a language fork or a custom compiler.
 
 ---
 
-The result is a stack where C and C++ each get the async experience they deserve: libx for systems programmers who need raw control with structured concurrency, and libxpp for application developers who can choose between `xpp::fiber([]() { auto v = promise.await(); ... })` in C++11, `Promise<T>::then([](auto v){...})` for callback chains, or `co_await promise` for C++20 coroutines — no pointers, no leaky abstractions, no callback pyramids.
+An application can migrate one function at a time from a C++11 chain to a C++20 coroutine. The function still returns `Promise<T>`, so its callers can keep their existing code.

@@ -60,14 +60,10 @@ struct xEventLoopEpoll_ {
   int signal_pipe_w[X_SIGNAL_MAX]; /* write end, -1 = unused */
 };
 
-/* Check whether an epoll fd belongs to a signal pipe read end.
- * Returns the signal number, or 0 if not found. */
-static int find_signal_by_fd(struct xEventLoopEpoll_ *loop, int fd) {
-  for (int i = 1; i < X_SIGNAL_MAX; i++) {
-    if (loop->signal_pipe_r[i] >= 0 && loop->signal_pipe_r[i] == fd) return i;
-  }
-  return 0;
-}
+/* Use one representation for epoll_data on both 32- and 64-bit hosts.
+ * Zero is the wake fd, odd values encode signal numbers, and aligned
+ * source pointers have the low bit clear. Reading data.fd from a pointer
+ * could otherwise mistake a user event for a wake or a signal. */
 
 /* ───────────────────── Backend vtable implementations ───────────────────── */
 
@@ -102,8 +98,8 @@ static xErrno ep_init(struct xEventLoop_ *loop) {
 
   /* Register eventfd with epoll (edge-triggered) */
   struct epoll_event ev;
-  ev.events  = EPOLLIN | EPOLLET;
-  ev.data.fd = loop->wake_rfd;
+  ev.events   = EPOLLIN | EPOLLET;
+  ev.data.u64 = 0;
   if (epoll_ctl(el->epfd, EPOLL_CTL_ADD, loop->wake_rfd, &ev) != 0) goto fail;
 
   return xErrno_Ok;
@@ -154,26 +150,20 @@ static int ep_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
 
   int count = 0;
   for (int i = 0; i < n && count < max_events; i++) {
-    int efd = epevents[i].data.fd;
+    uint64_t tag = epevents[i].data.u64;
 
-    /* Wake eventfd — registered with data.fd */
-    if (efd == loop->wake_rfd) {
+    if (!tag) {
       /* Drain the eventfd counter */
       uint64_t val;
-      (void)read(loop->wake_rfd, &val, sizeof(val));
-      loop_clear_wake_pending(loop);
-      loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-      events[count].type      = X_POLL_WAKE;
-      events[count].fd        = 0;
-      events[count].mask      = 0;
-      events[count].user_data = NULL;
-      count++;
+      while (read(loop->wake_rfd, &val, sizeof(val)) < 0 && errno == EINTR)
+        ;
+      loop_record_wake(loop);
       continue;
     }
 
-    /* Check if this is a signal pipe event — registered with data.fd */
-    int signo = find_signal_by_fd(el, efd);
-    if (signo > 0) {
+    if (tag & 1) {
+      int signo = (int)(tag >> 1);
+      int efd   = el->signal_pipe_r[signo];
       /* Drain the signal pipe */
       char buf[64];
       while (read(efd, buf, sizeof(buf)) > 0)
@@ -187,13 +177,14 @@ static int ep_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
       continue;
     }
 
-    /* User event source — registered with data.ptr */
-    struct xEventSource_ *src = (struct xEventSource_ *)epevents[i].data.ptr;
+    struct xEventSource_ *src = (struct xEventSource_ *)(uintptr_t)tag;
     if (!src || src->deleted) continue;
 
     xEventMask mask = 0;
     if (epevents[i].events & EPOLLIN) mask |= xEvent_Read;
     if (epevents[i].events & EPOLLOUT) mask |= xEvent_Write;
+    if (epevents[i].events & (EPOLLERR | EPOLLHUP)) mask |= src->mask;
+    if (!mask) continue;
 
     events[count].type      = X_POLL_FD;
     events[count].fd        = src->fd;
@@ -224,7 +215,7 @@ static xErrno ep_add(struct xEventLoop_ *loop, struct xEventSource_ *src) {
 
   struct epoll_event ev;
   ev.events   = mask_to_epoll(src->mask, src->level_triggered);
-  ev.data.ptr = src;
+  ev.data.u64 = (uintptr_t)src;
   if (epoll_ctl(el->epfd, EPOLL_CTL_ADD, src->fd, &ev) != 0) return xErrno_SysError;
 
   return xErrno_Ok;
@@ -235,7 +226,7 @@ static xErrno ep_mod(struct xEventLoop_ *loop, struct xEventSource_ *src, xEvent
 
   struct epoll_event ev;
   ev.events   = mask_to_epoll(mask, src->level_triggered);
-  ev.data.ptr = src;
+  ev.data.u64 = (uintptr_t)src;
   if (epoll_ctl(el->epfd, EPOLL_CTL_MOD, src->fd, &ev) != 0) return xErrno_SysError;
 
   src->mask = mask;
@@ -269,8 +260,8 @@ static xErrno ep_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
 
     /* Register the pipe read end with epoll (edge-triggered) */
     struct epoll_event ev;
-    ev.events  = EPOLLIN | EPOLLET;
-    ev.data.fd = fds[0];
+    ev.events   = EPOLLIN | EPOLLET;
+    ev.data.u64 = ((uint64_t)signo << 1) | 1;
     if (epoll_ctl(el->epfd, EPOLL_CTL_ADD, fds[0], &ev) != 0) {
       close(fds[0]);
       close(fds[1]);

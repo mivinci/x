@@ -1,191 +1,116 @@
-# C++20 Coroutines
+# C++20 coroutines
 
-[← Promise](README.md)
+[← Promise](./)
 
-libxpp supports three ways to express async flows — pick the one that fits your compiler:
+With a C++20 compiler and `XPP_HAS_COROUTINES` enabled by `<xpp/compiler.h>`, a function returning `xpp::Promise<T>` can use `co_await` and `co_return`. Include `<xpp/promise.h>`. A coroutine starts suspended. The first poll runs its body, and each pending child lets the loop run other work.
 
-| Style | Compiler | Blocking? |
-| --- | --- | --- |
-| `.then()` chains | C++11 | No (callback-driven) |
-| `.await()` + fiber | C++11 + `XPP_FIBER` | No (stackful suspend) |
-| `co_await` / `co_return` | C++20 | No (compiler-generated state machine) |
+## Await a value or completion
 
-## When to Use `co_await`
-
-You have multi-step async flows and want linear code. `.await()` + fiber already gives you this on C++11 — `co_await` is the C++20 sugar on top.
-
-## `.await()` + fiber (C++11)
+Use `co_await` on a temporary promise, or `co_await std::move(p)` to consume a named promise. A `Promise<void>` signals completion. A `Promise<T>` supplies a value of type `T`. Both work inside a task, where a synchronous `.await()` would throw `xpp::BlockingAwaitError`.
 
 ```cpp
-int result = xpp::fiber([]() {
-    int x = xpp::resolve(1).await();
-    x = x + 1;
-    x = xpp::work([x] { return x * 2; }).await();
-    return x - 3;
-}).await();
-```
+#include <cassert>
+#include <xpp/promise.h>
 
-## `co_await` / `co_return` (C++20)
-```
-
-## Requirements
-
-C++20 compiler with coroutine support. Guarded by `XPP_HAS_COROUTINES` (defined in `<xpp/compiler.h>`). C++17 code is unaffected.
-
-## Promise\<T\> as Coroutine Return Type
-
-Any function returning `Promise<T>` can be a coroutine. Use `co_return` to produce the result:
-
-```cpp
-Promise<int> fetch_value() {
-    co_return 42;
+xpp::Promise<void> delay() {
+    co_await xpp::after(1);
+    co_return;
 }
 
-Promise<void> do_something() {
-    co_return;  // void coroutine
-}
-```
-
-The coroutine is **lazy** — it doesn't start until `wait()` (or `.then()`) drives it via `poll()`.
-
-## co_await Promise\<U\>
-
-`co_await` works on any `Promise<U>` (rvalue). The coroutine suspends until the promise resolves, then the `co_await` expression yields the value:
-
-```cpp
-Promise<int> fetch_and_parse() {
-    auto data = co_await Promise<std::string>::work(fetch_url);
-    auto result = co_await work([&] { return parse(data); });
-    co_return result;
-}
-```
-
-You can `co_await` any Promise source:
-- `Promise::resolve(v)` — immediate
-- `after(ms)` — timer
-- `work(fn)` — thread pool
-- `async<T>()` — deferred (pass resolver to another thread)
-- `all(...)` / `race(...)` — combinators
-- Another coroutine's return value
-
-## co_await void
-
-`co_await Promise<void>` suspends and resumes with no value:
-
-```cpp
-Promise<int> delayed_compute() {
-    co_await after(100);  // wait 100ms
-    co_return 42;
-}
-```
-
-## Nested Coroutines
-
-Coroutines can `co_await` other coroutines:
-
-```cpp
-Promise<int> inner() {
-    co_await after(10);
-    co_return 100;
-}
-
-Promise<int> outer() {
-    int x = co_await inner();
+xpp::Promise<int> compute() {
+    co_await delay();
+    int x = co_await xpp::work([] { return 20; });
     co_return x + 1;
 }
 
-// outer().await() == 101
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = compute().then([](int x) { return x * 2; }).await();
+    assert(result == 42);
+}
 ```
 
-## co_await Combinators
+The outer `.await()` drives the loop from the synchronous entry point. Inside `compute()`, the timer and thread pool work suspend the coroutine independently. A continuation can transform the coroutine's result like any other promise.
+
+## Combine operations
+
+`xpp::all` collects both results in argument order. `xpp::race` selects the first result observed ready and releases the losing branch. A worker can run to completion after its consumer goes away, so give the worker ownership of any data it needs.
 
 ```cpp
-Promise<int> fetch_both() {
+#include <cassert>
+#include <string>
+#include <xpp/promise_combinators.h>
+
+xpp::Promise<int> fetch_both() {
     auto [status, body] = co_await xpp::all(
-        work(fetch_status),
-        Promise<std::string>::work(fetch_body)
+        xpp::work([] { return 200; }),
+        xpp::work([] { return std::string("ok"); })
     );
     co_return status + static_cast<int>(body.size());
 }
 
-Promise<int> fetch_with_timeout() {
-    int result = co_await xpp::race(
-        work(fetch),
-        after(5000).then([] { return -1; })
+xpp::Promise<int> fetch_with_timeout() {
+    co_return co_await xpp::race(
+        fetch_both(),
+        xpp::after(5000).then([] { return -1; })
     );
-    co_return result;
+}
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = fetch_with_timeout().await();
+    assert(result == 202);
 }
 ```
 
-## Coroutine + then Chain
+## Sequential waits in C++11
 
-Coroutines produce regular `Promise<T>`, so they compose with `.then()`:
-
-```cpp
-Promise<int> compute() { co_return 10; }
-
-int result = compute().then([](int x) { return x * 3; }).await();
-// result == 30
-```
-
-## Early Destruction
-
-If a coroutine's `Promise<T>` is destroyed before completion (e.g., a losing branch in `race()`), the coroutine frame is safely destroyed. The `CoroutinePromiseNode` destructor calls `handle.destroy()`, and any awaited promise's node is released.
+C++11 callers can [return a chain](then.md). Enabling `XPP_FIBER` also supports linear code on a separate stack. Start the fiber inside a `WaitScope`. Each pending wait yields to the fiber's current resumer.
 
 ```cpp
-{
-    auto p = slow_coro();  // coroutine that takes 10s
-    // p destroyed here — coroutine frame destroyed, no crash
+#include <cassert>
+#include <xpp/fiber.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int result = xpp::fiber([]() -> int {
+        int x = xpp::resolve(1).await() + 1;
+        return xpp::work([x] { return x * 2; }).await() - 3;
+    }).await();
+    assert(result == 1);
 }
 ```
 
-## How It Works
+## How suspension works
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  CoroutinePromiseNode<T> : public PromiseNode<T>             │
-│                                                              │
-│  poll(waker):                                                │
-│    while (true):                                             │
-│      if done → return Some(result)                          │
-│      if has await_state:                                    │
-│        poll(awaited_promise, waker)                         │
-│        not ready → return None                              │
-│        ready → clear await_state, resume coroutine          │
-│      else:                                                   │
-│        resume coroutine (start or continue)                 │
-│        (coroutine may co_return or co_await again)          │
-│                                                              │
-│  coroutine frame:                                            │
-│    co_await promise                                         │
-│    → PromiseAwaiter::await_suspend(handle)                  │
-│    → extract node, store in CoroutinePromiseNode            │
-│    → suspend (return to poll)                               │
-│    → poll() polls the node on next call                     │
-│    → when ready, resume coroutine, await_resume() → value   │
-└──────────────────────────────────────────────────────────────┘
-```
+The coroutine frame starts suspended. The first poll resumes it. At `co_await` the frame owns a `PromiseAwaiter<U>`, including the child node, a result slot and an exception slot. The outer node borrows a pointer to this awaiter through the type-erased `AwaitState` interface.
 
-### Key: while-loop in poll()
-
-After `handle.resume()`, the coroutine may have `co_await`ed an already-resolved promise (e.g., `Promise::resolve`). The `while` loop immediately polls it and resumes — no `None` returned, no busy-loop in `wait()`.
-
-### Type-erased await
-
-A `Promise<int>` coroutine can `co_await Promise<string>`. The awaited node is stored via type-erased `AwaitState`:
-
-- `AwaitStateImpl<U>` — polls `PromiseNode<U>`, stores result in `Option<U>*`
-- `VoidAwaitState` — polls `PromiseNode<void>`, sets `bool*` (because `PromiseNode<void>` ≠ `PromiseNode<Void>`)
-
-### std::coroutine_traits
+A ready child lets the parent resume in the same poll. A pending child registers the current waker and returns control to the caller. On the next wake the parent polls that child again. A child failure is rethrown at `await_resume()`, so a `try` block around `co_await` can handle it. Unhandled exceptions propagate to the consumer of the coroutine's result.
 
 ```cpp
-namespace std {
-template <class T>
-struct coroutine_traits<xpp::Promise<T>> {
-    using promise_type = xpp::_::CoroutinePromise<T>;
-};
+#include <cassert>
+#include <xpp/executor.h>
+
+xpp::Promise<bool> observe_cancel() {
+    auto task = xpp::Executor::current().spawn([] { return xpp::after(60000); });
+    task.abort();
+    try {
+        co_await task.join();
+    } catch (const xpp::TaskCancelled &) {
+        co_return true;
+    }
+    co_return false;
+}
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    bool cancelled = observe_cancel().await();
+    assert(cancelled);
 }
 ```
 
-No `Task<T>` wrapper — `Promise<T>` IS the coroutine return type.
+Destroying a pending coroutine destroys its frame and the child awaiter in that frame. A completed frame is released at node destruction after final suspension. Pass a coroutine lambda directly to `spawn` so the task keeps the closure alive across suspensions. See [Executors and tasks](executor.md).

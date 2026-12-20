@@ -19,15 +19,12 @@
 #ifndef XPP_NET_UDP_H
 #define XPP_NET_UDP_H
 
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
-#include <cstdlib>
-#include <cstring>
 #include <string>
 #include <utility>
 
@@ -35,6 +32,7 @@
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/dns.h>
+#include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -53,34 +51,30 @@ namespace net {
  * Buffer lifetime: `buf` pointers passed to recv_from / send_to must
  * remain valid until the returned Promise resolves.
  *
- * Move-only. Moved-from state is a tombstone (AsyncFd::is_closed()).
+ * Move-only. A pending operation follows the socket across moves. Explicit
+ * close or destruction settles outstanding transfers with -1.
+ * The moved-from socket is empty (is_open() == false).
  */
 class UdpSocket {
 public:
   UdpSocket() = default;
 
-  UdpSocket(UdpSocket &&o) noexcept : m_async(std::move(o.m_async)) {}
-  UdpSocket &operator=(UdpSocket &&o) noexcept {
-    if (this != &o) {
-      close();
-      m_async = std::move(o.m_async);
-    }
-    return *this;
-  }
-  UdpSocket(const UdpSocket &)            = delete;
-  UdpSocket &operator=(const UdpSocket &) = delete;
-
-  ~UdpSocket() {
-    close();
-  }
+  UdpSocket(UdpSocket &&) noexcept            = default;
+  UdpSocket &operator=(UdpSocket &&) noexcept = default;
+  UdpSocket(const UdpSocket &)                = delete;
+  UdpSocket &operator=(const UdpSocket &)     = delete;
 
   /**
    * @brief Bind to a SocketAddr.
    *
    * Sync bind wrapped in a Promise (resolves immediately).
-   * Returns Err(io::Error) on socket()/bind() failure.
+   * Requires a current event loop. Returns Err(io::Error) on failure to
+   * create, bind or register the socket.
    */
   static Promise<io::Result<UdpSocket>> bind(SocketAddr addr) {
+    if (!xEventLoopCurrent())
+      return xpp::resolve(
+        io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(xErrno_InvalidContext)));
     struct sockaddr_storage ss;
     socklen_t               slen;
     addr.to_sockaddr(&ss, &slen);
@@ -90,7 +84,11 @@ public:
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(errno)));
     }
 
-    io::_::set_nonblocking(fd);
+    if (io::_::set_nonblocking(fd) != 0) {
+      int err = errno;
+      ::close(fd);
+      return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(err)));
+    }
 
     if (::bind(fd, reinterpret_cast<struct sockaddr *>(&ss), slen) != 0) {
       int err = errno;
@@ -98,7 +96,10 @@ public:
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(err)));
     }
 
-    return xpp::resolve(io::Result<UdpSocket>(xpp::ok, UdpSocket(fd)));
+    UdpSocket socket(fd);
+    if (!socket.m_async.m_state->registered())
+      return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(xErrno_SysError)));
+    return xpp::resolve(io::Result<UdpSocket>(xpp::ok, std::move(socket)));
   }
 
   /**
@@ -126,9 +127,10 @@ public:
     if (hp_r.is_err()) {
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, hp_r.unwrap_err()));
     }
-    auto hp = std::move(hp_r).unwrap();
-
-    return lookup_host(hp.first.c_str()).then([port = hp.second](Vec<SocketAddr> addrs) {
+    if (!xEventLoopCurrent())
+      return xpp::resolve(
+        io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(xErrno_InvalidContext)));
+    return _::lookup_host_port(hp_r.unwrap()).then([](Vec<SocketAddr> addrs) {
       if (addrs.empty()) {
         return xpp::resolve(
           io::Result<UdpSocket>(xpp::err, io::Error::from_kind(io::ErrorKind::HostNotFound)));
@@ -138,34 +140,18 @@ public:
   }
 
   Promise<std::pair<ssize_t, SocketAddr>> recv_from(void *buf, size_t len) {
-    if (m_async.is_closed()) {
-      return xpp::resolve(std::make_pair(static_cast<ssize_t>(-1), SocketAddr::unspecified()));
-    }
-    return recv_from_step(buf, len);
+    return receive_from(buf, len, 0);
   }
 
   Promise<ssize_t> send_to(const void *buf, size_t len, SocketAddr target) {
-    if (m_async.is_closed()) return xpp::resolve(static_cast<ssize_t>(-1));
-
-    struct sockaddr_storage ss;
-    socklen_t               slen;
-    target.to_sockaddr(&ss, &slen);
-
-    int     fd = m_async.fd();
-    ssize_t n  = ::sendto(fd, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-      return xpp::resolve(n);
-    }
-    return m_async.writable().then([this, buf, len, target] { return send_to(buf, len, target); });
+    return m_async.perform(
+      xEvent_Write, [buf, len, target](int fd) { return send_datagram(fd, buf, len, target); });
   }
 
   /** @brief Close the socket and deregister from the event loop. */
   void close() {
-    if (!m_async.is_closed()) {
-      int fd = m_async.fd();
-      m_async.close();
-      ::close(fd);
-    }
+    m_peer = none;
+    m_async.close();
   }
 
   int fd() const {
@@ -177,158 +163,124 @@ public:
 
   /** @brief Bound local address. None on error or after close. */
   Option<SocketAddr> local_addr() const {
-    if (m_async.is_closed()) return none;
-    return sockname(m_async.fd());
+    if (!is_open()) return none;
+    return sockname(fd());
   }
 
   /** @brief Connect to a peer (connected mode: recv/send work without addresses). */
   xErrno connect(SocketAddr addr) {
+    if (!is_open()) return xErrno_InvalidState;
     struct sockaddr_storage ss;
     socklen_t               slen;
     addr.to_sockaddr(&ss, &slen);
-    if (::connect(m_async.fd(), reinterpret_cast<struct sockaddr *>(&ss), slen) != 0)
-      return static_cast<xErrno>(errno);
+    if (::connect(fd(), reinterpret_cast<struct sockaddr *>(&ss), slen) != 0)
+      return xErrno_SysError;
     m_peer = some(addr);
     return xErrno_Ok;
   }
 
   /** @brief Peer address set by connect(). */
   Option<SocketAddr> peer_addr() const {
+    if (!is_open()) return none;
     return m_peer;
   }
 
   /** @brief Connected-mode recv. */
   Promise<ssize_t> recv(void *buf, size_t len) {
-    if (m_async.is_closed()) return xpp::resolve(static_cast<ssize_t>(-1));
-    int     fd = m_async.fd();
-    ssize_t n  = ::recv(fd, buf, len, 0);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return xpp::resolve(n);
-    return m_async.readable().then([fd, buf, len] { return ::recv(fd, buf, len, 0); });
+    return m_async.perform(xEvent_Read, [buf, len](int sock) { return ::recv(sock, buf, len, 0); });
   }
 
   /** @brief Connected-mode send. */
   Promise<ssize_t> send(const void *buf, size_t len) {
-    if (m_async.is_closed()) return xpp::resolve(static_cast<ssize_t>(-1));
-    int     fd = m_async.fd();
-    ssize_t n  = ::send(fd, buf, len, 0);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return xpp::resolve(n);
-    return m_async.writable().then([fd, buf, len] { return ::send(fd, buf, len, 0); });
+    return m_async.perform(xEvent_Write,
+                           [buf, len](int sock) { return ::send(sock, buf, len, 0); });
   }
 
   /** @brief Sync non-blocking recv. Returns -1/EAGAIN if no data. */
   ssize_t try_recv(void *buf, size_t len) {
-    if (m_async.is_closed()) return -1;
-    return ::recv(m_async.fd(), buf, len, 0);
+    if (!is_open()) return -1;
+    return ::recv(fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking send. Returns -1/EAGAIN if buffer full. */
   ssize_t try_send(const void *buf, size_t len) {
-    if (m_async.is_closed()) return -1;
-    return ::send(m_async.fd(), buf, len, 0);
+    if (!is_open()) return -1;
+    return ::send(fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking recv_from. Returns -1/EAGAIN if no data. */
   std::pair<ssize_t, Option<SocketAddr>> try_recv_from(void *buf, size_t len) {
-    if (m_async.is_closed()) return {-1, none};
+    if (!is_open()) return std::make_pair(static_cast<ssize_t>(-1), none);
     struct sockaddr_storage ss;
     socklen_t               slen = sizeof(ss);
-    ssize_t                 n =
-      ::recvfrom(m_async.fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
-    if (n < 0) return {-1, none};
-    return {n, SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen)};
+    ssize_t n = ::recvfrom(fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
+    if (n < 0) return std::make_pair(static_cast<ssize_t>(-1), none);
+    return std::make_pair(
+      n, SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen));
   }
 
   /** @brief Sync non-blocking send_to. Returns -1/EAGAIN if buffer full. */
   ssize_t try_send_to(const void *buf, size_t len, SocketAddr target) {
-    if (m_async.is_closed()) return -1;
-    struct sockaddr_storage ss;
-    socklen_t               slen;
-    target.to_sockaddr(&ss, &slen);
-    return ::sendto(m_async.fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
+    if (!is_open()) return -1;
+    return send_datagram(fd(), buf, len, target);
   }
 
   Promise<std::pair<ssize_t, SocketAddr>> peek_from(void *buf, size_t len) {
-    if (m_async.is_closed())
-      return xpp::resolve(std::make_pair(static_cast<ssize_t>(-1), SocketAddr::unspecified()));
-    struct sockaddr_storage ss;
-    socklen_t               slen = sizeof(ss);
-    int                     fd   = m_async.fd();
-    ssize_t n = ::recvfrom(fd, buf, len, MSG_PEEK, reinterpret_cast<struct sockaddr *>(&ss), &slen);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-      auto addr = SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen);
-      return xpp::resolve(
-        std::make_pair(n, addr.is_some() ? std::move(addr).unwrap() : SocketAddr::unspecified()));
-    }
-    return m_async.readable().then([fd, buf, len] {
-      struct sockaddr_storage ss2;
-      socklen_t               slen2 = sizeof(ss2);
-      ssize_t                 n2 =
-        ::recvfrom(fd, buf, len, MSG_PEEK, reinterpret_cast<struct sockaddr *>(&ss2), &slen2);
-      auto a = SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss2), slen2);
-      return std::make_pair(n2, a.is_some() ? std::move(a).unwrap() : SocketAddr::unspecified());
-    });
+    return receive_from(buf, len, MSG_PEEK);
   }
 
   /** @brief Read without consuming (connected mode). */
   Promise<ssize_t> peek(void *buf, size_t len) {
-    if (m_async.is_closed()) return xpp::resolve(static_cast<ssize_t>(-1));
-    int     fd = m_async.fd();
-    ssize_t n  = ::recv(fd, buf, len, MSG_PEEK);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return xpp::resolve(n);
-    return m_async.readable().then([fd, buf, len] { return ::recv(fd, buf, len, MSG_PEEK); });
+    return m_async.perform(xEvent_Read,
+                           [buf, len](int sock) { return ::recv(sock, buf, len, MSG_PEEK); });
   }
 
-  /** @brief Wait for readability. */
   Promise<void> readable() {
     return m_async.readable();
   }
-  /** @brief Wait for writability. */
   Promise<void> writable() {
     return m_async.writable();
   }
 
   /** @brief Get and clear SO_ERROR. */
   int take_error() {
-    if (m_async.is_closed()) return -1;
+    if (!is_open()) return -1;
     int       err = 0;
     socklen_t len = sizeof(err);
-    getsockopt(m_async.fd(), SOL_SOCKET, SO_ERROR, &err, &len);
+    getsockopt(fd(), SOL_SOCKET, SO_ERROR, &err, &len);
     return err;
   }
 
   io::Result<bool> broadcast() const {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    if (!is_open()) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int       val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(m_async.fd(), SOL_SOCKET, SO_BROADCAST, &val, &len) != 0)
+    if (getsockopt(fd(), SOL_SOCKET, SO_BROADCAST, &val, &len) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, val != 0);
   }
 
   io::Result<bool> set_broadcast(bool enable) {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    if (!is_open()) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int val = enable ? 1 : 0;
-    if (setsockopt(m_async.fd(), SOL_SOCKET, SO_BROADCAST, &val, sizeof(val)) != 0)
+    if (setsockopt(fd(), SOL_SOCKET, SO_BROADCAST, &val, sizeof(val)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
 
   io::Result<uint32_t> ttl() const {
-    if (m_async.is_closed())
+    if (!is_open())
       return io::Result<uint32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     uint32_t  val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(m_async.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
+    if (getsockopt(fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
       return io::Result<uint32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<uint32_t>(xpp::ok, val);
   }
 
   io::Result<bool> set_ttl(uint32_t ttl) {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
-    if (setsockopt(m_async.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
+    if (!is_open()) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    if (setsockopt(fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -337,22 +289,26 @@ private:
   io::AsyncFd        m_async{-1};
   Option<SocketAddr> m_peer;
 
-  explicit UdpSocket(int fd) : m_async(fd) {}
+  explicit UdpSocket(int fd) : m_async(fd, true) {}
 
-  Promise<std::pair<ssize_t, SocketAddr>> recv_from_step(void *buf, size_t len) {
-    int                     fd = m_async.fd();
+  static ssize_t send_datagram(int sock, const void *buf, size_t len, const SocketAddr &target) {
     struct sockaddr_storage ss;
-    socklen_t               slen = sizeof(ss);
-    ssize_t n = ::recvfrom(fd, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
-    if (n >= 0) {
-      auto addr = SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen);
-      return xpp::resolve(
-        std::make_pair(n, addr.is_some() ? std::move(addr).unwrap() : SocketAddr::unspecified()));
-    }
-    if (errno != EAGAIN && errno != EWOULDBLOCK) {
-      return xpp::resolve(std::make_pair(static_cast<ssize_t>(-1), SocketAddr::unspecified()));
-    }
-    return m_async.readable().then([this, buf, len] { return recv_from_step(buf, len); });
+    socklen_t               slen;
+    target.to_sockaddr(&ss, &slen);
+    return ::sendto(sock, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
+  }
+
+  Promise<std::pair<ssize_t, SocketAddr>> receive_from(void *buf, size_t len, int flags) {
+    auto receive = [buf, len, flags](int sock) {
+      struct sockaddr_storage ss;
+      socklen_t               slen    = sizeof(ss);
+      auto                   *sa      = reinterpret_cast<struct sockaddr *>(&ss);
+      ssize_t                 n       = ::recvfrom(sock, buf, len, flags, sa, &slen);
+      auto                    address = n < 0 ? none : SocketAddr::from_sockaddr(sa, slen);
+      return std::make_pair(n, std::move(address).unwrap_or(SocketAddr::unspecified()));
+    };
+    return m_async.perform(xEvent_Read, receive,
+                           std::make_pair(static_cast<ssize_t>(-1), SocketAddr::unspecified()));
   }
 };
 

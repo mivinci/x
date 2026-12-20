@@ -1,253 +1,258 @@
 # Server
 
-[← HTTP](README.md)
+[← HTTP](./)
 
-Async HTTP server wrapping libx's `xHttpServer` (HTTP/1.1 + HTTP/2). Handlers run on the event loop via `xpp::spawn` — waker-driven, no per-request fiber stack.
+`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and a `Router`. It returns a single `xpp::Promise<http::Result<void>>` for the service lifetime. Both HTTP/1.1 and cleartext HTTP/2 use the listener's event loop. The snippets use `#include <xpp/http/server.h>`, `#include <utility>` and `namespace http = xpp::http;`.
 
-## Construction
+## Starting a service
+
+Bind on the loop that will run the server. The C++ listener serves plain TCP over IPv4. An IPv4 literal binds immediately. A hostname requires a lookup first. Port zero asks the kernel to choose a port, which you can read from `listener.local_addr().unwrap().port()` before moving the listener. The kernel can queue connections while the listener is paused.
+
+For HTTPS, the [C server API](../../libx/http/server.md#lifecycle) can create a TLS listener with `xHttpServerListenTls` or take ownership of an existing TLS listener with `xHttpServerListenOn`.
+
+The following functions serve one route until cancellation. They convert a bind failure from `io::Error` to `http::Error` at the boundary so callers have one result type.
+
+### C++11
 
 ```cpp
-auto server = xpp::http::Server::builder()
-  .route("GET /users/:id", handler)
-  .route("/health", handler)            // any method
-  .idle_timeout(30000)                  // ms, 0 = no timeout (default 60000)
-  .bind("127.0.0.1", 8080)              // port 0 = kernel-assigned
-  .build()
-  .unwrap();
-
-auto running = server.serve();          // listens synchronously
-uint16_t port = server.port();          // actual port (bind(0))
-// ...
-server.stop();                          // resolve serve() → connections drained
-running.await();
+xpp::Promise<http::Result<void>> run_server() {
+    using Listener = xpp::net::TcpListener;
+    return Listener::bind("127.0.0.1:8080").then(
+        [](xpp::io::Result<Listener> bound) -> xpp::Promise<http::Result<void>> {
+            if (bound.is_err()) {
+                auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
+                return xpp::resolve(http::Result<void>(
+                    xpp::err, http::Error(http::Error::Kind::Io, std::move(msg))));
+            }
+            auto app = http::Router().route("GET /health", [](http::Request) {
+                return http::Response::ok("ok");
+            });
+            return http::serve(std::move(bound).unwrap(), std::move(app));
+        });
+}
 ```
 
-`serve()` returns `Promise<Result<void>>` that resolves when `stop()` is called. Listening is synchronous, so `port()` is immediately valid.
-
-## Routes & Path Parameters
-
-Pattern is `"METHOD /path"` (or `/path` for any method). `:name` segments become handler **arguments**, injected in pattern order, as `xpp::String`:
+### C++20
 
 ```cpp
-.route("GET /users/:id/posts/:post", [](Request req, String id, String post) {
-  return Response::ok(id + " / " + post);   // "42 / 7" for /users/42/posts/7
-})
-```
-
-The handler parameter count is checked at registration (`XPP_ASSERT`).
-
-## Handler Signatures
-
-A handler takes `Request` **by value** (hyper style — move-in) plus the injected parameters, and returns one of:
-
-| Return type | Meaning |
-| --- | --- |
-| `Response` | synchronous response |
-| `Result<Response>` | synchronous, fallible (Err → 500) |
-| `Promise<Result<Response>>` | async handler (`.then()` chain, or a `co_await` coroutine) |
-
-```cpp
-// Sync (either standard):
-.route("GET /ok", [](Request req) { return Response::ok("fine"); })
-```
-
-**C++20 — coroutine:**
-
-```cpp
-// Async — reads the request body, then responds:
-.route("POST /echo", [](Request req) -> Promise<Result<Response>> {
-  auto body = co_await req.into_body().bytes();
-  return Response::ok(body.unwrap());
-})
-```
-
-**C++11 — `.then()` chain:**
-
-```cpp
-// Async — same route, promise composition instead of a coroutine:
-.route("POST /echo", [](Request req) -> Promise<Result<Response>> {
-  return req.into_body().bytes().then([](Result<Bytes> b) {
-    return Response::ok(b.unwrap());
-  });
-})
-
-// Timed work chains the same way:
-.route("GET /slow", [](Request req) -> Promise<Result<Response>> {
-  return xpp::after(50).then([]() { return Response::ok("done"); });
-})
-```
-
-Handler errors: returning `Err` answers **500**. Unmatched routes answer **404** (libx). A request body that overflows the channel answers **413**.
-
-## Request Body
-
-The request `Body` is a channel fed by libx's `on_data` callback — streamed with backpressure, no full-buffering:
-
-**C++20 — coroutine:**
-
-```cpp
-.route("POST /sum", [](Request req) -> Promise<Result<Response>> {
-  auto bytes = co_await req.into_body().bytes();   // or .text(), or read() in a loop
-  auto n = bytes_to_sum(bytes);
-  return Response::ok(std::to_string(n));
-})
-```
-
-**C++11 — `.then()` chain:**
-
-```cpp
-.route("POST /sum", [](Request req) -> Promise<Result<Response>> {
-  return req.into_body().bytes().then([](Result<Bytes> b) {
-    return Response::ok(std::to_string(bytes_to_sum(b.unwrap())));
-  });
-})
-```
-
-The channel has a fixed capacity (256 chunks); when full, libx pauses the connection and resumes once the consumer drains.
-
-## Streaming Responses
-
-Return a **channel-backed body** and the server streams it out via `xHttpCtxWrite` (close-delimited in HTTP/1; nghttp2 streams in H2):
-
-**C++20 — coroutine producer** (pass the lambda directly to `spawn` — see the lifetime note below):
-
-```cpp
-#include <xpp/http/body.h>
-#include <xpp/sync/mpsc.h>
-
-.route("GET /countdown", [](Request req) -> Result<Response> {
-  auto [tx, rx] = xpp::sync::mpsc::channel<xpp::Bytes>(4);
-  xpp::spawn([tx]() mutable -> Promise<void> {
-    for (int i = 3; i > 0; --i) co_await tx.send(xpp::Bytes::copy(std::to_string(i).c_str(), 1));
-    tx.close();
-    co_return;
-  });
-  auto body = Body::from_channel(std::move(rx));
-  return Response::ok(std::move(body));
-})
-```
-
-**C++11 — recursive `.then()` producer:**
-
-```cpp
-// A struct whose operator() sends one chunk and chains itself for the
-// next — the .then()-era equivalent of a coroutine loop.
-struct Countdown {
-  xpp::sync::mpsc::Sender<xpp::Bytes> tx;
-  int i = 3;
-
-  xpp::Promise<void> operator()() {
-    if (i == 0) {
-      tx.close();                  // EOF for the reader
-      return xpp::resolve();
+xpp::Promise<http::Result<void>> run_server() {
+    auto bound = co_await xpp::net::TcpListener::bind("127.0.0.1:8080");
+    if (bound.is_err()) {
+        auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
+        co_return http::Result<void>(
+            xpp::err, http::Error(http::Error::Kind::Io, std::move(msg)));
     }
-    return tx.send(xpp::Bytes::copy(std::to_string(i).c_str(), 1)).then([this]() {
-      --i;
-      return (*this)();
+    auto app = http::Router().route("GET /health", [](http::Request) {
+        return http::Response::ok("ok");
     });
-  }
-};
-
-.route("GET /countdown", [](Request req) -> Result<Response> {
-  auto [tx, rx] = xpp::sync::mpsc::channel<xpp::Bytes>(4);
-  xpp::spawn(Countdown{tx});       // defer node keeps a heap copy alive
-                                   // for the whole chain
-  auto body = Body::from_channel(std::move(rx));
-  return Response::ok(std::move(body));
-})
+    co_return co_await http::serve(std::move(bound).unwrap(), std::move(app));
+}
 ```
 
-The stream ends when the channel closes. The write loop drops remaining chunks if the server is destroyed mid-stream or the connection dies.
+At a synchronous entry point, create an `xpp::EventLoop` and an `xpp::WaitScope` and call `run_server().await()`. The C++11 version calls `bind` while building the chain. The coroutine calls it on its first poll. Both transfer the already bound socket to HTTP on the first poll of `serve`.
 
-> **Coroutine-lambda lifetime**: a lambda coroutine's frame stores the closure *pointer*, not a copy. Pass the lambda **directly** to `xpp::spawn(...)` (the defer node keeps a heap copy for the chain's lifetime), use a named coroutine function, or keep the closure alive where it is declared. `auto make = [&]{...}; spawn(make());` on a dying stack frame crashes. See `issues/coro-nested-spawn-capture-lambda-crash.md`.
+## Graceful shutdown
 
-## Router & Middleware (tower/axum-aligned)
+Pass a third argument of type `xpp::Promise<void>` to choose when to stop. The [complete loopback example](./#one-request-two-ways-to-read-it) sends a request and waits for the server to drain.
 
-Routing, path parameters, 404/405, and middleware live in the composable
-`Router` (`<xpp/http/router.h>`). A Router is itself a handler — hand one to
-`.router(...)`, nest it under a prefix, or call it directly in tests:
+1. Calling `serve` moves the listener, router and optional shutdown promise into the operation. Pass an idle listener. A closed listener, an outstanding `accept()` or a first poll on the wrong loop yields an HTTP I/O error. Releasing the listener cancels a pending accept.
+2. The first poll installs the router on the bound port. The same task polls the shutdown signal. A signal that is already ready can shut down the service immediately.
+3. When the signal resolves, the server releases the port and closes idle connections. HTTP/1.1 finishes the admitted request and closes the connection. HTTP/2 sends GOAWAY and drains the admitted streams. A client can still finish an in-progress upload.
+4. The service returns `Ok` after the last HTTP connection closes, including any buffered writes. A streaming response can keep shutdown pending until its producer closes, the connection ends or the service is cancelled.
+
+Dropping the service promise directly closes its listener and connections. This also applies before the first poll and when the operation loses a `race`. A shutdown signal that throws propagates the exception and cancels the service. A closed stream wakes its pending handler or response writer for cancellation on the owner loop. While the service is alive, a suspended handler gets a final poll to observe an interrupted upload. Once the service is cancelled, pending handlers release their operations on the next poll.
+
+## Running on a Runtime
+
+With `#include <xpp/executor.h>`, submit the **factory** to an executor. This runs both versions of `run_server` on the selected loop. The following C++11 example takes an application-owned stop signal, such as the first half of `xpp::async<void>()`. It uses the three-argument overload to drain the service.
 
 ```cpp
-Router r;
-r.route("GET /users/:id", [](Request req, String id) { return Response::ok(id); })
-  .route("/health", [](Request) { return Response::ok("fine"); });
-
-Router api;
-api.route("/users/:id", handler);
-r.nest("/api", std::move(api));   // strips "/api" — sub-router is prefix-unaware
-
-auto server = Server::builder()
-                .router(std::move(r))
-                .bind("127.0.0.1", 8080)
-                .build()
-                .unwrap();
+http::Result<void> run_until_stopped(xpp::Promise<void> stop) {
+    xpp::Runtime runtime(2);
+    auto owner = runtime.executor();
+    auto task = owner.spawn([&stop]() -> xpp::Promise<http::Result<void>> {
+        return xpp::net::TcpListener::bind("127.0.0.1:8080").then(
+            [&stop](xpp::io::Result<xpp::net::TcpListener> bound)
+                -> xpp::Promise<http::Result<void>> {
+                if (bound.is_err()) {
+                    auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
+                    return xpp::resolve(http::Result<void>(
+                        xpp::err, http::Error(http::Error::Kind::Io, std::move(msg))));
+                }
+                auto app = http::Router().route("/", [](http::Request) {
+                    return http::Response::ok("ready");
+                });
+                return http::serve(std::move(bound).unwrap(), std::move(app), std::move(stop));
+            });
+    });
+    return task.join().await();
+}
 ```
 
-`ServerBuilder::route()` registers into the builder's internal Router;
-`layer()` adds middleware to it.
+Call this function from a synchronous thread and resolve the signal from another thread. Each listener, its connections and its handlers stay on one loop. A handler can submit independent work to another executor and return its `join()` promise. Keep borrowed buffers and loop-bound resources on their owner.
+
+Dropping the result of `xpp::spawn` or a `JoinHandle` detaches its task. Keep the handle from `owner.spawn(run_server)` to request cancellation with `abort()`. Aborting a pending service or shutting down its runtime reports `xpp::TaskCancelled` to a waiting joiner. This includes a runtime stop after the listener has bound but before `serve` is first polled. See [Executors and tasks](../promise/executor.md).
+
+## Routes and path parameters
+
+Use `"METHOD /path"` to match one method or `"/path"` to match any method. Each `:name` segment supplies one `xpp::String` argument after the request. Registration checks the number of arguments. This route returns `"42 / 7"` for `GET /users/42/posts/7`.
+
+```cpp
+http::Router router;
+router.route("GET /users/:id/posts/:post",
+    [](http::Request, xpp::String id, xpp::String post) {
+        id.push_str(xpp::String::from_utf8(" / ").unwrap());
+        id.push_str(post);
+        return http::Response::ok(std::move(id));
+    });
+```
+
+## Handler signatures
+
+Handlers take ownership of a `http::Request` and return one of three types.
+
+| Return type | Behavior |
+| --- | --- |
+| `http::Response` | Send a response directly |
+| `http::Result<http::Response>` | Send the response on success or answer 500 on error |
+| `xpp::Promise<http::Result<http::Response>>` | Wait for the handler to finish, then apply the same result handling |
+
+## Request body
+
+Both versions of `echo` below take ownership of the request body and turn successful bytes into a response. `Result::map` preserves a body error. Register either version with `router.route("POST /echo", echo)`.
+
+### C++11 with `.then()`
+
+```cpp
+xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
+    return req.into_body().bytes().then([](http::Result<xpp::Bytes> body) {
+        return std::move(body).map([](xpp::Bytes bytes) {
+            return http::Response::ok(std::move(bytes));
+        });
+    });
+}
+```
+
+### C++20 with `co_await`
+
+```cpp
+xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
+    auto body = co_await req.into_body().bytes();
+    co_return std::move(body).map([](xpp::Bytes bytes) {
+        return http::Response::ok(std::move(bytes));
+    });
+}
+```
+
+Each request has a channel that holds 256 chunks. If another chunk arrives while the queue is full and the reader is still open, `try_send` fails and the server rejects the upload with 413. When a handler drops the reader after an early reply, the server discards the remaining upload so it can reuse the connection. An interrupted upload gives the reader a body error after it consumes the queued bytes. See [Body](body.md) for incremental reads.
+
+## Streaming responses
+
+Return a response containing a channel-backed body. The [two producer examples](body.md#streaming-response-bodies) define `make_stream()` for C++11 and C++20. Register either with the same route.
+
+```cpp
+http::Router router;
+router.route("GET /stream", [](http::Request) {
+    return http::Response::ok(make_stream());
+});
+```
+
+The server reads chunks until the channel closes. It reuses a buffer and yields after its I/O budget is exhausted. HTTP/1.1 streams use connection close to delimit the body. HTTP/2 finishes the individual stream. An empty channel closed by its producer yields an empty response.
+
+## Router and middleware
+
+A `http::Router` can dispatch a request directly or move into `http::serve`. Chaining on a temporary returns an owned router. Chaining on a named router updates it in place. `nest` matches a prefix on segment boundaries and matches the remaining segments against the nested routes. `merge` combines routes at the same level.
+
+```cpp
+http::Router users;
+users.route("GET /users/:id", [](http::Request, xpp::String id) {
+    return http::Response::ok(std::move(id));
+});
+
+http::Router app;
+app.nest("/api", std::move(users));
+auto request = http::Request::builder().url("/api/users/42").body().unwrap();
+auto response = app(std::move(request)).await().unwrap();
+auto text = response.text().await().unwrap();
+```
+
+The default response is 404 for a missing route. `fallback(handler)` supplies a custom response for an unmatched path. An existing path with a different method yields 405.
 
 ### Middleware
 
-A middleware is `Handler -> Handler` where the unified Handler is
-`Request -> Promise<Result<Response>>` (hyper's `Service::call` shape).
-Registration order follows tower's ServiceBuilder: **the first layer
-registered is the outermost**.
+A layer receives a `Router::HandlerFn` and returns another handler of the same type. The first registered layer is outermost. Matching happens before middleware, so `req.param("id")` is available there. A layer can return an early response or forward the request to `next`.
 
-**C++20 — coroutine layer:**
+These alternative layers count responses with a 200 status. The caller owns `count` and keeps it alive through all requests on the loop. Each layer passes errors through to the caller.
 
 ```cpp
-auto logging = [](Router::HandlerFn next) -> Router::HandlerFn {
-  return [next](Request req) -> Promise<Result<Response>> {
-    XLOG_INFO("-> {} {}", to_string(req.method()), req.url());
-    auto r = co_await next(std::move(req));
-    co_return r;
-  };
-};
+http::Router::LayerFn count_ok(unsigned &count) {
+    return [&count](http::Router::HandlerFn next) -> http::Router::HandlerFn {
+        return [next, &count](http::Request req) {
+            return next(std::move(req)).then([&count](http::Result<http::Response> result) {
+                if (result.is_ok() && result.unwrap().status_code() == 200) ++count;
+                return result;
+            });
+        };
+    };
+}
 ```
 
-**C++11 — `.then()` layer:**
+The C++20 variant uses `co_await` on the same downstream operation.
 
 ```cpp
-auto tag = [](Router::HandlerFn next) -> Router::HandlerFn {
-  return [next](Request req) -> Promise<Result<Response>> {
-    return next(std::move(req)).then([](Result<Response> r) {
-      return xpp::resolve(std::move(r));
-    });
-  };
-};
+http::Router::LayerFn count_ok(unsigned &count) {
+    return [&count](http::Router::HandlerFn next) -> http::Router::HandlerFn {
+        return [next, &count](http::Request req) -> xpp::Promise<http::Result<http::Response>> {
+            auto result = co_await next(std::move(req));
+            if (result.is_ok() && result.unwrap().status_code() == 200) ++count;
+            co_return result;
+        };
+    };
+}
 ```
 
-Layers run after matching — path parameters are readable via
-`req.param("id")` — and can short-circuit (return without calling `next`).
-`nest()` freezes the sub-router and bakes its layers into its routes
-(sub layers inner, outer router's layers outer).
+Register the layer with `app.layer(count_ok(count))` before dispatching. A nested router retains its own layers inside those of its parent. The dispatched promise keeps the invoked handler and middleware alive until the child operation completes or is dropped. Capture application data by value when it needs the same lifetime.
 
-### Fallback & status answers
+## Handler execution
 
-- No route matches the path → the `fallback(h)` handler, or **404** by default
-- Path matches a pattern but the method doesn't → **405**
-- A Router with no routes at all still answers 404
+Handlers run as independent `xpp::spawn` tasks. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
 
-Standalone unit-testing: call the Router directly — no sockets:
+The server answers 500 if a handler returns `Err` or if a handler or middleware throws before producing a response. This includes exceptions raised after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
+
+## Server handle API
+
+Use `http::Server::builder()` for an explicit server handle or a custom idle timeout. Create it under an active `xpp::WaitScope`.
 
 ```cpp
-Router r;
-r.route("GET /a", [](Request) { return Response::ok("a"); });
-auto resp = r(Request::builder().method(Method::Get).url("/a").body().unwrap()).await();
+auto server = http::Server::builder()
+    .route("GET /users/:id", [](http::Request, xpp::String id) {
+        return http::Response::ok(std::move(id));
+    })
+    .route("/health", [](http::Request) { return http::Response::ok("ok"); })
+    .idle_timeout(30000)
+    .bind("127.0.0.1", 0)
+    .build().unwrap();
+
+auto running = server.serve();
+uint16_t port = server.port();
 ```
 
-## Concurrency
+`bind` records the address and `build` creates a server bound to the current event loop. The idle timeout is in milliseconds. A value of zero selects the libx default of 60 seconds.
 
-Requests on the same route run concurrently — per-request state is stored via `xHttpCtxSetUser` (user pointer delivered to `on_data`/`on_done`), so streaming bodies of simultaneous requests stay separate. Test `ConcurrentBodiesStaySeparate` covers this.
+Call `serve()` once on that loop. It binds and listens immediately. Port zero requests a kernel-assigned port, available through `port()` after successful startup. A failed or repeated listen produces an error in the returned `xpp::Promise<http::Result<void>>`. A successful call leaves that promise pending while the loop processes connections.
 
-## Lifecycle & Safety
+The `Server` owns the listener and active connections. The `running` promise from this example observes a stop notification. At a synchronous entry point, after the client has finished, complete that notification and check its result.
 
-- `Server` is move-only; the destructor tears down the C server.
-- **In-flight handlers**: a handler may complete *after* the `Server` is destroyed. The spawn chain captures a `ServerLifetime` Arc and drops the response write instead of touching the freed `ctx` (test `DestroyWithInflightHandlerDoesNotCrash`).
-- `serve()` blocks nothing — run the loop as usual; `stop()` resolves it.
+```cpp
+server.stop();
+auto stopped = running.await();
+```
+
+`stop()` signals the waiter once. The listener can still accept requests while the server lives and its loop runs. Destroying the server closes the listener and active connections and also signals any outstanding waiter. It can interrupt a response. A handler already running may finish later, at which point the server discards the response to a closed stream. If the owner loop shuts down first, a pending notification rejects with `xpp::TaskCancelled`.
 
 ## Related
 
-- [Body](body.md) — request/response body, channels, streaming
+- [Body](body.md)
 - [Client](client.md)
-- [libx HTTP Server (C API)](../../../libx/http/server.md)
+- [Executors and tasks](../promise/executor.md)
+- [libx HTTP Server (C API)](../../libx/http/server.md)

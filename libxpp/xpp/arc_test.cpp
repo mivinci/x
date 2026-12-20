@@ -14,6 +14,7 @@
  */
 
 #include <atomic>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -327,6 +328,20 @@ TEST(ArcAllocTest, MakeInWithStatefulAllocator) {
   }
   EXPECT_EQ(allocs.load(), 1) << "exactly one allocation for the ArcInner";
   EXPECT_EQ(deallocs.load(), 1) << "deallocated when last strong drops";
+}
+
+TEST(ArcAllocTest, ThrowingConstructorReturnsTheBlockToItsAllocator) {
+  struct Fails {
+    Fails() {
+      throw std::invalid_argument("construction failed");
+    }
+  };
+  std::atomic<int> allocs{0}, deallocs{0};
+  ArcCountingAlloc alloc(&allocs, &deallocs);
+  using Arc = xpp::Arc<Fails, ArcCountingAlloc>;
+  EXPECT_THROW(Arc::make_in(alloc), std::invalid_argument);
+  EXPECT_EQ(allocs.load(), 1);
+  EXPECT_EQ(deallocs.load(), 1);
 }
 
 TEST(ArcAllocTest, MakeSfinaeDispatchesOnFirstArg) {

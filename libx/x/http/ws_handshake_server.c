@@ -103,8 +103,10 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
    * to the connection. */
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
   if (!stream) return xErrno_InvalidArg;
-  struct xHttpConn_   *conn = stream->conn;
-  struct xHttpServer_ *s    = conn->server;
+  struct xHttpConn_ *conn = stream->conn;
+  if (conn->closed || stream->stream_id || stream->writer.sent || stream->writer.streaming)
+    return xErrno_InvalidState;
+  struct xHttpServer_ *s = conn->server;
 
   /* 1. Method must be GET */
   if (!ctx->method || strcmp(ctx->method, "GET") != 0) {
@@ -204,38 +206,42 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   }
 
   /* Write the 101 response through the transport */
-  xIOBufferAppend(&conn->write_buf, response, (size_t)resp_len);
+  xErrno err = xIOBufferAppend(&conn->write_buf, response, (size_t)resp_len);
+  if (err != xErrno_Ok) {
+    xHttpConnClose(conn);
+    return err;
+  }
   xHttpConnTryFlush(conn);
+  if (conn->write_failed) {
+    xHttpConnClose(conn);
+    return xErrno_SysError;
+  }
 
-  /* 5. Hijack the connection */
-  xSocket    hijacked_sock      = conn->sock;
-  xTransport hijacked_transport = conn->transport;
-
-  /* Prevent xHttpConnHijack from destroying these */
-  conn->sock              = NULL;
-  conn->transport.ctx     = NULL;
-  conn->transport.destroy = NULL;
-
-  xHttpConnHijack(conn);
-
-  /* 6. Create WebSocket connection */
-  struct xWsConn_ *ws = xWsConnCreate(s, s->loop, hijacked_sock, hijacked_transport, callbacks, arg,
-                                      s->idle_timeout_ms);
+  /* 5. Transfer ownership only after the WebSocket has been created. */
+  struct xWsConn_ *ws =
+    xWsConnCreate(s, s->loop, conn->sock, conn->transport, callbacks, arg, s->idle_timeout_ms);
 
   if (!ws) {
-    /* Failed to create WS conn: clean up */
-    if (hijacked_transport.destroy) {
-      hijacked_transport.destroy(hijacked_transport.ctx);
-    }
-    xSocketDestroy(hijacked_sock);
+    xHttpConnClose(conn);
     return xErrno_NoMemory;
   }
 
-  /* Transfer any remaining data from the HTTP read buffer.
-   * xIOBufferAppendIOBuffer properly moves block references
-   * and clears the source buffer. */
-  if (!xIOBufferEmpty(&conn->read_buf)) {
-    xIOBufferAppendIOBuffer(&ws->read_buf, &conn->read_buf);
+  /* Keep a partially written 101 ahead of frames sent from on_open. */
+  err = xIOBufferAppendIOBuffer(&ws->read_buf, &conn->read_buf);
+  if (err == xErrno_Ok) err = xIOBufferAppendIOBuffer(&ws->write_buf, &conn->write_buf);
+  if (err == xErrno_Ok && !xIOBufferEmpty(&ws->write_buf)) {
+    ws->writing = 1;
+    err         = xSocketSetMask(ws->sock, xEvent_Read | xEvent_Write);
+  }
+  /* The HTTP close callback can destroy the server, including this
+   * connection. Hold the WS storage until control returns here. */
+  ++ws->dispatch_depth;
+  if (err != xErrno_Ok) xWsConnDestroy(ws);
+  xHttpConnHijack(conn);
+  --ws->dispatch_depth;
+  if (ws->close_state == xWsCloseState_Closed) {
+    xWsConnDestroy(ws);
+    return err != xErrno_Ok ? err : xErrno_Cancelled;
   }
 
 #ifdef XHTTP_WS_DEFLATE
@@ -249,15 +255,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   }
 #endif
 
-  /* NOTE: conn is NOT freed here. xHttpConnHijack() already
-   * removed it from the server's connection list and destroyed
-   * the stream/proto. The dispatch path (conn_dispatch_request)
-   * will detect conn->hijacked and skip post-response handling.
-   * conn will be freed by xHttpConnClose() which checks the
-   * hijacked flag — we clear the socket/transport so Close
-   * just frees the struct and buffers. */
-
-  /* 7. Fire on_open callback */
+  /* 6. Fire on_open callback */
   if (ws->callbacks.on_open) {
     ws->callbacks.on_open((xWsConn)ws, ws->user_arg);
   }

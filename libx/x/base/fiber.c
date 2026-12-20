@@ -67,6 +67,7 @@
 #endif
 #define _XOPEN_SOURCE
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #include <x/base/fiber.h>
@@ -75,6 +76,18 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define X_FIBER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define X_FIBER_ASAN 1
+#endif
+#endif
+
+#ifdef X_FIBER_ASAN
+#include <sanitizer/common_interface_defs.h>
+#endif
 
 /* macOS deprecated ucontext functions — suppress the warning for the entire
  * file since every function (getcontext/makecontext/setcontext) triggers it. */
@@ -99,11 +112,29 @@ struct xFiber_ {
   xFiberProc proc;       /* user entry point (NULL for main fiber)       */
   void      *proc_arg;   /* opaque argument passed to proc               */
   xFiber     parent;     /* parent fiber (NULL for root); yield target  */
+#ifdef X_FIBER_ASAN
+  void           *fake_stack;
+  struct xFiber_ *destroyer;
+#endif
 };
 
 /* ── Thread-local current fiber ─────────────────────────────────────── */
 
+static __thread struct xFiber_  tl_main_fiber;
 static __thread struct xFiber_ *tl_fiber = NULL;
+
+#ifdef X_FIBER_ASAN
+static void fiber_finish_switch(struct xFiber_ *current) {
+  const void *bottom;
+  size_t      size;
+  __sanitizer_finish_switch_fiber(current->fake_stack, &bottom, &size);
+  /* The first switch on this thread always leaves its native stack. */
+  if (!tl_main_fiber.stack_base) {
+    tl_main_fiber.stack_base = (void *)bottom;
+    tl_main_fiber.stack_size = size;
+  }
+}
+#endif
 
 /* ── Fiber trampoline ──────────────────────────────────────────────────
  * macOS arm64 limitation: makecontext's variadic arguments cannot
@@ -121,6 +152,9 @@ static void fiber_trampoline(void) {
      * a fiber whose descriptor was set by xFiberSwitch(). */
     abort();
   }
+#ifdef X_FIBER_ASAN
+  fiber_finish_switch(f);
+#endif
   f->proc(f->proc_arg);
   /* proc must call xFiberSwitch() instead of returning.  A bare return
    * would reach uc_link == NULL → undefined / crash. */
@@ -132,45 +166,27 @@ static void fiber_trampoline(void) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 xFiber xFiberMain(void) {
-  static __thread struct xFiber_ *tl_main_fiber = NULL;
-
-  if (tl_main_fiber) {
-    return tl_main_fiber;
-  }
-
-  tl_main_fiber = (struct xFiber_ *)calloc(1, sizeof(struct xFiber_));
-  if (!tl_main_fiber) {
-    return NULL;
-  }
-
-  /* Main fiber uses the thread's native stack — no mmap needed.
-   * stack == NULL signals xFiberDestroy() to skip munmap. */
-  tl_main_fiber->stack = NULL;
-  /* Initialize uctx so swapcontext can save/restore to it. */
-  if (getcontext(&tl_main_fiber->uctx) != 0) {
-    free(tl_main_fiber);
-    tl_main_fiber = NULL;
-    return NULL;
-  }
-
-  tl_fiber = tl_main_fiber;
-  return tl_main_fiber;
+  /* The descriptor lives as long as the native stack. The first switch
+   * away from main saves its context before a child can resume it. */
+  if (!tl_fiber) tl_fiber = &tl_main_fiber;
+  return &tl_main_fiber;
 }
 
 xFiber xFiberCreate(size_t stack_size, xFiberProc proc, void *arg) {
+  if (!proc) return NULL;
   if (stack_size == 0) {
     stack_size = X_FIBER_DEFAULT_STACK;
   }
 
   /* ── Allocate stack + guard page ──────────────────────────────── */
-  long   page_size = sysconf(_SC_PAGESIZE);
-  size_t total     = stack_size + (size_t)page_size;
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0 || stack_size > SIZE_MAX - 2 * (size_t)page_size) return NULL;
 
   /* Round stack size up to page boundary for proper mmap alignment.
    * The actual usable stack may be slightly larger than requested. */
-  if (total % (size_t)page_size != 0) {
-    total = ((total / (size_t)page_size) + 1) * (size_t)page_size;
-  }
+  size_t page  = (size_t)page_size;
+  stack_size   = ((stack_size + page - 1) / page) * page;
+  size_t total = stack_size + page;
 
   void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) {
@@ -197,9 +213,7 @@ xFiber xFiberCreate(size_t stack_size, xFiberProc proc, void *arg) {
   f->proc_arg   = arg;
   f->parent     = (xFiber)tl_fiber; /* NULL from main, parent fiber inside nested fiber */
 
-  /* ── Initialize entry context (makecontext) ─────────────────────
-   * makecontext/setcontext is used ONLY for the first switch-in.
-   * All subsequent suspend/resume cycles use _setjmp/_longjmp. */
+  /* makecontext prepares the first entry. swapcontext saves later resumes. */
 
   if (getcontext(&f->uctx) != 0) {
     /* getcontext failure is exceedingly rare (only fails with invalid
@@ -228,19 +242,19 @@ void xFiberDestroy(xFiber handle) {
 
   struct xFiber_ *f = (struct xFiber_ *)handle;
 
-  /* Never delete the currently running fiber. */
-  if (f == tl_fiber) return;
+  if (f == tl_fiber || !f->stack) return;
 
-  /* Main fiber has stack == NULL — only free the descriptor. */
-  if (f->stack) {
-    long   page_size = sysconf(_SC_PAGESIZE);
-    size_t total     = f->stack_size + (size_t)page_size;
-    if (total % (size_t)page_size != 0) {
-      total = ((total / (size_t)page_size) + 1) * (size_t)page_size;
-    }
-    munmap(f->stack, total);
+#ifdef X_FIBER_ASAN
+  /* Only the destroyer knows which suspension was final. Return through
+   * the switch boundary once to retire ASan's fake stack, without ever
+   * returning to the suspended user procedure. */
+  if (f->fake_stack) {
+    f->destroyer = tl_fiber;
+    xFiberSwitch(handle);
   }
-
+#endif
+  size_t total = f->stack_size + (size_t)((char *)f->stack_base - (char *)f->stack);
+  munmap(f->stack, total);
   free(f);
 }
 
@@ -252,7 +266,7 @@ void xFiberSwitch(xFiber target) {
   struct xFiber_ *current  = tl_fiber;
   struct xFiber_ *target_p = (struct xFiber_ *)target;
 
-  if (!target_p) return;
+  if (!target_p || target_p == current) return;
 
   /* Implicit thread conversion: if xFiberMain() hasn't been called
    * yet, do it now. This makes xFiberSwitch() safe to call from a
@@ -272,8 +286,19 @@ void xFiberSwitch(xFiber target) {
    * to any value by the fiber that switched to us. We correct it to
    * `current` (the fiber that just resumed). */
   tl_fiber = target_p;
+#ifdef X_FIBER_ASAN
+  __sanitizer_start_switch_fiber(current->destroyer ? NULL : &current->fake_stack,
+                                 target_p->stack_base, target_p->stack_size);
+#endif
   swapcontext(&current->uctx, &target_p->uctx);
   tl_fiber = current;
+#ifdef X_FIBER_ASAN
+  fiber_finish_switch(current);
+  if (current->destroyer) {
+    xFiberSwitch(current->destroyer);
+    abort();
+  }
+#endif
 }
 
 /**
@@ -285,9 +310,8 @@ void xFiberSwitch(xFiber target) {
  * a fiber can spawn child fibers and have them yield back to it
  * instead of jumping all the way to the main stack.
  *
- * This is the preferred way to suspend a fiber — use inside
- * PromiseWaker::park() and trampoline cleanup instead of hardcoding
- * xFiberSwitch(xFiberMain()).
+ * A scheduler that resumes a child from a different context should
+ * switch back to the actual resumer instead.
  */
 void xFiberYield(void) {
   struct xFiber_ *cur = tl_fiber;

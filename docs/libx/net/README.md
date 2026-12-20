@@ -8,7 +8,7 @@
 
 1. **Zero-Copy URL Parsing** — `xUrlParse()` makes a single internal copy of the input string. All component fields (scheme, host, port, etc.) are pointer+length pairs referencing this copy, avoiding per-field allocations.
 
-2. **Async DNS via Thread-Pool Offload** — DNS resolution uses `getaddrinfo()` offloaded to the event loop's thread pool. The callback is always invoked on the event loop thread, keeping the async programming model consistent with the rest of libx.
+2. **Async DNS via Thread-Pool Offload** — DNS resolution offloads `getaddrinfo()` to the event loop's task system via `xWorkSubmit()`. Completion and managed cancellation callbacks run on the event loop thread, with exactly one path selected for each submitted query.
 
 3. **Shared TLS Types** — `xTlsConf` is a plain data structure shared across modules. It decouples TLS configuration from any specific TLS backend (OpenSSL, mbedTLS).
 
@@ -20,15 +20,14 @@
 graph TD
     subgraph "xnet Module"
         URL["xUrl<br/>URL Parser<br/>url.h"]
-        DNS["xDnsResolve<br/>Async DNS<br/>dns.h"]
+        DNS["xDnsResolve / xDnsResolveManaged<br/>Async DNS<br/>dns.h"]
         TLS["xTlsConf<br/>TLS Config Types<br/>tls.h"]
         TCP["xTcpConn / xTcpConnect / xTcpListener<br/>Async TCP<br/>tcp.h"]
     end
 
     subgraph "xbase Infrastructure"
         EV["xEventLoop<br/>event.h"]
-        POOL["Thread Pool<br/>xEventLoopSubmit()"]
-        ATOMIC["Atomic Ops<br/>atomic.h"]
+        POOL["Thread Pool<br/>xWorkSubmit()"]
     end
 
     subgraph "Consumers"
@@ -39,7 +38,6 @@ graph TD
 
     DNS --> EV
     DNS --> POOL
-    DNS --> ATOMIC
     TCP --> EV
     TCP --> DNS
     TCP --> TLS
@@ -61,7 +59,7 @@ graph TD
 | Header | Component | Description | Doc |
 | --- | --- | --- | --- |
 | `url.h` | `xUrl` | Lightweight URL parser | [url.md](url.md) |
-| `dns.h` | `xDnsResolve` | Async DNS resolution | [dns.md](dns.md) |
+| `dns.h` | `xDnsResolve` / `xDnsResolveManaged` | Async DNS resolution with managed cancellation | [dns.md](dns.md) |
 | `tls.h` | `xTlsConf` | Shared TLS config types | [tls.md](tls.md) |
 | `tcp.h` | `xTcpConn` / `xTcpConnect` / `xTcpListener` | Async TCP connection, connector & listener | [tcp.md](tcp.md) |
 
@@ -93,20 +91,31 @@ static void url_example(void) {
 
 // 2. Async DNS resolution
 static void on_resolved(xDnsResult *result, void *arg) {
-    (void)arg;
-    if (result->error == xErrno_Ok) {
+    xEventLoop loop = (xEventLoop)arg;
+    if (result && result->error == xErrno_Ok) {
         int count = 0;
-        for (xDnsAddr *a = result->addrs; a; a = a->next)
-            count++;
+        for (xDnsAddr *a = result->addrs; a; a = a->next) count++;
         printf("Resolved %d address(es)\n", count);
+    } else {
+        printf("DNS failed\n");
     }
     xDnsResultFree(result);
-    // stop the loop after resolution
+    xEventLoopStop(loop);
 }
 
-static void dns_example(xEventLoop loop) {
-    xDnsResolve(loop, "example.com", "443",
-                NULL, on_resolved, NULL);
+static int dns_example(void) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+    if (!xDnsResolve("127.0.0.1", "8080", NULL, on_resolved, loop)) {
+        xEventLoopLeave();
+        xEventLoopDestroy(loop);
+        return 1;
+    }
+    xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return 0;
 }
 
 // 3. TLS configuration
@@ -125,6 +134,6 @@ static void tls_example(void) {
 
 ## Relationship with Other Modules
 
-- **xbase** — The DNS resolver depends on [`xEventLoop`](../base/event.md) for thread-pool offload and uses [`atomic.h`](../base/atomic.md) for the cancellation flag.
+- **xbase** — The DNS resolver gets the entered loop via `xEventLoopCurrent()` and offloads work with `xWorkSubmit()` as documented in [`xEventLoop`](../base/event.md).
 - **xhttp** — The HTTP client uses `xUrl` for URL parsing, `xDnsResolve` for hostname resolution, and `xTlsConf` for TLS configuration. The WebSocket client supports both `xTlsConf` and a shared `xTlsCtx` for `wss://` connections. See the [TLS Deployment Guide](../http/tls.md) for end-to-end examples.
 - **WebSocket** — The WebSocket client uses `xUrl` to parse `ws://` and `wss://` URLs, and optionally accepts a shared `xTlsCtx` to avoid per-connection TLS context creation.

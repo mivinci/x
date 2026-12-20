@@ -47,6 +47,7 @@ struct xEventSource_ {
   void      *arg;
   int        deleted;         /* marked for deferred removal */
   int        level_triggered; /* 1 = LT mode, 0 = ET mode (default) */
+  xEventMask rearm_mask;      /* poll/WSAPoll interests suspended during dispatch */
 };
 
 /* ───────────────────── Source list (simple dynamic array) ───────────────── */
@@ -86,20 +87,35 @@ static inline struct xEventSource_ *source_array_find_fd(struct xEventSourceArra
 
 /* ───────────────────── Builtin timer entry ───────────────────── */
 
-#define TIMER_INVALID_IDX ((size_t)-1)
+#define TIMER_INVALID_IDX SIZE_MAX
 
 struct xTimer_ {
   uint64_t        deadline;
   xTimerFunc      fn;
   void           *arg;
-  xTimerFunc      on_cancel; /* Invoked on loop destroy, NOT on stop or fire. */
+  xTimerFunc      on_cancel;
   size_t          heap_idx;
-  int             fired;
+  int             ready;
+  int             cancel_on_stop;
   struct xTimer_ *next_free;
   xEventLoop      loop;
   xList           ready_node;
   uint64_t        repeat_ms;
+  uintptr_t       handle_id;
+  xList           registry_node;
 };
+
+static inline uintptr_t loop_thread_id(void) {
+#ifdef _WIN32
+  return (uintptr_t)GetCurrentThreadId();
+#else
+  return (uintptr_t)pthread_self();
+#endif
+}
+
+/* Defined in event_timer.c. Removes an active slot from the process-wide
+ * handle registry before its storage can be recycled or freed. */
+XCAPI_LOCAL(void) timer_unregister(struct xTimer_ *timer);
 
 static inline int timer_cmp(const void *a, const void *b) {
   const struct xTimer_ *ta = (const struct xTimer_ *)a;
@@ -146,18 +162,24 @@ static inline void timer_set_idx(void *elem, size_t idx) {
 
 struct xWork_ {
   xMpsc     mpsc;    /* intrusive MPSC queue node                */
-  xTaskFunc work_fn; /* executed on worker thread                */
+  xTaskFunc work_fn; /* NULL for xEventLoopPost                  */
   union {
-    void (*done_fn)(void *arg, void *result); /* offload completion   */
-    xEventLoopPostFunc post_fn;               /* posted callback      */
+    xWorkDoneFunc      done_fn;
+    xEventLoopPostFunc post_fn;
   };
-  void (*on_cancel)(void *arg, void *result); /* cancel cleanup */
+  xWorkCancelFunc on_cancel;
+  void           *arg;
+  void           *result;
+  xEventLoop      loop; /* immutable while the handle is live */
 
-  void          *arg;
-  void          *result;
-  int            cancelled; /* set by xWorkCancel; loop_run_done skips done_fn */
-  xEventLoop     loop;      /* back-pointer to the owning event loop    */
-  xTask          task;      /* handle returned by xTaskSubmit           */
+  /* Protected by the loop's work_lock once submitted. */
+  xTask task; /* available for cancellation until the worker finishes */
+  int   finished;
+  enum {
+    WORK_ACTIVE,
+    WORK_CANCELLED,
+    WORK_DISPATCHING
+  } state;
   struct xWork_ *next_free; /* freelist link (when on the pool) */
 };
 
@@ -165,12 +187,17 @@ struct xWork_ {
 
 struct xEventLoop_ {
   const struct xEventBackend_ *backend;
-  struct xEventLoop_          *prev;           /* saved thread-local loop on Enter */
+  int                          closing;        /* reject submissions during teardown */
   uint64_t                     time;           /* monotonic ms, updated once per iteration */
   int                          active_handles; /* ref-count: fds + timers + pending work */
   char                         name[16];       /* thread name, from xEventLoopConf */
 
   struct xEventSourceArray_ sources;
+  /* The polling frame lends its batch to nested runs until it is exhausted.
+   * Advance the cursor before invoking any callback, including a wake. */
+  struct xPollEvent_ *next_event;
+  int                 events_left;
+  int                 wake_received; /* loop thread only */
 #ifdef _WIN32
   HANDLE wake_event; /* manual-reset event for loop wakeup */
 #else
@@ -181,11 +208,15 @@ struct xEventLoop_ {
   /* Offload done queue (lock-free MPSC) */
   xMpsc *done_head;
   xMpsc *done_tail;
-  int    inflight; /* number of in-flight offload workers */
+  int    inflight;    /* offloads awaiting publication to the done queue */
+  int    work_wakers; /* publishers that may still be waking the loop */
 
   /* Builtin timer heap */
-  xHeap timer_heap;
-  int   stopped;
+  xHeap     timer_heap;
+  uintptr_t timer_owner;  /* thread driving the heap, read by cross-thread stops */
+  unsigned  timer_bucket; /* owner-local cursor into the handle registry */
+  xList     ready_timers;
+  int       stopped;
 
   /* Timer struct freelist (single-threaded) */
   struct xTimer_ *timer_free;  /* singly-linked freelist head */
@@ -196,15 +227,30 @@ struct xEventLoop_ {
   /* Default task group for offload (may be NULL) */
   xTaskGroup task_group;
 
-  /* Lock-free freelist for xWork_ (Treiber stack) */
+  /* Serializes work slot reuse and the offload task handoff. */
+  int            work_lock;
   struct xWork_ *work_freelist;
 
   /* Wake coalescing: only the first writer performs the syscall */
   int wake_pending;
 
+  /* xEventLoopRun nesting depth (loop thread only). A callback may run
+   * the loop again (e.g. an await parking inside an I/O callback); only
+   * the outermost run sweeps deleted sources — an inner sweep would free
+   * sources the outer dispatch still holds in its event batch — and only
+   * the outermost run consumes the stop flag. */
+  int run_depth;
+
+  xEventLoopScheduler scheduler;
+  int                 ready_steps; /* consecutive fast waits since the last I/O poll */
+
   /* Signal watches (indexed by signal number) */
   struct xSignalWatch_ signal_watches[X_SIGNAL_MAX];
 };
+
+static inline bool loop_closing(struct xEventLoop_ *loop) {
+  return xAtomicLoad(&loop->closing, xAtomicAcquire) != 0;
+}
 
 static inline int loop_init_wake(struct xEventLoop_ *loop) {
 #ifdef _WIN32
@@ -256,6 +302,7 @@ static inline struct xTimer_ *timer_alloc(struct xEventLoop_ *loop) {
  * Must be called from the event loop thread.
  */
 static inline void timer_free(struct xEventLoop_ *loop, struct xTimer_ *t) {
+  timer_unregister(t);
   loop->active_handles--;
 
   if (loop->timer_nfree < TIMER_POOL_MAX) {
@@ -279,17 +326,28 @@ static inline void timer_pool_destroy(struct xEventLoop_ *loop) {
   loop->timer_nfree = 0;
 }
 
-/* Destroy all pending timers on the heap, invoking on_cancel for each.
- * Called from each backend's *_destroy path. Runs on the event loop
- * thread. For each pending timer: if on_cancel is non-NULL, invoke it
- * with the timer's arg; then recycle the timer struct via timer_free.
- * Neither fn nor on_cancel may call back into the loop — the loop is
- * being torn down. */
+/* Retire the id before cleanup can release a reference to the timer. */
+static inline void timer_cancel(struct xEventLoop_ *loop, struct xTimer_ *timer) {
+  xTimerFunc cleanup = timer->on_cancel;
+  void      *arg     = timer->arg;
+  timer_free(loop, timer);
+  if (cleanup) cleanup(arg);
+}
+
+/* Destroy all pending timers, including the unprocessed part of a batch. */
 static inline void timer_heap_destroy(struct xEventLoop_ *loop) {
+  /* Ready-list entries were already popped from the heap. A loop can still
+   * reach destroy with siblings left in this list when a callback stops
+   * dispatching. Give them the same on_cancel and handle invalidation. */
+  while (!xListEmpty(&loop->ready_timers)) {
+    struct xTimer_ *timer = xContainerOf(loop->ready_timers.next, struct xTimer_, ready_node);
+    xListDel(&timer->ready_node);
+    timer->ready = 0;
+    timer_cancel(loop, timer);
+  }
   while (xHeapSize(loop->timer_heap) > 0) {
     struct xTimer_ *t = (struct xTimer_ *)xHeapPop(loop->timer_heap);
-    if (t->on_cancel) t->on_cancel(t->arg);
-    timer_free(loop, t);
+    timer_cancel(loop, t);
   }
 }
 
@@ -299,14 +357,18 @@ static inline void loop_update_time(struct xEventLoop_ *loop) {
   loop->time = xMonoMs();
 }
 
+static inline bool loop_has_ready_tasks(struct xEventLoop_ *loop) {
+  return loop->scheduler.ready && loop->scheduler.ready(loop->scheduler.context);
+}
+
 static inline int loop_alive(struct xEventLoop_ *loop) {
-  if (loop->active_handles > 0) return 1;
+  if (loop_has_ready_tasks(loop) || !xListEmpty(&loop->ready_timers)) return 1;
+  if (loop->active_handles > 0 || loop->events_left > 0) return 1;
   if (xHeapSize(loop->timer_heap) > 0) return 1;
+  if (xAtomicLoad(&loop->inflight, xAtomicAcquire) > 0) return 1;
   /* Atomic load: producers on other threads push to done_head
    * concurrently (xEventLoopPost from any thread). */
-  if (!xMpscEmpty(&loop->done_head)) return 1;
-  if (xAtomicLoad(&loop->inflight, xAtomicAcquire) > 0) return 1;
-  return 0;
+  return !xMpscEmpty(&loop->done_head);
 }
 
 static inline void loop_sweep(struct xEventLoop_ *loop) {
@@ -341,27 +403,38 @@ static inline int loop_coalesced_wake(struct xEventLoop_ *loop) {
 }
 
 /*
- * Clear the wake-pending flag.  Must be called on the loop thread
- * *before* draining the done queue to avoid a lost-wake race.
+ * A producer that coalesced its wake into the one just drained will not
+ * issue its own syscall. Acquire its publication before reading the queue.
+ * Later producers see zero and send another wake. Dispatch happens only
+ * after the backend has collected the complete I/O batch.
  */
-static inline void loop_clear_wake_pending(struct xEventLoop_ *loop) {
-  xAtomicStore(&loop->wake_pending, 0, xAtomicRelease);
+static inline void loop_record_wake(struct xEventLoop_ *loop) {
+  xAtomicXchg(&loop->wake_pending, 0, xAtomicAcqRel);
+  loop->wake_received = 1;
 }
 
-/*
- * Lock-free Treiber stack for xWork_ recycling.
- *
- * Both alloc and free may be called from any thread:
- *   - alloc: from the submitting thread (xEventLoopSubmit)
- *   - free:  from the event-loop thread  (loop_run_done)
- */
-static inline struct xWork_ *event_work_alloc(struct xEventLoop_ *loop) {
-  struct xWork_ *w;
+/* Like xSlabMt, protect the head and its link as a unit. A concurrent
+ * pop could otherwise read next_free while a recycled slot is being
+ * cleared, or install a stale link after an ABA on the head. */
+static inline void event_work_lock(struct xEventLoop_ *loop) {
   for (;;) {
-    w = xAtomicLoad(&loop->work_freelist, xAtomicAcquire);
-    if (!w) break; /* empty — fall back to calloc */
-    if (xAtomicCasPtrWeak(&loop->work_freelist, &w, w->next_free, xAtomicAcqRel)) break;
+    int expected = 0;
+    if (xAtomicCasWeak(&loop->work_lock, &expected, 1, xAtomicAcquire)) return;
+    while (xAtomicLoad(&loop->work_lock, xAtomicRelaxed))
+      ;
   }
+}
+
+static inline void event_work_unlock(struct xEventLoop_ *loop) {
+  xAtomicStore(&loop->work_lock, 0, xAtomicRelease);
+}
+
+static inline struct xWork_ *event_work_alloc(struct xEventLoop_ *loop) {
+  event_work_lock(loop);
+  struct xWork_ *w = loop->work_freelist;
+  if (w) loop->work_freelist = w->next_free;
+  event_work_unlock(loop);
+
   if (w) {
     memset(w, 0, sizeof(*w));
     return w;
@@ -370,12 +443,10 @@ static inline struct xWork_ *event_work_alloc(struct xEventLoop_ *loop) {
 }
 
 static inline void event_work_free(struct xEventLoop_ *loop, struct xWork_ *w) {
-  struct xWork_ *head;
-  w->next_free = NULL;
-  do {
-    head         = xAtomicLoad(&loop->work_freelist, xAtomicRelaxed);
-    w->next_free = head;
-  } while (!xAtomicCasPtrWeak(&loop->work_freelist, &head, w, xAtomicRelease));
+  event_work_lock(loop);
+  w->next_free        = loop->work_freelist;
+  loop->work_freelist = w;
+  event_work_unlock(loop);
 }
 
 static inline void event_work_pool_destroy(struct xEventLoop_ *loop) {
@@ -391,8 +462,7 @@ static inline void event_work_pool_destroy(struct xEventLoop_ *loop) {
 /* ───────────────────── Poll event (backend → run-loop bridge) ───────────────────── */
 
 #define X_POLL_FD     0
-#define X_POLL_WAKE   1
-#define X_POLL_SIGNAL 2
+#define X_POLL_SIGNAL 1
 
 struct xPollEvent_ {
   int        type;
@@ -401,6 +471,22 @@ struct xPollEvent_ {
   void      *user_data;
 };
 
+/* poll and WSAPoll emulate edges by suspending interests until the
+ * callback drains the fd or explicitly changes the registration. A
+ * persistent hangup has no further edge and would keep resetting idle
+ * timers if we restored it on every turn. */
+static inline void poll_record_fd(struct xPollEvent_ *event, struct xEventSource_ *src,
+                                  xEventMask mask, bool terminal) {
+  if (!src->level_triggered) {
+    src->rearm_mask = terminal ? 0 : src->mask;
+    src->mask       = 0;
+  }
+  event->type      = X_POLL_FD;
+  event->fd        = src->fd;
+  event->mask      = mask;
+  event->user_data = src;
+}
+
 /* ───────────────────── Backend vtable ───────────────────── */
 
 struct xEventBackend_ {
@@ -408,6 +494,7 @@ struct xEventBackend_ {
   xErrno (*init)(struct xEventLoop_ *loop);
   void (*destroy)(struct xEventLoop_ *loop);
   int (*poll)(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max_events, int timeout_ms);
+  int (*read_drained)(int fd); /* poll/WSAPoll edge emulation only */
   void (*wake)(struct xEventLoop_ *loop);
   int (*fd)(struct xEventLoop_ *loop);
   xErrno (*add)(struct xEventLoop_ *loop, struct xEventSource_ *src);
@@ -422,5 +509,6 @@ struct xEventBackend_ {
 XCAPI(const struct xEventBackend_) g_kqueue_backend;
 XCAPI(const struct xEventBackend_) g_epoll_backend;
 XCAPI(const struct xEventBackend_) g_poll_backend;
+XCAPI(const struct xEventBackend_) g_wsapoll_backend;
 
 #endif /* XBASE_EVENT_PRIVATE_H */

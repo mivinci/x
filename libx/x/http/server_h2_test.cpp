@@ -119,6 +119,7 @@ public:
 
     while (poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN)) {
       ssize_t n = recv(fd_, buf, sizeof(buf), 0);
+      if (n == 0) eof_ = true;
       if (n <= 0) break;
 
       ssize_t rv = nghttp2_session_mem_recv(session_, reinterpret_cast<const uint8_t *>(buf),
@@ -148,6 +149,19 @@ public:
     return closed_streams_.count(stream_id) > 0;
   }
 
+  int32_t goaway_last_stream() const {
+    return goaway_last_stream_;
+  }
+
+  bool eof() const {
+    return eof_;
+  }
+
+  void cancel(int32_t stream_id) {
+    ASSERT_EQ(nghttp2_submit_rst_stream(session_, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_CANCEL), 0);
+    flush_session();
+  }
+
   std::string response_header(int32_t stream_id, const std::string &name) const {
     auto it = responses_.find(stream_id);
     if (it != responses_.end()) {
@@ -168,6 +182,8 @@ private:
   int                         fd_;
   std::map<int32_t, Response> responses_;
   std::set<int32_t>           closed_streams_;
+  int32_t                     goaway_last_stream_ = -1;
+  bool                        eof_                = false;
   std::string                 post_body_;
   size_t                      post_pos_ = 0;
 
@@ -208,8 +224,8 @@ private:
   static int on_frame_recv_cb(nghttp2_session *session, const nghttp2_frame *frame,
                               void *user_data) {
     (void)session;
-    (void)user_data;
-    (void)frame;
+    if (frame->hd.type == NGHTTP2_GOAWAY)
+      static_cast<H2Client *>(user_data)->goaway_last_stream_ = frame->goaway.last_stream_id;
     return 0;
   }
 
@@ -364,6 +380,268 @@ TEST_F(HttpServerH2Test, PriorKnowledgeGetRequest) {
 
   EXPECT_EQ(client.response_status(stream_id), 200);
   EXPECT_EQ(client.response_header(stream_id, "content-type"), "text/plain");
+}
+
+TEST_F(HttpServerH2Test, DeferredResponsesCompleteWithoutAnotherRead) {
+  struct Requests {
+    xHttpCtx        *first  = nullptr;
+    xHttpCtx        *second = nullptr;
+    std::atomic<int> count{0};
+  } requests;
+  route(
+    "GET /later",
+    [](xHttpCtx *ctx, void *arg) {
+      auto &pending = *static_cast<Requests *>(arg);
+      if (pending.count == 0)
+        pending.first = ctx;
+      else
+        pending.second = ctx;
+      ++pending.count;
+    },
+    &requests);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  run_for(loop, 25);
+  client.perform_io();
+  run_for(loop, 25);
+  auto first  = client.submit_get("/later");
+  auto second = client.submit_get("/later");
+  run_until_count(loop, requests.count, 2, 2000);
+  ASSERT_EQ(requests.count, 2);
+
+  // A Promise handler finishes after the read callback has returned.
+  // There may be no further incoming frames to drive the write.
+  ASSERT_EQ(xHttpCtxSend(requests.second, "second", 6), xErrno_Ok);
+  ASSERT_EQ(xHttpCtxSend(requests.first, "first", 5), xErrno_Ok);
+  for (int i = 0; i < 20 && (!client.stream_closed(first) || !client.stream_closed(second)); ++i)
+    client.perform_io();
+  EXPECT_TRUE(client.stream_closed(first));
+  EXPECT_TRUE(client.stream_closed(second));
+  EXPECT_EQ(client.response_body(first), "first");
+  EXPECT_EQ(client.response_body(second), "second");
+}
+
+TEST_F(HttpServerH2Test, EarlyResponseStillCompletesTheUploadBeforeClosing) {
+  struct Upload {
+    std::atomic<int> started{0};
+    std::string      body;
+    std::string      events;
+  } upload;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "POST /early";
+  conf.arg            = &upload;
+  conf.on_request     = [](xHttpCtx *ctx, void *arg) {
+    ++static_cast<Upload *>(arg)->started;
+    EXPECT_EQ(xHttpCtxSend(ctx, "accepted", 8), xErrno_Ok);
+    return 0;
+  };
+  conf.on_data = [](const char *data, size_t len, void *arg) {
+    static_cast<Upload *>(arg)->body.append(data, len);
+    return 0;
+  };
+  conf.on_done  = [](xHttpCtx *, void *arg) { static_cast<Upload *>(arg)->events += "done "; };
+  conf.on_close = [](xHttpCtx *, void *arg) { static_cast<Upload *>(arg)->events += "close "; };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  // Exceed the initial flow-control window so END_STREAM arrives after the response.
+  std::string body(65537, 'a');
+  body.back() = 'z';
+  auto stream = client.submit_post("/early", body);
+  run_until_count(loop, upload.started, 1, 2000);
+  EXPECT_LT(upload.body.size(), body.size());
+  auto drained = [](void *arg) { static_cast<Upload *>(arg)->events += "drained"; };
+  EXPECT_EQ(xHttpServerShutdown(server, drained, &upload), xErrno_Ok);
+  for (int i = 0; i < 40 && !client.eof(); ++i) {
+    client.perform_io();
+    run_for(loop, 10);
+  }
+  EXPECT_EQ(client.response_body(stream), "accepted");
+  EXPECT_EQ(upload.body, body);
+  EXPECT_EQ(upload.events, "done close drained");
+  xHttpServerDestroy(server);
+  server = nullptr;
+}
+
+TEST_F(HttpServerH2Test, ShutdownSendsGoawayAndDrainsEveryAdmittedStream) {
+  struct Requests {
+    std::atomic<int> started{0};
+    xHttpCtx        *ctx[2]  = {};
+    int              drained = 0;
+  } requests;
+  route(
+    "GET /later",
+    [](xHttpCtx *ctx, void *arg) {
+      auto &pending = *static_cast<Requests *>(arg);
+      int   index   = pending.started++;
+      ASSERT_LT(index, 2);
+      pending.ctx[index] = ctx;
+    },
+    &requests);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto first  = client.submit_get("/later");
+  auto second = client.submit_get("/later");
+  run_until_count(loop, requests.started, 2, 2000);
+  ASSERT_EQ(requests.started, 2);
+  ASSERT_EQ(xHttpCtxWrite(requests.ctx[0], "part", 4), xErrno_Ok);
+  ASSERT_EQ(xHttpServerShutdown(
+              server, [](void *arg) { ++*static_cast<int *>(arg); }, &requests.drained),
+            xErrno_Ok);
+  client.perform_io();
+  EXPECT_EQ(client.goaway_last_stream(), second);
+  ASSERT_EQ(xHttpCtxSend(requests.ctx[1], "two", 3), xErrno_Ok);
+  EXPECT_EQ(requests.drained, 0);
+  ASSERT_EQ(xHttpCtxWrite(requests.ctx[0], " one", 4), xErrno_Ok);
+  ASSERT_EQ(xHttpCtxEndStream(requests.ctx[0]), xErrno_Ok);
+  for (int i = 0; i < 20 && !client.eof(); ++i)
+    client.perform_io();
+  EXPECT_EQ(requests.drained, 1);
+  EXPECT_TRUE(client.eof());
+  EXPECT_TRUE(client.stream_closed(first));
+  EXPECT_TRUE(client.stream_closed(second));
+  EXPECT_EQ(client.response_body(first), "part one");
+  EXPECT_EQ(client.response_body(second), "two");
+}
+
+TEST_F(HttpServerH2Test, ClosingConnectionNotifiesEveryPendingHandler) {
+  struct Requests {
+    std::atomic<int> started{0};
+    int              closed = 0;
+  } requests;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /pending";
+  conf.on_done        = [](xHttpCtx *, void *arg) { ++static_cast<Requests *>(arg)->started; };
+  conf.on_close       = [](xHttpCtx *, void *arg) { ++static_cast<Requests *>(arg)->closed; };
+  conf.arg            = &requests;
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  client.submit_get("/pending");
+  client.submit_get("/pending");
+  run_until_count(loop, requests.started, 2, 2000);
+  EXPECT_EQ(requests.started, 2);
+  xHttpServerDestroy(server);
+  server = nullptr;
+  EXPECT_EQ(requests.closed, 2);
+}
+
+TEST_F(HttpServerH2Test, ShutdownFinishesWhenTheLastStreamIsReset) {
+  std::atomic<int> started{0};
+  std::atomic<int> drained{0};
+  route(
+    "GET /pending", [](xHttpCtx *, void *arg) { ++*static_cast<std::atomic<int> *>(arg); },
+    &started);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_get("/pending");
+  run_until_count(loop, started, 1, 2000);
+  ASSERT_EQ(started, 1);
+  ASSERT_EQ(xHttpServerShutdown(
+              server, [](void *arg) { ++*static_cast<std::atomic<int> *>(arg); }, &drained),
+            xErrno_Ok);
+  client.perform_io();
+  ASSERT_EQ(client.goaway_last_stream(), id);
+  EXPECT_EQ(drained, 0);
+  client.cancel(id);
+  run_until_count(loop, drained, 1, 2000);
+  client.perform_io();
+  EXPECT_TRUE(client.eof());
+  EXPECT_EQ(drained, 1);
+}
+
+TEST_F(HttpServerH2Test, ShutdownDuringHeadersAdmitsOnlyTheCurrentStream) {
+  struct State {
+    xHttpServer      server;
+    std::atomic<int> drained{0};
+    int              admitted = 0;
+  } state;
+  state.server        = server;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /finish";
+  conf.arg            = &state;
+  conf.on_request     = [](xHttpCtx *, void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    ++s.admitted;
+    auto done = [](void *data) { ++static_cast<State *>(data)->drained; };
+    EXPECT_EQ(xHttpServerShutdown(s.server, done, arg), xErrno_Ok);
+    return 0;
+  };
+  conf.on_done = [](xHttpCtx *ctx, void *) { EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok); };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto first = client.submit_get("/finish");
+  client.submit_get("/finish");
+  run_until_count(loop, state.drained, 1, 2000);
+  client.perform_io();
+  EXPECT_EQ(state.admitted, 1);
+  EXPECT_EQ(state.drained, 1);
+  EXPECT_EQ(client.goaway_last_stream(), first);
+  EXPECT_EQ(client.response_body(first), "ok");
+}
+
+TEST_F(HttpServerH2Test, CancellationClosesOnlyTheResetStream) {
+  struct Requests {
+    std::atomic<int> started{0};
+    std::atomic<int> closed{0};
+    xHttpCtx        *second = nullptr;
+  } requests;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /stream";
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    auto &pending = *static_cast<Requests *>(arg);
+    if (++pending.started == 2) pending.second = ctx;
+    EXPECT_EQ(xHttpCtxWrite(ctx, "part", 4), xErrno_Ok);
+  };
+  conf.on_close = [](xHttpCtx *, void *arg) { ++static_cast<Requests *>(arg)->closed; };
+  conf.arg      = &requests;
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto first  = client.submit_get("/stream");
+  auto second = client.submit_get("/stream");
+  run_until_count(loop, requests.started, 2, 2000);
+  client.perform_io();
+  client.cancel(first);
+  run_until_count(loop, requests.closed, 1, 2000);
+  EXPECT_EQ(requests.closed, 1);
+  if (requests.second && requests.closed == 1) {
+    EXPECT_EQ(xHttpCtxWrite(requests.second, " two", 4), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(requests.second), xErrno_Ok);
+    for (int i = 0; i < 20 && !client.stream_closed(second); ++i)
+      client.perform_io();
+  }
+  EXPECT_TRUE(client.stream_closed(second));
+  EXPECT_EQ(client.response_body(second), "part two");
+  EXPECT_EQ(requests.closed, 2);
+  xHttpServerDestroy(server);
+  server = nullptr;
+  EXPECT_EQ(requests.closed, 2);
+}
+
+TEST_F(HttpServerH2Test, HeaderLimitAppliesIndependentlyToEachStream) {
+  ASSERT_EQ(xHttpServerSetMaxHeaderSize(server, 128), xErrno_Ok);
+  route("GET /hello", h2_hello_handler);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto large = client.submit_get("/hello?data=" + std::string(200, 'a'));
+  auto small = client.submit_get("/hello");
+  for (int i = 0; i < 20 && !(client.stream_closed(large) && client.stream_closed(small)); ++i) {
+    run_for(loop, 10);
+    client.perform_io();
+  }
+  EXPECT_EQ(client.response_status(large), 431);
+  EXPECT_EQ(client.response_status(small), 200);
+  EXPECT_EQ(client.response_body(small), "hello h2");
 }
 
 TEST_F(HttpServerH2Test, H2NotFoundReturns404) {

@@ -19,6 +19,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <x/base/atomic.h>
 #include <x/base/log.h>
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -30,6 +31,7 @@
  * Internal state that wraps SSL_CTX and the wire-encoded ALPN list.
  */
 XDEF_STRUCT(xTlsCtxOpenSSL_) {
+  unsigned       refs;
   SSL_CTX       *ssl_ctx;
   unsigned char *alpn_wire; /**< Wire-encoded ALPN list, or NULL */
   size_t         alpn_wire_len;
@@ -143,6 +145,7 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
   /* Allocate wrapper */
   xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)calloc(1, sizeof(xTlsCtxOpenSSL_));
   if (!ctx) goto fail;
+  ctx->refs          = 1;
   ctx->ssl_ctx       = ssl_ctx;
   ctx->alpn_wire     = NULL;
   ctx->alpn_wire_len = 0;
@@ -187,9 +190,15 @@ fail:
   return NULL;
 }
 
+xTlsCtx xTlsCtxRetain(xTlsCtx raw) {
+  if (raw) xAtomicAdd(&((xTlsCtxOpenSSL_ *)raw)->refs, 1, xAtomicRelaxed);
+  return raw;
+}
+
 void xTlsCtxDestroy(xTlsCtx raw) {
   if (!raw) return;
   xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)raw;
+  if (xAtomicSub(&ctx->refs, 1, xAtomicAcqRel)) return;
   if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
   free(ctx->alpn_wire);
   free(ctx);

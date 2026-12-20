@@ -9,8 +9,9 @@
  * Go's io.Pipe — write on one end, read on the other. Simpler than
  * duplex() which provides bidirectional communication.
  *
- * C++20: coroutine with while + co_await loops.
- * C++11: struct + std::move(*this) recursive .then() chain.
+ * Endpoints share one event loop. Each direction supports a single
+ * pending read and a single pending write. Keep byte buffers alive
+ * through completion and check the count returned by a short write.
  */
 
 #ifndef XPP_IO_SIMPLEX_H
@@ -41,7 +42,7 @@ class SimplexWriter;
  */
 class SimplexReader {
 public:
-  /** @brief Read up to len bytes into buf. Blocks when empty. */
+  /** @brief Read up to len bytes into buf. Suspends when empty. */
   Promise<ssize_t> read(void *buf, size_t len);
 
 private:
@@ -56,7 +57,7 @@ private:
  */
 class SimplexWriter {
 public:
-  /** @brief Write up to len bytes from buf. Blocks when full. */
+  /** @brief Write up to len bytes from buf. Suspends when full. */
   Promise<ssize_t> write(const void *buf, size_t len);
 
   /** @brief No-op — simplex data is always "flushed" on write. */
@@ -74,165 +75,21 @@ private:
   explicit SimplexWriter(Arc<_::RingBuf> dup) : m_dup(std::move(dup)) {}
 };
 
-/* ── Shared methods (no coroutine dep) ──────────────────────────────── */
-
 inline void SimplexWriter::close() {
-  auto *d = m_dup.get();
-  if (!d || d->closed) return;
-  d->closed = true;
-  d->wake_all();
+  if (m_dup) m_dup->close();
 }
 
-/* ── read / write — two implementations ─────────────────────────────── */
-
-#if XPP_HAS_COROUTINES
-
-/* ═══ C++20: coroutine with while + co_await ══════════════════════════ */
-
 inline Promise<ssize_t> SimplexReader::read(void *buf, size_t len) {
-  auto *d = m_dup.get();
-  if (!d) co_return static_cast<ssize_t>(-1);
-
-  while (d->count == 0) {
-    if (d->closed) co_return 0;
-    auto pr        = xpp::async<void>();
-    d->read_waiter = std::move(pr.second);
-    co_await std::move(pr.first);
-  }
-
-  size_t n = d->do_read(buf, len);
-  d->wake_writer();
-  co_return static_cast<ssize_t>(n);
+  if (!m_dup) return xpp::resolve<ssize_t>(-1);
+  if (!len) return xpp::resolve<ssize_t>(0);
+  return _::operation<ssize_t, _::PipeRead<_::RingBuf>>(m_dup, *m_dup, buf, len);
 }
 
 inline Promise<ssize_t> SimplexWriter::write(const void *buf, size_t len) {
-  auto *d = m_dup.get();
-  if (!d) co_return static_cast<ssize_t>(-1);
-  if (len == 0) co_return 0;
-
-  while (d->count + len > d->buf.size()) {
-    if (d->closed) co_return static_cast<ssize_t>(-1);
-    auto pr         = xpp::async<void>();
-    d->write_waiter = std::move(pr.second);
-    co_await std::move(pr.first);
-  }
-
-  d->do_write(buf, len);
-  d->wake_reader();
-  co_return static_cast<ssize_t>(len);
+  if (!m_dup) return xpp::resolve<ssize_t>(-1);
+  if (!len) return xpp::resolve<ssize_t>(0);
+  return _::operation<ssize_t, _::PipeWrite<_::RingBuf>>(m_dup, *m_dup, buf, len);
 }
-
-#else // !XPP_HAS_COROUTINES
-
-#if XPP_FIBER
-
-/* ═══ C++11 + fiber: linear while + .await() ═════════════════════════ */
-
-inline Promise<ssize_t> SimplexReader::read(void *buf, size_t len) {
-  auto *d = m_dup.get();
-  if (!d) return xpp::resolve(static_cast<ssize_t>(-1));
-
-  while (d->count == 0) {
-    if (d->closed) return xpp::resolve(0);
-    auto pr        = xpp::async<void>();
-    d->read_waiter = std::move(pr.second);
-    pr.first.await();
-  }
-
-  size_t n = d->do_read(buf, len);
-  d->wake_writer();
-  return xpp::resolve(static_cast<ssize_t>(n));
-}
-
-inline Promise<ssize_t> SimplexWriter::write(const void *buf, size_t len) {
-  auto *d = m_dup.get();
-  if (!d) return xpp::resolve(static_cast<ssize_t>(-1));
-  if (len == 0) return xpp::resolve(0);
-
-  while (d->count + len > d->buf.size()) {
-    if (d->closed) return xpp::resolve(static_cast<ssize_t>(-1));
-    auto pr         = xpp::async<void>();
-    d->write_waiter = std::move(pr.second);
-    pr.first.await();
-  }
-
-  d->do_write(buf, len);
-  d->wake_reader();
-  return xpp::resolve(static_cast<ssize_t>(len));
-}
-
-#else // !XPP_FIBER
-
-/* ═══ C++11: struct + std::move(*this) recursive .then() chain ════════
- *
- * Replaces `while (condition) { co_await ... }` with a local recursive
- * struct whose operator() chains .then() on fresh Promise<void> instances.
- *
- * ReadLoop/WriteLoop hold Arc<T> (8B–16B) + 2 scalars, moved through
- * .then() nodes via std::move(*this). Zero heap allocation per retry —
- * only the PromiseNode arena bump alloc.
- * ─────────────────────────────────────────────────────────────────── */
-
-inline Promise<ssize_t> SimplexReader::read(void *buf, size_t len) {
-  struct ReadLoop {
-    Arc<_::RingBuf> dup;
-    void           *buf;
-    size_t          len;
-
-    Promise<ssize_t> operator()() {
-      auto *d = dup.get();
-      if (!d) return xpp::resolve(static_cast<ssize_t>(-1));
-
-      if (d->count > 0) {
-        size_t n = d->do_read(buf, len);
-        d->wake_writer();
-        return xpp::resolve(static_cast<ssize_t>(n));
-      }
-
-      if (d->closed) return xpp::resolve(0);
-
-      auto pr        = xpp::async<void>();
-      d->read_waiter = std::move(pr.second);
-      return std::move(pr.first).then([self = std::move(*this)](Void) mutable { return self(); });
-    }
-  };
-
-  return ReadLoop{m_dup, buf, len}();
-}
-
-inline Promise<ssize_t> SimplexWriter::write(const void *buf, size_t len) {
-  struct WriteLoop {
-    Arc<_::RingBuf> dup;
-    const void     *buf;
-    size_t          len;
-
-    Promise<ssize_t> operator()() {
-      auto *d = dup.get();
-      if (!d) return xpp::resolve(static_cast<ssize_t>(-1));
-      if (len == 0) return xpp::resolve(0);
-
-      if (d->count + len <= d->buf.size()) {
-        d->do_write(buf, len);
-        d->wake_reader();
-        return xpp::resolve(static_cast<ssize_t>(len));
-      }
-
-      if (d->closed) return xpp::resolve(static_cast<ssize_t>(-1));
-
-      auto pr         = xpp::async<void>();
-      d->write_waiter = std::move(pr.second);
-      return std::move(pr.first).then([self = std::move(*this)](Void) mutable { return self(); });
-    }
-  };
-
-  return WriteLoop{m_dup, buf, len}();
-}
-
-#endif // XPP_FIBER
-
-#endif // XPP_HAS_COROUTINES
-
-/* ── Factory (shared — both branches use Arc) ────────────────────── */
 
 inline std::pair<SimplexReader, SimplexWriter> simplex(size_t size) {
   auto dup = Arc<_::RingBuf>::make(size);

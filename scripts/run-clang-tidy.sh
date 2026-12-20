@@ -75,19 +75,22 @@ echo
 # via system paths). The --extra-arg below makes the bundled clang
 # driver look up the right headers.
 EXTRA_ARGS=()
-if [ -x /opt/homebrew/opt/llvm/bin/clang-tidy ] || [ -x /usr/local/opt/llvm/bin/clang-tidy ]; then
-  EXTRA_ARGS+=(--extra-arg=-stdlib=libc++)
-  # On macOS, point to the SDK so <cstdio>, <cmath>, <math.h> resolve.
-  if command -v xcrun >/dev/null 2>&1; then
-    SYSROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
-    if [ -n "$SYSROOT" ]; then
-      EXTRA_ARGS+=(--extra-arg=--sysroot="$SYSROOT")
-    fi
+if command -v xcrun >/dev/null 2>&1; then
+  SYSROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SYSROOT" ]; then
+    EXTRA_ARGS+=(--extra-arg=--sysroot="$SYSROOT")
+  fi
+  # A versioned Homebrew LLVM can predate the SDK's libc++ builtins.
+  # Use the matching headers next to the selected clang-tidy binary.
+  LIBCXX="$(dirname "$(command -v "$CT")")/../include/c++/v1"
+  if [ -f "$LIBCXX/__config" ]; then
+    EXTRA_ARGS+=(--extra-arg=-nostdinc++ --extra-arg="-isystem$LIBCXX")
   fi
 fi
 
 FAILED=0
-printf '%s\n' "${FILES[@]}" | xargs -P "$JOBS" -I{} "$CT" -p "$BUILD" "${EXTRA_ARGS[@]}" {} 2>&1 \
+printf '%s\n' "${FILES[@]}" | xargs -P "$JOBS" -I{} "$CT" -p "$BUILD" \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} {} 2>&1 \
   | tee /tmp/clang-tidy-output.txt || FAILED=1
 
 # Always summarize, even on failure.

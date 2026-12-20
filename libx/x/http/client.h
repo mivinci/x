@@ -271,7 +271,7 @@ XCAPI(xErrno) xHttpClientPost(xHttpClient client, const xHttpRequestConf *conf, 
 /* ── Generic request ───────────────────────────────────────────────────── */
 
 /**
- * @brief Submit a fully-configured asynchronous HTTP request.
+ * @brief Submit an asynchronous HTTP request on the client's event loop.
  *
  * All callbacks (on_response, on_data, on_read, on_done) are read from
  * @p conf.  Zero-initialized conf fields mean: no init callback, discarded
@@ -280,7 +280,8 @@ XCAPI(xErrno) xHttpClientPost(xHttpClient client, const xHttpRequestConf *conf, 
  * @param client  The HTTP client.
  * @param conf    Request configuration (must not be NULL, conf->url required).
  * @param arg     User argument forwarded to all callbacks.
- * @return        xErrno_Ok on success, or an error code.
+ * @return        xErrno_Ok on success, xErrno_InvalidContext on a different
+ *                loop, or another error code on failure.
  */
 XCAPI(xErrno) xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg);
 

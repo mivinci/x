@@ -95,10 +95,8 @@ public:
    * @param d Least-significant octet.
    */
   static constexpr Ipv4Addr from(uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept {
-    Ipv4Addr r;
-    r.m_addr = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
-               (static_cast<uint32_t>(c) << 8) | static_cast<uint32_t>(d);
-    return r;
+    return Ipv4Addr((static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
+                    (static_cast<uint32_t>(c) << 8) | static_cast<uint32_t>(d));
   }
 
   /** @brief Returns the loopback address (127.0.0.1). */
@@ -234,7 +232,7 @@ public:
 private:
   uint32_t m_addr;
 
-  constexpr Ipv4Addr() noexcept : m_addr(0) {}
+  explicit constexpr Ipv4Addr(uint32_t addr) noexcept : m_addr(addr) {}
 };
 
 /* ── Ipv6Addr ──────────────────────────────────────────────────────── */
