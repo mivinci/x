@@ -6,6 +6,9 @@
  * fiber_test.cpp — Tests for xpp::xpp::fiber() stackful coroutine integration.
  */
 
+#include <limits>
+#include <stdexcept>
+
 #include <gtest/gtest.h>
 #include <xpp/fiber.h>
 #include <xpp/promise.h>
@@ -41,6 +44,18 @@ TEST(FiberTest, DefaultStackSize) {
   auto p = xpp::fiber([]() { return std::string("hello"); });
   EXPECT_EQ(std::move(p).await(), "hello");
 }
+
+#ifndef _WIN32
+TEST(FiberTest, ImpossibleStackSizeRejectsPromise) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  bool           called = false;
+  auto           p      = xpp::fiber(std::numeric_limits<size_t>::max(), [&] { called = true; });
+  ASSERT_TRUE(p);
+  EXPECT_THROW(p.await(), std::runtime_error);
+  EXPECT_FALSE(called);
+}
+#endif
 
 TEST(FiberTest, CustomStackSize) {
   xpp::EventLoop loop;

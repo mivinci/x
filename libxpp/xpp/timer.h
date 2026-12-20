@@ -7,13 +7,13 @@
  *
  * Supports both one-shot (repeat_ms == 0) and repeating
  * (repeat_ms > 0) timers via a callback API. Complements
- * Promise<void>::after(ms) which is Promise-based and one-shot only.
+ * xpp::after(ms) which is Promise-based and one-shot only.
  *
  * Must be constructed within a WaitScope. The callback runs on the
  * WaitScope thread. Move-only; RAII destructor stops the timer.
  *
- * Uses xTimerStart's on_cancel hook (added in the x-timer-on-cancel
- * change) for safe shutdown when the host loop is destroyed.
+ * Each xTimerStartManaged registration retains the callback state
+ * through expiry, explicit stop or loop destruction.
  *
  * C++11-compatible. Header-only.
  */
@@ -21,10 +21,13 @@
 #ifndef XPP_TIMER_H
 #define XPP_TIMER_H
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 #include <xpp/event.h>
-#include <xpp/own.h>
 
 #include <x/base/event.h>
 
@@ -33,7 +36,7 @@ namespace xpp {
 /**
  * @brief Callback-style timer with pause/resume.
  *
- * Wraps `xTimerStart` / `xTimerStop` in a move-only RAII class.
+ * Wraps `xTimerStartManaged` / `xTimerStop` in a move-only RAII class.
  * Supports both one-shot (`repeat_ms == 0`) and repeating
  * (`repeat_ms > 0`) timers.
  *
@@ -55,9 +58,8 @@ namespace xpp {
  * away, matching libuv's `uv_timer_stop` / `uv_timer_start` semantics.
  *
  * @par Callback exceptions
- * If the callback throws, the exception propagates through
- * `xEventLoopRun` to the caller of `loop.run()`. This matches libuv
- * behavior. Throwing callbacks are the user's responsibility.
+ * An uncaught exception stops this registration. A C++ run or blocking
+ * wait rethrows it after dispatch. A runtime worker or raw C run logs it.
  *
  * @par Self-stop from callback
  * Calling `stop()` from inside the callback is safe and supported.
@@ -70,7 +72,7 @@ namespace xpp {
  * stored handle. The destructor then sees a null handle and skips
  * `xTimerStop`. The user callback is NOT invoked on this path.
  *
- * @par Comparison with Promise<void>::after(ms)
+ * @par Comparison with xpp::after(ms)
  * - `after(ms)` is Promise-based, one-shot, integrates with `.then()`
  * - `Timer` is callback-based, supports repeating, integrates with
  *   nothing (just fires the callback)
@@ -94,14 +96,11 @@ public:
   template <class F>
   Timer(uint64_t timeout_ms, uint64_t repeat_ms, F &&cb)
       : m_state(make_state(timeout_ms, repeat_ms, std::forward<F>(cb))) {
-    m_state->handle =
-      xTimerStart(&Timer::fire, m_state.get(), &Timer::cancel, timeout_ms, repeat_ms);
+    start();
   }
 
   ~Timer() {
-    if (m_state && m_state->handle) {
-      stop();
-    }
+    stop();
   }
 
   Timer(Timer &&) noexcept = default;
@@ -117,33 +116,37 @@ public:
 
   /// @brief Stop the timer. Idempotent.
   ///
-  /// After `stop()`, the callback will not fire again. `start()` can
-  /// reschedule the timer with the original `timeout_ms` / `repeat_ms`.
+  /// The owner removes the timer synchronously. A remote stop invalidates
+  /// this registration and queues removal. An already running callback
+  /// can still finish. Serialize start, move and destruction of the Timer.
   void stop() {
-    if (m_state && m_state->handle) {
-      xTimerStop(m_state->handle);
-      m_state->handle = nullptr;
-    }
+    if (!m_state) return;
+    auto active = m_state->handle.exchange(nullptr);
+    if (active) xTimerStop(active);
   }
 
   /// @brief Resume the timer after `stop()`.
   ///
-  /// Schedules a new `xTimerStart` with the original parameters.
+  /// Schedules a new `xTimerStartManaged` with the original parameters.
   /// Returns `false` if the timer is already active or no live event
   /// loop is registered on the current thread.
   ///
   /// Does NOT preserve the original deadline — the next fire is
   /// `timeout_ms` away.
   bool start() {
-    if (!m_state || m_state->handle) return false;
-    m_state->handle = xTimerStart(&Timer::fire, m_state.get(), &Timer::cancel, m_state->timeout_ms,
-                                  m_state->repeat_ms);
-    return m_state->handle != nullptr;
+    if (!m_state || is_active()) return false;
+    std::unique_ptr<Registration> reg(new Registration{m_state, nullptr});
+    reg->id =
+      xTimerStartManaged(&fire, reg.get(), &cancel, m_state->timeout_ms, m_state->repeat_ms);
+    if (!reg->id) return false;
+    m_state->handle.store(reg->id);
+    reg.release();
+    return true;
   }
 
   /// @brief True if the timer is currently scheduled (has a non-null handle).
   bool is_active() const noexcept {
-    return m_state && m_state->handle != nullptr;
+    return handle() != nullptr;
   }
 
   /// @brief Equivalent to `is_active()`.
@@ -153,52 +156,68 @@ public:
 
   /// @brief Underlying `xTimer` handle for C API interop, or nullptr.
   xTimer handle() const noexcept {
-    return m_state ? m_state->handle : nullptr;
+    return m_state ? m_state->handle.load() : nullptr;
   }
 
 private:
   struct State {
-    uint64_t     timeout_ms;
-    uint64_t     repeat_ms;
-    xTimer       handle;
-    virtual void invoke() = 0;
-    virtual ~State()      = default;
+    uint64_t            timeout_ms;
+    uint64_t            repeat_ms;
+    std::atomic<xTimer> handle{nullptr};
+    virtual void        invoke() = 0;
+    virtual ~State()             = default;
+  };
+
+  // Each arming owns a separate reference. A deferred stop can outlive
+  // the Timer and must never clear a subsequently restarted timer.
+  struct Registration {
+    std::shared_ptr<State> state;
+    xTimer                 id;
   };
 
   template <class F> struct StateImpl : State {
     F f;
-    StateImpl(uint64_t timeout_ms, uint64_t repeat_ms, F &&fn) : f(std::move(fn)) {
+    template <class Fn>
+    StateImpl(uint64_t timeout_ms, uint64_t repeat_ms, Fn &&fn) : f(std::forward<Fn>(fn)) {
       this->timeout_ms = timeout_ms;
       this->repeat_ms  = repeat_ms;
-      this->handle     = nullptr;
     }
     void invoke() override {
       f();
     }
   };
 
-  Own<State> m_state;
+  std::shared_ptr<State> m_state;
 
-  template <class F> static Own<State> make_state(uint64_t timeout_ms, uint64_t repeat_ms, F &&cb) {
+  template <class F>
+  static std::shared_ptr<State> make_state(uint64_t timeout_ms, uint64_t repeat_ms, F &&cb) {
     using DecayedF = typename std::decay<F>::type;
-    return Own<State>(new StateImpl<DecayedF>(timeout_ms, repeat_ms, std::forward<F>(cb)));
+    return std::make_shared<StateImpl<DecayedF>>(timeout_ms, repeat_ms, std::forward<F>(cb));
   }
 
   static void fire(void *arg) {
-    auto *s = static_cast<State *>(arg);
-    s->invoke();
-    if (s->repeat_ms == 0) {
-      // One-shot: libx has already timer_free'd the struct; handle is
-      // dangling. Null it so ~Timer / stop() skip xTimerStop.
-      s->handle = nullptr;
+    auto *reg   = static_cast<Registration *>(arg);
+    auto  state = reg->state;
+    auto  id    = reg->id;
+    if (state->repeat_ms == 0) {
+      delete reg;
+      if (!state->handle.compare_exchange_strong(id, nullptr)) return;
+    } else if (state->handle.load() != id) {
+      xTimerStop(id);
+      return;
     }
-    // Repeating: libx re-armed before calling us; handle still valid.
+    // Keep the callable alive if it destroys or restarts its Timer.
+    try {
+      state->invoke();
+    } catch (...) {
+      if (state->repeat_ms && state->handle.compare_exchange_strong(id, nullptr)) xTimerStop(id);
+      _::LoopDispatch::callback_failed();
+    }
   }
 
   static void cancel(void *arg) {
-    auto *s = static_cast<State *>(arg);
-    // libx has recycled the timer struct during loop destroy.
-    s->handle = nullptr;
+    std::unique_ptr<Registration> reg(static_cast<Registration *>(arg));
+    reg->state->handle.compare_exchange_strong(reg->id, nullptr);
   }
 };
 

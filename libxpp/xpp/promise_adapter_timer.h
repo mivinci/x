@@ -5,8 +5,8 @@
  *
  * promise_adapter_timer.h - TimerAdapter for Promise.
  *
- * TimerAdapter owns an xTimer; callback calls resolver.resolve().
- * Destructor calls xTimerStop (synchronous on the event loop thread).
+ * The timer owns its resolver through fire or cancellation. A remote
+ * adapter destructor can return before the loop processes its stop.
  *
  * Used by xpp::after(ms).
  *
@@ -15,7 +15,9 @@
 #ifndef XPP_PROMISE_ADAPTER_TIMER_H
 #define XPP_PROMISE_ADAPTER_TIMER_H
 
-#include <atomic>
+#include <exception>
+#include <memory>
+#include <stdexcept>
 
 #include <xpp/promise_adapter.h>
 
@@ -27,26 +29,17 @@ namespace xpp {
 
 class TimerAdapter {
 public:
-  TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms) : m_resolver(std::move(resolver)) {
-    m_handle = xTimerStart(
-      [](void *a) {
-        auto *self = static_cast<TimerAdapter *>(a);
-        self->m_fired.store(true, std::memory_order_release);
-        self->m_resolver.resolve();
-      },
-      this,
-      [](void *a) {
-        auto *self     = static_cast<TimerAdapter *>(a);
-        self->m_handle = nullptr;
-        self->m_fired.store(true, std::memory_order_release);
-      },
-      ms, 0);
+  TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms) {
+    std::unique_ptr<Resolver> pending(new Resolver(std::move(resolver)));
+    m_handle = xTimerStartManaged(&fire, pending.get(), &cancel, ms, 0);
+    if (m_handle)
+      pending.release();
+    else
+      pending->reject(std::make_exception_ptr(std::runtime_error("xTimerStart failed")));
   }
 
   ~TimerAdapter() {
-    if (!m_fired.load(std::memory_order_acquire) && m_handle) {
-      xTimerStop(m_handle);
-    }
+    if (m_handle) xTimerStop(m_handle);
   }
 
   TimerAdapter(const TimerAdapter &)            = delete;
@@ -55,9 +48,17 @@ public:
   TimerAdapter &operator=(TimerAdapter &&)      = delete;
 
 private:
-  xTimer                m_handle;
-  std::atomic<bool>     m_fired{false};
-  PromiseResolver<void> m_resolver;
+  using Resolver = PromiseResolver<void>;
+  static void fire(void *arg) {
+    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    resolver->resolve();
+  }
+  static void cancel(void *arg) {
+    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    if (resolver->is_pending()) resolver->reject(std::make_exception_ptr(TaskCancelled()));
+  }
+
+  xTimer m_handle;
 };
 
 } // namespace xpp

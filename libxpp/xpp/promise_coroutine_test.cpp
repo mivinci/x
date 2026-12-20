@@ -8,9 +8,15 @@
  * Requires C++20 coroutine support.
  */
 
+#include "promise_coroutine.h"
+
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 
 #include <gtest/gtest.h>
+#include <xpp/executor.h>
 #include <xpp/promise.h>
 #include <xpp/promise_combinators.h>
 #include <xpp/promise_test_helper.h>
@@ -88,6 +94,24 @@ static Promise<int> await_race() {
   co_return result;
 }
 
+static Promise<int> recover_from_failed_all(Promise<void> other_loop) {
+  try {
+    co_await all(std::move(other_loop), resolve().then([] { throw std::runtime_error("failed"); }));
+  } catch (const std::runtime_error &) {
+    // The failed all() no longer depends on its pending child.
+  }
+  co_await after(0);
+  co_return 42;
+}
+
+TEST(PromiseCoroutine, CaughtExceptionDiscardsPendingLoopDependency) {
+  EventLoop first, second;
+  WaitScope outer(first);
+  auto      pending = after(0);
+  WaitScope inner(second);
+  EXPECT_EQ(recover_from_failed_all(std::move(pending)).await(), 42);
+}
+
 static Promise<int> coro_for_then() {
   co_return 10;
 }
@@ -101,7 +125,8 @@ static Promise<int> slow_coro() {
 
 /// Coroutine with no explicit co_return — compiler injects return_void().
 static Promise<void> implicit_return_void() {
-  // Fall off the end: return_void() called implicitly.
+  // A coroutine keyword is required for this to be a coroutine at all.
+  co_await yield();
 }
 
 /// Void coroutine with explicit co_return (branch A).
@@ -147,9 +172,7 @@ TEST(PromiseCoroutineTest, ReturnVoid) {
 
 /* ── return_void specific tests ────────────────── */
 
-// TODO: fix return_void() in CoroutinePromise — coroutine with no co_return
-// crashes. Tracked separately from arena work.
-TEST(PromiseCoroutineTest, DISABLED_ImplicitReturnVoid) {
+TEST(PromiseCoroutineTest, ImplicitReturnVoid) {
   // Coroutine with no co_return — falls off the end, compiler emits return_void().
   EventLoop loop;
   WaitScope scope(loop);
@@ -201,6 +224,11 @@ TEST(PromiseCoroutineTest, AwaitVoid) {
   EXPECT_EQ(await_void().await(), 42);
 }
 
+TEST(PromiseCoroutineTest, ExplicitUnitValueRoundTripsThroughBothForms) {
+  auto forward_unit = []() -> Promise<Void> { co_return co_await resolve(Void{}); };
+  EXPECT_EQ(forward_unit().then([](Void) { return 42; }).await(), 42);
+}
+
 TEST(PromiseCoroutineTest, AwaitAfter) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -211,6 +239,46 @@ TEST(PromiseCoroutineTest, AwaitWork) {
   EventLoop loop;
   WaitScope scope(loop);
   EXPECT_EQ(await_work().await(), 43);
+}
+
+TEST(PromiseCoroutineTest, BlockingWaitRejectedBeforeAndAfterSuspension) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      task = []() -> Promise<int> {
+    EXPECT_THROW(resolve(1).await(), BlockingAwaitError);
+    co_await after(1);
+    auto pending = after(1);
+    EXPECT_THROW(pending.await(), BlockingAwaitError);
+    co_await std::move(pending);
+    co_return 42;
+  };
+  EXPECT_EQ(task().await(), 42);
+  EXPECT_EQ(spawn(task).await(), 42);
+}
+
+TEST(PromiseCoroutineTest, CanCatchTaskAndCancellationAtCoAwait) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      recover = []() -> Promise<int> {
+    auto executor = Executor::current();
+    auto failed   = executor.spawn([]() -> int { throw std::logic_error("task failed"); });
+    int  caught   = 0;
+    try {
+      co_await failed.join();
+    } catch (const std::logic_error &) {
+      ++caught;
+    }
+    auto stopped = executor.spawn([] { return after(60000); });
+    stopped.abort();
+    try {
+      co_await stopped.join();
+    } catch (const TaskCancelled &) {
+      ++caught;
+    }
+    co_await after(0);
+    co_return caught;
+  };
+  EXPECT_EQ(recover().await(), 2);
 }
 
 TEST(PromiseCoroutineTest, AwaitAsync) {
@@ -237,6 +305,26 @@ TEST(PromiseCoroutineTest, AwaitRace) {
   EXPECT_EQ(await_race().await(), 42);
 }
 
+TEST(PromiseCoroutineTest, FailedCombinationsReleasePendingSiblingsBeforeCatch) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      check = [&loop](bool race_first) -> Promise<bool> {
+    auto gate     = async<void>();
+    auto failure  = resolve().then([] { throw std::range_error("failed branch"); });
+    auto pending  = all(std::move(gate.first), after(60000));
+    auto combined = race_first ? race(std::move(pending), std::move(failure))
+                                    : all(std::move(pending), std::move(failure));
+    try {
+      co_await std::move(combined);
+    } catch (const std::range_error &) {
+      co_return !gate.second.is_pending() && xEventLoopNextTimeout(loop.handle()) == -1;
+    }
+    co_return false;
+  };
+  EXPECT_TRUE(check(false).await());
+  EXPECT_TRUE(check(true).await());
+}
+
 TEST(PromiseCoroutineTest, CoroutineThenChain) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -252,4 +340,45 @@ TEST(PromiseCoroutineTest, EarlyDestruction) {
     (void)p;
   }
   SUCCEED();
+}
+
+TEST(PromiseCoroutineTest, EmptyPromiseRejectedAtCoAwaitBeforeCodeRuns) {
+  auto task = []() -> Promise<int> {
+    co_await Promise<int>();
+    co_return 42;
+  };
+  EXPECT_THROW(task().await(), std::logic_error);
+}
+
+TEST(PromiseCoroutineTest, AbortDestroysSuspendedFrameBeforeItsClosureOnOwner) {
+  Runtime            runtime(1);
+  auto               owner   = runtime.executor();
+  auto               gate    = xpp::async<void>();
+  auto               token   = std::make_shared<int>(42);
+  std::weak_ptr<int> capture = token;
+  std::thread::id    destroyed_on;
+  bool               capture_alive = false;
+
+  auto task = owner.spawn([&, token = std::move(token)]() -> Promise<int> {
+    struct Frame {
+      std::weak_ptr<int> capture;
+      std::thread::id   &destroyed_on;
+      bool              &capture_alive;
+      ~Frame() {
+        destroyed_on  = std::this_thread::get_id();
+        capture_alive = !capture.expired();
+      }
+    } frame{token, destroyed_on, capture_alive};
+    co_await std::move(gate.first);
+    co_return *token;
+  });
+  // A second task on the same loop runs after the first has suspended.
+  auto thread = owner.spawn([] { return std::this_thread::get_id(); }).join().await();
+  task.abort();
+  EXPECT_THROW(task.join().await(), TaskCancelled);
+  EXPECT_EQ(destroyed_on, thread);
+  EXPECT_TRUE(capture_alive);
+  EXPECT_TRUE(capture.expired());
+  EXPECT_FALSE(gate.second.is_pending());
+  gate.second.resolve();
 }

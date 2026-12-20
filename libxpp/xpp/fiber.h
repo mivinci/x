@@ -7,10 +7,10 @@
  *
  * The single public API: xpp::fiber(stack_size, func).
  * Creates a fiber that runs func() on its own stack. Inside the fiber,
- * Promise::wait() transparently suspends instead of blocking the event
+ * Promise::await() transparently suspends instead of blocking the event
  * loop. The fiber resumes when the promise resolves.
  *
- * Returns a Promise<T> where T = decltype(func()). The promise resolves
+ * Returns a Promise<T> where T is the stored callable's result. The promise resolves
  * when func() returns.
  *
  * Usage:
@@ -25,7 +25,7 @@
  *   loop.run();  // drives all I/O and fiber resumes
  *
  * This module requires XPP_FIBER (CMake option, links xbase for xFiber* API).
- * Without XPP_FIBER this header is empty — Promise::wait() uses the
+ * Without XPP_FIBER this header is empty — Promise::await() uses the
  * blocking path exclusively.
  *
  * C++11-compatible (requires XPP_FIBER at compile time).
@@ -34,6 +34,7 @@
 #ifndef XPP_FIBER_H
 #define XPP_FIBER_H
 
+#include <stdexcept>
 #include <utility>
 
 #include <xpp/promise.h>      // Promise<T>, async(), PromiseResolver<T>
@@ -41,7 +42,7 @@
 
 #if XPP_FIBER
 #include <x/base/event.h>
-#include <x/base/fiber.h> // xFiber*, xEventLoopPost, xEventLoopCurrent
+#include <x/base/fiber.h>
 #endif
 
 namespace xpp {
@@ -53,76 +54,47 @@ namespace xpp {
 namespace _ {
 namespace fiber {
 
-/**
- * @brief Opaque context header placed before user state in the
- *        single-allocation block (Context + user State).
- *
- * Defined in <xpp/promise_waker.h> and shared with PromiseWaker.
- */
-
-/**
- * @brief Forward declaration — cleanup_cb runs on event loop to destroy fiber.
- */
-static void cleanup_cb(void *arg);
-
-/**
- * @brief Fiber entry point — called on the fiber's stack.
- *
- * 1. Calls ctx->run(ctx + 1) to execute the user's lambda
- * 2. Posts cleanup_cb to the event loop (can't destroy fiber from within)
- * 3. Switches back to the parent fiber (or main if no parent)
- */
-static void trampoline(void *arg) {
-  auto *ctx  = static_cast<Context *>(arg);
-  void *data = ctx + 1; // user state follows Context in memory
-  ctx->run(data);
-
-  // Post cleanup to the event loop boundary.  The trampoline cannot
-  // call xFiberDestroy on itself, so deferred cleanup is necessary.
-  xEventLoopPost(xEventLoopCurrent(), &cleanup_cb, ctx);
-  xFiberYield();
-}
-
-/**
- * @brief Runs on the event loop (main stack), destroys the fiber + user state.
- */
-static void cleanup_cb(void *arg) {
-  auto *ctx  = static_cast<Context *>(arg);
-  void *data = ctx + 1;
-  ctx->destroy(data);
-  xFiberDestroy(ctx->handle);
-  ctx->~Context(); // run Arc destructor (decrements refcount)
-  operator delete(ctx);
-}
-
-} // namespace fiber
-} // namespace _
-
-/* ── Internal: resolve helper (handles void vs T) ────────────────── */
-
-namespace _ {
-namespace fiber {
-
-/**
- * @brief Call func() then resolve the promise.
- *
- * For T != void: resolver.resolve(func())
- * For T == void: func(); resolver.resolve()
- *
- * Partial specialisation of function templates is not allowed in C++,
- * so we use a struct with a static method.
- */
-template <typename T> struct Runner {
-  template <typename Resolver, typename Func> static void run(Resolver &resolver, Func &func) {
-    resolver.resolve(func());
+struct Context : LoopTask {
+  explicit Context(const LoopRef &loop) : waker(Arc<WakeState>::make(loop, &on_wake, this)) {
+    cancel = &on_cancel;
   }
-};
 
-template <> struct Runner<void> {
-  template <typename Resolver, typename Func> static void run(Resolver &resolver, Func &func) {
-    func();
-    resolver.resolve();
+  // Always switch back to the actual resumer. A nested fiber's creator
+  // may have parked, or even finished, since the previous switch.
+  void resume() {
+    auto *previous  = current_waker();
+    current_waker() = &waker;
+    waker->resumer  = xFiberCurrent() ? xFiberCurrent() : xFiberMain();
+    // A resume can come from a different dispatch depth than the initial
+    // call. Only code on this fiber's own stack may synchronously wait.
+    waker->run_depth = xEventLoopRunDepth();
+    waker->parked    = false;
+    xFiberSwitch(waker->fiber);
+    current_waker() = previous;
+    if (!waker->parked) {
+      // Back on the resumer's stack. No cleanup post can be lost at close.
+      waker->detach();
+      xListDel(this);
+      xFiberDestroy(waker->fiber);
+      waker->fiber = nullptr;
+      destroy(this);
+    }
   }
+
+  static void on_wake(void *arg) {
+    auto *ctx = static_cast<Context *>(arg);
+    if (ctx->waker->parked &&
+        ctx->waker->notification.load(std::memory_order_acquire) == WakeState::Notified)
+      ctx->resume();
+  }
+
+  static void on_cancel(LoopTask *task) {
+    // The suspended park observes stopping() and unwinds the user stack.
+    static_cast<Context *>(task)->resume();
+  }
+
+  void (*destroy)(Context *);
+  Arc<WakeState> waker;
 };
 
 } // namespace fiber
@@ -139,71 +111,61 @@ template <> struct Runner<void> {
  * @return Promise<T> that resolves when func() returns.
  *
  * The fiber starts executing immediately (before this function returns).
- * If func() calls Promise::wait() on a pending promise, the fiber
+ * If func() calls Promise::await() on a pending promise, the fiber
  * suspends via xFiberSwitch and the event loop keeps running.  When
- * the promise resolves, the waker switches the fiber back in and
- * execution resumes after .await().
+ * the promise resolves, the waker queues a resume on the owning loop.
+ * The resumer regains control when this fiber parks again or finishes.
  *
  * The returned Promise is safe to use like any other Promise:
  * chain with .then(), race(), or .await().
  */
 template <typename Func>
-auto fiber(size_t stack_size, Func &&func) -> Promise<decltype(std::declval<Func>()())> {
-  using T = decltype(std::declval<Func>()());
+auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
+  using T = _::StoredResult<Func>;
 
-  auto pair     = async<T>();
-  auto promise  = std::move(pair.first);
-  auto resolver = std::move(pair.second);
-
-  // User state — lambda + resolver, destroyed by Context::destroy
-  struct State {
-    typename std::decay<Func>::type func;
-    decltype(pair.second)           resolver;
-  };
-
-  // Allocate Context + State in one block
-  size_t total = sizeof(_::fiber::Context) + sizeof(State);
-  void  *mem   = operator new(total);
-  auto  *ctx   = static_cast<_::fiber::Context *>(mem);
-  auto  *state = new (ctx + 1) State{std::forward<Func>(func), std::move(resolver)};
-
-  // Non-capturing lambdas → void(*)(void*)
-  ctx->run = [](void *s) {
-    auto *st = static_cast<State *>(s);
-    _::fiber::Runner<T>::run(st->resolver, st->func);
-  };
-
-  ctx->destroy = [](void *s) { static_cast<State *>(s)->~State(); };
-
-  // Create fiber on a new stack
-  ctx->handle = xFiberCreate(stack_size, &_::fiber::trampoline, ctx);
-  if (!ctx->handle) {
-    ctx->destroy(state);
-    operator delete(mem);
-    return Promise<T>(); // empty promise — caller should handle
+  const auto &loop = _::LoopState::get(EventLoop::current());
+  auto        pair = _::manual_promise<T>(&loop);
+  if (loop->stopping()) {
+    pair.second.reject(std::make_exception_ptr(ExecutorClosed()));
+    return std::move(pair.first);
   }
 
-  // Per-fiber waker — 1 heap alloc for the lifetime of this fiber.
-  // Every await() inside the fiber clones this Arc (1 fetch_add, 0 alloc).
-  // Use placement new because ctx was allocated with operator new —
-  // the Arc member's m_inner is uninitialized and operator=(Arc&&)
-  // reads this->m_inner inside swap, which is UB on garbage.
-  new (&ctx->waker) Arc<_::WakeState>(Arc<_::WakeState>::make(xEventLoopCurrent(), ctx->handle));
+  struct State final : _::fiber::Context {
+    State(const _::LoopRef &owner, Func &&fn, PromiseResolver<T> &&r)
+        : Context(owner), func(std::forward<Func>(fn)), resolver(std::move(r)) {
+      destroy = [](Context *ctx) { delete static_cast<State *>(ctx); };
+    }
 
-  // Ensure the thread is fiber-capable (idempotent), then enter the fiber.
-  xFiberMain();
-  xFiberSwitch(ctx->handle);
-  // Back here: fiber either finished (func() returned) or suspended
-  // on its first .await() call.  In both cases the Promise is live —
-  // resolved or pending.
+    static void trampoline(void *arg) {
+      auto *self = static_cast<State *>(arg);
+      try {
+        _::invoke_and_resolve(self->resolver, self->func);
+      } catch (...) {
+        self->resolver.reject(std::current_exception());
+      }
+      xFiberSwitch(self->waker->resumer);
+    }
 
-  return std::move(promise);
+    typename std::decay<Func>::type func;
+    PromiseResolver<T>              resolver;
+  };
+
+  auto *state         = new State(loop, std::forward<Func>(func), std::move(pair.second));
+  state->waker->fiber = xFiberCreate(stack_size, &State::trampoline, state);
+  if (!state->waker->fiber) {
+    state->resolver.reject(std::make_exception_ptr(std::runtime_error("xFiberCreate failed")));
+    delete state;
+    return std::move(pair.first);
+  }
+  loop->track_fiber(state);
+  state->resume();
+  return std::move(pair.first);
 }
 
 /**
  * @brief Start a Promise-driven fiber with the default stack size (64 KiB).
  */
-template <typename Func> auto fiber(Func &&func) -> Promise<decltype(std::declval<Func>()())> {
+template <typename Func> auto fiber(Func &&func) -> Promise<_::StoredResult<Func>> {
   return fiber(0, std::forward<Func>(func));
 }
 

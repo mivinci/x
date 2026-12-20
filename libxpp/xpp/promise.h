@@ -8,11 +8,10 @@
  * Promise<T> represents a value that will be available in the future.
  * Chain transformations with then(), block for the result with await().
  *
- * PromiseResolver<T>::create() returns a resolver; call .promise()
- * to get the associated Promise, and .resolve() to fulfill it.
+ * async<T>() returns a promise and its thread-safe resolver.
  *
- * Works within a WaitScope — no separate runtime layer required.
- * The event loop drives poll/wake via xEventLoopPost.
+ * The current loop drives local tasks. A thread without a loop can
+ * wait for a result published by another thread.
  *
  * C++11-compatible.
  */
@@ -20,6 +19,7 @@
 #ifndef XPP_PROMISE_H
 #define XPP_PROMISE_H
 
+#include <stdexcept>
 #include <utility>
 
 #include <xpp/compiler.h>
@@ -38,10 +38,19 @@ namespace xpp {
 /* ── Forward declarations ────────────────────────────────────────── */
 
 namespace _ {
-/// Forward declaration so Promise<T> can befriend it.
-template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&);
 template <class T, class Adapter> class AdapterPromiseNode;
 template <class T, class Func> class WorkAdapter;
+} // namespace _
+
+/* ── Discard functor (used by Promise<T>::discard) ───────────────── */
+
+namespace _ {
+/// Swallows a value of any type — or none, for Promise<void> — so one
+/// discard() body serves both then() overloads.
+struct DiscardValue {
+  template <class U> void operator()(U &&) const {}
+  void                    operator()() const {}
+};
 } // namespace _
 
 /* ── ReturnType helper ──────────────────────────────────────────── */
@@ -59,10 +68,8 @@ template <class Func> using ReturnTypeVoid = decltype(std::declval<Func>()());
  * Move-only. Owns a PromiseNode<T> internally.
  *
  * @par Thread safety
- * - @b wait(): Must be called on the WaitScope thread. It drives
- *   xEventLoopRun internally.
- * - @b then() / resolve(): Not thread-safe; call before sharing
- *   across threads.
+ * - One consumer owns the promise. Keep loop-bound operations on the
+ *   thread driving their WaitScope. Join results may cross threads.
  * - @b PromiseResolver::resolve(): Thread-safe. May be called from
  *   any thread — the AdapterPromiseNode uses AtomicPromiseWaker +
  *   atomic flag to coordinate concurrent poll and resolve without
@@ -93,24 +100,23 @@ public:
   Promise &operator=(const Promise &) = delete;
 
   /**
-   * @brief Chain a transformation on the resolved value.
+   * @brief Consume this promise and chain a transformation on its value.
    *
-   * If func returns U, returns Promise<U>.
-   * If func returns Promise<U>, returns Promise<U> (auto-flatten).
+   * A callable returning `U` or `Promise<U>` produces a `Promise<U>`.
+   * The chain flattens a returned promise and keeps the callable alive.
+   * @throws std::logic_error if this promise is empty. An empty promise
+   *         returned by func raises the same error when the chain is polled.
    */
-  template <class Func, class V = ValueType,
-            class = typename std::enable_if<!std::is_same<V, Void>::value>::type>
-  auto then(Func &&func)
-    -> Promise<typename _::ReducePromise<decltype(std::declval<Func>()(std::declval<V>()))>::Type>;
+  template <class Func, class V = T, class = typename std::enable_if<!std::is_void<V>::value>::type>
+  auto then(Func &&func) -> Promise<typename _::ReducePromise<_::StoredResult<Func, V>>::Type>;
 
-  template <class Func, class V = ValueType,
-            class = typename std::enable_if<std::is_same<V, Void>::value>::type, class = void>
-  auto then(Func &&func)
-    -> Promise<typename _::ReducePromise<decltype(std::declval<Func>()())>::Type>;
+  template <class Func, class V = T, class = typename std::enable_if<std::is_void<V>::value>::type,
+            class = void>
+  auto then(Func &&func) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type>;
 
   /// Discard the value, returning a completion-only Promise<void>.
   Promise<void> discard() {
-    return then([](ValueType) {});
+    return then(_::DiscardValue());
   }
 
   /// True if the promise holds a node (not empty).
@@ -121,37 +127,47 @@ public:
   /**
    * @brief Wait for the promise to resolve.
    *
-   * Must be called on the WaitScope thread. Polls the promise node;
+   * Polls the promise node on the calling thread;
    * if not ready, parks the current context until the waker fires and
    * re-polls. Returns the resolved value. Consumes the promise.
    *
    * @par Parking
    * PromiseContext::park() encapsulates the waiting strategy:
-   *   - Non-fiber: runs xEventLoopRun(X_RUN_ONCE) in a poll loop.
-   *   - Fiber:     suspends via xFiberYield(), yielding to the event
-   *                loop until the waker switches the fiber back in.
+   *   - Loop thread: runs X_RUN_WAIT until notified.
+   *   - Fiber: switches to the current resumer until scheduled again.
+   *   - Without a loop: sleeps on a condition variable for a remote wake.
    *
    * @par Thread safety
-   * Not thread-safe. Only the WaitScope thread may call await().
-   * However, the promise being waited on may be resolved from
-   * another thread via PromiseResolver::resolve() — that path is
-   * thread-safe (AtomicPromiseWaker + atomic flag).
+   * A single consumer calls await(). Other threads can complete
+   * the promise through its resolver.
    *
-   * @par Nested await()
-   * Safe to call await() inside a callback that runs during another
-   * await(). xEventLoopRun no longer calls Enter/Leave internally,
-   * so nested Run calls do not corrupt the thread-local loop binding.
+   * @throws BlockingAwaitError inside a task, worker, event callback or promise
+   *         continuation, before consuming or polling the promise. Return
+   *         the promise or use co_await there. An xpp fiber has its own
+   *         stack and can await from the fiber function.
+   * @throws BlockingAwaitError if a pending result needs a different loop
+   *         on this thread. Re-enter that loop and retry the named promise.
+   * @throws std::logic_error if this promise is empty, before the blocking
+   *         context guard runs.
    */
   ValueType await() {
-    XPP_ASSERT(m_node != nullptr, "await() on empty promise");
-
+    if (!m_node) throw std::logic_error("await() on empty promise");
+    _::AwaitGuard  guard;
+    auto           node = std::move(m_node);
     PromiseContext cx;
+    cx.m_blocking = true;
     while (true) {
-      Option<ValueType> result = m_node->poll(cx);
+      Option<ValueType> result = node->poll(cx);
       if (result.is_some()) {
         return std::move(result).unwrap();
       }
-      cx.park();
+      if (cx.m_undriven) {
+        // The chain is still pending. Retain its progress for a retry on
+        // the owner, including any already completed children of all().
+        if (!m_node) m_node = std::move(node);
+        throw BlockingAwaitError("await() needs the owning event loop. Enter its WaitScope first.");
+      }
+      cx.park_waiter();
     }
   }
 
@@ -164,51 +180,20 @@ public:
 private:
   _::OwnPromiseNode<T> m_node;
 
-  template <class U> friend class Promise;
-  template <class U> friend class _::ChainPromiseNode;
-
-  /// Internal: extract node from a moved Promise. Used by combinators.
-  template <class U> friend _::OwnPromiseNode<U> _::_extract_node(Promise<U> &&);
+  template <class U> friend _::OwnPromiseNode<U> _::_extract_node(Promise<U> &&, const char *);
 };
-
-/* ── Free helper functions ──────────────────────────────────────── */
-
-inline Promise<void> yield() {
-  return Promise<void>(_::OwnPromiseNode<void>(_::promise::allocate<_::YieldPromiseNode>(nullptr)));
-}
-
-/* ── Chain helper ────────────────────────────────────────────────── */
 
 namespace _ {
 
-namespace _chain {
-
-// chain: append a TransformPromiseNode to the predecessor's arena.
-// Uses _::promise::append which reads the arena from the predecessor's
-// header and transfers ownership to the new node.
-template <class ReducedT, class OutT, class T, class Func>
-typename std::enable_if<std::is_same<OutT, ReducedT>::value, _::OwnPromiseNode<ReducedT>>::type
-chain(_::OwnPromiseNode<T> dep, Func &&func) {
-  void *pred = dep.get();
-  return _::OwnPromiseNode<ReducedT>(_::promise::append<TransformPromiseNode<ReducedT, T, Func>>(
-    pred, std::move(dep), std::forward<Func>(func)));
+template <class Out, class T, class Func>
+Promise<typename ReducePromise<Out>::Type> make_continuation(OwnPromiseNode<T> dep, Func &&func) {
+  using Result    = typename ReducePromise<Out>::Type;
+  using Transform = TransformPromiseNode<Out, T, typename std::decay<Func>::type>;
+  using Node      = typename ReducePromise<Out>::template Node<Transform>;
+  void *pred      = dep.get();
+  return Promise<Result>(
+    OwnPromiseNode<Result>(promise::append<Node>(pred, std::move(dep), std::forward<Func>(func))));
 }
-
-template <class ReducedT, class OutT, class T, class Func>
-typename std::enable_if<!std::is_same<OutT, ReducedT>::value, _::OwnPromiseNode<ReducedT>>::type
-chain(_::OwnPromiseNode<T> dep, Func &&func) {
-  void *pred = dep.get();
-  // Inner: TransformPromiseNode<Promise<ReducedT>, T, Func> (appended to dep's arena)
-  auto inner = _::OwnPromiseNode<Promise<ReducedT>>(
-    _::promise::append<TransformPromiseNode<Promise<ReducedT>, T, Func>>(pred, std::move(dep),
-                                                                         std::forward<Func>(func)));
-  // Outer: ChainPromiseNode<ReducedT> (appended to inner's arena)
-  void *inner_pred = inner.get();
-  return _::OwnPromiseNode<ReducedT>(
-    _::promise::append<ChainPromiseNode<ReducedT>>(inner_pred, std::move(inner)));
-}
-
-} // namespace _chain
 
 } // namespace _
 
@@ -217,28 +202,19 @@ chain(_::OwnPromiseNode<T> dep, Func &&func) {
 template <class T>
 template <class Func, class V, class>
 auto Promise<T>::then(Func &&func)
-  -> Promise<typename _::ReducePromise<decltype(std::declval<Func>()(std::declval<V>()))>::Type> {
-  using RawU     = decltype(std::declval<Func>()(std::declval<V>()));
-  using ReducedT = typename _::ReducePromise<RawU>::Type;
-  using OutT     = RawU;
-
-  _::OwnPromiseNode<T> dep(std::move(m_node));
-  auto node = _::_chain::chain<ReducedT, OutT, T, Func>(std::move(dep), std::forward<Func>(func));
-  return Promise<ReducedT>(std::move(node));
+  -> Promise<typename _::ReducePromise<_::StoredResult<Func, V>>::Type> {
+  using Out = _::StoredResult<Func, V>;
+  return _::make_continuation<Out>(_::_extract_node(std::move(*this), "then() on empty promise"),
+                                   std::forward<Func>(func));
 }
 
 template <class T>
 template <class Func, class V, class, class>
 auto Promise<T>::then(Func &&func)
-  -> Promise<typename _::ReducePromise<decltype(std::declval<Func>()())>::Type> {
-  using RawU     = decltype(std::declval<Func>()());
-  using ReducedT = typename _::ReducePromise<RawU>::Type;
-  using OutT     = RawU;
-
-  _::OwnPromiseNode<void> dep(std::move(m_node));
-  auto                    node =
-    _::_chain::chain<ReducedT, OutT, void, Func>(std::move(dep), std::forward<Func>(func));
-  return Promise<ReducedT>(std::move(node));
+  -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type> {
+  using Out = _::StoredResult<Func>;
+  return _::make_continuation<Out>(_::_extract_node(std::move(*this), "then() on empty promise"),
+                                   std::forward<Func>(func));
 }
 
 /* ── Forward declarations ───────────────────────────────────────── */
@@ -247,27 +223,59 @@ class TimerAdapter;
 template <class T> class PromiseResolver;
 template <class T> std::pair<Promise<T>, PromiseResolver<T>> async();
 
+namespace _ {
+
+template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&p, const char *error) {
+  if (!p) throw std::logic_error(error);
+  return std::move(p.m_node);
+}
+
+template <class T, class Node, class... Args>
+Promise<T> make_pending(const LoopRef *owner, Args &&...args) {
+  if (owner) {
+    auto *node =
+      promise::allocate<LoopBoundNode<Node>>(nullptr, *owner, std::forward<Args>(args)...);
+    return Promise<T>(OwnPromiseNode<T>(node));
+  }
+  return Promise<T>(
+    OwnPromiseNode<T>(promise::allocate<Node>(nullptr, std::forward<Args>(args)...)));
+}
+
+template <class T, class Adapter, class... Args> Promise<T> adapt_on_loop(Args &&...args) {
+  auto loop = xEventLoopCurrent();
+  return make_pending<T, AdapterPromiseNode<T, Adapter>>(loop ? &LoopState::get(loop) : nullptr,
+                                                         std::forward<Args>(args)...);
+}
+
+template <class T> std::pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
+  using V       = typename FixVoid<T>::Type;
+  auto state    = Arc<ResolveState<V>>::make();
+  auto resolver = PromiseResolver<T>(Arc<ResolveState<V>>::downgrade(state));
+  auto promise  = make_pending<T, ManualResolveNode<T>>(owner, std::move(state));
+  return {std::move(promise), std::move(resolver)};
+}
+
+} // namespace _
+
 /* ── Free function factories ────────────────────────────────────── */
 
 /** Create a promise backed by a custom Adapter. */
 template <class T, class Adapter, class... AdapterArgs> Promise<T> adapt(AdapterArgs &&...args) {
-  auto *node = _::promise::allocate<_::AdapterPromiseNode<T, Adapter>>(
-    nullptr, std::forward<AdapterArgs>(args)...);
-  return Promise<T>(_::OwnPromiseNode<T>(node));
+  return _::make_pending<T, _::AdapterPromiseNode<T, Adapter>>(nullptr,
+                                                               std::forward<AdapterArgs>(args)...);
 }
 
 /** Create an immediately-resolved promise. T deduced from argument. */
 template <class T> Promise<T> resolve(T v) {
-  return Promise<T>(
-    _::OwnPromiseNode<T>(_::promise::allocate<_::ImmediatePromiseNode<T>>(nullptr, std::move(v))));
+  return Promise<T>(_::OwnPromiseNode<T>(
+    _::promise::allocate<_::ImmediatePromiseNode<T>>(nullptr, std::forward<T>(v))));
 }
 
 /**
  * @brief Create an immediately-resolved Promise<void>.
  *
  * The void counterpart of resolve(v) — no value to move, no template
- * deduction needed. Returns a promise that is already fulfilled in a
- * single arena allocation (8B bump inside the head node's arena).
+ * deduction needed. Returns an already fulfilled promise.
  *
  * For chaining after flush(), close(), or any async operation whose
  * only job is to signal completion.
@@ -286,33 +294,40 @@ inline Promise<void> resolve() {
     _::OwnPromiseNode<void>(_::promise::allocate<_::ImmediatePromiseNode<void>>(nullptr)));
 }
 
+/// A ready unit value. A poll of yield() completes in the current turn.
+inline Promise<void> yield() {
+  return resolve();
+}
+
 /** Resolve after `ms` milliseconds. Always returns Promise<void>. */
 inline Promise<void> after(uint64_t ms) {
-  return adapt<void, TimerAdapter>(ms);
+  return _::adapt_on_loop<void, TimerAdapter>(ms);
 }
 
 /** Wrap a synchronous function as a lazy promise (runs on first poll). */
 template <class Func>
-auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::ReturnTypeVoid<Func>>::Type> {
-  return yield().then(std::forward<Func>(fn));
+auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type> {
+  using Out    = _::StoredResult<Func>;
+  using Result = typename _::ReducePromise<Out>::Type;
+  using Lazy   = _::LazyPromiseNode<Out, typename std::decay<Func>::type>;
+  using Node   = typename _::ReducePromise<Out>::template Node<Lazy>;
+  return Promise<Result>(
+    _::OwnPromiseNode<Result>(_::promise::allocate<Node>(nullptr, std::forward<Func>(fn))));
 }
 
-/** Submit work to the thread pool, return a Promise for the result. */
+/** Run synchronous work on the thread pool. Chain async steps on the returned
+ *  Promise. Calling await() inside fn throws BlockingAwaitError. */
 template <class Func>
-auto work(Func &&fn) -> Promise<typename std::decay<decltype(std::declval<Func>()())>::type> {
-  using T = typename std::decay<decltype(std::declval<Func>()())>::type;
-  return adapt<T, _::WorkAdapter<T, typename std::decay<Func>::type>>(std::forward<Func>(fn));
+auto work(Func &&fn) -> Promise<typename std::decay<_::StoredResult<Func>>::type> {
+  using T        = typename std::decay<_::StoredResult<Func>>::type;
+  using Callable = typename std::decay<Func>::type;
+  return adapt<T, _::WorkAdapter<T, Callable>>(Callable(std::forward<Func>(fn)));
 }
 
 /* ── async() ────────────────────────────────────────────────────── */
 
 template <class T> std::pair<Promise<T>, PromiseResolver<T>> async() {
-  using V       = typename FixVoid<T>::Type;
-  auto state    = Arc<_::ResolveState<V>>::make();
-  auto resolver = PromiseResolver<T>(Arc<_::ResolveState<V>>::downgrade(state));
-  auto promise  = Promise<T>(
-    _::OwnPromiseNode<T>(_::promise::allocate<_::ManualResolveNode<T>>(nullptr, std::move(state))));
-  return {std::move(promise), std::move(resolver)};
+  return _::manual_promise<T>(nullptr);
 }
 
 } // namespace xpp

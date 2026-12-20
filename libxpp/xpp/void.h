@@ -35,33 +35,14 @@ template <> struct FixVoid<void> {
 
 namespace _voidwrap {
 
-template <class U, class Func>
-typename std::enable_if<!std::is_void<decltype(std::declval<Func>()())>::value,
-                        typename FixVoid<U>::Type>::type
-call(Func &fn) {
-  return fn();
+template <class U, class Func, class... Args>
+typename std::enable_if<!std::is_void<U>::value, U>::type call(Func &fn, Args &&...args) {
+  return fn(std::forward<Args>(args)...);
 }
 
-template <class U, class Func>
-typename std::enable_if<std::is_void<decltype(std::declval<Func>()())>::value,
-                        typename FixVoid<U>::Type>::type
-call(Func &fn) {
-  fn();
-  return Void{};
-}
-
-template <class U, class T, class Func>
-typename std::enable_if<!std::is_void<decltype(std::declval<Func>()(std::declval<T>()))>::value,
-                        typename FixVoid<U>::Type>::type
-call1(Func &fn, T &&arg) {
-  return fn(std::forward<T>(arg));
-}
-
-template <class U, class T, class Func>
-typename std::enable_if<std::is_void<decltype(std::declval<Func>()(std::declval<T>()))>::value,
-                        typename FixVoid<U>::Type>::type
-call1(Func &fn, T &&arg) {
-  fn(std::forward<T>(arg));
+template <class U, class Func, class... Args>
+typename std::enable_if<std::is_void<U>::value, Void>::type call(Func &fn, Args &&...args) {
+  fn(std::forward<Args>(args)...);
   return Void{};
 }
 

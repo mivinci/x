@@ -6,17 +6,15 @@
  * promise_context.h - PromiseContext (Rust's Context)
  *
  * PromiseContext is the non-cloneable handle passed to PromiseNode::poll().
- * It owns a PromiseWaker and exposes it via waker().  The copy constructor
- * is deleted — PromiseContext only lives on the await() stack frame; to
- * store a wake handle, extract the PromiseWaker via cx.waker() and clone
- * that.
+ * A synchronous waiter creates a context for its poll loop. A scheduled
+ * task supplies its own waker for each poll. Store a copy of cx.waker()
+ * if the operation needs to notify its caller after returning pending.
  *
- * PromiseContext also provides park() — the await-side wait mechanism:
- *   - Fiber:     suspends via xFiberYield() (single yield, no loop —
- *                xFiberYield only returns when someone calls
- *                xFiberSwitch on this fiber, i.e. PromiseWaker::wake).
- *   - Non-fiber: runs xEventLoopRun(X_RUN_ONCE) in a poll loop until
- *                the waker's woken flag is set.
+ * PromiseContext also provides park() — the await-side wait mechanism.
+ * A notification delivered before park() is consumed on entry. Fibers
+ * switch back to their resumer until the owner runs their ready entry.
+ * An ordinary loop waiter drives X_RUN_WAIT, which can sleep even on an
+ * idle loop. A thread with no bound loop waits on a condition variable.
  *
  * C++11-compatible.
  */
@@ -24,14 +22,76 @@
 #ifndef XPP_PROMISE_CONTEXT_H
 #define XPP_PROMISE_CONTEXT_H
 
+#include <cstddef>
+#include <mutex>
+#include <stdexcept>
+
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise_waker.h>
 
 #if XPP_FIBER
 #include <x/base/fiber.h>
 #endif
+#include <x/base/task.h>
 
 namespace xpp {
+
+/// A synchronous wait would reenter a callback or block its own event loop.
+struct BlockingAwaitError : std::logic_error {
+  BlockingAwaitError()
+      : std::logic_error("await() requires a synchronous caller or an xpp fiber. "
+                         "Return the promise, chain then(), or use co_await inside async code.") {}
+  explicit BlockingAwaitError(const char *message) : std::logic_error(message) {}
+};
+
+namespace _ {
+
+template <class Node> class LoopBoundNode;
+template <class T, size_t N> class RacePromiseNode;
+
+// The main stack and each xpp fiber can drive one promise at a time.
+// Keep the flag on the stack's owner so parking one fiber never prevents
+// another from waiting. A C callback may rebind the loop during dispatch.
+class AwaitGuard {
+public:
+  AwaitGuard() : m_active(active_wait()) {
+    if (m_active) throw BlockingAwaitError();
+    m_active = true;
+  }
+
+  ~AwaitGuard() {
+    m_active = false;
+  }
+  AwaitGuard(const AwaitGuard &)            = delete;
+  AwaitGuard &operator=(const AwaitGuard &) = delete;
+
+private:
+  static bool &active_wait() {
+    const unsigned depth = xEventLoopRunDepth();
+#if XPP_FIBER
+    auto *current = fiber::current_waker();
+    if (current && (*current)->fiber == xFiberCurrent()) {
+      auto *owner = (*current)->loop.as_deref();
+      if (!owner->is_current_loop()) {
+        if (owner->stopping()) throw TaskCancelled();
+        throw BlockingAwaitError();
+      }
+      if (depth != (*current)->run_depth) throw BlockingAwaitError();
+      return (*current)->awaiting;
+    }
+#endif
+    // A worker waiting for another job on the same bounded pool can
+    // starve it. Cover the C submission paths as well as xpp::work.
+    if (depth || xTaskIsWorker()) throw BlockingAwaitError();
+    static thread_local bool active = false;
+    return active;
+  }
+
+  bool &m_active;
+};
+
+} // namespace _
 
 /* ═══════════════════════════════════════════════════════════════════════
  *  PromiseContext — declaration
@@ -57,47 +117,112 @@ public:
 
   /** @brief The wake handle for this poll. Clone to store. */
   const PromiseWaker &waker() const {
+    if (!m_waker) m_waker = PromiseWaker::create();
     return m_waker;
   }
 
   /** @brief Park until waker().wake() is called. */
-  void park() const;
+  void park() const {
+    _::AwaitGuard guard;
+    const auto   &state = *waker().state();
+    if (auto *owner = state.loop.as_deref()) {
+      if (owner->stopping()) throw TaskCancelled();
+      if (!owner->is_current_loop()) throw BlockingAwaitError();
+    }
+#if XPP_FIBER
+    auto *current = _::fiber::current_waker();
+    if (current) {
+      if (current->get() != &state) throw BlockingAwaitError();
+      return park_waiter();
+    }
+#endif
+    // A task waker schedules its driver and cannot wake a blocking caller.
+    if (state.resume) throw BlockingAwaitError();
+    park_waiter();
+  }
 
   /** @brief Construct a PromiseContext bound to the current event loop / fiber. */
-  PromiseContext();
+  PromiseContext() = default;
 
   /**
    * @brief Construct a PromiseContext with an externally-provided waker.
-   * Used by executors (e.g. xpp::spawn) that drive the chain and need
-   * the waker's wake callback to re-post a poll step.
+   * Used by an executor that supplies its own wake target for each poll.
    */
-  explicit PromiseContext(const PromiseWaker &w) : m_waker(w) {}
+  explicit PromiseContext(const PromiseWaker &w) : m_waker(w) {
+    if (!w) throw std::invalid_argument("PromiseContext requires a live waker");
+  }
+
+  // An operation that still has to touch its loop (e.g. retry a syscall)
+  // must check the binding even after its readiness promise has resolved.
+  // A blocking caller can restore the scope and retry. A scheduled task
+  // stays on its executor and cannot make that transition.
+  bool require_loop(xEventLoop owner) const {
+    if (owner == xEventLoopCurrent()) return true;
+    if (!m_blocking) throw std::logic_error("operation requires its owning event loop");
+    m_undriven = true;
+    return false;
+  }
 
 private:
-  PromiseWaker m_waker;
+  template <class T> friend class Promise;
+  template <class T> friend class PromiseAwaiter;
+  template <class Node> friend class _::LoopBoundNode;
+  template <class T, size_t N> friend class _::RacePromiseNode;
+  void park_waiter() const;
+
+  // Only a blocking await checks this flag. A task can yield to a caller
+  // that drives several loops. A race needs just one runnable branch.
+  bool         m_blocking     = false;
+  mutable bool m_undriven     = false;
+  mutable bool m_loop_pending = false;
+
+  // An immediately ready poll never asks for a waker.
+  mutable PromiseWaker m_waker;
 };
 
 /* ═══════════════════════════════════════════════════════════════════════
  *  PromiseContext — implementation
  * ═══════════════════════════════════════════════════════════════════════ */
 
-inline PromiseContext::PromiseContext() : m_waker(PromiseWaker::create()) {}
-
-inline void PromiseContext::park() const {
+inline void PromiseContext::park_waiter() const {
+  using State = _::WakeState;
+  auto *s     = waker().state();
 #if XPP_FIBER
-  if (m_waker.m_state->fiber) {
-    /* Fiber path: a single xFiberYield is sufficient — xFiberYield
-     * only returns when PromiseWaker::wake() calls xFiberSwitch on
-     * this fiber.  No woken flag, no loop. */
-    xFiberYield();
+  if (s->fiber) {
+    XPP_ASSERT(xFiberCurrent() == s->fiber, "park() on a fiber waker from another context");
+    while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified) {
+      if (s->loop.as_deref()->stopping()) throw TaskCancelled();
+      s->parked = true;
+      xFiberSwitch(s->resumer);
+      if (s->loop.as_deref()->stopping()) throw TaskCancelled();
+    }
     return;
   }
 #endif
-  /* Non-fiber path: run the event loop until wake() sets woken. */
-  while (!m_waker.m_state->woken) {
-    xEventLoopRun(m_waker.m_state->loop, X_RUN_ONCE);
+  if (auto *loop = s->loop.as_deref()) {
+    // A loop-bound result needs a dispatch. Only give an independent
+    // producer a short handoff when this loop has no work or deadline.
+    if (!m_loop_pending && xEventLoopNextTimeout(xEventLoopCurrent()) < 0) {
+      constexpr int handoff_checks = 256;
+      for (int i = 0; i < handoff_checks; ++i) {
+        if (s->notification.load(std::memory_order_relaxed) == State::Notified) break;
+      }
+    }
+    m_loop_pending = false;
+    // Either the producer published first, or it will observe Armed and
+    // wake the backend. Keep the waiter armed across unrelated events.
+    auto expected = State::Idle;
+    if (s->notification.compare_exchange_strong(expected, State::Armed,
+                                                std::memory_order_acq_rel)) {
+      while (s->notification.load(std::memory_order_acquire) == State::Armed)
+        loop->wait();
+    }
+    s->notification.exchange(State::Idle, std::memory_order_acq_rel);
+  } else {
+    std::unique_lock<std::mutex> lock(s->waiter->mutex);
+    while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified)
+      s->waiter->changed.wait(lock);
   }
-  m_waker.m_state->woken = false;
 }
 
 } // namespace xpp

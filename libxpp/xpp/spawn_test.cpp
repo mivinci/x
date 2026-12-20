@@ -44,7 +44,9 @@ TEST(SpawnTest, LambdaWithChannelWake) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  auto [tx, rx] = sync::mpsc::channel<int>(8);
+  auto              channel = sync::mpsc::channel<int>(8);
+  auto             &tx      = channel.first;
+  auto             &rx      = channel.second;
   std::atomic<bool> done{false};
 
   spawn([&rx, &done]() -> Promise<void> {
@@ -72,7 +74,9 @@ TEST(SpawnTest, LambdaMultipleSuspensions) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  auto [tx, rx] = sync::mpsc::channel<int>(8);
+  auto              channel = sync::mpsc::channel<int>(8);
+  auto             &tx      = channel.first;
+  auto             &rx      = channel.second;
   std::atomic<bool> done{false};
 
   spawn([&rx, &done]() -> Promise<void> {
@@ -105,7 +109,9 @@ TEST(SpawnTest, LambdaCrossThreadWake) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  auto [tx, rx] = sync::mpsc::channel<int>(8);
+  auto              channel = sync::mpsc::channel<int>(8);
+  auto             &tx      = channel.first;
+  auto             &rx      = channel.second;
   std::atomic<bool> done{false};
 
   spawn([&rx, &done]() -> Promise<void> {
@@ -132,7 +138,9 @@ TEST(SpawnTest, RawPromiseOverload) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  auto [tx, rx] = sync::mpsc::channel<int>(8);
+  auto              channel = sync::mpsc::channel<int>(8);
+  auto             &tx      = channel.first;
+  auto             &rx      = channel.second;
   std::atomic<bool> done{false};
 
   auto p_ = rx.recv().then([&done](Option<int> v) {
@@ -213,7 +221,7 @@ TEST(SpawnTest, JoinHandleVoid) {
  *  Unsafe: `auto make = [&]{...}; spawn(make());` where `make` lives on
  *  a stack frame that dies before the chain is polled (e.g. a plain
  *  outer lambda running inside a poll callback): the deferred
- *  spawn_step resumes the coroutine after that frame is gone and reads
+ *  scheduler resumes the coroutine after that frame is gone and reads
  *  the capture through a dangling closure pointer.
  * ─────────────────────────────────────────────────────────────────── */
 
@@ -231,7 +239,7 @@ TEST(SpawnTest, NestedSpawnCaptureLambdaCoroutine) {
   };
 
   // Outer chain: a plain lambda running inside a poll callback spawns
-  // the capturing-lambda coroutine — nested spawn via xEventLoopPost.
+  // the capturing-lambda coroutine — nested spawn on the same scheduler.
   spawn([&ran, &make]() -> Promise<void> {
     spawn(make());
     ran = true;
@@ -265,119 +273,63 @@ TEST(SpawnTest, SpawnedLambdaCoroutineClosureSafe) {
 
 #endif // XPP_HAS_COROUTINES
 
-/* ───────────────────────────────────────────────────────────────────
- *  .await() inside a spawned fn.
- *
- *  Verified semantics: .await() parks the spawn step's C stack and
- *  re-enters the event loop (xEventLoopRun(X_RUN_ONCE) in park()), so
- *  the world keeps turning — timers fire, other chains progress —
- *  while the fn waits. This is the re-entrant suspension model:
- *  usable, but the idiomatic forms remain .then() chains (C++11) and
- *  co_await (C++20), which are waker-driven with no parked stack.
- *
- *  Known deadlock (documented, not tested here — it hangs): awaiting
- *  the spawn's OWN JoinHandle, or anything that only resolves after
- *  this fn returns.
- * ─────────────────────────────────────────────────────────────────── */
-
-TEST(SpawnTest, AwaitInsideSpawnedFn) {
+TEST(SpawnTest, BlockingAwaitRejectsBothSidesOfBoundedChannel) {
   EventLoop loop;
   WaitScope scope(loop);
-
-  auto [tx, rx] = sync::mpsc::channel<int>(4);
-  std::atomic<bool> done{false};
-
-  spawn([&rx, &done]() -> Promise<void> {
-    auto v = rx.recv().await(); // parks the step; the loop keeps running
-    EXPECT_TRUE(v.is_some());
-    EXPECT_EQ(v.unwrap(), 42);
-    done.store(true, std::memory_order_release);
-    return xpp::resolve();
+  auto      channel  = sync::mpsc::channel<int>(1);
+  auto      consumer = spawn([&] {
+    int a = channel.second.recv().await().unwrap();
+    return a + channel.second.recv().await().unwrap();
   });
-
-  // Feed the channel from a timer while the fn is parked.
-  xTimerStart([](void *arg) { static_cast<sync::mpsc::Sender<int> *>(arg)->try_send(42); }, &tx,
-              NULL, 10, 0);
-
-  for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  }
-  tx.close();
-  EXPECT_TRUE(done.load(std::memory_order_acquire)) << ".await() inside spawn never resolved";
+  auto      producer = spawn([&] {
+    channel.first.send(1).await();
+    channel.first.send(2).await();
+  });
+  EXPECT_THROW(consumer.await(), BlockingAwaitError);
+  EXPECT_THROW(producer.await(), BlockingAwaitError);
+  EXPECT_EQ(spawn([] { return 42; }).await(), 42);
 }
 
-TEST(SpawnTest, SequentialAwaitsInsideSpawnedFn) {
+TEST(SpawnTest, RejectedWaitLeavesThePromiseAvailableToReturn) {
   EventLoop loop;
   WaitScope scope(loop);
-
-  auto [tx, rx] = sync::mpsc::channel<int>(4);
-  std::atomic<int> sum{0};
-
-  spawn([&rx, &sum]() -> Promise<void> {
-    // Two park/resume cycles in one fn — each .await() parks, gets fed
-    // by a timer, resumes, and the next .await() parks again.
-    auto a = rx.recv().await();
-    auto b = rx.recv().await();
-    sum.store(a.unwrap() + b.unwrap(), std::memory_order_release);
-    return xpp::resolve();
+  bool      polled = false;
+  auto      task   = spawn([&] {
+    auto pending = lazy([&] {
+      polled = true;
+      return 7;
+    });
+    EXPECT_THROW(pending.await(), BlockingAwaitError);
+    EXPECT_FALSE(polled);
+    EXPECT_TRUE(pending);
+    return pending;
   });
-
-  xTimerStart([](void *arg) { static_cast<sync::mpsc::Sender<int> *>(arg)->try_send(10); }, &tx,
-              NULL, 10, 0);
-  xTimerStart([](void *arg) { static_cast<sync::mpsc::Sender<int> *>(arg)->try_send(32); }, &tx,
-              NULL, 30, 0);
-
-  for (int i = 0; i < 300 && sum.load(std::memory_order_acquire) == 0; ++i) {
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  }
-  tx.close();
-  EXPECT_EQ(sum.load(std::memory_order_acquire), 42);
+  EXPECT_EQ(task.await(), 7);
+  EXPECT_TRUE(polled);
 }
 
-TEST(SpawnTest, AwaitTimerInsideSpawnedFn) {
+TEST(SpawnTest, ReturnedChainsMakeProgressOnBoundedChannel) {
   EventLoop loop;
   WaitScope scope(loop);
-
-  std::atomic<bool> done{false};
-
-  spawn([&done]() -> Promise<void> {
-    xpp::after(10).await(); // await a timer promise directly
-    done.store(true, std::memory_order_release);
-    return xpp::resolve();
+  auto      channel  = sync::mpsc::channel<int>(1);
+  auto      consumer = spawn([&] {
+    return channel.second.recv().then([&](Option<int> first) {
+      int a = first.unwrap();
+      return channel.second.recv().then([a](Option<int> second) { return a + second.unwrap(); });
+    });
   });
-
-  for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  }
-  EXPECT_TRUE(done.load(std::memory_order_acquire));
+  auto      producer =
+    spawn([&] { return channel.first.send(1).then([&] { return channel.first.send(2); }); });
+  EXPECT_EQ(consumer.await(), 3);
+  producer.await();
 }
 
-TEST(SpawnTest, AwaitCrossChainInsideSpawnedFn) {
+TEST(SpawnTest, ReturnedPromiseWakesFromAnotherTask) {
   EventLoop loop;
   WaitScope scope(loop);
-
-  // Chain A awaits a promise that chain B resolves — cross-chain .await()
-  // with both chains spawned on the same loop.
-  auto              pr       = xpp::async<int>();
-  auto              resolver = std::move(pr.second);
-  std::atomic<bool> done{false};
-
-  spawn([&done, p = std::move(pr.first)]() mutable -> Promise<void> {
-    int v = p.await(); // parks until the OTHER spawn resolves it
-    EXPECT_EQ(v, 7);
-    done.store(true, std::memory_order_release);
-    return xpp::resolve();
-  });
-
-  // C++11 lambdas cannot move-capture from an enclosing capture — hold the
-  // move-only resolver on the heap and share it into the .then continuation.
-  auto r_holder = Arc<PromiseResolver<int>>::make(std::move(resolver));
-  spawn([r_holder]() -> Promise<void> {
-    return xpp::after(10).then([r_holder]() { r_holder->resolve(7); });
-  });
-
-  for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  }
-  EXPECT_TRUE(done.load(std::memory_order_acquire));
+  auto      pending = xpp::async<int>();
+  auto      reader  = spawn([&] { return std::move(pending.first); });
+  auto      writer  = spawn([&] { return after(1).then([&] { pending.second.resolve(7); }); });
+  EXPECT_EQ(reader.await(), 7);
+  writer.await();
 }

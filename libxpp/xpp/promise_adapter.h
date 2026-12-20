@@ -16,6 +16,8 @@
 #define XPP_PROMISE_ADAPTER_H
 
 #include <atomic>
+#include <exception>
+#include <type_traits>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -32,6 +34,8 @@ namespace xpp {
 template <class T> class PromiseResolver;
 
 namespace _ {
+
+template <class T> std::pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner);
 
 /* ── ResolveState<T> ─────────────────────────────────────────────── */
 
@@ -54,36 +58,56 @@ template <class T> struct ResolveState {
     Ready     = 2, ///< Payload published (release); safe to read.
   };
 
+  // Set only when a task exits through an exception. Published together
+  // with the payload by the release store to Ready.
+  std::exception_ptr exception;
   Option<T>          value;
   AtomicPromiseWaker waker;
   std::atomic<State> state{Waiting};
+
+  bool claim() {
+    auto expected = Waiting;
+    return state.compare_exchange_strong(expected, Resolving, std::memory_order_acq_rel);
+  }
+
+  void publish() {
+    state.store(Ready, std::memory_order_release);
+    waker.wake();
+  }
 };
 
 /* ── poll_state helper (shared by all node types) ────────────────── */
 
 template <class T> inline Option<T> poll_state(ResolveState<T> &s, const PromiseContext &cx) {
-  if (s.state.load(std::memory_order_acquire) == ResolveState<T>::Ready) {
-    return std::move(s.value);
+  if (s.state.load(std::memory_order_acquire) != ResolveState<T>::Ready) {
+    s.waker.register_by_ref(cx.waker());
+    if (s.state.load(std::memory_order_acquire) != ResolveState<T>::Ready) return none;
+    s.waker.take_waker();
   }
-  s.waker.register_by_ref(cx.waker());
-  if (s.state.load(std::memory_order_acquire) == ResolveState<T>::Ready) {
-    s.waker.wake();
-    return std::move(s.value);
-  }
-  return none;
+  if (s.exception) std::rethrow_exception(s.exception);
+  return std::move(s.value);
 }
 
-inline Option<Void> poll_state(ResolveState<Void> &s, const PromiseContext &cx) {
-  if (s.state.load(std::memory_order_acquire) == ResolveState<Void>::Ready) {
-    return Option<Void>(Void{});
+// Only operations whose completion requires loop dispatch carry a loop
+// reference. Worker results and user-supplied resolvers can finish anywhere.
+template <class Node> class LoopBoundNode final : public Node {
+public:
+  template <class... Args>
+  LoopBoundNode(const LoopRef &owner, Args &&...args)
+      : Node(std::forward<Args>(args)...), m_owner(owner) {}
+
+  Option<typename Node::ValueType> poll(const PromiseContext &cx) override {
+    auto value = Node::poll(cx);
+    if (value.is_none()) {
+      cx.m_loop_pending = true;
+      if (m_owner->is_owner() && !m_owner->is_current_loop()) cx.m_undriven = true;
+    }
+    return value;
   }
-  s.waker.register_by_ref(cx.waker());
-  if (s.state.load(std::memory_order_acquire) == ResolveState<Void>::Ready) {
-    s.waker.wake();
-    return Option<Void>(Void{});
-  }
-  return none;
-}
+
+private:
+  LoopRef m_owner;
+};
 
 /* ── ManualResolveNode<T> ────────────────────────────────────────── */
 
@@ -111,6 +135,13 @@ public:
         m_adapter(PromiseResolver<T>(Arc<ResolveState<ValueType>>::downgrade(m_state)),
                   std::forward<AdapterArgs>(args)...) {}
 
+  ~AdapterPromiseNode() override {
+    // Drop the consumer before the adapter stops its operation. Synchronous
+    // cancellation callbacks must see an expired resolver, not wake a loser
+    // of race() or a task that is already being destroyed.
+    auto released = std::move(m_state);
+  }
+
   Option<ValueType> poll(const PromiseContext &cx) override {
     return poll_state(*m_state, cx);
   }
@@ -135,41 +166,47 @@ public:
   PromiseResolver &operator=(const PromiseResolver &)     = delete;
 
   void resolve(ValueType &&value) {
-    auto s = m_weak.upgrade();
-    if (s.is_some()) {
-      auto  arc      = std::move(s).unwrap();
-      auto &state    = *arc;
-      auto  expected = _::ResolveState<ValueType>::Waiting;
-      /* Claim first (exactly-once)... */
-      if (state.state.compare_exchange_strong(expected, _::ResolveState<ValueType>::Resolving,
-                                              std::memory_order_acq_rel)) {
-        state.value = Option<ValueType>(std::move(value));
-        /* ...publish last: this release-store is the happens-before edge
-         * that makes the payload visible to poll_state's acquire-load
-         * of Ready. */
-        state.state.store(_::ResolveState<ValueType>::Ready, std::memory_order_release);
-        state.waker.wake();
-      }
+    auto  owner = m_weak.upgrade();
+    auto *state = owner.as_deref();
+    if (!state || !state->claim()) return;
+    try {
+      state->value = Option<ValueType>(std::forward<ValueType>(value));
+    } catch (...) {
+      // Once claimed, even a throwing payload move must settle the waiter.
+      state->exception = std::current_exception();
     }
+    state->publish();
   }
 
-  void resolve(const ValueType &value) {
+  template <class U = ValueType>
+  typename std::enable_if<!std::is_reference<U>::value>::type resolve(const ValueType &value) {
     resolve(ValueType(value));
   }
 
+  void reject(std::exception_ptr exception) {
+    XPP_ASSERT(exception != nullptr, "reject requires an exception");
+    auto  owner = m_weak.upgrade();
+    auto *state = owner.as_deref();
+    if (!state || !state->claim()) return;
+    state->exception = std::move(exception);
+    state->publish();
+  }
+
   bool is_pending() const {
-    auto s = m_weak.upgrade();
-    if (s.is_none()) return false;
-    auto arc = std::move(s).unwrap();
-    return arc->state.load(std::memory_order_acquire) != _::ResolveState<ValueType>::Ready;
+    auto  owner = m_weak.upgrade();
+    auto *state = owner.as_deref();
+    return state &&
+           state->state.load(std::memory_order_acquire) != _::ResolveState<ValueType>::Ready;
   }
 
 private:
   explicit PromiseResolver(ArcWeak<_::ResolveState<ValueType>> weak) : m_weak(std::move(weak)) {}
   ArcWeak<_::ResolveState<ValueType>> m_weak;
 
+  friend class PromiseResolver<void>;
   template <class U, class A> friend class _::AdapterPromiseNode;
-  template <class U> friend std::pair<Promise<U>, PromiseResolver<U>> async();
+  template <class U>
+  friend std::pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
 };
 
 /* ── PromiseResolver<void> ──────────────────────────────────────────── */
@@ -183,34 +220,39 @@ public:
   PromiseResolver &operator=(const PromiseResolver &)     = delete;
 
   void resolve() {
-    auto s = m_weak.upgrade();
-    if (s.is_some()) {
-      auto  arc      = std::move(s).unwrap();
-      auto &state    = *arc;
-      auto  expected = _::ResolveState<Void>::Waiting;
-      if (state.state.compare_exchange_strong(expected, _::ResolveState<Void>::Resolving,
-                                              std::memory_order_acq_rel)) {
-        state.state.store(_::ResolveState<Void>::Ready, std::memory_order_release);
-        state.waker.wake();
-      }
-    }
+    m_resolver.resolve(Void{});
+  }
+
+  void reject(std::exception_ptr exception) {
+    m_resolver.reject(std::move(exception));
   }
 
   bool is_pending() const {
-    auto s = m_weak.upgrade();
-    if (s.is_none()) return false;
-    auto arc = std::move(s).unwrap();
-    return arc->state.load(std::memory_order_acquire) != _::ResolveState<Void>::Ready;
+    return m_resolver.is_pending();
   }
 
 private:
-  explicit PromiseResolver(ArcWeak<_::ResolveState<Void>> weak) : m_weak(std::move(weak)) {}
-  ArcWeak<_::ResolveState<Void>> m_weak;
+  explicit PromiseResolver(ArcWeak<_::ResolveState<Void>> weak) : m_resolver(std::move(weak)) {}
+  PromiseResolver<Void> m_resolver;
 
   template <class U, class A> friend class _::AdapterPromiseNode;
-  template <class U> friend std::pair<Promise<U>, PromiseResolver<U>> async();
+  template <class U>
+  friend std::pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
 };
 
+namespace _ {
+
+// Fiber and worker callables both complete a resolver on their own stack.
+template <class T, class Func> void invoke_and_resolve(PromiseResolver<T> &resolver, Func &fn) {
+  resolver.resolve(fn());
+}
+
+template <class Func> void invoke_and_resolve(PromiseResolver<void> &resolver, Func &fn) {
+  fn();
+  resolver.resolve();
+}
+
+} // namespace _
 } // namespace xpp
 
 #endif // XPP_PROMISE_ADAPTER_H

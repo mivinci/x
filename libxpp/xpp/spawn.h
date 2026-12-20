@@ -8,11 +8,9 @@
  *
  * Mirrors tokio::spawn: the promise is polled on the event loop; whenever
  * it suspends, its waker is registered with the suspension source (e.g.
- * an mpsc channel), and every wake re-posts a poll step to the loop via
- * the waker's wake callback (see PromiseWaker::create_with_wake_cb). No
- * fiber stack, no per-iteration polling — purely waker-driven, like tokio.
+ * an mpsc channel). Wakes queue a poll step on the owning loop.
  *
- * Returns a JoinHandle-style Promise that resolves with the chain's
+ * Returns a Promise that resolves with the chain's
  * result (ignore it for fire-and-forget, await it for the value):
  *
  *   auto handle = xpp::spawn(http_get("/a"));      // await for result
@@ -21,9 +19,7 @@
  * Spawned chains run on the event loop that was current at spawn()
  * time (the caller must be inside a WaitScope).
  *
- * The spawned chain must eventually resolve (or its suspension source
- * must be closed) — a chain that never completes leaks its driver state,
- * as with any fire-and-forget task runtime.
+ * The loop owns detached tasks through completion or shutdown.
  *
  * C++11-compatible. Header-only.
  */
@@ -32,7 +28,7 @@
 #define XPP_SPAWN_H
 
 #include <atomic>
-#include <cstddef>
+#include <exception>
 #include <utility>
 
 #include <xpp/event.h>
@@ -46,14 +42,9 @@ namespace xpp {
 
 namespace _ {
 
-template <class T> struct SpawnState;
-
-// One poll step, posted to the event loop. Polls the node with the
-// state's waker; if the node suspends, the waker's wake callback posts
-// another step when the suspension source wakes it.
 template <class T>
 void resolve_spawn_result(PromiseResolver<T> &r, Option<typename PromiseNode<T>::ValueType> &v) {
-  r.resolve(std::move(v.unwrap()));
+  r.resolve(std::forward<T>(v.unwrap()));
 }
 
 template <> inline void resolve_spawn_result<void>(PromiseResolver<void> &r, Option<Void> &v) {
@@ -61,64 +52,99 @@ template <> inline void resolve_spawn_result<void>(PromiseResolver<void> &r, Opt
   r.resolve();
 }
 
-// Late/duplicate-wake safety: every posted step owns a reference to the
-// SpawnState (retained before the post; released below), and completed
-// chains are marked `done` — a step arriving after completion is a
-// harmless no-op instead of a use-after-free. Sources that fire wakes
-// repeatedly (e.g. mpsc channels) rely on this.
-template <class T> void spawn_step(void *arg) {
-  auto *st = static_cast<SpawnState<T> *>(arg);
-  if (!st->done.load(std::memory_order_acquire)) {
-    PromiseContext                             cx(st->waker);
-    Option<typename PromiseNode<T>::ValueType> r = st->node->poll(cx);
-    if (r.is_some()) {
-      st->done.store(true, std::memory_order_release);
-      resolve_spawn_result(st->resolver, r); // fulfill the JoinHandle
-      st->waker.reset();                     // break the st→waker→st ownership cycle
+// The initial queue entry transfers ownership to the loop. Once started,
+// only the owner touches the driver. Wakers hold a separate notification
+// state whose target is detached before the driver or node is destroyed.
+template <class T> struct SpawnState final : ReadyTask, LoopTask {
+  SpawnState(const LoopRef &loop, Promise<T> &&promise, PromiseResolver<T> &&out)
+      : node(_extract_node(std::move(promise))),
+        waker(Arc<WakeState>::make(loop, &on_wake, nullptr)), resolver(std::move(out)) {
+    dispatch = &start;
+    cancel   = &on_cancel;
+    // The initial submission already guarantees a poll, even if aborted
+    // before start() runs. Coalesce those wakes into the initial entry.
+    waker.state()->queued.store(true, std::memory_order_relaxed);
+  }
+
+  static void start(ReadyTask *task, bool closing) {
+    auto *self = static_cast<SpawnState *>(task);
+    if (closing) {
+      self->fail(std::make_exception_ptr(TaskCancelled()));
+      return;
     }
-    // else: suspended; the waker (registered by the suspension source)
-    // will re-post spawn_step on wake.
-  }
-  st->release(); // this step's reference (may delete st)
-}
-
-template <class T> struct SpawnState {
-  OwnPromiseNode<T>     node;
-  PromiseWaker          waker;
-  PromiseResolver<T>    resolver;
-  std::atomic<bool>     done{false};
-  std::atomic<uint32_t> refs{0};
-
-  SpawnState(OwnPromiseNode<T> n, PromiseWaker w, PromiseResolver<T> r)
-      : node(std::move(n)), waker(std::move(w)), resolver(std::move(r)) {}
-
-  void retain() {
-    refs.fetch_add(1, std::memory_order_relaxed);
-  }
-  void release() {
-    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    auto &state  = *self->waker.state();
+    state.target = self;
+    state.loop.as_deref()->track(self);
+    state.queued.exchange(false, std::memory_order_acq_rel);
+    self->poll();
   }
 
-  static void on_retain(void *p) {
-    static_cast<SpawnState *>(p)->retain();
+  static void on_cancel(LoopTask *task) {
+    static_cast<SpawnState *>(task)->fail(std::make_exception_ptr(TaskCancelled()));
   }
-  static void on_release(void *p) {
-    static_cast<SpawnState *>(p)->release();
+
+  static void on_wake(void *arg) {
+    auto *self = static_cast<SpawnState *>(arg);
+    // An explicit nested C loop run can dispatch a wake during this poll.
+    // Defer the next poll until the current call returns pending.
+    if (self->polling)
+      self->repoll = true;
+    else
+      self->poll();
   }
+
+  void detach() {
+    if (waker.state()->target) {
+      waker.state()->detach();
+      xListDel(this);
+    }
+    node.reset();
+  }
+
+  void fail(std::exception_ptr error) {
+    detach();
+    resolver.reject(std::move(error));
+    delete this;
+  }
+
+  void poll() {
+    auto &state = *waker.state();
+    auto *loop  = state.loop.as_deref();
+    polling     = true;
+    try {
+      if (state.aborted.load(std::memory_order_acquire) || loop->stopping()) throw TaskCancelled();
+      PromiseContext cx(waker);
+      auto           result = node->poll(cx);
+      polling               = false;
+      if (result.is_some()) {
+        detach();
+        resolve_spawn_result(resolver, result);
+        delete this;
+      } else if (repoll) {
+        repoll = false;
+        waker.wake();
+      }
+    } catch (...) {
+      fail(std::current_exception());
+    }
+  }
+
+  OwnPromiseNode<T>  node;
+  PromiseWaker       waker;
+  PromiseResolver<T> resolver;
+  bool               polling = false;
+  bool               repoll  = false;
 };
 
-template <class T> Promise<T> spawn_impl(Promise<T> &&p) {
-  auto  out      = async<T>();
-  auto  promise  = std::move(out.first);
-  auto  resolver = std::move(out.second);
-  auto *st       = new SpawnState<T>(_extract_node(std::move(p)),
-                                     PromiseWaker::create_with_wake_cb(&spawn_step<T>, nullptr),
-                                     std::move(resolver));
-  // The waker owns one reference; the initial posted step owns another.
-  st->waker.attach_wake_arg(st, &SpawnState<T>::on_retain, &SpawnState<T>::on_release);
-  st->retain();
-  xEventLoopPost(xEventLoopCurrent(), &spawn_step<T>, st);
-  return promise;
+// Keep the notification token before publishing the task. The receiving
+// thread can complete and delete the driver before enqueue() returns.
+template <class T>
+std::pair<Promise<T>, PromiseWaker> submit(const LoopRef &loop, Promise<T> promise) {
+  auto  out   = manual_promise<T>(&loop);
+  auto *task  = new SpawnState<T>(loop, std::move(promise), std::move(out.second));
+  auto  waker = task->waker;
+  if (!loop->enqueue(task)) task->fail(std::make_exception_ptr(ExecutorClosed()));
+  return {std::move(out.first), std::move(waker)};
 }
 
 } // namespace _
@@ -128,45 +154,31 @@ template <class T> Promise<T> spawn_impl(Promise<T> &&p) {
  *
  * The chain is polled on the current event loop (the caller must be
  * inside a WaitScope). When the chain suspends (e.g. awaiting an mpsc
- * channel), its waker is registered with the suspension source; every
- * wake re-posts a poll step, so the chain progresses without a fiber
- * and without a blocking await loop. The final value is discarded.
+ * channel), its waker is registered with the suspension source. Wakes
+ * coalesce into a queued poll step, so the chain progresses without a fiber
+ * and without a blocking await loop. The returned promise receives the
+ * value or exception. Dropping it detaches the task.
  *
- * The chain must be self-contained — attach side effects with .then().
+ * @throws std::logic_error if @p p is empty.
  */
 template <class T> Promise<T> spawn(Promise<T> p) {
-  return _::spawn_impl(std::move(p));
+  if (!p) throw std::logic_error("spawn() on empty promise");
+  return _::submit(_::LoopState::get(EventLoop::current()), std::move(p)).first;
 }
 
 /**
- * @brief Run a callable as a fire-and-forget task on the event loop.
+ * @brief Queue a callable and return a promise for its result.
  *
  * Convenience overload mirroring tokio::spawn(async { ... }): the
  * callable is wrapped via xpp::lazy (its return value is flattened if
  * it returns a Promise). The callable runs on the event loop.
  *
- * @par Awaiting inside the callable
- * `.await()` is USABLE inside a spawned fn: it parks the fn's stack
- * while re-entering the event loop (park() runs X_RUN_ONCE until
- * woken), so timers, I/O and other chains keep progressing while the
- * fn waits — verified by the Await* tests in spawn_test.cpp. The
- * idiomatic forms remain a returned `.then()` chain (C++11) or
- * `co_await` (C++20) — waker-driven, no parked stack — but a plain
- * sequential `.await()` works when that is more convenient.
- *
- * Deadlock boundary: never await anything that only resolves after
- * this fn returns — e.g. the spawn's own JoinHandle. That is a
- * circular wait (the step cannot complete while parked on its own
- * completion) and hangs.
- *
- * The same applies to *cross-task dependency cycles*: park() re-enters
- * the event loop with a nested X_RUN_ONCE, so an outer await cannot
- * re-check its woken flag until every nested await unwinds. A spawned
- * fn that `.await()`s another spawned fn's channel output, while that
- * producer in turn waits on this fn's progress (e.g. a full channel
- * whose receiver is the parked consumer), deadlocks the whole loop.
- * Use `.then()`/`co_await` for producer/consumer chains — waker-driven
- * polling has no nested stack and cannot deadlock.
+ * @par Waiting for asynchronous work
+ * Return a Promise (including a .then() chain) or use co_await in a
+ * coroutine. A synchronous .await() on the dispatch stack throws
+ * BlockingAwaitError before polling. For sequential blocking-style
+ * code, return an xpp::fiber() that performs the waits on its own stack.
+ * Observe task errors through the returned promise.
  *
  * @par Coroutine lambdas and closure lifetime
  * A lambda coroutine's frame stores the closure *pointer* (`this`),
@@ -184,7 +196,7 @@ template <class T> Promise<T> spawn(Promise<T> p) {
  * Prefer passing the lambda itself, or use a named coroutine function
  * (whose arguments are copied into the frame).
  */
-template <class Func> auto spawn(Func &&fn) {
+template <class Func> auto spawn(Func &&fn) -> decltype(xpp::lazy(std::forward<Func>(fn))) {
   return spawn(xpp::lazy(std::forward<Func>(fn)));
 }
 

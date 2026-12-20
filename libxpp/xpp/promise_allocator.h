@@ -7,17 +7,11 @@
  *
  * KJ-style: arena ownership lives in the node (via header), not in
  * Promise<T>. No thread-local, no guard. All PromiseNode allocations
- * go through _::promise::allocate() or _::promise::append(), which add a
- * fixed-size header storing the arena pointer + owns_arena flag:
+ * go through _::promise::allocate() or _::promise::append().
  *
- *   Layout: [arena_ptr (8B)][owns_arena (1B)][pad (7B)][node data]
- *                                                             ^
- *                                                             returned pointer
- *
- *   arena_ptr == null     → heap-allocated, deallocate frees
- *   arena_ptr != null, owns_arena == false → arena-allocated, skip
- *   arena_ptr != null, owns_arena == true  → arena-allocated + tail,
- *           deallocate skips node, deletes arena (bulk-frees chain)
+ * A header immediately precedes each node. It identifies either the
+ * original heap block (including alignment padding) or the chain's
+ * arena. Only the tail owns the arena.
  *
  * Promise<T> has no m_arena — sizeof(Promise<T>) == sizeof(ptr) == 8.
  *
@@ -28,6 +22,8 @@
 #define XPP_PROMISE_ALLOC_H
 
 #include <cstddef>
+#include <memory>
+#include <new>
 #include <utility>
 
 #include <xpp/allocator.h>
@@ -40,17 +36,19 @@ namespace _ {
 using PromiseArena = Arena<256>;
 
 /* ── Header layout ────────────────────────────────────────────────── */
-struct PromiseNodeHeader {
-  PromiseArena *arena;      // null = heap, non-null = in this arena
-  bool          owns_arena; // true = I am the tail, I free the arena
+struct alignas(std::max_align_t) PromiseNodeHeader {
+  void *storage;
+  enum Kind {
+    Heap,
+    ArenaMember,
+    ArenaOwner
+  } kind;
 };
 
-// Header size: must fit PromiseNodeHeader AND be a multiple of
-// alignof(max_align_t) so the object after the header is properly
-// aligned. On macOS arm64: max(16, 8) = 16. On Linux x86_64: max(16, 16) = 16.
-static const size_t kPromiseNodeHeaderSize = sizeof(PromiseNodeHeader) > alignof(std::max_align_t)
-                                               ? sizeof(PromiseNodeHeader)
-                                               : alignof(std::max_align_t);
+inline PromiseNodeHeader *node_header(void *ptr) {
+  return reinterpret_cast<PromiseNodeHeader *>(static_cast<char *>(ptr) -
+                                               sizeof(PromiseNodeHeader));
+}
 
 /* ── PromiseNodeAllocator: custom Allocator with header-based routing ─ */
 class PromiseNodeAllocator {
@@ -60,32 +58,13 @@ public:
     return GlobalAllocator{}.allocate(layout);
   }
 
-  void deallocate(void *ptr, Layout layout) const {
+  void deallocate(void *ptr, Layout) const {
     if (!ptr) return;
-    auto *hdr =
-      reinterpret_cast<PromiseNodeHeader *>(static_cast<char *>(ptr) - kPromiseNodeHeaderSize);
-    // Save header values BEFORE any delete — hdr lives inside the arena
-    // buffer, so delete arena frees hdr's memory. Reading hdr after
-    // delete would be use-after-free.
-    PromiseArena *arena = hdr->arena;
-    bool          owns  = hdr->owns_arena;
-
-    if (owns) {
-      delete arena; // frees arena buffer (includes this node + all chain nodes)
-    }
-    if (!arena) {
-      // Heap-allocated: free the whole block (header + node).
-      // Use plain ::operator delete(void*) — NOT the sized/alignment-aware
-      // overload — because the Layout passed by destroy_and_dealloc may
-      // correspond to the base class PromiseNode<T> rather than the actual
-      // derived type (ImmediatePromiseNode, CoroutinePromiseNode, etc.).
-      // _::promise::allocate always uses ::operator new(size_t), so the
-      // matching deallocation is ::operator delete(void*).
-      void *raw = static_cast<char *>(ptr) - kPromiseNodeHeaderSize;
-      (void)layout;
-      ::operator delete(raw);
-    }
-    // Arena-allocated (non-owner): skip. Arena freed by the tail node.
+    auto *hdr = node_header(ptr);
+    if (hdr->kind == PromiseNodeHeader::Heap)
+      ::operator delete(hdr->storage);
+    else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
+      delete static_cast<PromiseArena *>(hdr->storage);
   }
 };
 
@@ -95,12 +74,19 @@ namespace promise {
 // Used for standalone nodes: resolve(), yield(), adapt(), all(), race(),
 // coroutine start. These are not part of a .then() chain.
 template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&...args) {
-  // arena is always nullptr for this overload — kept for API uniformity.
-  void *mem = ::operator new(kPromiseNodeHeaderSize + sizeof(T));
-  auto *hdr = static_cast<PromiseNodeHeader *>(mem);
-  hdr->arena      = nullptr;
-  hdr->owns_arena = false;
-  return ::new (static_cast<char *>(mem) + kPromiseNodeHeaderSize) T(std::forward<Args>(args)...);
+  // Plain operator new in C++11 only guarantees fundamental alignment.
+  const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
+  size_t       space = sizeof(T) + extra;
+  void        *block = ::operator new(sizeof(PromiseNodeHeader) + space);
+  void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
+  if (extra) std::align(alignof(T), sizeof(T), node, space);
+  ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
+  try {
+    return ::new (node) T(std::forward<Args>(args)...);
+  } catch (...) {
+    ::operator delete(block);
+    throw;
+  }
 }
 
 /* ── promise::append: create a node in the predecessor's arena ─────── */
@@ -109,44 +95,32 @@ template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&.
 // arena ownership from predecessor to the new node.
 //
 // pred is the predecessor's raw node pointer (from OwnPromiseNode).
-// Returns the new node pointer. The caller must update pred's header
-// to release ownership (owns_arena = false).
 template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
-  // Read predecessor's header to find the arena.
-  auto *pred_hdr =
-    reinterpret_cast<PromiseNodeHeader *>(static_cast<char *>(pred_raw) - kPromiseNodeHeaderSize);
-  PromiseArena *arena = pred_hdr->arena;
+  if (sizeof(T) > PromiseArena::capacity - sizeof(PromiseNodeHeader) ||
+      alignof(T) > alignof(PromiseNodeHeader))
+    return allocate<T>(nullptr, std::forward<Args>(args)...);
+  const size_t size = sizeof(PromiseNodeHeader) + sizeof(T);
 
-  void *mem;
-  if (arena) {
-    mem = arena->allocate(kPromiseNodeHeaderSize + sizeof(T), kPromiseNodeHeaderSize);
-    if (mem) {
-      // Bump-allocated in arena. Transfer ownership.
-      pred_hdr->owns_arena = false; // predecessor releases
-      auto *hdr            = static_cast<PromiseNodeHeader *>(mem);
-      hdr->arena           = arena;
-      hdr->owns_arena      = true; // new node is now the tail
-    } else {
-      // Arena full — heap fallback. Predecessor keeps ownership.
-      mem             = ::operator new(kPromiseNodeHeaderSize + sizeof(T));
-      auto *hdr       = static_cast<PromiseNodeHeader *>(mem);
-      hdr->arena      = nullptr;
-      hdr->owns_arena = false;
-    }
-  } else {
-    // No arena — create one. New node owns it.
-    arena           = new PromiseArena();
-    mem             = arena->allocate(kPromiseNodeHeaderSize + sizeof(T), kPromiseNodeHeaderSize);
-    auto *hdr       = static_cast<PromiseNodeHeader *>(mem);
-    hdr->arena      = arena;
-    hdr->owns_arena = true;
-
-    // If predecessor was heap-allocated, it has no arena to release.
-    // If predecessor was arena-allocated (non-owner), its arena pointer
-    // is non-null but owns_arena is false — nothing to do.
+  auto *pred   = node_header(pred_raw);
+  bool  extend = pred->kind == PromiseNodeHeader::ArenaOwner;
+  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new PromiseArena();
+  void *mem    = arena->allocate(size, alignof(PromiseNodeHeader));
+  if (!mem) {
+    if (!extend) delete arena;
+    return allocate<T>(nullptr, std::forward<Args>(args)...);
   }
 
-  return ::new (static_cast<char *>(mem) + kPromiseNodeHeaderSize) T(std::forward<Args>(args)...);
+  // Appended nodes take ownership of the predecessor before constructing
+  // the callable. A throwing move unwinds that predecessor first.
+  if (extend) pred->kind = PromiseNodeHeader::ArenaMember;
+  ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
+  try {
+    return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))
+      T(std::forward<Args>(args)...);
+  } catch (...) {
+    delete arena;
+    throw;
+  }
 }
 
 } // namespace promise

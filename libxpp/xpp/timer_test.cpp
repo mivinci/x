@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -55,6 +56,45 @@ TEST(TimerTest, OneShotFiresOnce) {
 }
 
 /* ───────────────────── asymmetric repeating ───────────────────── */
+
+TEST(TimerTest, OneShotCanRestartInItsCallback) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  int            calls = 0;
+  xpp::Timer     timer(0, 0, [&] {
+    EXPECT_FALSE(timer.is_active());
+    if (++calls == 1) EXPECT_TRUE(timer.start());
+  });
+  loop.run(xpp::RunMode::NoWait);
+  EXPECT_TRUE(timer.is_active());
+  loop.run();
+  EXPECT_EQ(calls, 2);
+  EXPECT_FALSE(timer.is_active());
+}
+
+TEST(TimerTest, CallbackCanDestroyItsOwnTimer) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  for (int repeat : {0, 1}) {
+    std::unique_ptr<xpp::Timer> timer(new xpp::Timer(0, repeat, [&] { timer.reset(); }));
+    loop.run();
+    EXPECT_FALSE(timer);
+    EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
+  }
+}
+
+TEST(TimerTest, DeferredStopCannotClearRestartedTimer) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  int            calls = 0;
+  xpp::Timer     timer(0, 0, [&] { ++calls; });
+  std::thread    remote([&] { timer.stop(); });
+  remote.join();
+  ASSERT_TRUE(timer.start());
+  loop.run();
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(timer.is_active());
+}
 
 TEST(TimerTest, AsymmetricRepeating) {
   xpp::EventLoop loop;

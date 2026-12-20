@@ -9,11 +9,15 @@
  */
 
 #include <chrono>
+#include <memory>
+#include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/promise_test_helper.h>
+#include <xpp/spawn.h>
 
 #include <x/base/event.h>
 
@@ -93,10 +97,10 @@ TEST(PromiseTest, DeferredResolveInt) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto pr       = xpp::async<int>();
-  auto p        = std::move(pr.first);
-  auto r        = std::move(pr.second);
-  xpp::Timer t = schedule_resolve(r, 99, 50);
+  auto       pr = xpp::async<int>();
+  auto       p  = std::move(pr.first);
+  auto       r  = std::move(pr.second);
+  xpp::Timer t  = schedule_resolve(r, 99, 50);
 
   EXPECT_EQ(p.await(), 99);
 }
@@ -105,10 +109,10 @@ TEST(PromiseTest, DeferredResolveVoid) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto pr       = xpp::async<void>();
-  auto p        = std::move(pr.first);
-  auto r        = std::move(pr.second);
-  xpp::Timer t = schedule_resolve(r, 50);
+  auto       pr = xpp::async<void>();
+  auto       p  = std::move(pr.first);
+  auto       r  = std::move(pr.second);
+  xpp::Timer t  = schedule_resolve(r, 50);
 
   p.await();
 }
@@ -117,10 +121,10 @@ TEST(PromiseTest, DeferredResolveWithThen) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto pr       = xpp::async<int>();
-  auto p        = std::move(pr.first);
-  auto r        = std::move(pr.second);
-  xpp::Timer t = schedule_resolve(r, 7, 50);
+  auto       pr = xpp::async<int>();
+  auto       p  = std::move(pr.first);
+  auto       r  = std::move(pr.second);
+  xpp::Timer t  = schedule_resolve(r, 7, 50);
 
   int result = p.then([](int x) { return x * 3; }).await();
   EXPECT_EQ(result, 21);
@@ -156,12 +160,17 @@ TEST(PromiseTest, DiscardValue) {
 
 /* ───────────────────── empty promise ───────────────────── */
 
-TEST(PromiseTest, EmptyPromiseAsserts) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
+TEST(PromiseTest, ThenConsumesOnlyOnce) {
+  auto root    = xpp::resolve(7);
+  auto doubled = root.then([](int x) { return 2 * x; });
+  EXPECT_FALSE(root);
+  EXPECT_THROW(root.then([](int x) { return 3 * x; }), std::logic_error);
+  EXPECT_EQ(doubled.await(), 14);
 
-  xpp::Promise<int> empty;
-  EXPECT_FALSE(empty);
+  xpp::Promise<void> empty;
+  EXPECT_THROW(empty.discard(), std::logic_error);
+  EXPECT_THROW(empty.await(), std::logic_error);
+  EXPECT_THROW(xpp::spawn(std::move(empty)), std::logic_error);
 }
 
 /* ───────────────────── Resolver ───────────────────── */
@@ -241,94 +250,41 @@ TEST(PromiseTest, MovePromise) {
   EXPECT_EQ(p2.await(), 5);
 }
 
-/* ───────────────────── Recursive wait ───────────────────── */
-
-/**
- * wait() inside a callback that runs during another wait().
- * This exercises nested xEventLoopRun — previously broken because
- * xEventLoopRun would Leave on the inner return, unbinding the loop.
- * Now that xEventLoopRun no longer calls Enter/Leave, nesting is safe.
- */
-
-TEST(PromiseTest, NestedWaitImmediate) {
-  /* Outer promise resolves immediately, then() callback calls
-   * an inner wait() on another immediately-resolved promise. */
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-
-  int result = xpp::resolve(1)
-                 .then([](int x) {
-                   /* Inner wait — runs inside the outer then() chain.
-                    * The outer wait() drives the loop; this inner wait() runs
-                    * during a done-queue drain, which means xEventLoopRun is
-                    * already on the call stack. The inner wait() calls
-                    * xEventLoopRun again — nested. */
-                   return xpp::resolve(x * 100).await();
-                 })
-                 .await();
-
-  EXPECT_EQ(result, 100);
+TEST(PromiseTest, NestedWaitRejectsBeforePollEvenWithoutLoop) {
+  bool ran   = false;
+  auto inner = xpp::lazy([&] {
+    ran = true;
+    return 100;
+  });
+  auto outer = xpp::resolve().then([&] { return inner.await(); });
+  EXPECT_THROW(outer.await(), xpp::BlockingAwaitError);
+  EXPECT_FALSE(ran);
+  ASSERT_TRUE(inner);
+  EXPECT_EQ(inner.await(), 100);
 }
 
-TEST(PromiseTest, NestedWaitDeferred) {
-  /* Both outer and inner are deferred — the inner timer fires
-   * while the outer wait's xEventLoopRun is running. */
+TEST(PromiseTest, NestedWaitRejectsAfterSuspensionAndRestoresGuard) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-
-  auto pr_outer = xpp::async<int>();
-  auto outer_p  = std::move(pr_outer.first);
-  auto pr_inner = xpp::async<int>();
-  auto inner_p  = std::move(pr_inner.first);
-
-  /* Schedule outer resolve at 30ms — triggers then() which calls
-   * inner wait() on a not-yet-resolved inner promise. */
-  xpp::Timer outer_timer = xpp::schedule_resolve(pr_outer.second, 7, 30);
-
-  /* Schedule inner resolve at 60ms — fires while inner wait()'s
-   * xEventLoopRun is running. */
-  xpp::Timer inner_timer = xpp::schedule_resolve(pr_inner.second, 42, 60);
-
-  /* then() callback calls inner wait() — this nests xEventLoopRun. */
-  int result = outer_p
-                 .then([&inner_p](int outer_val) {
-                   /* This blocks until inner resolves (at 60ms).
-                    * The outer timer (30ms) has already fired and we're inside
-                    * the outer wait's xEventLoopRun. This inner wait() starts
-                    * a nested xEventLoopRun. */
-                   int inner_val = inner_p.await();
-                   return outer_val + inner_val;
-                 })
-                 .await();
-
-  EXPECT_EQ(result, 49); /* 7 + 42 */
+  auto           pending = xpp::async<int>();
+  auto           outer   = xpp::after(1).then([&] { return pending.first.await(); });
+  EXPECT_THROW(outer.await(), xpp::BlockingAwaitError);
+  ASSERT_TRUE(pending.first);
+  pending.second.resolve(42);
+  EXPECT_EQ(pending.first.await(), 42);
+  xpp::after(0).await();
 }
 
-TEST(PromiseTest, TripleNestedWait) {
-  /* Three levels of nesting: wait → then → wait → then → wait. */
+TEST(PromiseTest, NestedReturnedPromisesFlattenAcrossTimers) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-
-  auto  pr3 = xpp::async<int>();
-  auto  p3  = std::move(pr3.first);
-  auto &r3  = pr3.second;
-
-  /* Resolve p3 at 30ms */
-  xpp::Timer t3 = xpp::schedule_resolve(r3, 300, 30);
-
-  int result = xpp::resolve(1)
-                 .then([&p3](int a) {
-                   /* Level 2: immediately resolved, but wait() still nests Run */
-                   return xpp::resolve(a * 2)
-                     .then([&p3](int b) {
-                       /* Level 3: deferred — wait() nests Run inside Run inside Run */
-                       return b + p3.await();
-                     })
-                     .await();
-                 })
-                 .await();
-
-  EXPECT_EQ(result, 302); /* (1*2) + 300 */
+  auto           result = xpp::resolve(1).then([](int a) {
+    return xpp::after(1).then([a] {
+      int b = a * 2;
+      return xpp::after(1).then([b] { return b + 300; });
+    });
+  });
+  EXPECT_EQ(result.await(), 302);
 }
 
 /* ───────────────────── Cross-thread resolve ───────────────────── */
@@ -579,6 +535,24 @@ TEST(PromiseTest, AfterStillResolvesOnFire) {
   EXPECT_TRUE(fired);
 }
 
+TEST(PromiseTest, DeducesTheResultOfTheStoredCallable) {
+  struct Fetch {
+    int operator()() & {
+      return 21;
+    }
+  };
+  struct Double {
+    xpp::Promise<int> operator()(int n) & {
+      return xpp::resolve(n * 2);
+    }
+    double operator()(int) && = delete;
+  };
+  auto chain = xpp::resolve().then(Fetch{}).then(Double{});
+  static_assert(std::is_same<decltype(chain), xpp::Promise<int>>::value, "flatten the lvalue call");
+  EXPECT_EQ(chain.await(), 42);
+  EXPECT_EQ(xpp::lazy(Fetch{}).await(), 21);
+}
+
 TEST(PromiseTest, AfterThenChain) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
@@ -589,6 +563,32 @@ TEST(PromiseTest, AfterThenChain) {
 }
 
 /* ── Arena integration tests ───────────────────────────────────────── */
+
+TEST(PromiseTest, ThrowingContinuationReleasesItsArenaAndPredecessor) {
+  struct ThrowOnMove {
+    ThrowOnMove() = default;
+    ThrowOnMove(ThrowOnMove &&) {
+      throw std::runtime_error("move");
+    }
+    xpp::Promise<int> operator()(int n) const {
+      return xpp::resolve(n);
+    }
+  };
+
+  auto               token   = std::make_shared<int>(42);
+  std::weak_ptr<int> capture = token;
+  auto               chain   = xpp::resolve().then([token] { return *token; });
+  token.reset();
+  EXPECT_THROW(chain.then(ThrowOnMove{}), std::runtime_error);
+  EXPECT_FALSE(chain);
+  EXPECT_TRUE(capture.expired());
+
+  auto long_chain = xpp::resolve(0);
+  for (int i = 0; i < 12; ++i)
+    long_chain = long_chain.then([i](int n) { return n + i; });
+  EXPECT_THROW(long_chain.then(ThrowOnMove{}), std::runtime_error);
+  EXPECT_FALSE(long_chain);
+}
 
 // 4.2: Arena hit — a .then() chain of small nodes fits in one 256B arena.
 // Each TransformPromiseNode is ~40B (16B header + 24B data). A chain of
@@ -671,7 +671,7 @@ TEST(PromiseTest, ArenaDestructionRoutingManyChains) {
   // Also test mixed: some chains short (arena), some long (overflow).
   for (int i = 0; i < 50; ++i) {
     char big[64] = {};
-    big[0]       = (char)i;
+    big[0]       = static_cast<char>(i);
     auto p       = xpp::resolve(0)
                .then([big](int x) { return x + static_cast<int>(big[0]); })
                .then([big](int x) { return x + static_cast<int>(big[0]); })

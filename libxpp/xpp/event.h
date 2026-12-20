@@ -13,27 +13,78 @@
  *   xpp::EventLoop loop;
  *   {
  *     xpp::WaitScope scope(loop);
- *     loop.run();           // blocks until stop() is called
+ *     xTimerStart(my_cb, loop.handle(), nullptr, 100, 0);
+ *     loop.run();           // until stopped or out of work
  *   }                       // WaitScope leaves the loop
- *
- *   // Interop with C API:
- *   xTimer t = xTimerStart(my_cb, loop.handle(), NULL, 100, 0);
  */
 
 #ifndef XPP_EVENT_H
 #define XPP_EVENT_H
 
+#include <exception>
+
 #include <xpp/handle.h>
 
 #include <x/base/event.h>
+#include <x/base/log.h>
 
 namespace xpp {
+
+namespace _ {
+
+// Keep C++ callback exceptions out of the C dispatcher. Each nested run
+// owns its exception until the backend has finished cleaning up the batch.
+class LoopDispatch {
+public:
+  static void run(xEventLoop loop, int mode) {
+    LoopDispatch dispatch(mode == X_RUN_DEFAULT ? loop : nullptr);
+    xEventLoopRun(loop, mode);
+    if (dispatch.m_failure) std::rethrow_exception(dispatch.m_failure);
+  }
+
+  static void callback_failed() {
+    auto *dispatch = current();
+    if (dispatch && !dispatch->m_failure) {
+      dispatch->m_failure = std::current_exception();
+      if (dispatch->m_run_until_stopped) xEventLoopStop(dispatch->m_run_until_stopped);
+      return;
+    }
+    // A raw C run or runtime worker has no synchronous C++ caller.
+    try {
+      throw;
+    } catch (const std::exception &error) {
+      xLog(false, "Unhandled xpp callback exception: %s", error.what());
+    } catch (...) {
+      xLog(false, "Unhandled xpp callback exception");
+    }
+  }
+
+private:
+  static LoopDispatch *&current() {
+    static thread_local LoopDispatch *active = nullptr;
+    return active;
+  }
+
+  explicit LoopDispatch(xEventLoop loop) : m_previous(current()), m_run_until_stopped(loop) {
+    current() = this;
+  }
+  ~LoopDispatch() {
+    current() = m_previous;
+  }
+
+  LoopDispatch      *m_previous;
+  xEventLoop         m_run_until_stopped;
+  std::exception_ptr m_failure;
+};
+
+} // namespace _
 
 /// Run mode for EventLoop::run().
 enum class RunMode {
   Default = X_RUN_DEFAULT, ///< Block until stop() or no more active handles.
-  Once    = X_RUN_ONCE,    ///< Single iteration, block until at least one event.
+  Once    = X_RUN_ONCE,    ///< Single iteration, block until the next timer (not if none).
   NoWait  = X_RUN_NOWAIT,  ///< Single iteration, non-blocking poll.
+  Wait    = X_RUN_WAIT,    ///< Single iteration, block until an event or wake (even if idle).
 };
 
 /**
@@ -69,7 +120,7 @@ public:
 
   /// Run the event loop (blocks until stop or no more handles).
   void run(RunMode mode = RunMode::Default) {
-    xEventLoopRun(handle(), static_cast<int>(mode));
+    _::LoopDispatch::run(handle(), static_cast<int>(mode));
   }
 
   /// Stop a running event loop (thread-safe).
@@ -77,7 +128,7 @@ public:
     xEventLoopStop(handle());
   }
 
-  /// Wake the event loop from poll (thread-safe, no-op if not polling).
+  /// Notify the current or next poll. Concurrent wakes may coalesce.
   void wake() {
     xEventLoopWake(handle());
   }
