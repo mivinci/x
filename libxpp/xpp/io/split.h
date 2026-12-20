@@ -5,9 +5,11 @@
  *
  * split.h - xpp::io::split(): split a ReadWriter into read/write halves.
  *
- * Wraps any type satisfying both AsyncReader and AsyncWriter in a
- * Arc<T>, then returns ReadHalf<T> and WriteHalf<T> that
- * share the underlying stream. Like tokio's io::split().
+ * Wraps any type with read() and write() in an Arc<T>, then returns
+ * ReadHalf<T> and WriteHalf<T> that share the underlying stream.
+ * In C++20, the template parameters are constrained by AsyncReadWriter;
+ * C++11 builds use duck typing like the other io adapters.
+ * Like tokio's io::split().
  */
 #ifndef XPP_IO_SPLIT_H
 #define XPP_IO_SPLIT_H
@@ -15,17 +17,24 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/utils.h>
 #include <xpp/panic.h>
 
 namespace xpp {
 namespace io {
 
-template <AsyncReadWriter T> class WriteHalf;
+#if XPP_HAS_COROUTINES
+#define XPP_IO_SPLIT_CONSTRAINT(T) AsyncReadWriter T
+#else
+#define XPP_IO_SPLIT_CONSTRAINT(T) class T
+#endif
+
+template <XPP_IO_SPLIT_CONSTRAINT(T)> class WriteHalf;
 
 /** @brief Read half of a split ReadWriter. Satisfies AsyncReader.
  *  @tparam T Inner type satisfying both AsyncReader and AsyncWriter. */
-template <AsyncReadWriter T> class ReadHalf {
+template <XPP_IO_SPLIT_CONSTRAINT(T)> class ReadHalf {
 public:
   ReadHalf()                                = default;
   ReadHalf(ReadHalf &&) noexcept            = default;
@@ -43,12 +52,12 @@ public:
 private:
   Arc<T> m_inner;
   explicit ReadHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
-  template <AsyncReadWriter U> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
+  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };
 
 /** @brief Write half of a split ReadWriter. Satisfies AsyncWriter.
  *  @tparam T Inner type satisfying both AsyncReader and AsyncWriter. */
-template <AsyncReadWriter T> class WriteHalf {
+template <XPP_IO_SPLIT_CONSTRAINT(T)> class WriteHalf {
 public:
   WriteHalf()                                 = default;
   WriteHalf(WriteHalf &&) noexcept            = default;
@@ -72,19 +81,21 @@ public:
 private:
   Arc<T> m_inner;
   explicit WriteHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
-  template <AsyncReadWriter U> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
+  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };
 
 /** @brief Split a ReadWriter into separate ReadHalf and WriteHalf.
  *  @tparam T Inner type satisfying AsyncReadWriter.
  *  @param stream The stream to split (ownership is shared via Arc<T>).
  *  @return A pair of (read_half, write_half) sharing the same underlying stream. */
-template <AsyncReadWriter T> std::pair<ReadHalf<T>, WriteHalf<T>> split(T stream) {
+template <XPP_IO_SPLIT_CONSTRAINT(T)> std::pair<ReadHalf<T>, WriteHalf<T>> split(T stream) {
   auto s  = Arc<T>::make(std::move(stream));
   auto rh = ReadHalf<T>(s); // copy first (refcount +1)
   auto wh = WriteHalf<T>(std::move(s));
   return std::make_pair(std::move(rh), std::move(wh));
 }
+
+#undef XPP_IO_SPLIT_CONSTRAINT
 
 } // namespace io
 } // namespace xpp

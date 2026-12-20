@@ -3,8 +3,11 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * take_coroutine_test.cpp — Tests for xpp::io::Take.
+ * take_test.cpp - Tests for xpp::io::Take.
  */
+#include <string>
+#include <utility>
+
 #include <gtest/gtest.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>

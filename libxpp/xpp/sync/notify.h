@@ -21,13 +21,86 @@
 #ifndef XPP_SYNC_NOTIFY_H
 #define XPP_SYNC_NOTIFY_H
 
+#include <vector>
+
 #include <xpp/loom/internal.h>
 #include <xpp/loom/mutex.h>
 #include <xpp/promise.h>
-#include <xpp/vec.h>
+
+#include <x/base/list.h>
 
 namespace xpp {
 namespace sync {
+
+namespace _ {
+
+// Channel readiness lives in the channel itself (a cursor or a version).
+// Register while still holding the channel lock. Updates wake every current
+// listener without accumulating permits for future receives.
+class WaitList {
+public:
+  WaitList() {
+    xListInit(&m_list);
+  }
+
+  struct Listener : xList {
+    Listener()                            = default;
+    Listener(const Listener &)            = delete;
+    Listener &operator=(const Listener &) = delete;
+
+    ~Listener() {
+      if (!owner) return;
+      loom::_::Lock guard(owner->m_mutex);
+      if (waker) xListDel(this);
+    }
+
+    WaitList            *owner = nullptr;
+    Option<PromiseWaker> waker;
+  };
+
+  void listen(Listener &listener, const PromiseContext &cx) {
+    const auto   &waker = cx.waker();
+    loom::_::Lock guard(m_mutex);
+    listener.owner = this;
+    if (!listener.waker) xListAddTail(&m_list, &listener);
+    listener.waker = waker;
+  }
+
+  void wake_all() {
+    std::vector<PromiseWaker> wakes;
+    {
+      loom::_::Lock guard(m_mutex);
+      while (!xListEmpty(&m_list)) {
+        auto *listener = static_cast<Listener *>(m_list.next);
+        xListDel(listener);
+        wakes.push_back(std::move(listener->waker.take()).unwrap());
+      }
+    }
+    for (auto &waker : wakes)
+      waker.wake();
+  }
+
+private:
+  loom::_::Mutex m_mutex;
+  xList          m_list;
+};
+
+// Poll the same predicate again after every wake. The callable keeps the
+// channel alive until its listener has unlinked, including on cancellation.
+template <class T, class Check> Promise<T> wait_for(Check check) {
+  struct Node final : xpp::_::PromiseNode<T> {
+    explicit Node(Check &&fn) : check(std::move(fn)) {}
+    Option<typename FixVoid<T>::Type> poll(const PromiseContext &cx) override {
+      return check(listener, cx);
+    }
+    Check              check;
+    WaitList::Listener listener;
+  };
+  return Promise<T>(
+    xpp::_::OwnPromiseNode<T>(xpp::_::promise::allocate<Node>(nullptr, std::move(check))));
+}
+
+} // namespace _
 
 /**
  * @brief Reusable, multi-waiter notification primitive.
@@ -40,7 +113,6 @@ namespace sync {
  * Mirrors the design of tokio::sync::Notify: an AtomicUsize for
  * the pending count and a Mutex-protected wait list.
  *
- * @see xpp::sync::broadcast::Receiver::recv(), xpp::sync::watch::Receiver::changed()
  */
 class Notify {
 public:
@@ -52,25 +124,16 @@ public:
    */
   xpp::Promise<void> notified() {
     // Fast path: consume a pending notification without taking the lock.
-    if (m_pending.load(std::memory_order_acquire) > 0) {
-      m_pending.fetch_sub(1, std::memory_order_release);
-      auto [p, r] = xpp::async<void>();
-      r.resolve();
-      return std::move(p);
-    }
+    if (try_consume()) return xpp::resolve();
 
     auto g = m_waiters.lock();
     // Re-check under lock. A concurrent notify may have arrived between
     // the fast-path check and acquiring the mutex.
-    if (m_pending.load(std::memory_order_relaxed) > 0) {
-      m_pending.fetch_sub(1, std::memory_order_relaxed);
-      auto [p, r] = xpp::async<void>();
-      r.resolve();
-      return std::move(p);
-    }
-    auto [p, r] = xpp::async<void>();
-    g->push(std::move(r));
-    return std::move(p);
+    if (try_consume()) return xpp::resolve();
+    discard_cancelled(*g);
+    auto pending = xpp::async<void>();
+    g->push_back(std::move(pending.second));
+    return std::move(pending.first);
   }
 
   /**
@@ -85,9 +148,8 @@ public:
     xpp::PromiseResolver<void> r;
     {
       auto g = m_waiters.lock();
-      if (!g->empty()) {
-        r = std::move(g->pop().unwrap());
-      } else {
+      discard_cancelled(*g);
+      if (g->empty()) {
         /* Accumulate under the lock: "empty → pending++" must be atomic
          * with notified()'s "re-check pending → register waiter" on the
          * other side of this mutex. Incrementing outside the lock left a
@@ -95,9 +157,12 @@ public:
          * pending (relaxed, no ordering), saw 0, parked — and the
          * notification sat unconsumed forever (lost wakeup). */
         m_pending.fetch_add(1, std::memory_order_release);
+        return;
       }
+      r = std::move(g->back());
+      g->pop_back();
     } // lock released
-    if (r.is_pending()) r.resolve();
+    r.resolve();
   }
 
   /**
@@ -108,16 +173,16 @@ public:
    * notified() call resolves immediately.
    */
   void notify_waiters() {
-    Vec<xpp::PromiseResolver<void>> waiters;
+    std::vector<xpp::PromiseResolver<void>> waiters;
     {
       auto g = m_waiters.lock();
+      discard_cancelled(*g);
       if (g->empty()) {
         // Same reasoning as notify_one: the accumulate decision and the
         // waiter registration must be ordered by the same mutex.
         m_pending.fetch_add(1, std::memory_order_release);
       } else {
-        waiters = std::move(*g);
-        g->clear();
+        waiters.swap(*g);
       }
     }
     for (auto &w : waiters) {
@@ -126,10 +191,27 @@ public:
   }
 
 private:
+  static void discard_cancelled(std::vector<PromiseResolver<void>> &waiters) {
+    while (!waiters.empty() && !waiters.back().is_pending())
+      waiters.pop_back();
+  }
+
+  // Another thread may also consume without the mutex. Claim exactly one
+  // outstanding notification, even during the recheck under the lock.
+  bool try_consume() {
+    size_t pending = m_pending.load(std::memory_order_relaxed);
+    while (pending) {
+      if (m_pending.compare_exchange_weak(pending, pending - 1, std::memory_order_acquire,
+                                          std::memory_order_relaxed))
+        return true;
+    }
+    return false;
+  }
+
   // TODO: replace with a lock-free linked list, and fold m_pending into
   // a single AtomicUsize with state bits, matching tokio's pattern.
-  xpp::loom::Mutex<Vec<xpp::PromiseResolver<void>>> m_waiters;
-  xpp::loom::_::Atomic<size_t>                      m_pending{0};
+  xpp::loom::Mutex<std::vector<xpp::PromiseResolver<void>>> m_waiters;
+  xpp::loom::_::Atomic<size_t>                              m_pending{0};
 };
 
 } // namespace sync

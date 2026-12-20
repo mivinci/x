@@ -7,14 +7,14 @@
  *
  * Bounded — channel<T>(cap):
  *   Backed by list::channel (lock-free ring buffer). send() may block
- *   when the buffer is full. Coroutine suspension via PromiseResolver.
+ *   when the buffer is full. Suspended senders wait in a FIFO.
  *
  * Unbounded — channel<T>():
  *   Backed by list::unbounded_channel (lock-free linked list). send()
  *   never blocks. Aligned with tokio::sync::mpsc.
  *
- * Both variants use RAII close: when the last Sender drops, the channel
- * marks itself closed and wakes any blocked coroutines.
+ * Dropping the last sender or the last read handle closes the channel.
+ * A pending recv() retains the read end until completion or cancellation.
  *
  * ── Waiter protocol (tokio-aligned) ─────────────────────────────────
  *
@@ -37,6 +37,7 @@
 #define XPP_SYNC_MPSC_H
 
 #include <cstddef>
+#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -78,6 +79,70 @@ namespace _ {
 
 template <class T> class SendPromiseNode; // fwd — parks in Chan's writer FIFO
 
+// A move-only receiver can still produce several lazy promises. Exclude
+// competing polls before they touch the single-consumer queue or its waker.
+class ReceiveGuard {
+public:
+  ReceiveGuard() = default;
+  explicit ReceiveGuard(loom::_::Atomic<bool> &active) {
+    acquire(active);
+  }
+  ReceiveGuard(const ReceiveGuard &)            = delete;
+  ReceiveGuard &operator=(const ReceiveGuard &) = delete;
+  ~ReceiveGuard() {
+    release();
+  }
+
+  void acquire(loom::_::Atomic<bool> &active) {
+    if (m_active) return; // Resuming the pending receive.
+    if (active.exchange(true, std::memory_order_acquire))
+      throw std::logic_error("mpsc receiver already has an active receive");
+    m_active = &active;
+  }
+
+  void release() {
+    if (m_active) m_active->store(false, std::memory_order_release);
+    m_active = nullptr;
+  }
+
+private:
+  loom::_::Atomic<bool> *m_active = nullptr;
+};
+
+// Pending receive nodes and the public receiver both own the read end.
+// The channel can also have references held by senders waiting for space.
+template <class ChanT> class ReadEnd {
+public:
+  explicit ReadEnd(Arc<ChanT> chan) : m_chan(std::move(chan)) {}
+  ReadEnd(const ReadEnd &other) : m_chan(other.m_chan) {
+    m_chan->m_receiver_count.fetch_add(1, std::memory_order_relaxed);
+  }
+  ReadEnd(ReadEnd &&) noexcept = default;
+  ReadEnd &operator=(ReadEnd &&other) noexcept {
+    if (this != &other) {
+      release();
+      m_chan = std::move(other.m_chan);
+    }
+    return *this;
+  }
+  ~ReadEnd() {
+    release();
+  }
+  void release() {
+    auto chan = std::move(m_chan);
+    if (chan && chan->m_receiver_count.fetch_sub(1, std::memory_order_acq_rel) == 1) chan->close();
+  }
+  explicit operator bool() const {
+    return static_cast<bool>(m_chan);
+  }
+  ChanT *operator->() const {
+    return m_chan.get();
+  }
+
+private:
+  Arc<ChanT> m_chan;
+};
+
 /**
  * @brief Shared state of a bounded channel.
  *
@@ -95,7 +160,8 @@ template <class T> struct Chan {
   list::Rx<T> m_rx;
 
   /// Parked-receiver wake slot (see AtomicPromiseWaker).
-  AtomicPromiseWaker m_rx_waker;
+  loom::_::Atomic<bool> m_receiving{false};
+  AtomicPromiseWaker    m_rx_waker;
 
   /// Suspended senders (buffer full): intrusive doubly-linked FIFO.
   /// All guarded by m_tx_mtx.
@@ -105,12 +171,33 @@ template <class T> struct Chan {
   xpp::loom::_::Atomic<size_t> m_tx_waiter_count{0};
 
   xpp::loom::_::Atomic<size_t> m_sender_count{1};
-  xpp::loom::_::Atomic<bool>   m_closed{false};
+  xpp::loom::_::Atomic<size_t> m_receiver_count{1};
 
   Chan(list::Tx<T> tx, list::Rx<T> rx) : m_tx(std::move(tx)), m_rx(std::move(rx)) {}
 
   bool closed() const {
-    return m_closed.load(std::memory_order_acquire);
+    return m_tx.closed();
+  }
+
+  bool drained() const {
+    return closed() && m_rx.empty();
+  }
+
+  bool try_push(T &value, loom::_::Lock *held = nullptr) {
+    try {
+      return m_tx.try_push(value);
+    } catch (...) {
+      // The ring either rolled back the reservation or published an
+      // empty slot ahead of other messages. Both can unblock a waiter.
+      if (held) held->unlock();
+      m_rx_waker.wake();
+      if (m_tx.count() < m_tx.capacity()) wake_one_writer();
+      throw;
+    }
+  }
+
+  Option<T> try_pop() {
+    return m_rx.try_pop([this] { wake_one_writer(); });
   }
 
   /// Caller holds m_tx_mtx. Appends to the FIFO tail.
@@ -122,59 +209,30 @@ template <class T> struct Chan {
     else
       m_tx_head = w;
     m_tx_tail = w;
-    m_tx_waiter_count.fetch_add(1, std::memory_order_release);
+    m_tx_waiter_count.fetch_add(1);
   }
 
-  /// Caller holds m_tx_mtx. Detaches the front waiter (FIFO — no starvation).
-  SendPromiseNode<T> *take_writer_locked() {
-    SendPromiseNode<T> *w = m_tx_head;
-    if (!w) return nullptr;
-    m_tx_head = w->m_next;
-    if (m_tx_head)
-      m_tx_head->m_prev = nullptr;
-    else
-      m_tx_tail = nullptr;
-    w->m_next = w->m_prev = nullptr;
-    w->m_registered       = false;
-    m_tx_waiter_count.fetch_sub(1, std::memory_order_release);
-    return w;
-  }
-
-  /// A slot freed up (a value was popped): wake one suspended sender.
-  /// Lock-free when nobody is parked.
-  void wake_one_writer() {
-    if (m_tx_waiter_count.load(std::memory_order_acquire) == 0) return;
-    SendPromiseNode<T> *w = nullptr;
+  // A cancelled poll node may be destroyed immediately after unlock.
+  // Transfer the waker under the mutex and only use the owned copy outside.
+  bool wake_one_writer() {
+    if (m_tx_waiter_count.load() == 0) return false;
+    Option<PromiseWaker> wake;
     {
       loom::_::Lock g(m_tx_mtx);
-      w = take_writer_locked();
+      auto         *writer = m_tx_head;
+      if (!writer) return false;
+      writer->unregister_locked();
+      wake = writer->m_waker.take();
     }
-    if (w) w->m_waker.unwrap().wake();
+    wake.unwrap().wake();
+    return true;
   }
 
-  /// Channel closed: wake every suspended sender.
-  void wake_all_writers() {
-    SendPromiseNode<T> *head = nullptr;
-    {
-      loom::_::Lock g(m_tx_mtx);
-      head      = m_tx_head;
-      m_tx_head = m_tx_tail = nullptr;
-      SendPromiseNode<T> *w = head;
-      while (w) {
-        w->m_registered = false;
-        m_tx_waiter_count.fetch_sub(1, std::memory_order_release);
-        w = w->m_next;
-      }
-    }
-    /* The detached chain is still linked via m_next; fire outside the
-     * lock. Cancellation (node destruction) can no longer race — every
-     * node was marked unregistered under the lock. */
-    while (head) {
-      SendPromiseNode<T> *next = head->m_next;
-      head->m_prev = head->m_next = nullptr;
-      head->m_waker.unwrap().wake();
-      head = next;
-    }
+  /// Closing prevents new registrations while existing waiters drain.
+  void close() {
+    if (!m_tx.close()) return;
+    while (wake_one_writer()) {}
+    m_rx_waker.wake();
   }
 };
 
@@ -182,9 +240,8 @@ template <class T> struct Chan {
  * @brief recv() node — level-triggered poll over the shared queue.
  *
  * try_pop; empty → register the waker; try_pop again (closes the
- * lost-wakeup window against a concurrent push); Pending. The stale
- * registration left behind when the re-check succeeds is harmless —
- * the next register overwrites it and late wakes are no-ops.
+ * lost-wakeup window against a concurrent push); Pending. Retire the
+ * registration as soon as the receive completes or is cancelled.
  */
 template <class ChanT>
 class RecvPromiseNode final : public xpp::_::PromiseNode<Option<typename ChanT::ValueType>> {
@@ -192,39 +249,34 @@ public:
   typedef Option<typename ChanT::ValueType> ValueType;
   typedef typename ChanT::ValueType         T;
 
-  explicit RecvPromiseNode(Arc<ChanT> chan) : m_chan(std::move(chan)) {}
+  explicit RecvPromiseNode(const ReadEnd<ChanT> &chan) : m_chan(chan) {}
+
+  ~RecvPromiseNode() {
+    if (m_registered) m_chan->m_rx_waker.take_waker();
+  }
 
   Option<ValueType> poll(const PromiseContext &cx) override {
-    auto v = m_chan->m_rx.try_pop();
-    if (v.is_none() && m_chan->closed() && m_chan->m_rx.empty()) {
-      m_chan->m_rx_waker.take_waker();           // may hold our waker from the previous poll
-      return Option<ValueType>(Option<T>(none)); // closed and drained
+    m_guard.acquire(m_chan->m_receiving);
+    auto v = m_chan->try_pop();
+    if (v.is_none() && !m_chan->drained()) {
+      m_chan->m_rx_waker.register_by_ref(cx.waker());
+      m_registered = true;
+      v            = m_chan->try_pop();
+      if (v.is_none() && !m_chan->drained()) return none;
     }
-    if (v.is_some()) {
-      m_chan->m_rx_waker.take_waker(); // ditto (woken between polls)
-      m_chan->wake_one_writer();       // a slot freed up
-      return v;
-    }
-
-    /* Empty and open. Register, then re-check — the AtomicWaker
-     * protocol plus this re-check make the race with a concurrent
-     * push lost-wakeup-free. */
-    m_chan->m_rx_waker.register_by_ref(cx.waker());
-    v = m_chan->m_rx.try_pop();
-    if (v.is_some()) {
-      m_chan->m_rx_waker.take_waker(); // clear the stale registration
-      m_chan->wake_one_writer();
-      return v;
-    }
-    if (m_chan->closed() && m_chan->m_rx.empty()) {
+    if (m_registered) {
       m_chan->m_rx_waker.take_waker();
-      return Option<ValueType>(Option<T>(none));
+      m_registered = false;
     }
-    return none;
+    m_guard.release();
+    m_chan.release();
+    return Option<ValueType>(std::move(v));
   }
 
 private:
-  Arc<ChanT> m_chan;
+  ReadEnd<ChanT> m_chan;
+  ReceiveGuard   m_guard;
+  bool           m_registered = false;
 };
 
 /**
@@ -242,9 +294,14 @@ public:
       : m_chan(std::move(chan)), m_value(std::move(value)) {}
 
   ~SendPromiseNode() {
-    if (m_registered) {
-      loom::_::Lock g(m_chan->m_tx_mtx);
+    if (!m_waiting) return;
+    loom::_::Lock g(m_chan->m_tx_mtx);
+    if (m_waker) {
       unregister_locked();
+    } else if (!m_chan->closed()) {
+      // We received a slot notification but were cancelled before using it.
+      g.unlock();
+      m_chan->wake_one_writer();
     }
   }
 
@@ -252,32 +309,30 @@ public:
     if (m_done) return Option<Void>(Void{});
 
     /* Fast path — space available: lock-free push, no mutex. */
-    if (!m_chan->closed() && m_chan->m_tx.try_push(m_value)) {
+    if (!m_waiting && m_chan->try_push(m_value)) {
       m_done = true;
       m_chan->m_rx_waker.wake(); // data available — wake a parked receiver
       return Option<Void>(Void{});
     }
 
-    bool pushed = false;
-    {
-      loom::_::Lock g(m_chan->m_tx_mtx);
-      if (m_chan->closed()) {
-        m_done = true; // closed: value silently dropped (send() semantics)
-      } else if (m_chan->m_tx.try_push(m_value)) {
-        m_done = true;
-        pushed = true;
-      } else if (!m_registered) {
-        m_chan->enqueue_writer_locked(this);
-        m_registered = true;
-        m_waker      = cx.waker();
-      }
-      /* else: already registered — still full, keep waiting. */
+    loom::_::Lock g(m_chan->m_tx_mtx);
+    // Publish the waiter before the final capacity check. The paired
+    // sequence on pop frees capacity before checking the waiter count.
+    // Sequential consistency prevents both sides from missing each other.
+    if (!m_waker) {
+      m_waker = cx.waker();
+      m_chan->enqueue_writer_locked(this);
     }
-    if (m_done) {
-      if (pushed) m_chan->m_rx_waker.wake();
-      return Option<Void>(Void{});
-    }
-    return none;
+    m_waiting       = true;
+    const bool sent = m_chan->try_push(m_value, &g);
+    if (!sent && !m_chan->closed()) return none;
+    unregister_locked();
+    m_waker   = none;
+    m_waiting = false;
+    m_done    = true;
+    g.unlock();
+    if (sent) m_chan->m_rx_waker.wake();
+    return Option<Void>(Void{});
   }
 
 private:
@@ -294,17 +349,16 @@ private:
     else
       m_chan->m_tx_tail = m_prev;
     m_prev = m_next = nullptr;
-    m_registered    = false;
-    m_chan->m_tx_waiter_count.fetch_sub(1, std::memory_order_release);
+    m_chan->m_tx_waiter_count.fetch_sub(1);
   }
 
   Arc<Chan<T>>         m_chan;
   T                    m_value;
-  Option<PromiseWaker> m_waker;                // guarded by m_chan->m_tx_mtx
-  SendPromiseNode<T>  *m_prev       = nullptr; // FIFO links, guarded by m_chan->m_tx_mtx
-  SendPromiseNode<T>  *m_next       = nullptr;
-  bool                 m_registered = false; // in the FIFO (guarded)
-  bool                 m_done       = false;
+  Option<PromiseWaker> m_waker;             // guarded by m_chan->m_tx_mtx
+  SendPromiseNode<T>  *m_prev    = nullptr; // FIFO links, guarded by m_chan->m_tx_mtx
+  SendPromiseNode<T>  *m_next    = nullptr;
+  bool                 m_waiting = false; // poll owner only, including after a wake
+  bool                 m_done    = false;
 };
 
 } // namespace _
@@ -315,8 +369,8 @@ template <class T> class Receiver;
  * @brief Sender for the bounded MPSC channel.
  *
  * Cloneable. Multiple senders can call send() / try_send() concurrently.
- * The data path is lock-free (list::Tx); coroutine suspension via
- * PromiseResolver when the buffer is full.
+ * The data path is lock-free (list::Tx). Pending sends join the writer
+ * FIFO when the buffer is full.
  *
  * RAII close: when the last Sender drops, the channel auto-closes.
  *
@@ -326,8 +380,14 @@ template <class T> class Receiver;
  */
 template <class T> class Sender {
 public:
-  Sender(Sender &&) noexcept            = default;
-  Sender &operator=(Sender &&) noexcept = default;
+  Sender(Sender &&) noexcept = default;
+  Sender &operator=(Sender &&o) noexcept {
+    if (this != &o) {
+      drop();
+      m_chan = std::move(o.m_chan);
+    }
+    return *this;
+  }
   Sender(const Sender &o) : m_chan(o.m_chan) {
     if (m_chan) m_chan->m_sender_count.fetch_add(1, std::memory_order_relaxed);
   }
@@ -383,8 +443,8 @@ private:
 /**
  * @brief Receiver for the bounded MPSC channel. Move-only.
  *
- * Single-consumer: only one thread may call recv() / try_recv().
- * This matches the MPSC contract: multi-producer, *single*-consumer.
+ * One receive at a time. Polling a second recv() or calling try_recv()
+ * during a pending receive throws std::logic_error.
  *
  * @tparam T Value type.
  *
@@ -412,7 +472,7 @@ public:
 
 private:
   template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(size_t cap);
-  Arc<_::Chan<T>>                                             m_chan;
+  _::ReadEnd<_::Chan<T>>                                      m_chan;
   explicit Receiver(Arc<_::Chan<T>> c) : m_chan(std::move(c)) {}
 };
 
@@ -433,32 +493,26 @@ template <class T> Promise<Option<T>> Receiver<T>::recv() {
 /* ── Synchronous methods ───────────────────────────────────────────── */
 
 template <class T> Result<Void, TrySendError<T>> Sender<T>::try_send(T value) {
-  if (!m_chan) return err(TrySendError<T>{TrySendError<T>::Closed, std::move(value)});
-  if (m_chan->closed()) return err(TrySendError<T>{TrySendError<T>::Closed, std::move(value)});
-  if (!m_chan->m_tx.try_push(value))
-    return err(TrySendError<T>{TrySendError<T>::Full, std::move(value)});
+  if (!m_chan || !m_chan->try_push(value)) {
+    const auto kind = !m_chan || m_chan->closed() ? TrySendError<T>::Closed : TrySendError<T>::Full;
+    return err(TrySendError<T>{kind, std::move(value)});
+  }
 
   m_chan->m_rx_waker.wake(); // a parked receiver may now make progress
   return ok(Void{});
 }
 
 template <class T> void Sender<T>::close() {
-  if (!m_chan) return;
-  m_chan->m_closed.store(true, std::memory_order_release);
-
-  m_chan->wake_all_writers(); // suspended senders: fail fast
-  m_chan->m_rx_waker.wake();  // parked receiver: observe close
+  if (m_chan) m_chan->close();
 }
 
 template <class T> Result<T, TryRecvError> Receiver<T>::try_recv() {
   if (!m_chan) return err(TryRecvError::Closed);
 
-  auto v = m_chan->m_rx.try_pop();
-  if (v.is_some()) {
-    m_chan->wake_one_writer(); // a slot freed up (no-op when nobody parks)
-    return ok(std::move(v).unwrap());
-  }
-  return err(m_chan->closed() && m_chan->m_rx.empty() ? TryRecvError::Closed : TryRecvError::Empty);
+  _::ReceiveGuard guard(m_chan->m_receiving);
+  auto            v = m_chan->try_pop();
+  if (v.is_some()) return ok(std::move(v).unwrap());
+  return err(m_chan->drained() ? TryRecvError::Closed : TryRecvError::Empty);
 }
 
 /**
@@ -476,8 +530,8 @@ template <class T> Result<T, TryRecvError> Receiver<T>::try_recv() {
  * @endcode
  */
 template <class T> std::pair<Sender<T>, Receiver<T>> channel(size_t cap) {
-  auto [tx, rx] = list::channel<T>(cap);
-  auto chan     = Arc<_::Chan<T>>::make(std::move(tx), std::move(rx));
+  auto queue = list::channel<T>(cap);
+  auto chan  = Arc<_::Chan<T>>::make(std::move(queue.first), std::move(queue.second));
   return {Sender<T>(chan), Receiver<T>(std::move(chan))};
 }
 
@@ -498,20 +552,47 @@ template <class T> struct UnboundedChan {
   list::UnboundedTx<T> m_tx;
   list::UnboundedRx<T> m_rx;
 
-  AtomicPromiseWaker m_rx_waker;
+  loom::_::Atomic<bool> m_receiving{false};
+  AtomicPromiseWaker    m_rx_waker;
 
   xpp::loom::_::Atomic<size_t> m_sender_count{1};
-  xpp::loom::_::Atomic<bool>   m_closed{false};
+  xpp::loom::_::Atomic<size_t> m_receiver_count{1};
+
+  // Bit zero closes admission. Each accepted producer holds two units
+  // until its node is fully linked, including while constructing T.
+  xpp::loom::_::Atomic<size_t> m_writers{0};
 
   UnboundedChan(list::UnboundedTx<T> tx, list::UnboundedRx<T> rx)
       : m_tx(std::move(tx)), m_rx(std::move(rx)) {}
 
-  bool closed() const {
-    return m_closed.load(std::memory_order_acquire);
+  bool try_push(T &value) {
+    size_t writers = m_writers.load(std::memory_order_relaxed);
+    do {
+      if (writers & 1) return false;
+    } while (!m_writers.compare_exchange_weak(writers, writers + 2, std::memory_order_acq_rel));
+
+    struct Publish {
+      UnboundedChan &chan;
+      ~Publish() {
+        chan.m_writers.fetch_sub(2, std::memory_order_acq_rel);
+        chan.m_rx_waker.wake();
+      }
+    } publish{*this};
+    m_tx.push(std::move(value));
+    return true;
   }
 
-  void wake_one_writer() {} // senders never park (unbounded)
-  void wake_all_writers() {}
+  void close() {
+    if (!(m_writers.fetch_or(1, std::memory_order_acq_rel) & 1)) m_rx_waker.wake();
+  }
+
+  bool drained() const {
+    return m_writers.load(std::memory_order_acquire) == 1 && m_rx.empty();
+  }
+
+  Option<T> try_pop() {
+    return m_rx.try_pop();
+  }
 };
 
 } // namespace _
@@ -533,24 +614,39 @@ template <class T> class UnboundedReceiver;
  */
 template <class T> class UnboundedSender {
 public:
-  UnboundedSender(UnboundedSender &&) noexcept            = default;
-  UnboundedSender &operator=(UnboundedSender &&) noexcept = default;
-  UnboundedSender(const UnboundedSender &)                = default;
-  UnboundedSender &operator=(const UnboundedSender &)     = default;
+  UnboundedSender(UnboundedSender &&) noexcept = default;
+  UnboundedSender &operator=(UnboundedSender &&o) noexcept {
+    if (this != &o) {
+      drop();
+      m_chan = std::move(o.m_chan);
+    }
+    return *this;
+  }
+  UnboundedSender(const UnboundedSender &o) : m_chan(o.m_chan) {
+    if (m_chan) m_chan->m_sender_count.fetch_add(1, std::memory_order_relaxed);
+  }
+  UnboundedSender &operator=(const UnboundedSender &o) {
+    if (this != &o) {
+      drop();
+      m_chan = o.m_chan;
+      if (m_chan) m_chan->m_sender_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return *this;
+  }
   ~UnboundedSender() {
     drop();
   }
 
   /**
-   * @brief Send a value. Always succeeds — never blocks.
+   * @brief Send without blocking. Drops the value if closed.
    *
    * @param value The value to send (moved into the channel).
    */
   void send(T value);
 
   /**
-   * @brief Synchronous, non-blocking send. Always succeeds.
-   * @return true (unbounded send never fails due to capacity).
+   * @brief Synchronous, non-blocking send.
+   * @return false if closed.
    */
   bool try_send(T value);
 
@@ -572,7 +668,8 @@ private:
 /**
  * @brief Receiver for the unbounded MPSC channel. Move-only.
  *
- * Single-consumer. recv() may block when empty.
+ * One receive at a time. Polling a second recv() or calling try_recv()
+ * during a pending receive throws std::logic_error.
  *
  * @tparam T Value type.
  *
@@ -590,12 +687,14 @@ public:
 
   /** @brief Synchronous, non-blocking receive. */
   Option<T> try_recv() {
-    return m_chan ? m_chan->m_rx.try_pop() : xpp::none;
+    if (!m_chan) return xpp::none;
+    _::ReceiveGuard guard(m_chan->m_receiving);
+    return m_chan->try_pop();
   }
 
 private:
   template <class U> friend std::pair<UnboundedSender<U>, UnboundedReceiver<U>> channel();
-  Arc<_::UnboundedChan<T>>                                                      m_chan;
+  _::ReadEnd<_::UnboundedChan<T>>                                               m_chan;
   explicit UnboundedReceiver(Arc<_::UnboundedChan<T>> c) : m_chan(std::move(c)) {}
 };
 
@@ -610,22 +709,15 @@ template <class T> Promise<Option<T>> UnboundedReceiver<T>::recv() {
 /* ── UnboundedSender synchronous methods ──────────────────────────── */
 
 template <class T> void UnboundedSender<T>::send(T value) {
-  if (!m_chan) return;
-  m_chan->m_tx.push(std::move(value));
-  m_chan->m_rx_waker.wake(); // a parked receiver may now make progress
+  try_send(std::move(value));
 }
 
 template <class T> bool UnboundedSender<T>::try_send(T value) {
-  if (!m_chan) return false;
-  m_chan->m_tx.push(std::move(value));
-  m_chan->m_rx_waker.wake();
-  return true;
+  return m_chan && m_chan->try_push(value);
 }
 
 template <class T> void UnboundedSender<T>::close() {
-  if (!m_chan) return;
-  m_chan->m_closed.store(true, std::memory_order_release);
-  m_chan->m_rx_waker.wake(); // parked receiver: observe close
+  if (m_chan) m_chan->close();
 }
 
 /**
@@ -638,8 +730,8 @@ template <class T> void UnboundedSender<T>::close() {
  *         UnboundedReceiver<T> (move-only).
  */
 template <class T> std::pair<UnboundedSender<T>, UnboundedReceiver<T>> channel() {
-  auto [tx, rx] = list::unbounded_channel<T>();
-  auto chan     = Arc<_::UnboundedChan<T>>::make(std::move(tx), std::move(rx));
+  auto queue = list::unbounded_channel<T>();
+  auto chan  = Arc<_::UnboundedChan<T>>::make(std::move(queue.first), std::move(queue.second));
   return {UnboundedSender<T>(chan), UnboundedReceiver<T>(std::move(chan))};
 }
 

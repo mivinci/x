@@ -3,15 +3,8 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * util.h - xpp::io utility functions: read_all, copy.
- *
- * Template-based, duck-typed on read(void*, size_t) → Promise<ssize_t>
- * and write(const void*, size_t) → Promise<ssize_t>. No traits, no CRTP.
- *
- * C++20: coroutine + concept versions (clear compile errors).
- * C++11: struct + std::move(*this) fallback (zero heap alloc in combinator).
- *
- * Header-only.
+ * utils.h - Asynchronous byte transfers for readers and writers.
+ * Each operation owns one buffer and at most one outstanding child.
  */
 
 #ifndef XPP_IO_UTIL_H
@@ -19,7 +12,14 @@
 
 #include <sys/types.h>
 
+#if __cplusplus >= 202002L
+#include <concepts>
+#endif
 #include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/promise.h>
@@ -28,19 +28,9 @@
 namespace xpp {
 namespace io {
 
-namespace _ {
-
-/** @brief Default buffer size for I/O utilities (8KB, matches Rust). */
-constexpr size_t kBufSize = 8192;
-
-} // namespace _
-
 #if XPP_HAS_COROUTINES
-
-/* ═══ C++20 coroutine versions ══════════════════════════════════════ */
-
 /**
- * @brief Concept: R has read(void*, size_t) returning an awaitable type.
+ * @brief Concept: R has read(void*, size_t) returning Promise<ssize_t>.
  *
  * Satisfied by TcpStream, fs::File (cursor mode), and user-defined
  * types matching the signature. Used as a template constraint to
@@ -48,186 +38,186 @@ constexpr size_t kBufSize = 8192;
  */
 template <class R>
 concept AsyncReader = requires(R &r, void *buf, size_t len) {
-  { r.read(buf, len) };
+  { r.read(buf, len) } -> std::same_as<Promise<ssize_t>>;
 };
 
 /**
- * @brief Concept: W has write(const void*, size_t) returning an awaitable type.
+ * @brief Concept: W has write(const void*, size_t) returning Promise<ssize_t>.
  */
 template <class W>
 concept AsyncWriter = requires(W &w, const void *buf, size_t len) {
-  { w.write(buf, len) };
+  { w.write(buf, len) } -> std::same_as<Promise<ssize_t>>;
 };
 
 /** @brief Concept: T satisfies both AsyncReader and AsyncWriter. */
 template <class T>
 concept AsyncReadWriter = AsyncReader<T> && AsyncWriter<T>;
 
-/**
- * @brief Read the entire byte stream into a vector.
- *
- * @tparam R Reader type satisfying AsyncReader (e.g., TcpStream, fs::File)
- */
-template <AsyncReader R> Promise<Vec<uint8_t>> read_all(R &reader) {
-  Vec<uint8_t> result;
-  uint8_t      buf[8192];
-  while (true) {
-    ssize_t n = co_await reader.read(buf, sizeof(buf));
-    if (n <= 0) break;
-    for (ssize_t i = 0; i < n; i++)
-      result.push(buf[i]);
-  }
-  co_return result;
+#endif
+
+namespace _ {
+
+constexpr size_t kBufSize = 8192;
+
+template <class T, class Node, class... Args> Promise<T> operation(Args &&...args) {
+  return Promise<T>(xpp::_::OwnPromiseNode<T>(
+    xpp::_::promise::allocate<Node>(nullptr, std::forward<Args>(args)...)));
 }
 
-/**
- * @brief Copy all bytes from reader to writer.
- *
- * @tparam R Reader type satisfying AsyncReader
- * @tparam W Writer type satisfying AsyncWriter
- */
-template <AsyncReader R, AsyncWriter W> Promise<void> copy(R &reader, W &writer) {
-  uint8_t buf[_::kBufSize];
-  while (true) {
-    ssize_t n = co_await reader.read(buf, sizeof(buf));
-    if (n <= 0) co_return;
-    co_await writer.write(buf, static_cast<size_t>(n));
+// A wake can come from a sibling in all() or race(). Keep the pending
+// child across unrelated polls and start each read or write only once.
+class PendingIo {
+public:
+  template <class R>
+  Option<ssize_t> read(const PromiseContext &cx, R &reader, void *dst, size_t len) {
+    if (yield_if_busy(cx)) return none;
+    if (!m_node)
+      m_node =
+        xpp::_::_extract_node(reader.read(dst, len), "I/O operation returned an empty promise");
+    return poll(cx, len);
   }
-}
 
-#else // !XPP_HAS_COROUTINES
-
-#if XPP_FIBER
-
-/* ═══ C++11 + fiber: linear .await() loop ════════════════════════════
- *
- * With fiber support, .await() handles both suspend (inside a fiber)
- * and blocking X_RUN_ONCE (outside). The implementation is a plain
- * while loop — structurally identical to the C++20 coroutine version
- * but using .await() instead of co_await.
- *
- * No struct, no Shared, no std::move(*this) — just linear code.
- * ─────────────────────────────────────────────────────────────────── */
-
-template <class R> Promise<Vec<uint8_t>> read_all(R &reader) {
-  Vec<uint8_t> result;
-  uint8_t      buf[_::kBufSize];
-  while (true) {
-    ssize_t n = reader.read(buf, sizeof(buf)).await();
-    if (n <= 0) break;
-    for (ssize_t i = 0; i < n; i++)
-      result.push(buf[i]);
+  template <class W>
+  Option<ssize_t> write(const PromiseContext &cx, W &writer, const void *src, size_t len) {
+    if (yield_if_busy(cx)) return none;
+    if (!m_node)
+      m_node =
+        xpp::_::_extract_node(writer.write(src, len), "I/O operation returned an empty promise");
+    return poll(cx, len);
   }
-  return xpp::resolve(std::move(result));
-}
 
-template <class R, class W> Promise<void> copy(R &reader, W &writer) {
-  uint8_t buf[_::kBufSize];
-  while (true) {
-    ssize_t n = reader.read(buf, sizeof(buf)).await();
-    if (n <= 0) break;
-    writer.write(buf, static_cast<size_t>(n)).await();
+private:
+  // Even a copy from repeat() to sink() must give the scheduler a turn
+  // to run other tasks and deliver cancellation.
+  bool yield_if_busy(const PromiseContext &cx) {
+    if (m_completed < 64) return false;
+    m_completed = 0;
+    cx.waker().wake();
+    return true;
   }
-  return xpp::resolve();
-}
 
-#else // !XPP_FIBER
-
-/* ═══ C++11: struct+move fallback ════════════════════════════════════
- *
- * Replaces coroutine `while (true) { co_await ... }` loops with
- * struct + std::move(*this) recursive chaining.
- *
- * read_all accumulates into a vector — a single while loop with
- * tail-recursive .then(). copy chains two .then() levels: read → write
- * → recurse (read again).
- *
- * Trade-offs:
- *   - xpp::Arc for the 8KB buffer and vector (read_all). One heap
- *     alloc per call — same as the coroutine version's implicit
- *     allocation for the coroutine frame's local variables.
- *   - Reader/Writer captured by reference (&). Must outlive the promise
- *     chain — guaranteed because the caller holds them on stack while
- *     awaiting the result.
- *   - All .then() nodes are arena bump-allocated (promise_allocator.h),
- *     so the only heap costs are the Arc<State/Buf> allocations.
- * ═══════════════════════════════════════════════════════════════════ */
-
-/**
- * @brief Read the entire byte stream into a vector (C++11 fallback).
- *
- * ReadAllLoop holds a Arc<State> (8KB buf + result vector on heap)
- * and a reference to the reader. Each .then() iteration reads a chunk,
- * appends to the vector, and tail-recurses until n <= 0.
- *
- * @tparam R Duck-typed: R::read(void*, size_t) must return a then-able
- *           resolving to ssize_t. n <= 0 terminates the loop.
- */
-template <class R> Promise<Vec<uint8_t>> read_all(R &reader) {
-  struct State {
-    Vec<uint8_t> data;
-    uint8_t      buf[_::kBufSize];
-  };
-  auto state = xpp::Arc<State>::make();
-
-  struct ReadAllLoop {
-    R              &reader;
-    xpp::Arc<State> state;
-
-    Promise<Vec<uint8_t>> operator()() {
-      return reader.read(state->buf, sizeof(state->buf))
-        .then([self = std::move(*this)](ssize_t n) mutable {
-          if (n <= 0) return xpp::resolve(std::move(self.state->data));
-          for (ssize_t i = 0; i < n; i++)
-            self.state->data.push(self.state->buf[i]);
-          return self(); // tail-recursive via Promise chain
-        });
+  Option<ssize_t> poll(const PromiseContext &cx, size_t len) {
+    auto n = m_node->poll(cx);
+    if (n) {
+      ++m_completed;
+      m_node.reset();
+      if (n.unwrap() > 0 && static_cast<size_t>(n.unwrap()) > len)
+        throw std::logic_error("I/O operation exceeded the requested byte count");
+    } else {
+      m_completed = 0;
     }
-  };
+    return n;
+  }
 
-  return ReadAllLoop{reader, state}();
-}
+  xpp::_::OwnPromiseNode<ssize_t> m_node;
+  unsigned                        m_completed = 0;
+};
 
-/**
- * @brief Copy all bytes from reader to writer (C++11 fallback).
- *
- * CopyLoop chains two .then() levels per iteration: read a chunk →
- * write it → recurse. Uses a Arc<Buf> for the transfer buffer to
- * avoid moving 8KB through each .then() node. Terminates when read
- * returns n <= 0, returning a resolved Promise<void>.
- *
- * @tparam R Duck-typed: R::read(void*, size_t) → then-able<ssize_t>
- * @tparam W Duck-typed: W::write(const void*, size_t) → then-able<ssize_t>
- */
-template <class R, class W> Promise<void> copy(R &reader, W &writer) {
-  struct Buf {
-    uint8_t data[_::kBufSize];
-  };
-  auto buf = xpp::Arc<Buf>::make();
+struct Buffer {
+  uint8_t data[kBufSize];
+  size_t  pos = 0;
+  size_t  end = 0;
 
-  struct CopyLoop {
-    R            &reader;
-    W            &writer;
-    xpp::Arc<Buf> buf;
-
-    Promise<void> operator()() {
-      return reader.read(buf->data, sizeof(buf->data))
-        .then([self = std::move(*this)](ssize_t n) mutable {
-          if (n <= 0) return xpp::resolve();
-          return self.writer.write(self.buf->data, static_cast<size_t>(n))
-            .then([self = std::move(self)](ssize_t) mutable {
-              return self(); // tail-recursive read loop
-            });
-        });
+  // Advance after every successful write. If a later write fails or is
+  // cancelled, the next flush starts at the first unsent byte.
+  template <class W> bool flush(const PromiseContext &cx, PendingIo &pending, W &writer) {
+    while (pos < end) {
+      auto n = pending.write(cx, writer, data + pos, end - pos);
+      if (!n) return false;
+      if (n.unwrap() <= 0)
+        throw std::runtime_error("write made no progress (" + std::to_string(n.unwrap()) + ")");
+      pos += static_cast<size_t>(n.unwrap());
     }
-  };
+    pos = end = 0;
+    return true;
+  }
+};
 
-  return CopyLoop{reader, writer, buf}();
+// Buffered readers and writers share storage with their pending operations.
+// Release the slot before invoking the next continuation, or on cancellation.
+template <class Inner, class Pointer> struct BufferedIo final : xpp::_::PromiseNode<ssize_t> {
+  BufferedIo(const Arc<Inner> &inner, Pointer data, size_t len)
+      : inner(inner), data(data), len(len) {}
+
+  ~BufferedIo() {
+    if (inner->active == this) inner->active = nullptr;
+  }
+
+  Option<ssize_t> poll(const PromiseContext &cx) override {
+    if (inner->active && inner->active != this)
+      throw std::logic_error("another buffered I/O operation is pending");
+    inner->active = this;
+    auto n        = inner->transfer(cx, pending, data, len);
+    if (n) inner->active = nullptr;
+    return n;
+  }
+
+  Arc<Inner> inner;
+  Pointer    data;
+  size_t     len;
+  PendingIo  pending;
+};
+
+template <class R> struct ReadAll final : xpp::_::PromiseNode<Vec<uint8_t>> {
+  explicit ReadAll(R &reader) : reader(reader) {}
+
+  Option<Vec<uint8_t>> poll(const PromiseContext &cx) override {
+    while (true) {
+      auto n = pending.read(cx, reader, data, sizeof(data));
+      if (!n) return none;
+      if (n.unwrap() <= 0) return std::move(result);
+      for (ssize_t i = 0; i < n.unwrap(); ++i)
+        result.push(data[i]);
+    }
+  }
+
+  R           &reader;
+  Vec<uint8_t> result;
+  uint8_t      data[kBufSize];
+  PendingIo    pending;
+};
+
+template <class R, class W> struct Copy final : xpp::_::PromiseNode<void> {
+  Copy(R &reader, W &writer) : reader(reader), writer(writer) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    while (buffer.flush(cx, pending, writer)) {
+      auto n = pending.read(cx, reader, buffer.data, sizeof(buffer.data));
+      if (!n) return none;
+      if (n.unwrap() == 0) return Void{};
+      if (n.unwrap() < 0)
+        throw std::runtime_error("copy read failed (" + std::to_string(n.unwrap()) + ")");
+      buffer.end = static_cast<size_t>(n.unwrap());
+    }
+    return none;
+  }
+
+  R        &reader;
+  W        &writer;
+  Buffer    buffer;
+  PendingIo pending;
+};
+
+} // namespace _
+
+/// Collect bytes until EOF or a negative read. The reader must outlive the promise.
+template <class R>
+#if XPP_HAS_COROUTINES
+  requires AsyncReader<R>
+#endif
+Promise<Vec<uint8_t>> read_all(R &reader) {
+  return _::operation<Vec<uint8_t>, _::ReadAll<R>>(reader);
 }
 
-#endif // XPP_FIBER
-
-#endif // XPP_HAS_COROUTINES
+/// Copy until EOF, retrying short writes. A negative read or a nonpositive
+/// write throws std::runtime_error. Both endpoints are borrowed until completion.
+template <class R, class W>
+#if XPP_HAS_COROUTINES
+  requires AsyncReader<R> && AsyncWriter<W>
+#endif
+Promise<void> copy(R &reader, W &writer) {
+  return _::operation<void, _::Copy<R, W>>(reader, writer);
+}
 
 } // namespace io
 } // namespace xpp

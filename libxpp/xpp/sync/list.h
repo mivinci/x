@@ -6,7 +6,7 @@
  * list.h - xpp::sync::list: lock-free MPSC queues.
  *
  * Bounded variant (channel(cap)):
- *   Pre-allocated ring buffer. push() is lock-free via fetch_add(CAS).
+ *   Pre-allocated ring buffer. Producers reserve capacity with CAS.
  *   Values stored inline, zero per-push allocation.
  *
  * Unbounded variant (unbounded_channel()):
@@ -21,6 +21,8 @@
 #define XPP_SYNC_LIST_H
 
 #include <cstddef>
+#include <limits>
+#include <memory>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -51,14 +53,20 @@ namespace _ {
 template <class T> struct Core {
   struct Slot {
     loom::_::Atomic<bool> ready{false}; ///< Set by producer when write completes.
-    T                     data;
-    Slot() = default;
+    Option<T>             data;         ///< Empty slots need no default-constructed T.
   };
 
-  Slot                   *m_buf;      ///< Pre-allocated slot array.
-  size_t                  m_cap;      ///< Maximum number of in-flight values.
-  loom::_::Atomic<size_t> m_wpos{0};  ///< Next write position (CAS'd by producers).
-  loom::_::Atomic<size_t> m_count{0}; ///< Number of values currently in the buffer.
+  Slot                   *m_buf;     ///< Pre-allocated slot array.
+  size_t                  m_cap;     ///< Maximum number of in-flight values.
+  loom::_::Atomic<size_t> m_wpos{0}; ///< Next write position (CAS'd by producers).
+  // Closing and reserving a slot must be ordered by a single CAS. An
+  // admitted writer keeps the queue non-empty until its slot is read.
+  static constexpr size_t Closed = size_t(1) << (std::numeric_limits<size_t>::digits - 1);
+  loom::_::Atomic<size_t> m_count{0}; // reserved slots plus the closed bit
+
+  size_t count() const {
+    return m_count.load(std::memory_order_acquire) & ~Closed;
+  }
 
   /** @brief Allocate and default-construct `cap` slots. */
   Core(size_t cap) : m_buf(new Slot[cap]), m_cap(cap) {}
@@ -91,38 +99,39 @@ public:
   /**
    * @brief Try to push a value into the buffer.
    *
-   * @param value The value to enqueue (moved in on success).
-   * @return `true` if the value was enqueued, `false` if the buffer
-   *         is full (m_count >= m_cap).
-   *
-   * Lock-free via fetch_add on m_wpos. A `ready` flag per slot
-   * ensures the consumer never observes a partially-written value.
-   */
-  /**
-   * @brief Try to push a value into the buffer.
-   *
    * @param value Reference to the value to enqueue. Only moved on success.
    *        If this returns false, the value is untouched and can be retried.
-   * @return true if the value was enqueued, false if the buffer is full.
+   * @return true if enqueued, false if the buffer is full or closed.
    *
    * Lock-free via fetch_add on m_wpos. A `ready` flag per slot
    * ensures the consumer never observes a partially-written value.
    */
   bool try_push(T &value) {
-    // Atomically claim a capacity slot. If the old count was at or above
-    // capacity, the buffer is full and we undo the claim.
-    auto  *c  = m_core.get();
-    size_t c0 = c->m_count.fetch_add(1, std::memory_order_acquire);
-    if (c0 >= c->m_cap) {
-      c->m_count.fetch_sub(1, std::memory_order_relaxed);
-      return false;
-    }
+    // A failed push must never publish a phantom slot. In particular the
+    // consumer can drain the ring while several producers observe it full.
+    auto  *c     = m_core.get();
+    size_t count = c->m_count.load();
+    do {
+      if (count >= c->m_cap) return false;
+    } while (!c->m_count.compare_exchange_weak(count, count + 1));
 
     size_t w   = c->m_wpos.fetch_add(1, std::memory_order_acq_rel);
     size_t idx = w % c->m_cap;
 
     auto &s = c->m_buf[idx];
-    s.data  = std::move(value);
+    try {
+      s.data = std::move(value);
+    } catch (...) {
+      // Rewind only while this is still the last reservation. A later
+      // producer may already have published the next slot. In that case
+      // publish an empty slot so the consumer can advance past this one.
+      size_t next = w + 1;
+      if (c->m_wpos.compare_exchange_strong(next, w))
+        c->m_count.fetch_sub(1);
+      else
+        s.ready.store(true, std::memory_order_release);
+      throw;
+    }
     s.ready.store(true, std::memory_order_release);
     return true;
   }
@@ -134,7 +143,16 @@ public:
 
   /** @brief Current number of buffered values. */
   size_t count() const {
-    return m_core->m_count.load(std::memory_order_acquire);
+    return m_core->count();
+  }
+
+  /// Prevent further reservations. Existing values remain readable.
+  bool close() {
+    return !(m_core->m_count.fetch_or(_::Core<T>::Closed) & _::Core<T>::Closed);
+  }
+
+  bool closed() const {
+    return (m_core->m_count.load() & _::Core<T>::Closed) != 0;
   }
 
 private:
@@ -167,45 +185,42 @@ public:
    *
    * @return The value if available, `none` if the buffer is empty.
    *
-   * Spins briefly on the slot's `ready` flag if a producer has claimed
-   * the slot but not yet finished writing. The spin is bounded because
-   * writes are just a move + store.
+   * A reserved slot becomes readable when its producer publishes it.
    */
   xpp::Option<T> try_pop() {
-    auto *c = m_core.get();
-    if (c->m_count.load(std::memory_order_acquire) == 0) return xpp::none;
+    return try_pop([] {});
+  }
 
-    size_t idx = m_rpos % c->m_cap;
-    auto  &s   = c->m_buf[idx];
+  // Return capacity for each slot consumed, including a failed write or
+  // a value whose move out of the queue throws. The channel uses the hook
+  // to wake one blocked writer per freed slot.
+  template <class OnRelease> xpp::Option<T> try_pop(OnRelease on_release) {
+    auto &core = *m_core;
+    while (core.count()) {
+      auto &slot = core.m_buf[m_rpos % core.m_cap];
+      if (!slot.ready.load(std::memory_order_acquire)) return xpp::none;
 
-    // Spin briefly while producer finishes writing the slot.
-    // Production writes are just move + store (nanoseconds).
-    // The pause hint reduces power on SMT siblings during spin.
-    while (!s.ready.load(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-      __asm__ __volatile__("pause" ::: "memory");
-#elif defined(__aarch64__)
-      __asm__ __volatile__("yield" ::: "memory");
-#endif
+      struct Release {
+        typename _::Core<T>::Slot &slot;
+        _::Core<T>                &core;
+        size_t                    &position;
+        OnRelease                 &notify;
+        ~Release() {
+          slot.data = xpp::none;
+          slot.ready.store(false, std::memory_order_relaxed);
+          ++position;
+          core.m_count.fetch_sub(1);
+          notify();
+        }
+      } release{slot, core, m_rpos, on_release};
+      if (slot.data) return std::move(slot.data);
     }
-
-    T val = std::move(s.data);
-    // Replace the moved-from value with a default-constructed T so the slot
-    // holds a valid, empty object. Core's destructor will call ~T() again
-    // via delete[] — calling ~T() on the moved-from object here would be a
-    // double destructor (UB for non-trivially-destructible types like Bytes,
-    // whose Option<Arc<Impl>> member would dec a refcount on already-freed
-    // memory).
-    new (&s.data) T();
-    s.ready.store(false, std::memory_order_relaxed);
-    ++m_rpos;
-    c->m_count.fetch_sub(1, std::memory_order_release);
-    return xpp::some(std::move(val));
+    return xpp::none;
   }
 
   /** @brief True if no values are currently buffered. */
   bool empty() const {
-    return m_core->m_count.load(std::memory_order_acquire) == 0;
+    return m_core->count() == 0;
   }
 
 private:
@@ -225,6 +240,7 @@ private:
  * @return A pair of Tx<T> (cloneable) and Rx<T> (move-only).
  */
 template <class T> std::pair<Tx<T>, Rx<T>> channel(size_t cap) {
+  XPP_ASSERT(cap > 0 && cap < _::Core<T>::Closed, "invalid bounded channel capacity");
   auto core = Arc<_::Core<T>>::make(cap);
   return {Tx<T>(core), Rx<T>(std::move(core))};
 }
@@ -343,17 +359,21 @@ public:
     auto *next = head->next.load(std::memory_order_acquire);
     if (!next) {
       auto *expected = head;
-      if (!m_core->m_tail.compare_exchange_strong(expected, nullptr, std::memory_order_release)) {
-        while (!(next = head->next.load(std::memory_order_acquire))) {}
+      if (m_core->m_tail.compare_exchange_strong(expected, nullptr, std::memory_order_release)) {
+        // A producer may already have installed a new head after observing
+        // the empty tail. Only clear the head we actually removed.
+        m_core->m_head.compare_exchange_strong(expected, nullptr, std::memory_order_release);
+      } else {
+        // A producer has claimed the tail but has not linked its node.
+        // Leave the head intact. Publication wakes a pending receiver.
+        return xpp::none;
       }
-      m_core->m_head.store(next, std::memory_order_release);
     } else {
       m_core->m_head.store(next, std::memory_order_release);
     }
 
-    T val = std::move(head->data);
-    delete head;
-    return xpp::some(std::move(val));
+    std::unique_ptr<typename UnboundedCore<T>::Node> removed(head);
+    return xpp::some(std::move(removed->data));
   }
 
   /** @brief True if the list has no nodes. */

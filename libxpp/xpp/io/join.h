@@ -5,12 +5,14 @@
  *
  * join.h - xpp::io::join(): combine a reader and writer into one type.
  *
- * Joins an AsyncReader and AsyncWriter into a single type satisfying
- * both concepts. Useful when you have separate read/write halves
+ * Joins a reader and writer into a single type satisfying both the
+ * AsyncReader and AsyncWriter concepts in C++20. Useful when you have
+ * separate read/write halves
  * (e.g., from simplex, or separate TcpStreams for each direction).
  *
- * C++20 (depends on concepts from util.h). No coroutines needed —
- * read/write simply forward to the inner reader/writer.
+ * C++11-compatible duck typing; C++20 builds additionally gain concept
+ * constraints on the template parameters. No coroutines needed —
+ * read/write forward to the inner reader/writer.
  */
 #ifndef XPP_IO_JOIN_H
 #define XPP_IO_JOIN_H
@@ -19,15 +21,28 @@
 
 #include <utility>
 
+#include <xpp/compiler.h>
 #include <xpp/promise.h>
+
+#if XPP_HAS_COROUTINES
+#include <xpp/io/utils.h>
+#endif
 
 namespace xpp {
 namespace io {
 
+#if XPP_HAS_COROUTINES
+#define XPP_IO_JOIN_READ_CONSTRAINT(R)  AsyncReader R
+#define XPP_IO_JOIN_WRITE_CONSTRAINT(W) AsyncWriter W
+#else
+#define XPP_IO_JOIN_READ_CONSTRAINT(R)  class R
+#define XPP_IO_JOIN_WRITE_CONSTRAINT(W) class W
+#endif
+
 /** @brief Combines a reader and writer into a single bidirectional type.
  *  @tparam R Reader type satisfying AsyncReader.
  *  @tparam W Writer type satisfying AsyncWriter. */
-template <class R, class W> class Join {
+template <XPP_IO_JOIN_READ_CONSTRAINT(R), XPP_IO_JOIN_WRITE_CONSTRAINT(W)> class Join {
 public:
   /** @brief Construct from a reader and writer.
    *  @param reader Reader half (moved in).
@@ -71,9 +86,13 @@ private:
 };
 
 /** @brief Join a reader and writer into a single bidirectional type. */
-template <class R, class W> Join<R, W> join(R reader, W writer) {
+template <XPP_IO_JOIN_READ_CONSTRAINT(R), XPP_IO_JOIN_WRITE_CONSTRAINT(W)>
+Join<R, W> join(R reader, W writer) {
   return Join<R, W>(std::move(reader), std::move(writer));
 }
+
+#undef XPP_IO_JOIN_READ_CONSTRAINT
+#undef XPP_IO_JOIN_WRITE_CONSTRAINT
 
 } // namespace io
 } // namespace xpp

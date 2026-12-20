@@ -58,6 +58,18 @@ public:
   }
 };
 
+/// A completion-only channel uses the zero-argument resolver.
+template <> class Sender<void> {
+  PromiseResolver<void> m_resolver;
+
+public:
+  explicit Sender(PromiseResolver<void> r) : m_resolver(std::move(r)) {}
+
+  void send() {
+    m_resolver.resolve();
+  }
+};
+
 /**
  * @brief The receiving half of a oneshot channel.
  *
@@ -91,7 +103,7 @@ public:
    * int val = co_await std::move(rx).recv();
    * @endcode
    */
-  auto recv() && {
+  Promise<T> recv() && {
     return std::move(m_p);
   }
 };
@@ -113,8 +125,8 @@ public:
  * @endcode
  */
 template <class T> std::pair<Sender<T>, Receiver<T>> channel() {
-  auto [p, r] = xpp::async<T>();
-  return {Sender<T>(std::move(r)), Receiver<T>(std::move(p))};
+  auto pending = xpp::async<T>();
+  return {Sender<T>(std::move(pending.second)), Receiver<T>(std::move(pending.first))};
 }
 
 } // namespace oneshot

@@ -9,10 +9,16 @@
 
 #include <cstring>
 #include <fstream>
+#include <future>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/promise.h>
+#include <xpp/promise_combinators.h>
 
 /* ── Test fixture: create temp file ────────────────────────────────── */
 
@@ -37,6 +43,114 @@ protected:
     f << content;
   }
 };
+
+TEST_F(FsFileTest, CancellingLosingRequestRetiresItBeforeBufferReuse) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  write_file("abcdef");
+  auto file = xpp::fs::File::open(m_path.c_str()).await();
+  for (int i = 0; i < 64; ++i) {
+    char buf[6];
+    auto read = file.read(buf, sizeof(buf), 0);
+    auto race = xpp::race(std::move(read), xpp::resolve(static_cast<ssize_t>(-2)));
+    EXPECT_EQ(race.await(), -2);
+  }
+  loop.run();
+}
+
+TEST_F(FsFileTest, UnboundSubmissionFailsWithoutWaiting) {
+  ASSERT_EQ(xEventLoopCurrent(), nullptr);
+  EXPECT_THROW(xpp::fs::stat(m_path.c_str()).await(), std::runtime_error);
+}
+
+TEST_F(FsFileTest, RequestOutlivingLoopObservesCancellation) {
+  xpp::Promise<xpp::fs::Stat> pending;
+  {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    pending = xpp::fs::stat(std::string(m_path).c_str());
+  }
+  EXPECT_THROW(pending.await(), xpp::TaskCancelled);
+}
+
+TEST_F(FsFileTest, RemoteDropCanRaceCompletion) {
+  write_file("abc");
+  xpp::EventLoop                           loop;
+  xpp::WaitScope                           scope(loop);
+  std::vector<xpp::Promise<xpp::fs::File>> pending;
+  for (int i = 0; i < 64; ++i)
+    pending.push_back(xpp::fs::File::open(std::string(m_path).c_str()));
+  std::thread drop([&] { pending.clear(); });
+  loop.run();
+  drop.join();
+}
+
+TEST_F(FsFileTest, QueuedWorkerKeepsOriginalFileAfterHandleCloses) {
+  write_file("original");
+  xTaskGroupConf conf{1, 0};
+  auto           group = xTaskGroupCreate(&conf);
+  ASSERT_NE(group, nullptr);
+  auto loop = xEventLoopCreateWithGroup(group);
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  std::promise<void> release;
+  auto               ready   = release.get_future();
+  auto               blocker = xTaskSubmit(
+    group,
+    [](void *arg) -> void               *{
+      static_cast<std::future<void> *>(arg)->wait();
+      return nullptr;
+    },
+    &ready);
+  EXPECT_NE(blocker, nullptr);
+  xpp::Promise<std::string> content;
+  {
+    auto file = xpp::fs::File::from_raw_fd(::open(m_path.c_str(), O_RDONLY));
+    EXPECT_TRUE(file.is_open());
+    content = file.read_to_string();
+  }
+  release.set_value();
+  EXPECT_EQ(content.await(), "original");
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  xTaskGroupDestroy(group);
+}
+
+TEST_F(FsFileTest, FreeWriteCopiesInputBeforeOpeningFile) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  std::string    data(300, 'x');
+  auto           pending = xpp::fs::write(m_path.c_str(), data.data(), data.size());
+  data.assign(data.size(), 'y');
+  pending.await();
+  auto file = xpp::fs::File::open(m_path.c_str()).await();
+  EXPECT_EQ(file.read_to_string().await(), std::string(300, 'x'));
+}
+
+TEST_F(FsFileTest, FailedWritesCannotReportSuccess) {
+  xpp::EventLoop    loop;
+  xpp::WaitScope    scope(loop);
+  const std::string invalid = m_path + "/child";
+  EXPECT_THROW(xpp::fs::write(invalid.c_str(), "a", 1).await(), std::runtime_error);
+  auto file = xpp::fs::File::open(m_path.c_str()).await();
+  ASSERT_TRUE(file.is_open());
+  EXPECT_THROW(file.write_all("a", 1).await(), std::system_error);
+  EXPECT_THROW(file.write_all(nullptr, 1), std::invalid_argument);
+  file.close().await();
+  EXPECT_THROW(file.write_all("a", 1), std::system_error);
+  EXPECT_THROW(file.sync_all(), std::system_error);
+}
+
+TEST_F(FsFileTest, VoidOperationsReportWorkerFailure) {
+  xpp::EventLoop    loop;
+  xpp::WaitScope    scope(loop);
+  const std::string invalid = m_path + "/child";
+  EXPECT_THROW(xpp::fs::create_dir(m_path.c_str()).await(), std::runtime_error);
+  EXPECT_THROW(xpp::fs::remove_dir(m_path.c_str()).await(), std::runtime_error);
+  EXPECT_THROW(xpp::fs::remove_file(invalid.c_str()).await(), std::runtime_error);
+  EXPECT_THROW(xpp::fs::rename(m_path.c_str(), invalid.c_str()).await(), std::runtime_error);
+  EXPECT_TRUE(xpp::fs::exists(m_path.c_str()).await());
+}
 
 /* ── Open / read ───────────────────────────────────────────────────── */
 

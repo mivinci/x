@@ -5,10 +5,12 @@
  *
  * broadcast_test.cpp — Tests for xpp::sync::broadcast.
  */
+#include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
+#include <xpp/spawn.h>
 #include <xpp/sync/broadcast.h>
 
 using namespace xpp::sync::broadcast;
@@ -158,4 +160,87 @@ TEST(BroadcastMtTest, MultipleWorkerSenders) {
   recver().await();
   t1.join();
   t2.join();
+}
+
+TEST(BroadcastTest, PendingRecvFollowsMovedReceiver) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel<int>(4);
+  auto pending  = rx.recv();
+  auto moved    = std::move(rx);
+  ASSERT_TRUE(tx.try_send(2).is_ok());
+  EXPECT_EQ(pending.await().unwrap(), 2);
+  EXPECT_TRUE(moved.try_recv().is_err());
+}
+
+TEST(BroadcastTest, SynchronousAndPendingReadsShareTheCursorAcrossMoves) {
+  auto [tx, first] = channel<int>(4);
+  auto second      = tx.subscribe();
+  ASSERT_TRUE(tx.try_send(1).is_ok());
+  EXPECT_EQ(first.try_recv().unwrap(), 1);
+  auto pending   = first.recv();
+  auto abandoned = second.recv();
+  second         = std::move(first);
+  EXPECT_EQ(tx.receiver_count(), 1u);
+  EXPECT_EQ(abandoned.await().unwrap_err(), RecvError::Closed);
+  ASSERT_TRUE(tx.try_send(2).is_ok());
+  ASSERT_TRUE(tx.try_send(3).is_ok());
+  EXPECT_EQ(pending.await().unwrap(), 2);
+  EXPECT_EQ(second.try_recv().unwrap(), 3);
+  EXPECT_EQ(second.try_recv().unwrap_err(), TryRecvError::Empty);
+}
+
+TEST(BroadcastTest, PendingRecvEndsWhenReceiverDropped) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel<int>(4);
+  xpp::Promise<xpp::Result<int, RecvError>> pending;
+  {
+    auto dropped = tx.subscribe();
+    pending      = dropped.recv();
+  }
+  ASSERT_TRUE(tx.try_send(2).is_ok());
+  EXPECT_TRUE(pending.await().is_err());
+}
+
+TEST(BroadcastTest, LargeValuesRemainReadableForEveryReceiver) {
+  auto [tx, first]         = channel<std::string>(4);
+  auto              second = tx.subscribe();
+  const std::string text(260, 'L');
+  ASSERT_TRUE(tx.try_send(text).is_ok());
+  EXPECT_EQ(first.try_recv().unwrap(), text);
+  EXPECT_EQ(second.try_recv().unwrap(), text);
+  // Evict old entries and leave unread heap-backed strings in the ring.
+  for (int i = 0; i < 10; ++i)
+    EXPECT_TRUE(tx.try_send(text).is_ok());
+}
+
+TEST(BroadcastTest, DropAndLagWakeAlreadyRegisteredReceivers) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [tx, rx] = channel<int>(1);
+  auto other    = tx.subscribe();
+  auto first    = xpp::spawn(rx.recv());
+  auto second   = xpp::spawn(other.recv());
+  loop.run(xpp::RunMode::NoWait);
+  { auto dropped = std::move(other); }
+  EXPECT_EQ(second.await().unwrap_err(), RecvError::Closed);
+  ASSERT_TRUE(tx.try_send(1).is_ok());
+  ASSERT_TRUE(tx.try_send(2).is_ok());
+  EXPECT_EQ(first.await().unwrap_err(), RecvError::Lagged);
+  EXPECT_EQ(rx.try_recv().unwrap(), 2);
+  auto closing = xpp::spawn(rx.recv());
+  loop.run(xpp::RunMode::NoWait);
+  tx.close();
+  EXPECT_EQ(closing.await().unwrap_err(), RecvError::Closed);
+}
+
+TEST(BroadcastTest, CanResubscribeAfterAllReceiversDrop) {
+  auto [tx, first] = channel<int>(4);
+  { auto dropped = std::move(first); }
+  EXPECT_TRUE(tx.try_send(1).is_err());
+
+  auto second = tx.subscribe();
+  ASSERT_TRUE(tx.try_send(2).is_ok());
+  EXPECT_EQ(second.try_recv().unwrap(), 2);
 }

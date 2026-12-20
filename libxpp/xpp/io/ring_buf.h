@@ -5,70 +5,127 @@
  *
  * ring_buf.h - xpp::io::_::RingBuf: shared ring buffer for pipes.
  *
- * Extracted from simplex.h and duplex.h. Both use the same circular
- * buffer pattern — this header provides the common data + helpers.
- * Waiter management (PromiseResolver read/write waiters) is also
- * included because the wake-reader-on-write / wake-writer-on-read
- * pattern is identical in both pipe types.
- *
- * Internal header — do not include directly.
+ * One loop owns each pipe. A pending operation retains its storage
+ * and unregisters its waker on cancellation.
  */
 
 #ifndef XPP_IO_RING_BUF_H
 #define XPP_IO_RING_BUF_H
 
+#include <sys/types.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 
-#include <xpp/vec.h>
-
+#include <xpp/arc.h>
+#include <xpp/io/utils.h>
 #include <xpp/promise.h>
+#include <xpp/vec.h>
 
 namespace xpp {
 namespace io {
 namespace _ {
 
-/**
- * @brief Circular byte buffer with read/write waiter slots.
- *
- * Pure data — no coroutine dependency. Used internally by simplex()
- * and duplex() pipes. The buffer capacity is fixed at construction.
- *
- * Read/write operations handle wrap-around with two memcpy calls.
- * Callers are responsible for checking availability before calling
- * do_read/do_write — these methods assume the caller has verified
- * that count > 0 (for read) or count < size (for write).
- */
 struct RingBuf {
-  Vec<uint8_t>          buf;            // Underlying byte storage.
-  size_t                rpos   = 0;     // Next read position (circular).
-  size_t                wpos   = 0;     // Next write position (circular).
-  size_t                count  = 0;     // Bytes currently buffered.
-  bool                  closed = false; // Whether the write end is closed.
-  PromiseResolver<void> read_waiter;    // Resolves when data becomes available.
-  PromiseResolver<void> write_waiter;   // Resolves when space becomes available.
+  struct Waiter {
+    Option<PromiseWaker> waker;
+    void                 wake() {
+      if (waker) waker.take().unwrap().wake();
+    }
+  };
 
-  explicit RingBuf(size_t size) { buf.resize(size, static_cast<uint8_t>(0)); }
+  Vec<uint8_t> buf;
+  size_t       rpos   = 0;
+  size_t       wpos   = 0;
+  size_t       count  = 0;
+  bool         closed = false;
+  Waiter      *reader = nullptr;
+  Waiter      *writer = nullptr;
 
-  /** @brief Read up to @p len bytes into @p dst. Returns bytes copied. */
+  explicit RingBuf(size_t size) {
+    if (!size) throw std::invalid_argument("pipe capacity must be positive");
+    buf.resize(size, static_cast<uint8_t>(0));
+  }
+
   size_t do_read(void *dst, size_t len) noexcept;
-
-  /** @brief Write up to @p len bytes from @p src. Returns bytes copied. */
   size_t do_write(const void *src, size_t len) noexcept;
 
-  /** @brief Wake the pending read waiter if any. */
-  void wake_reader() noexcept;
-
-  /** @brief Wake the pending write waiter if any. */
-  void wake_writer() noexcept;
-
-  /** @brief Wake both waiters (used by close). */
-  void wake_all() noexcept;
+  void close() {
+    if (closed) return;
+    closed = true;
+    if (reader) reader->wake();
+    if (writer) writer->wake();
+  }
 };
 
-/* ── Inline implementations ─────────────────────────────────────── */
+// Keep the registration until the scheduled poll has taken the bytes
+// or space. A second operation cannot replace the first one's waker.
+template <class Owner> struct PipeOperation : xpp::_::PromiseNode<ssize_t>, RingBuf::Waiter {
+  PipeOperation(const Arc<Owner> &owner, RingBuf &ring, RingBuf::Waiter *&slot)
+      : owner(owner), ring(ring), slot(slot) {}
+
+  ~PipeOperation() {
+    if (slot == this) slot = nullptr;
+  }
+
+  Option<ssize_t> poll(const PromiseContext &cx) final {
+    if (slot && slot != this) throw std::logic_error("pipe already has a waiter in this direction");
+    auto result = transfer();
+    if (result) {
+      slot  = nullptr;
+      waker = none;
+    } else {
+      waker = cx.waker();
+      slot  = this;
+    }
+    return result;
+  }
+
+  virtual Option<ssize_t> transfer() = 0;
+  Arc<Owner>              owner;
+  RingBuf                &ring;
+  RingBuf::Waiter       *&slot;
+};
+
+template <class Owner> struct PipeRead final : PipeOperation<Owner> {
+  PipeRead(const Arc<Owner> &owner, RingBuf &ring, void *dst, size_t len)
+      : PipeOperation<Owner>(owner, ring, ring.reader), dst(dst), len(len) {}
+
+  Option<ssize_t> transfer() override {
+    auto &ring = this->ring;
+    if (!ring.count) {
+      if (ring.closed) return 0;
+      return none;
+    }
+    size_t n = ring.do_read(dst, len);
+    if (ring.writer) ring.writer->wake();
+    return static_cast<ssize_t>(n);
+  }
+
+  void  *dst;
+  size_t len;
+};
+
+template <class Owner> struct PipeWrite final : PipeOperation<Owner> {
+  PipeWrite(const Arc<Owner> &owner, RingBuf &ring, const void *src, size_t len)
+      : PipeOperation<Owner>(owner, ring, ring.writer), src(src), len(len) {}
+
+  Option<ssize_t> transfer() override {
+    auto &ring = this->ring;
+    if (ring.closed) return -1;
+    size_t available = ring.buf.len() - ring.count;
+    if (!available) return none;
+    size_t n = ring.do_write(src, len < available ? len : available);
+    if (ring.reader) ring.reader->wake();
+    return static_cast<ssize_t>(n);
+  }
+
+  const void *src;
+  size_t      len;
+};
 
 inline size_t RingBuf::do_read(void *dst, size_t len) noexcept {
   size_t n     = len < count ? len : count;
@@ -102,25 +159,6 @@ inline size_t RingBuf::do_write(const void *src, size_t len) noexcept {
   }
   count += len;
   return len;
-}
-
-inline void RingBuf::wake_reader() noexcept {
-  if (read_waiter.is_pending()) {
-    auto r = std::move(read_waiter);
-    r.resolve();
-  }
-}
-
-inline void RingBuf::wake_writer() noexcept {
-  if (write_waiter.is_pending()) {
-    auto w = std::move(write_waiter);
-    w.resolve();
-  }
-}
-
-inline void RingBuf::wake_all() noexcept {
-  wake_reader();
-  wake_writer();
 }
 
 } // namespace _

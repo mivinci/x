@@ -5,10 +5,9 @@
  *
  * tcp.h - xpp::net::TcpStream and TcpListener: Promise-based async TCP.
  *
- * TcpStream wraps xTcpConn + AsyncFd. recv/send use io::read/write
- * (fast-path syscall + EAGAIN readiness wait). accept() uses
- * adapt(); connect() uses async() + self-delete (xTcpConnect has no
- * cancel API, adapter must outlive the Promise).
+ * A listener and its single pending accept follow the owner event loop.
+ * Managed connects resolve synchronous failures and reclaim their resolver
+ * on completion or shutdown.
  *
  * C++11-compatible. Header-only.
  */
@@ -16,20 +15,19 @@
 #ifndef XPP_NET_TCP_H
 #define XPP_NET_TCP_H
 
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
-#include <cstdlib>
-#include <cstring>
+#include <exception>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
-#include <xpp/arc.h>
-#include <xpp/handle.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
@@ -37,23 +35,16 @@
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
-#include <xpp/promise_utils.h>
-#include <xpp/rc.h>
 #include <xpp/result.h>
 
 #include <x/base/error.h>
 #include <x/base/event.h>
-#include <x/net/dns.h>
 #include <x/net/tcp.h>
 
 namespace xpp {
 namespace net {
 
 /* ── TcpStream ───────────────────────────────────────────────────────── */
-
-namespace _ {
-class TcpConnectAdapter;
-}
 
 /**
  * @brief RAII async TCP connection.
@@ -66,9 +57,8 @@ public:
   /**
    * @brief Async connect to an address string.
    *
-   * Accepts "IP:port" (e.g. "127.0.0.1:9090", "[::1]:9090") — resolved
-   * synchronously. Also accepts "hostname:port" (e.g. "example.com:80") —
-   * resolved asynchronously via lookup_host().
+   * Accepts an IP literal or a hostname with a port. The connector resolves
+   * the original host once and uses it for TLS throughout the operation.
    *
    * Returns Err(InvalidInput) on malformed input, Err(HostNotFound)
    * if the hostname can't be resolved, or Err(io::Error) on connect failure.
@@ -78,49 +68,39 @@ public:
   static Promise<io::Result<TcpStream>> connect(const char                *addr,
                                                 Option<const TlsContext &> tls = none);
 
-  /** @brief Async connect to a SocketAddr (skips DNS). */
+  /** @brief Async connect to a SocketAddr. */
   static Promise<io::Result<TcpStream>> connect(SocketAddr                 addr,
                                                 Option<const TlsContext &> tls = none);
 
-  TcpStream() = default;
-  TcpStream(TcpStream &&o) noexcept : m_conn(std::move(o.m_conn)), m_async(std::move(o.m_async)) {}
-  TcpStream &operator=(TcpStream &&o) noexcept {
-    if (this != &o) {
-      close();
-      m_conn  = std::move(o.m_conn);
-      m_async = std::move(o.m_async);
-    }
-    return *this;
-  }
-  TcpStream(const TcpStream &)            = delete;
-  TcpStream &operator=(const TcpStream &) = delete;
+  TcpStream()                                 = default;
+  TcpStream(TcpStream &&) noexcept            = default;
+  TcpStream &operator=(TcpStream &&) noexcept = default;
+  TcpStream(const TcpStream &)                = delete;
+  TcpStream &operator=(const TcpStream &)     = delete;
 
-  ~TcpStream() {
-    close();
-  }
-
-  /** @brief Async read via AsyncFd. */
+  /** @brief Read from the active transport, waiting for readiness on EAGAIN. */
   Promise<ssize_t> read(void *buf, size_t len) {
-    if (!m_async.is_closed()) return io::read(m_async, buf, len);
-    return xpp::resolve(static_cast<ssize_t>(-1));
+    auto conn = connection();
+    return m_async.perform(xEvent_Read,
+                           [conn, buf, len](int) { return xTcpConnRecv(conn, buf, len); });
   }
 
-  /** @brief Async write via AsyncFd. */
+  /** @brief Write through the active transport, waiting for readiness on EAGAIN. */
   Promise<ssize_t> write(const void *buf, size_t len) {
-    if (!m_async.is_closed()) return io::write(m_async, buf, len);
-    return xpp::resolve(static_cast<ssize_t>(-1));
+    auto conn = connection();
+    return m_async.perform(xEvent_Write, [conn, buf, len](int) {
+      return xTcpConnSend(conn, static_cast<const char *>(buf), len);
+    });
   }
 
   /** @brief Synchronous non-blocking read. Returns -1 with errno=EAGAIN if no data. */
   ssize_t try_read(void *buf, size_t len) {
-    if (m_async.is_closed()) return -1;
-    return ::read(m_async.fd(), buf, len);
+    return xTcpConnRecv(connection(), buf, len);
   }
 
   /** @brief Synchronous non-blocking write. Returns -1 with errno=EAGAIN if buffer full. */
   ssize_t try_write(const void *buf, size_t len) {
-    if (m_async.is_closed()) return -1;
-    return ::write(m_async.fd(), buf, len);
+    return xTcpConnSend(connection(), static_cast<const char *>(buf), len);
   }
 
   /** @brief Wait for readability (forward to AsyncFd). */
@@ -133,13 +113,15 @@ public:
     return m_async.writable();
   }
 
-  /** @brief Peek without consuming. Same fast-path + EAGAIN pattern as read. */
+  /** @brief Peek at plain TCP bytes. TLS transports have no peek operation. */
   Promise<ssize_t> peek(void *buf, size_t len) {
-    if (m_async.is_closed()) return xpp::resolve(static_cast<ssize_t>(-1));
-    int     fd = m_async.fd();
-    ssize_t n  = ::recv(fd, buf, len, MSG_PEEK);
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return xpp::resolve(n);
-    return m_async.readable().then([fd, buf, len] { return ::recv(fd, buf, len, MSG_PEEK); });
+    auto *transport = xTcpConnTransport(connection());
+    if (transport && transport->handshake) {
+      errno = EOPNOTSUPP;
+      return xpp::resolve<ssize_t>(-1);
+    }
+    return m_async.perform(xEvent_Read,
+                           [buf, len](int fd) { return ::recv(fd, buf, len, MSG_PEEK); });
   }
 
   /** @brief Get and clear the pending socket error (SO_ERROR). Returns 0 if no error. */
@@ -217,79 +199,52 @@ public:
 
   /** @brief Close and release resources. */
   void close() {
-    m_async.close(); // deregister from event loop, wake waiters
-    m_conn = {};
+    m_async.close();
   }
 
   int fd() const {
     return m_async.fd();
   }
   bool is_open() const {
-    return m_conn.get() != nullptr;
+    return !m_async.is_closed();
   }
 
   /** @brief Get peer address. */
   Option<SocketAddr> peer_addr() const {
-    if (!m_conn.get()) return none;
+    if (!is_open()) return none;
     return peername(m_async.fd());
   }
 
   /** @brief Get local address. */
   Option<SocketAddr> local_addr() const {
-    if (!m_conn.get()) return none;
+    if (!is_open()) return none;
     return sockname(m_async.fd());
   }
 
 private:
-  friend class _::TcpConnectAdapter;
   friend class TcpListener;
 
-  struct Destroy {
-    void deallocate(void *p, Layout) const noexcept {
-      if (p) xTcpConnClose(static_cast<xTcpConn>(p));
-    }
-  };
-  OwnedHandle<Destroy> m_conn;
-  io::AsyncFd          m_async{-1};
+  io::AsyncFd m_async{-1};
 
-  /** @brief Low-level connect using a raw xTcpConnectConf (escape hatch). */
-  static Promise<io::Result<TcpStream>> connect_with_conf(const char *host, uint16_t port,
-                                                          const xTcpConnectConf *conf);
-
-  explicit TcpStream(xTcpConn conn) : m_conn(conn) {
-    int fd = fd_from_conn(conn);
-    if (fd >= 0) {
-      io::_::set_nonblocking(fd);
-      m_async = io::AsyncFd(fd);
-    }
+  xTcpConn connection() const {
+    return is_open() ? m_async.m_state->resource() : nullptr;
   }
 
-  static int fd_from_conn(xTcpConn conn) {
-    if (!conn) return -1;
-    xSocket sock = xTcpConnSocket(conn);
-    return sock ? xSocketFd(sock) : -1;
-  }
+  static Promise<io::Result<TcpStream>> connect_host(const char *host, uint16_t port,
+                                                     Option<const TlsContext &> tls);
+
+  explicit TcpStream(xTcpConn conn)
+      : m_async(xTcpConnSocket(conn), io::_::AsyncFdState::SocketOwner(conn, xTcpConnClose)) {}
 };
 
 /* ── TcpListener ──────────────────────────────────────────────────── */
 
-namespace _ {
-class TcpAcceptAdapter;
-}
-
 /**
- * @brief RAII async TCP listener.
+ * @brief Move-only IPv4 listener with one outstanding accept.
  *
- * Wraps xTcpListener. accept() returns Promise<TcpStream> via adapt().
- *
- * The underlying state (listener handle + pending resolver) lives in an
- * Arc<Impl> rather than directly in TcpListener because libx's
- * xTcpListenerCreate stores a raw `void* arg` pointer for the accept
- * callback. That pointer must remain stable for the listener's lifetime,
- * but TcpListener itself is movable (returned from bind()). Arc<Impl>
- * heap-allocates the state at a fixed address; moving TcpListener only
- * moves the Rc handle (a pointer), not the Impl. Single-threaded, so
- * Rc (not Arc) is correct — no atomic overhead.
+ * Moves preserve the pending accept. Dropping the accept pauses the listener
+ * until the next call. Destroying the listener or closing its owner loop
+ * cancels the request. A second pending accept rejects with std::logic_error.
  */
 class TcpListener {
 public:
@@ -300,27 +255,30 @@ public:
    * Returns Err(io::Error) on failure.
    */
   static Promise<io::Result<TcpListener>> bind(SocketAddr addr) {
-    auto        impl = Arc<Impl>::make();
-    std::string ip   = addr.ip().to_string();
-    impl->listener   = OwnedHandle<Impl::Destroy>(
-      xTcpListenerCreate(ip.c_str(), addr.port(), nullptr, on_accept, impl.get()));
-    if (!impl->listener.get()) {
+    auto loop = xEventLoopCurrent();
+    if (!loop || !addr.is_ipv4())
+      return xpp::resolve(
+        io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput)));
+    const auto &owner = xpp::_::LoopState::get(loop);
+    if (owner->stopping())
+      return xpp::resolve(
+        io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::Other)));
+    std::unique_ptr<Impl> impl(new Impl(loop));
+    std::string           ip = addr.ip().to_string();
+    impl->listener = xTcpListenerCreate(ip.c_str(), addr.port(), nullptr, on_accept, impl.get());
+    if (!impl->listener) {
       return xpp::resolve(
         io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::Other)));
     }
+    owner->track(impl.get());
+    // Leave connections in the kernel backlog until an accept is requested.
+    auto rc = xTcpListenerSetCallback(impl->listener, nullptr, nullptr);
+    if (rc != xErrno_Ok)
+      return xpp::resolve(io::Result<TcpListener>(xpp::err, io::Error::from_xerrno(rc)));
     return xpp::resolve(io::Result<TcpListener>(xpp::ok, TcpListener(std::move(impl))));
   }
 
-  /**
-   * @brief Bind to an address string.
-   *
-   * Accepts "IP:port" (e.g. "127.0.0.1:9090", "[::1]:9090") — resolved
-   * synchronously. Also accepts "hostname:port" (e.g. "localhost:9090") —
-   * resolved asynchronously via lookup_host().
-   *
-   * Returns Err(InvalidInput) on malformed input, Err(HostNotFound)
-   * if the hostname can't be resolved, or Err(io::Error) on bind failure.
-   */
+  /** @brief Bind an IPv4 literal or the first IPv4 address of a hostname. */
   static Promise<io::Result<TcpListener>> bind(const char *addr) {
     if (!addr || *addr == '\0') {
       return xpp::resolve(
@@ -336,14 +294,12 @@ public:
     if (hp_r.is_err()) {
       return xpp::resolve(io::Result<TcpListener>(xpp::err, hp_r.unwrap_err()));
     }
-    auto hp = std::move(hp_r).unwrap();
-
-    return lookup_host(hp.first.c_str()).then([port = hp.second](Vec<SocketAddr> addrs) {
-      if (addrs.empty()) {
-        return xpp::resolve(
-          io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::HostNotFound)));
+    return _::lookup_host_port(hp_r.unwrap()).then([](Vec<SocketAddr> addrs) {
+      for (const auto &addr : addrs) {
+        if (addr.is_ipv4()) return bind(addr);
       }
-      return bind(addrs[0]);
+      return xpp::resolve(
+        io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::HostNotFound)));
     });
   }
 
@@ -357,139 +313,174 @@ public:
 
   /** @brief Accept next connection. Resolves to {TcpStream, SocketAddr} when a peer connects. */
   Promise<std::pair<TcpStream, SocketAddr>> accept() {
-    Impl *impl = m_impl.as_deref();
-    if (!impl || !impl->listener.get())
-      return xpp::resolve(std::make_pair(TcpStream(), SocketAddr::unspecified()));
-    return xpp::adapt<std::pair<TcpStream, SocketAddr>, _::TcpAcceptAdapter>(impl);
+    if (!is_open()) return xpp::resolve(std::make_pair(TcpStream(), SocketAddr::unspecified()));
+    if (m_impl->loop != xEventLoopCurrent() || m_impl->pending) {
+      auto        pair    = xpp::async<Accepted>();
+      const char *message = m_impl->loop != xEventLoopCurrent()
+                              ? "accept requires the listener's event loop"
+                              : "a TCP accept is already pending";
+      pair.second.reject(std::make_exception_ptr(std::logic_error(message)));
+      return std::move(pair.first);
+    }
+    return xpp::_::adapt_on_loop<Accepted, AcceptAdapter>(*m_impl);
+  }
+
+  /**
+   * @brief Transfer a paused listener to libx on its owning loop.
+   *
+   * Returns null and retains ownership if closed, on another loop or while
+   * an accept is pending. On success the recipient must install a callback
+   * and ultimately destroy the listener or transfer it to another owner.
+   */
+  xTcpListener into_raw() && {
+    if (!is_open() || m_impl->loop != xEventLoopCurrent() || m_impl->pending) return nullptr;
+    auto listener = m_impl->listener;
+    xListDel(m_impl.get());
+    m_impl->listener = nullptr;
+    m_impl.reset();
+    return listener;
   }
 
   bool is_open() const {
-    const Impl *impl = m_impl.as_deref();
-    return impl && impl->listener.get();
+    return m_impl && m_impl->listener;
   }
 
   /** @brief Get the address this listener is bound to. */
   Option<SocketAddr> local_addr() const {
-    const Impl *impl = m_impl.as_deref();
-    if (!impl || !impl->listener.get()) return none;
-    xSocket sock = xTcpListenerSocket(static_cast<xTcpListener>(impl->listener.get()));
+    if (!is_open()) return none;
+    xSocket sock = xTcpListenerSocket(m_impl->listener);
     if (!sock) return none;
     return sockname(xSocketFd(sock));
   }
 
 private:
-  friend class _::TcpAcceptAdapter;
+  using Accepted = std::pair<TcpStream, SocketAddr>;
 
-  // State lives on the heap so the libx callback's void* arg stays stable
-  // across TcpListener moves. ~Impl destroys the listener handle.
-  struct Impl {
-    struct Destroy {
-      void deallocate(void *p, Layout) const noexcept {
-        if (p) xTcpListenerDestroy(static_cast<xTcpListener>(p));
+  struct AcceptAdapter;
+
+  // Both the C callback and the scheduler borrow this stable address.
+  struct Impl : xpp::_::LoopTask {
+    explicit Impl(xEventLoop owner) : loop(owner) {
+      cancel = [](LoopTask *task) { static_cast<Impl *>(task)->close(); };
+    }
+    ~Impl() {
+      close();
+    }
+
+    void close() {
+      if (!listener) return;
+      xListDel(this);
+      const bool rebind = loop != xEventLoopCurrent();
+      if (rebind) xEventLoopEnter(loop);
+      xTcpListenerDestroy(listener);
+      if (rebind) xEventLoopLeave();
+      listener = nullptr;
+      if (pending) {
+        pending->owner = nullptr;
+        pending->resolver.reject(std::make_exception_ptr(TaskCancelled()));
+        pending = nullptr;
       }
-    };
-    OwnedHandle<Destroy>                              listener;
-    PromiseResolver<std::pair<TcpStream, SocketAddr>> pending;
-  };
-  Option<Arc<Impl>> m_impl;
+    }
 
-  explicit TcpListener(Arc<Impl> impl) : m_impl(some(std::move(impl))) {}
+    xEventLoop     loop;
+    xTcpListener   listener = nullptr;
+    AcceptAdapter *pending  = nullptr;
+  };
+
+  // Only the outstanding operation arms the listener. Either side can go
+  // away first, including when a timeout wins a race against accept().
+  struct AcceptAdapter {
+    AcceptAdapter(PromiseResolver<Accepted> result, Impl &impl) : resolver(std::move(result)) {
+      if (xTcpListenerSetCallback(impl.listener, on_accept, &impl) != xErrno_Ok) {
+        resolver.reject(std::make_exception_ptr(std::runtime_error("failed to arm TCP accept")));
+        return;
+      }
+      owner        = &impl;
+      impl.pending = this;
+    }
+
+    ~AcceptAdapter() {
+      if (owner) disarm();
+    }
+
+    void disarm() {
+      auto *impl        = owner;
+      owner             = nullptr;
+      impl->pending     = nullptr;
+      const bool rebind = impl->loop != xEventLoopCurrent();
+      if (rebind) xEventLoopEnter(impl->loop);
+      if (xTcpListenerSetCallback(impl->listener, nullptr, nullptr) != xErrno_Ok) impl->close();
+      if (rebind) xEventLoopLeave();
+    }
+
+    Impl                     *owner = nullptr;
+    PromiseResolver<Accepted> resolver;
+  };
+
+  std::unique_ptr<Impl> m_impl;
+  explicit TcpListener(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 
   static void on_accept(xTcpListener, xTcpConn conn, const struct sockaddr *sa, socklen_t slen,
                         void *arg) {
-    auto *impl = static_cast<Impl *>(arg);
-    if (impl->pending.is_pending()) {
-      auto r    = std::move(impl->pending);
+    auto *accept = static_cast<Impl *>(arg)->pending;
+    accept->disarm();
+    auto &resolver = accept->resolver;
+    try {
       auto addr = SocketAddr::from_sockaddr(sa, slen);
-      r.resolve(std::make_pair(TcpStream(conn), addr.is_some() ? std::move(addr).unwrap()
-                                                               : SocketAddr::unspecified()));
-    } else {
-      // No one waiting — close the connection
-      if (conn) xTcpConnClose(conn);
+      resolver.resolve(std::make_pair(TcpStream(conn), addr.is_some() ? std::move(addr).unwrap()
+                                                                      : SocketAddr::unspecified()));
+    } catch (...) {
+      resolver.reject(std::current_exception());
     }
   }
 };
 
-/* ── DNS ──────────────────────────────────────────────────────────── */
-
-// lookup_host() and LookupHostAdapter are defined in <xpp/net/dns.h>.
-
-/* ── Internal adapters ────────────────────────────────────────────── */
-namespace _ {
-
-/// TCP connect adapter
-class TcpConnectAdapter {
-private:
-  PromiseResolver<io::Result<TcpStream>> m_resolver;
-  xTcpConnectConf                        m_conf{};
-  std::string                            m_host;
-
-public:
-  TcpConnectAdapter(PromiseResolver<io::Result<TcpStream>> r, const char *host, uint16_t port,
-                    const xTcpConnectConf *conf)
-      : m_resolver(std::move(r)), m_host(host) {
-    if (conf) m_conf = *conf;
-    xTcpConnect(m_host.c_str(), port, &m_conf, on_connect, this);
+inline Promise<io::Result<TcpStream>> TcpStream::connect_host(const char *host, uint16_t port,
+                                                              Option<const TlsContext &> tls) {
+  using Result   = io::Result<TcpStream>;
+  using Resolver = PromiseResolver<Result>;
+  xTcpConnectConf conf{};
+  if (tls.is_some()) {
+    conf.tls_ctx = tls.unwrap().raw();
+    if (!conf.tls_ctx)
+      return xpp::resolve(Result(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput)));
   }
+  auto loop = xEventLoopCurrent();
+  if (!loop) return xpp::resolve(Result(xpp::err, io::Error::from_xerrno(xErrno_InvalidContext)));
+  const auto &owner = xpp::_::LoopState::get(loop);
+  if (owner->stopping())
+    return xpp::resolve(Result(xpp::err, io::Error::from_xerrno(xErrno_Cancelled)));
 
-  ~TcpConnectAdapter() {
-    // xTcpConnect doesn't have a cancel API — the callback will fire
-    // eventually. PromiseResolver uses ArcWeak, so if the Promise is
-    // destroyed, resolve() is a no-op.
-  }
-
-  TcpConnectAdapter(const TcpConnectAdapter &)            = delete;
-  TcpConnectAdapter &operator=(const TcpConnectAdapter &) = delete;
-  TcpConnectAdapter(TcpConnectAdapter &&)                 = delete;
-  TcpConnectAdapter &operator=(TcpConnectAdapter &&)      = delete;
-
-private:
-  static void on_connect(xTcpConn conn, xErrno err, void *arg) {
-    auto *self = static_cast<TcpConnectAdapter *>(arg);
-    if (conn && err == xErrno_Ok) {
-      self->m_resolver.resolve(io::Result<TcpStream>(xpp::ok, TcpStream(conn)));
-    } else {
-      self->m_resolver.resolve(io::Result<TcpStream>(xpp::err, io::Error::from_xerrno(err)));
+  // Reserve the promise first, then transfer resolver ownership only when
+  // xTcpConnectManaged accepts submission. A synchronous error resolves the
+  // original promise and leaves the unique_ptr to reclaim the resolver.
+  auto pair     = xpp::_::manual_promise<Result>(&owner);
+  auto complete = [](xTcpConn conn, xErrno err, void *arg) {
+    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    if (!resolver->is_pending()) {
+      xTcpConnClose(conn);
+      return;
     }
-    // SAFETY: xTcpConnect callback is always async (posted via event loop).
-    // If it ever fires synchronously, this self-delete would be UB.
-    delete self; // self-delete — adapter lifetime ends here
-  }
-};
-
-/// TCP accept adapter
-class TcpAcceptAdapter {
-private:
-  TcpListener::Impl *m_impl;
-
-public:
-  TcpAcceptAdapter(PromiseResolver<std::pair<TcpStream, SocketAddr>> r, TcpListener::Impl *impl)
-      : m_impl(impl) {
-    m_impl->pending = std::move(r);
-  }
-
-  ~TcpAcceptAdapter()                                   = default;
-  TcpAcceptAdapter(const TcpAcceptAdapter &)            = delete;
-  TcpAcceptAdapter &operator=(const TcpAcceptAdapter &) = delete;
-  TcpAcceptAdapter(TcpAcceptAdapter &&)                 = delete;
-  TcpAcceptAdapter &operator=(TcpAcceptAdapter &&)      = delete;
-};
-
-/// DNS resolve adapter — defined in <xpp/net/dns.h>
-
-} // namespace _
-
-/* ── Implementations ──────────────────────────────────────────────── */
-
-inline Promise<io::Result<TcpStream>> TcpStream::connect_with_conf(const char *host, uint16_t port,
-                                                                   const xTcpConnectConf *conf) {
-  // TcpConnectAdapter self-deletes in its callback — xTcpConnect has no
-  // cancel API, so the adapter must outlive the Promise. If the Promise is
-  // dropped first, the callback still fires and resolves to a no-op via
-  // ArcWeak. Connect timeout (default 10s) bounds the leak.
-  auto pr = xpp::async<io::Result<TcpStream>>();
-  new _::TcpConnectAdapter(std::move(pr.second), host, port, conf);
-  return std::move(pr.first);
+    try {
+      if (conn)
+        resolver->resolve(Result(xpp::ok, TcpStream(conn)));
+      else
+        resolver->resolve(Result(xpp::err, io::Error::from_xerrno(err)));
+    } catch (...) {
+      resolver->reject(std::current_exception());
+    }
+  };
+  auto cancel = [](void *arg) {
+    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    resolver->reject(std::make_exception_ptr(TaskCancelled()));
+  };
+  std::unique_ptr<Resolver> resolver(new Resolver(std::move(pair.second)));
+  auto err = xTcpConnectManaged(host, port, &conf, complete, cancel, resolver.get());
+  if (err == xErrno_Ok)
+    resolver.release();
+  else
+    resolver->resolve(Result(xpp::err, io::Error::from_xerrno(err)));
+  return std::move(pair.first);
 }
 
 inline Promise<io::Result<TcpStream>> TcpStream::connect(const char                *addr,
@@ -499,46 +490,22 @@ inline Promise<io::Result<TcpStream>> TcpStream::connect(const char             
       io::Result<TcpStream>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput)));
   }
 
-  // IP literal → connect directly (no DNS)
   auto parsed = SocketAddr::parse(addr);
   if (parsed.is_ok()) {
     return connect(parsed.unwrap(), tls);
   }
 
-  // hostname:port → async DNS → try each resolved address (happy eyeballs)
   auto hp_r = parse_host_port(addr);
   if (hp_r.is_err()) {
     return xpp::resolve(io::Result<TcpStream>(xpp::err, hp_r.unwrap_err()));
   }
-  auto hp = std::move(hp_r).unwrap();
-
-  return lookup_host(hp.first.c_str()).then([port = hp.second, tls](Vec<SocketAddr> addrs) {
-    if (addrs.empty()) {
-      return xpp::resolve(
-        io::Result<TcpStream>(xpp::err, io::Error::from_kind(io::ErrorKind::HostNotFound)));
-    }
-
-    // Build conf once (TlsContext* inside survives as long as TlsContext does).
-    auto conf = Arc<xTcpConnectConf>::make();
-    if (tls.is_some() && tls.unwrap().is_valid()) {
-      conf->tls_ctx = tls.unwrap().raw();
-    }
-
-    // Tail-recursive happy eyeballs: try each resolved address
-    return xpp::try_next(std::move(addrs), [conf](const SocketAddr &a) {
-      return TcpStream::connect_with_conf(a.ip().to_string().c_str(), a.port(), conf.get());
-    })();
-  });
+  const auto &hp = hp_r.unwrap();
+  return connect_host(hp.first.c_str(), hp.second, tls);
 }
 
 inline Promise<io::Result<TcpStream>> TcpStream::connect(SocketAddr                 addr,
                                                          Option<const TlsContext &> tls) {
-  std::string     ip = addr.ip().to_string();
-  xTcpConnectConf conf{};
-  if (tls.is_some() && tls.unwrap().is_valid()) {
-    conf.tls_ctx = tls.unwrap().raw();
-  }
-  return connect_with_conf(ip.c_str(), addr.port(), &conf);
+  return connect_host(addr.ip().to_string().c_str(), addr.port(), tls);
 }
 
 } // namespace net

@@ -205,13 +205,13 @@ public:
   }
 
 private:
-  std::string               m_cert;
-  std::string               m_key;
-  std::string               m_ca;
-  std::string               m_key_password;
+  std::string       m_cert;
+  std::string       m_key;
+  std::string       m_ca;
+  std::string       m_key_password;
   Vec<std::string>  m_alpn;
   Vec<const char *> m_alpn_ptrs;
-  xTlsConf                  m_conf{};
+  xTlsConf          m_conf{};
 
   void fixup_ptrs() {
     m_conf.cert         = m_cert.empty() ? nullptr : m_cert.c_str();
@@ -237,9 +237,9 @@ private:
 /**
  * @brief RAII wrapper around xTlsCtx.
  *
- * Created from a TlsConfig (or raw xTlsConf). The underlying context
- * is shared across all connections on a listener or connector — pass
- * a TlsContext (via the TlsContext option) to TcpStream::connect() or TcpListener::bind().
+ * Created from a TlsConfig or raw xTlsConf. Pass a client context to
+ * TcpStream::connect(). For a TLS server, pass raw() in the tls_ctx
+ * field of libx's xTcpListenerConf.
  *
  * Move-only. NULL on construction failure (check is_valid()).
  */
