@@ -4,7 +4,7 @@
  * found in the LICENSE file.
  *
  * utils.h - Asynchronous byte transfers for readers and writers.
- * Each operation owns one buffer and at most one outstanding child.
+ * Transfers keep at most one outstanding child operation.
  */
 
 #ifndef XPP_IO_UTIL_H
@@ -27,6 +27,21 @@
 
 namespace xpp {
 namespace io {
+
+/// read_exact reached EOF before filling the destination. At a frame
+/// boundary, zero bytes distinguishes a clean close from a partial header.
+class UnexpectedEof : public std::runtime_error {
+public:
+  explicit UnexpectedEof(size_t bytes_read)
+      : std::runtime_error("unexpected end of stream"), m_bytes_read(bytes_read) {}
+
+  size_t bytes_read() const noexcept {
+    return m_bytes_read;
+  }
+
+private:
+  size_t m_bytes_read;
+};
 
 #if XPP_HAS_COROUTINES
 /**
@@ -86,6 +101,20 @@ public:
     return poll(cx, len);
   }
 
+  // The caller owns the offset. A buffered writer keeps it across a
+  // cancelled flush, whereas write_all owns it for just one operation.
+  template <class W>
+  bool write_all(const PromiseContext &cx, W &writer, const uint8_t *src, size_t len, size_t &pos) {
+    while (pos < len) {
+      auto n = write(cx, writer, src + pos, len - pos);
+      if (!n) return false;
+      if (n.unwrap() <= 0)
+        throw std::runtime_error("write made no progress (" + std::to_string(n.unwrap()) + ")");
+      pos += static_cast<size_t>(n.unwrap());
+    }
+    return true;
+  }
+
 private:
   // Even a copy from repeat() to sink() must give the scheduler a turn
   // to run other tasks and deliver cancellation.
@@ -118,19 +147,50 @@ struct Buffer {
   size_t  pos = 0;
   size_t  end = 0;
 
-  // Advance after every successful write. If a later write fails or is
-  // cancelled, the next flush starts at the first unsent byte.
   template <class W> bool flush(const PromiseContext &cx, PendingIo &pending, W &writer) {
-    while (pos < end) {
-      auto n = pending.write(cx, writer, data + pos, end - pos);
-      if (!n) return false;
-      if (n.unwrap() <= 0)
-        throw std::runtime_error("write made no progress (" + std::to_string(n.unwrap()) + ")");
-      pos += static_cast<size_t>(n.unwrap());
-    }
+    if (!pending.write_all(cx, writer, data, end, pos)) return false;
     pos = end = 0;
     return true;
   }
+};
+
+template <class R> struct ReadExact final : xpp::_::PromiseNode<void> {
+  ReadExact(R &reader, void *dst, size_t len)
+      : reader(reader), dst(static_cast<uint8_t *>(dst)), len(len) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    while (pos < len) {
+      auto n = pending.read(cx, reader, dst + pos, len - pos);
+      if (!n) return none;
+      if (n.unwrap() == 0) throw UnexpectedEof(pos);
+      if (n.unwrap() < 0)
+        throw std::runtime_error("read_exact failed (" + std::to_string(n.unwrap()) + ")");
+      pos += static_cast<size_t>(n.unwrap());
+    }
+    return Void{};
+  }
+
+  R         &reader;
+  uint8_t   *dst;
+  size_t     len;
+  size_t     pos = 0;
+  PendingIo  pending;
+};
+
+template <class W> struct WriteAll final : xpp::_::PromiseNode<void> {
+  WriteAll(W &writer, const void *src, size_t len)
+      : writer(writer), src(static_cast<const uint8_t *>(src)), len(len) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    if (!pending.write_all(cx, writer, src, len, pos)) return none;
+    return Void{};
+  }
+
+  W             &writer;
+  const uint8_t *src;
+  size_t         len;
+  size_t         pos = 0;
+  PendingIo      pending;
 };
 
 // Buffered readers and writers share storage with their pending operations.
@@ -199,6 +259,30 @@ template <class R, class W> struct Copy final : xpp::_::PromiseNode<void> {
 };
 
 } // namespace _
+
+/// Fill a borrowed buffer, retrying short reads. Throws UnexpectedEof on
+/// early EOF. Keep the reader and buffer alive until completion or drop.
+template <class R>
+#if XPP_HAS_COROUTINES
+  requires AsyncReader<R>
+#endif
+Promise<void> read_exact(R &reader, void *dst, size_t len) {
+  if (!len) return xpp::resolve();
+  if (!dst) throw std::invalid_argument("read_exact requires a destination");
+  return _::operation<void, _::ReadExact<R>>(reader, dst, len);
+}
+
+/// Write a borrowed buffer, retrying short writes without flushing. Keep
+/// the writer and source alive until completion or drop. A zero write fails.
+template <class W>
+#if XPP_HAS_COROUTINES
+  requires AsyncWriter<W>
+#endif
+Promise<void> write_all(W &writer, const void *src, size_t len) {
+  if (!len) return xpp::resolve();
+  if (!src) throw std::invalid_argument("write_all requires a source");
+  return _::operation<void, _::WriteAll<W>>(writer, src, len);
+}
 
 /// Collect bytes until EOF or a negative read. The reader must outlive the promise.
 template <class R>

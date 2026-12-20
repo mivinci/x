@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -377,6 +378,26 @@ TEST(ExecutorTest, HandlesLargeAndOverAlignedCallables) {
     }
   };
   EXPECT_TRUE(executor.spawn(Aligned{}).join().await());
+}
+
+TEST(ExecutorTest, MoveOnlyCallableStaysAliveUntilItsArcResultIsPublished) {
+  struct Job {
+    std::unique_ptr<int> input;
+    Promise<Arc<int>> operator()() {
+      return after(1).then([this] { return Arc<int>::make(*input); });
+    }
+  };
+  EventLoop loop;
+  WaitScope scope(loop);
+  Job job{std::unique_ptr<int>(new int(42))};
+  auto task = Executor::current().spawn(std::move(job));
+  EXPECT_FALSE(job.input);
+  auto value = task.join().await();
+  EXPECT_EQ(*value, 42);
+  Runtime runtime(1);
+  auto remote = runtime.spawn(Job{std::unique_ptr<int>(new int(17))});
+  auto result = remote.join().await();
+  EXPECT_EQ(*result, 17);
 }
 
 TEST(ExecutorTest, FailedResultMoveSettlesThePromise) {

@@ -54,6 +54,121 @@ static_assert(!io::AsyncWriter<SyncIo>);
 static_assert(!io::AsyncReader<SyncIo>);
 #endif
 
+TEST(IoTransferTest, ExactTransfersStopAtFrameBoundary) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      pipe = io::simplex(2);
+  char      bytes[4] = {};
+  auto      read = io::read_exact(pipe.first, bytes, 3).then([&] {
+    EXPECT_EQ(std::string(bytes, 3), "abc");
+    EXPECT_EQ(bytes[3], 0);
+    return io::read_exact(pipe.first, bytes + 3, 1);
+  });
+  auto write = io::write_all(pipe.second, "abcd", 4);
+  all(std::move(read), std::move(write)).await();
+  EXPECT_EQ(std::string(bytes, 4), "abcd");
+}
+
+TEST(IoTransferTest, ExactReadDistinguishesTruncationAndEmptyEof) {
+  auto pipe = io::simplex(2);
+  ASSERT_EQ(pipe.second.write("ab", 2).await(), 2);
+  pipe.second.close();
+  char bytes[3] = {};
+  for (size_t expected : {2u, 0u}) {
+    try {
+      io::read_exact(pipe.first, bytes, 3).await();
+      FAIL() << "expected early EOF";
+    } catch (const io::UnexpectedEof &error) {
+      EXPECT_EQ(error.bytes_read(), expected);
+    }
+  }
+  EXPECT_EQ(std::string(bytes, 3), std::string("ab\0", 3));
+}
+
+TEST(IoTransferTest, ExactTransfersAreLazyAndRejectInvalidCounts) {
+  struct Reader {
+    Promise<ssize_t> read(void *, size_t) {
+      ++calls;
+      return resolve(count);
+    }
+    int calls = 0;
+    ssize_t count = -1;
+  } reader;
+  ShortWriter writer(1);
+  io::read_exact(reader, nullptr, 0).await();
+  io::write_all(writer, nullptr, 0).await();
+  EXPECT_THROW(io::read_exact(reader, nullptr, 1), std::invalid_argument);
+  EXPECT_THROW(io::write_all(writer, nullptr, 1), std::invalid_argument);
+  char byte;
+  auto read = io::read_exact(reader, &byte, 1);
+  auto write = io::write_all(writer, "xy", 2);
+  EXPECT_EQ(reader.calls, 0);
+  EXPECT_EQ(writer.calls, 0);
+  EXPECT_THROW(read.await(), std::runtime_error);
+  reader.count = 2;
+  EXPECT_THROW(io::read_exact(reader, &byte, 1).await(), std::logic_error);
+  writer.fail_on = 2;
+  EXPECT_THROW(write.await(), std::runtime_error);
+  EXPECT_EQ(writer.bytes, "x");
+  writer.fail_on = 3;
+  writer.failure = -1;
+  EXPECT_THROW(io::write_all(writer, "x", 1).await(), std::runtime_error);
+  writer.fail_on = 4;
+  writer.failure = 2;
+  EXPECT_THROW(io::write_all(writer, "x", 1).await(), std::logic_error);
+}
+
+TEST(IoTransferTest, CancellingExactTransfersReleasesSlotsAndKeepsProgress) {
+  auto pipe = io::simplex(1);
+  char bytes[2] = {};
+  race(io::write_all(pipe.second, "xy", 2), resolve()).await();
+  race(io::read_exact(pipe.first, bytes, 2), resolve()).await();
+  EXPECT_EQ(bytes[0], 'x');
+  EXPECT_EQ(bytes[1], 0);
+  io::write_all(pipe.second, "z", 1).await();
+  io::read_exact(pipe.first, bytes + 1, 1).await();
+  EXPECT_EQ(std::string(bytes, 2), "xz");
+}
+
+TEST(IoTransferTest, OneByteWritesYieldAndResumeWithoutRecursion) {
+  EventLoop   loop;
+  WaitScope   scope(loop);
+  ShortWriter writer(1);
+  std::string payload(32769, 'y');
+  auto task = spawn(io::write_all(writer, payload.data(), payload.size()));
+  auto other = spawn([&] {
+    EXPECT_GT(writer.calls, 0);
+    EXPECT_LT(writer.bytes.size(), payload.size());
+  });
+  task.await();
+  other.await();
+  EXPECT_EQ(writer.bytes, payload);
+}
+
+#if XPP_HAS_COROUTINES
+TEST(IoTransferTest, ExactTransfersSuspendInsideCoroutine) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto pipe = io::simplex(1);
+  auto sender = spawn([&]() -> Promise<void> {
+    co_await io::write_all(pipe.second, "abc", 3);
+    pipe.second.close();
+  });
+  auto receiver = spawn([&]() -> Promise<void> {
+    char bytes[3];
+    co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
+    EXPECT_EQ(std::string(bytes, 3), "abc");
+    try {
+      co_await io::read_exact(pipe.first, bytes, 1);
+      ADD_FAILURE();
+    } catch (const io::UnexpectedEof &error) {
+      EXPECT_EQ(error.bytes_read(), 0u);
+    }
+  });
+  all(std::move(sender), std::move(receiver)).await();
+}
+#endif
+
 TEST(IoTransferTest, CopyRetriesShortWritesWithBoundedStack) {
   EventLoop            loop;
   WaitScope            scope(loop);

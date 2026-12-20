@@ -35,7 +35,7 @@ class PromiseContext; // forward — friend declaration
 
 namespace _ {
 
-template <class T> struct SpawnState;
+template <class T, class Output> struct SpawnState;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
@@ -221,12 +221,18 @@ private:
     return m_state.as_deref();
   }
 
+  void abort_task() const {
+    auto *s = state();
+    if (s && !s->aborted.exchange(true, std::memory_order_acq_rel)) wake();
+  }
+
   // Option retains Arc's one-word layout and supports copying a reset handle.
   // A const wake handle can still notify the shared state.
   mutable Option<Arc<_::WakeState>> m_state;
 
-  template <class T> friend struct _::SpawnState;
+  template <class T, class Output> friend struct _::SpawnState;
   template <class T> friend class JoinHandle;
+  template <class T> friend class JoinSet;
 
   friend class PromiseContext;
   friend class AtomicPromiseWaker;

@@ -6,7 +6,10 @@
  * promise_combinators_test.cpp - Tests for xpp::all() and xpp::race()
  */
 #include <chrono>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/promise_combinators.h>
@@ -220,3 +223,70 @@ TEST(RaceTest, ThenChain) {
                   .await();
   EXPECT_EQ(doubled, 42);
 }
+
+TEST(TimeoutTest, ReadyValuesNeedNoLoopAndKeepTheirType) {
+  auto owned = timeout(1, resolve(std::unique_ptr<int>(new int(42)))).await();
+  ASSERT_TRUE(owned);
+  EXPECT_EQ(*owned.unwrap(), 42);
+  int value = 3;
+  timeout(0, resolve<int &>(value)).await().unwrap() = 7;
+  EXPECT_EQ(value, 7);
+  EXPECT_TRUE(timeout(0, resolve()).await());
+  auto empty = timeout(0, resolve(Option<int>(none))).await();
+  ASSERT_TRUE(empty);
+  EXPECT_FALSE(empty.unwrap());
+  EXPECT_THROW(timeout(1, Promise<int>()), std::logic_error);
+}
+
+TEST(TimeoutTest, ZeroPollsOnceAndDropsPendingInputBeforeThen) {
+  int polls = 0;
+  auto pair = async<void>();
+  auto operation = lazy([&] {
+    ++polls;
+    return std::move(pair.first);
+  });
+  auto result = timeout(0, std::move(operation));
+  EXPECT_EQ(polls, 0);
+  result.then([&](Option<Void> done) {
+    EXPECT_FALSE(done);
+    EXPECT_FALSE(pair.second.is_pending());
+  }).await();
+  EXPECT_EQ(polls, 1);
+}
+
+TEST(TimeoutTest, ALocalTimerCanWinAgainstAnUndrivenLoop) {
+  EventLoop owner;
+  EventLoop other;
+  WaitScope outer(owner);
+  auto suspended = after(60000);
+  auto timed = timeout(2, std::move(suspended));
+  WaitScope inner(other);
+  EXPECT_FALSE(timed.await());
+}
+
+TEST(TimeoutTest, DropsLoserAndPropagatesExceptions) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto pair = async<int>();
+  EXPECT_FALSE(timeout(1, std::move(pair.first)).await());
+  EXPECT_FALSE(pair.second.is_pending());
+  EXPECT_TRUE(timeout(60000, after(1)).await());
+  auto failed = after(1).then([]() -> int { throw std::domain_error("failed"); });
+  EXPECT_THROW(timeout(60000, std::move(failed)).await(), std::domain_error);
+  // Default mode returns as soon as the last live timer is removed.
+  loop.run();
+}
+
+#if XPP_HAS_COROUTINES
+TEST(TimeoutTest, CoroutineCanRetryAfterExpiry) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto run = []() -> Promise<int> {
+    auto expired = co_await timeout(1, after(60000));
+    if (expired) co_return -1;
+    auto result = co_await timeout(60000, after(1).then([] { return 42; }));
+    co_return result.unwrap();
+  };
+  EXPECT_EQ(run().await(), 42);
+}
+#endif

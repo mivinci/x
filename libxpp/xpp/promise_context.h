@@ -48,7 +48,7 @@ struct BlockingAwaitError : std::logic_error {
 namespace _ {
 
 template <class Node> class LoopBoundNode;
-template <class T, size_t N> class RacePromiseNode;
+class RacePoll;
 
 // The main stack and each xpp fiber can drive one promise at a time.
 // Keep the flag on the stack's owner so parking one fiber never prevents
@@ -166,8 +166,9 @@ public:
 private:
   template <class T> friend class Promise;
   template <class T> friend class PromiseAwaiter;
+  template <class T> friend class JoinSet;
   template <class Node> friend class _::LoopBoundNode;
-  template <class T, size_t N> friend class _::RacePromiseNode;
+  friend class _::RacePoll;
   void park_waiter() const;
 
   // Only a blocking await checks this flag. A task can yield to a caller

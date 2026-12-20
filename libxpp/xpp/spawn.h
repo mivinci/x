@@ -44,7 +44,7 @@ namespace _ {
 
 template <class T>
 void resolve_spawn_result(PromiseResolver<T> &r, Option<typename PromiseNode<T>::ValueType> &v) {
-  r.resolve(std::forward<T>(v.unwrap()));
+  r.resolve(std::move(v).unwrap());
 }
 
 template <> inline void resolve_spawn_result<void>(PromiseResolver<void> &r, Option<Void> &v) {
@@ -55,15 +55,21 @@ template <> inline void resolve_spawn_result<void>(PromiseResolver<void> &r, Opt
 // The initial queue entry transfers ownership to the loop. Once started,
 // only the owner touches the driver. Wakers hold a separate notification
 // state whose target is detached before the driver or node is destroyed.
-template <class T> struct SpawnState final : ReadyTask, LoopTask {
-  SpawnState(const LoopRef &loop, Promise<T> &&promise, PromiseResolver<T> &&out)
+template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask {
+  SpawnState(const LoopRef &loop, Promise<T> &&promise, Output out)
       : node(_extract_node(std::move(promise))),
-        waker(Arc<WakeState>::make(loop, &on_wake, nullptr)), resolver(std::move(out)) {
+        waker(Arc<WakeState>::make(loop, &on_wake, nullptr)), output(std::move(out)) {
     dispatch = &start;
     cancel   = &on_cancel;
     // The initial submission already guarantees a poll, even if aborted
     // before start() runs. Coalesce those wakes into the initial entry.
     waker.state()->queued.store(true, std::memory_order_relaxed);
+  }
+
+  // Publication transfers ownership. Another thread may delete the task
+  // before enqueue returns. Callers must retain their wake handle first.
+  void schedule(const LoopRef &loop) {
+    if (!loop->enqueue(this)) fail(std::make_exception_ptr(ExecutorClosed()));
   }
 
   static void start(ReadyTask *task, bool closing) {
@@ -103,7 +109,7 @@ template <class T> struct SpawnState final : ReadyTask, LoopTask {
 
   void fail(std::exception_ptr error) {
     detach();
-    resolver.reject(std::move(error));
+    output(none, std::move(error));
     delete this;
   }
 
@@ -118,7 +124,7 @@ template <class T> struct SpawnState final : ReadyTask, LoopTask {
       polling               = false;
       if (result.is_some()) {
         detach();
-        resolve_spawn_result(resolver, result);
+        output(std::move(result), nullptr);
         delete this;
       } else if (repoll) {
         repoll = false;
@@ -131,19 +137,30 @@ template <class T> struct SpawnState final : ReadyTask, LoopTask {
 
   OwnPromiseNode<T>  node;
   PromiseWaker       waker;
-  PromiseResolver<T> resolver;
+  Output             output;
   bool               polling = false;
   bool               repoll  = false;
 };
 
-// Keep the notification token before publishing the task. The receiving
-// thread can complete and delete the driver before enqueue() returns.
+// The same driver can publish to one join promise or a JoinSet queue.
+template <class T> struct JoinOutput {
+  PromiseResolver<T> resolver;
+
+  void operator()(Option<typename PromiseNode<T>::ValueType> &&result, std::exception_ptr error) {
+    if (error)
+      resolver.reject(std::move(error));
+    else
+      resolve_spawn_result(resolver, result);
+  }
+};
+
 template <class T>
 std::pair<Promise<T>, PromiseWaker> submit(const LoopRef &loop, Promise<T> promise) {
   auto  out   = manual_promise<T>(&loop);
-  auto *task  = new SpawnState<T>(loop, std::move(promise), std::move(out.second));
+  auto *task  = new SpawnState<T, JoinOutput<T>>(loop, std::move(promise),
+                                                  JoinOutput<T>{std::move(out.second)});
   auto  waker = task->waker;
-  if (!loop->enqueue(task)) task->fail(std::make_exception_ptr(ExecutorClosed()));
+  task->schedule(loop);
   return {std::move(out.first), std::move(waker)};
 }
 

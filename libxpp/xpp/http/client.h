@@ -75,6 +75,7 @@ struct ClientImpl : xpp::_::LoopTask {
 
   xEventLoop  loop;
   xHttpClient handle = nullptr;
+  bool error_for_status = true;
 };
 
 /// Accept a Body directly, or wrap convertible types via Body::from.
@@ -116,7 +117,7 @@ public:
    * Returns a `Promise` that resolves on the first body chunk or on
    * completion for a bodyless response. `Ok(Response)` holds a streamed
    * `Body`, or `Err(http::Error)` for transport failures before headers
-   * (connect/DNS/timeout) and 4xx/5xx statuses. The `Body` is backed by
+   * (connect/DNS/timeout) and, by default, 4xx/5xx statuses. The `Body` is backed by
    * an mpsc channel with backpressure — read it via `Response::bytes()` /
    * `text()` / `body().read()`. If the transfer fails mid-body, the body
    * read reports the error (instead of a truncated EOF).
@@ -240,6 +241,12 @@ public:
   }
 
   /* ── Redirects ────────────────────────────────────────────────── */
+
+  /// Disable to receive 4xx/5xx responses with their headers and streaming bodies.
+  ClientBuilder &error_for_status(bool enabled) {
+    m_error_for_status = enabled;
+    return *this;
+  }
 
   /** @brief Set the redirect policy. 0 = never follow, non-zero = follow. */
   ClientBuilder &redirect(int policy) {
@@ -393,6 +400,7 @@ public:
 
     HeaderMap          defaults = m_default_headers;
     Own<_::ClientImpl> c(new _::ClientImpl(conf));
+    c->error_for_status = m_error_for_status;
     if (!c->handle) {
       return http::Result<Client>(
         xpp::err,
@@ -406,6 +414,7 @@ private:
   long         m_connect_timeout_ms = 0;
   long         m_read_timeout_ms    = 0;
   int          m_follow_location    = 1;
+  bool         m_error_for_status   = true;
   long         m_max_redirects      = 10;
   String       m_user_agent;
   String       m_proxy;
@@ -564,6 +573,7 @@ struct SendAdapter {
   // fails after the send promise already resolved (headers arrived). The
   // Response's Body reads it and reports a read error instead of EOF.
   Arc<Option<Error>> xfer_error;
+  bool               error_for_status = true;
   bool               discard_body = false; // error response — drop body data
   // Request body pulled by libcurl's read callback (on_read).
   Bytes  req_body;         // moved in by Client::send() when non-empty
@@ -721,7 +731,7 @@ inline int on_response_cb(xHttpCtx *ctx, void *arg) {
 
   // The first data callback publishes the headers before sending the
   // chunk. A bodyless response reaches this point during completion.
-  if (ctx->status_code >= 400 && ctx->status_code < 600) {
+  if (adapter->error_for_status && ctx->status_code >= 400 && ctx->status_code < 600) {
     // Error status — resolve Err immediately; the body is discarded.
     adapter->discard_body = true;
     auto err              = error_from_curl(0, ctx->status_code, ctx->curl_error);
@@ -854,6 +864,7 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
 
   // 3. Retain ownership until submission succeeds.
   Own<_::SendAdapter> adapter(new _::SendAdapter(m_client->handle));
+  adapter->error_for_status = m_client->error_for_status;
   adapter->tx       = xpp::some(std::move(tx));
   adapter->resolver = xpp::some(std::move(resolver));
 

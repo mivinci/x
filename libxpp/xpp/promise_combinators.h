@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_combinators.h - xpp::all() and xpp::race() combinators.
+ * promise_combinators.h - xpp::all(), xpp::race() and xpp::timeout().
  *
  * all(Promise<Ts>...) waits for all input promises and collects results
  * into a std::tuple. All-void inputs return Promise<void>.
@@ -20,6 +20,7 @@
 #define XPP_PROMISE_COMBINATORS_H
 
 #include <array>
+#include <cstdint>
 #include <initializer_list>
 #include <tuple>
 #include <type_traits>
@@ -127,6 +128,35 @@ private:
   size_t                                 m_remaining;
 };
 
+// A blocking waiter can drive a race if any pending branch can make
+// progress. Isolate each branch's loop check from its siblings and
+// preserve any constraint already recorded by an enclosing all().
+class RacePoll {
+public:
+  explicit RacePoll(const PromiseContext &cx) : m_cx(cx), m_outer(cx.m_undriven) {}
+
+  ~RacePoll() {
+    m_cx.m_undriven = m_outer;
+  }
+
+  template <class T> Option<typename PromiseNode<T>::ValueType> poll(OwnPromiseNode<T> &child) {
+    m_cx.m_undriven = false;
+    auto result = child->poll(m_cx);
+    m_all_undriven = m_all_undriven && m_cx.m_undriven;
+    return result;
+  }
+
+  None pending() {
+    m_outer = m_outer || m_all_undriven;
+    return none;
+  }
+
+private:
+  const PromiseContext &m_cx;
+  bool m_outer;
+  bool m_all_undriven = true;
+};
+
 /* ── RacePromiseNode<T, N> ────────────────────────────────────────── */
 /*
  * Polls all children with the same waker. A continuation can retain its
@@ -144,27 +174,51 @@ public:
   }
 
   Option<ValueType> poll(const PromiseContext &cx) override {
-    const bool outer        = cx.m_undriven;
-    bool       all_undriven = true;
+    RacePoll race(cx);
     for (size_t i = 0; i < N; i++) {
-      // Unlike all(), a race can finish if even one branch can progress.
-      cx.m_undriven = false;
-      auto r        = m_children[i]->poll(cx);
-      all_undriven  = all_undriven && cx.m_undriven;
+      auto r = race.poll(m_children[i]);
       if (r.is_some()) {
-        cx.m_undriven = outer;
         for (size_t j = 0; j < N; ++j) {
           if (j != i) m_children[j].reset();
         }
         return r;
       }
     }
-    cx.m_undriven = outer || all_undriven;
-    return none;
+    return race.pending();
   }
 
 private:
   std::array<_::OwnPromiseNode<T>, N> m_children;
+};
+
+template <class T> class TimeoutPromiseNode final : public PromiseNode<Option<typename FixVoid<T>::Type>> {
+public:
+  using Value = typename FixVoid<T>::Type;
+
+  TimeoutPromiseNode(uint64_t ms, Promise<T> &&operation)
+      : m_ms(ms), m_operation(_extract_node(std::move(operation), "timeout() on empty promise")) {}
+
+  Option<Option<Value>> poll(const PromiseContext &cx) override {
+    RacePoll race(cx);
+    auto result = race.poll(m_operation);
+    if (result) {
+      m_timer.reset();
+      return Option<Option<Value>>(std::move(result));
+    }
+    // Zero is a single non-blocking poll. A ready operation never needs
+    // a timer, even if it was created outside a WaitScope.
+    if (m_ms) {
+      if (!m_timer) m_timer = _extract_node(xpp::after(m_ms));
+      if (!race.poll(m_timer)) return race.pending();
+    }
+    m_operation.reset();
+    return Option<Value>(none);
+  }
+
+private:
+  uint64_t m_ms;
+  OwnPromiseNode<T> m_operation;
+  OwnPromiseNode<void> m_timer;
 };
 
 } // namespace _
@@ -215,7 +269,7 @@ auto all(Promise<Ts>... promises) ->
  * run — e.g., TimerPromiseNode stops its timer).
  *
  * @code
- *   auto r = xpp::race(fetch(url), timeout(5000)).await();
+ *   auto r = xpp::race(fetch(url), fetch(mirror)).await();
  * @endcode
  */
 template <class T, class... Rest> Promise<T> race(Promise<T> first, Promise<Rest>... rest) {
@@ -225,6 +279,16 @@ template <class T, class... Rest> Promise<T> race(Promise<T> first, Promise<Rest
   auto            *node =
     _::promise::allocate<_::RacePromiseNode<T, N>>(nullptr, std::move(first), std::move(rest)...);
   return Promise<T>(_::OwnPromiseNode<T>(node));
+}
+
+/// Poll the operation first, starting a timer on the first pending poll.
+/// A ready operation wins ties. Expiry drops the operation and returns
+/// None. Exceptions propagate. A successful void operation gives Some(Void).
+template <class T>
+Promise<Option<typename FixVoid<T>::Type>> timeout(uint64_t ms, Promise<T> operation) {
+  using Result = Option<typename FixVoid<T>::Type>;
+  auto *node = _::promise::allocate<_::TimeoutPromiseNode<T>>(nullptr, ms, std::move(operation));
+  return Promise<Result>(_::OwnPromiseNode<Result>(node));
 }
 
 } // namespace xpp

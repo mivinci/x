@@ -37,8 +37,7 @@ public:
 
   /// Cooperative cancellation. An in-progress poll may finish first.
   void abort() const {
-    auto *state = m_waker.state();
-    if (state && !state->aborted.exchange(true, std::memory_order_acq_rel)) m_waker.wake();
+    m_waker.abort_task();
   }
 
 private:
@@ -79,6 +78,7 @@ private:
   explicit Executor(_::LoopRef loop) : m_loop(std::move(loop)) {}
   _::LoopRef m_loop;
   friend class Runtime;
+  template <class T> friend class JoinSet;
 };
 
 /// A fixed set of independent loop threads. A task stays on its selected
