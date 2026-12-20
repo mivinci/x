@@ -311,17 +311,20 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
    * Its driver must be able to retire a timer before freeing its argument. */
   if (loop->run_depth == 1) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
-  /* A waiter can recheck its predicate immediately after a local task.
-   * Charge the step before dispatch so even nested waits share the limit.
-   * At the limit run a normal iteration, including timers, posts and I/O. */
+  /* A waiter runs one ready task per step. Charge it before dispatch so
+   * nested waits share the limit. The last step also polls, without
+   * granting a second batch of tasks ahead of I/O and timers. */
+  int ran_ready = 0;
   if (mode == X_RUN_WAIT && loop->ready_steps < EVENT_READY_BATCH_MAX &&
       loop_has_ready_tasks(loop)) {
     loop->ready_steps++;
-    loop->scheduler.run(loop->scheduler.context, 1);
-    int alive = loop_alive(loop);
-    --loop->run_depth;
-    --tl_run_depth;
-    return alive;
+    ran_ready = loop->scheduler.run(loop->scheduler.context, 1);
+    if (loop->ready_steps < EVENT_READY_BATCH_MAX) {
+      int alive = loop_alive(loop);
+      --loop->run_depth;
+      --tl_run_depth;
+      return alive;
+    }
   }
 
   /* Refresh the clock on every entry: callers (e.g. an await park loop)
@@ -343,10 +346,10 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
 
   while (force || (alive && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
     int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-    if (loop_has_ready_tasks(loop)) {
+    if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) {
       dispatched += loop->scheduler.run(loop->scheduler.context, EVENT_READY_BATCH_MAX);
     }
-    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched));
+    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched || ran_ready));
     loop->ready_steps = 0;
     loop_run_done(loop, EVENT_DONE_BATCH_MAX);
 

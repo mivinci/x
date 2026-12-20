@@ -215,10 +215,22 @@ TEST(ExecutorTest, BusyReadyQueueGivesPostsAndTimersATurn) {
     executor.spawn([&] { ++progress.tasks; });
   executor.spawn([] {}).join().await();
   EXPECT_EQ(progress.tasks, 257);
+  // The task that installed the post and timer already used one of the
+  // 16 slots. Both callbacks must run before a second batch can start.
   EXPECT_GE(progress.post, 0);
-  EXPECT_LT(progress.post, progress.tasks);
+  EXPECT_LT(progress.post, 16);
   EXPECT_GE(progress.timer, 0);
-  EXPECT_LT(progress.timer, progress.tasks);
+  EXPECT_LT(progress.timer, 16);
+}
+
+TEST(ExecutorTest, LastReadyTaskAtPollBoundaryReturnsWithoutAnotherWake) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      executor = Executor::current();
+  Timer     guard(2000, 0, [] { ADD_FAILURE() << "wait slept after completing the last task"; });
+  for (int i = 0; i < 15; ++i)
+    executor.spawn([] {});
+  EXPECT_EQ(executor.spawn([] { return 42; }).join().await(), 42);
 }
 
 #ifndef _WIN32

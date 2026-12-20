@@ -140,9 +140,8 @@ public:
 
 /* ── Raw header parsing ("Name: Value\r\n", no request line) ───────── */
 
-inline HeaderMap parse_server_headers(const char *raw, size_t len) {
-  HeaderMap map;
-  if (!raw || len == 0) return map;
+inline void parse_server_headers(RequestBuilder &builder, const char *raw, size_t len) {
+  if (!raw || len == 0) return;
   const char *p   = raw;
   const char *end = raw + len;
   while (p < end) {
@@ -157,13 +156,12 @@ inline HeaderMap parse_server_headers(const char *raw, size_t len) {
       const char *val = colon + 1;
       while (val < line_end && (*val == ' ' || *val == '\t'))
         ++val;
-      map.insert(String::from_utf8(p, static_cast<size_t>(colon - p)).unwrap(),
-                 String::from_utf8(val, static_cast<size_t>(line_end - val)).unwrap());
+      builder.header(String::from_utf8(p, static_cast<size_t>(colon - p)).unwrap(),
+                     String::from_utf8(val, static_cast<size_t>(line_end - val)).unwrap());
     }
     if (line_end >= end) break;
     p = line_end + ((line_end[0] == '\r' && line_end + 1 < end && line_end[1] == '\n') ? 2 : 1);
   }
-  return map;
 }
 
 /* ── Response writing (handler completed) ──────────────────────────── */
@@ -278,11 +276,7 @@ inline Request make_request(xHttpCtx *ctx, Upload &upload) {
   }
   RequestBuilder builder = std::move(
     Request::builder().method(method).url(String::from_utf8(ctx->url ? ctx->url : "/").unwrap()));
-  HeaderMap headers = parse_server_headers(ctx->headers, ctx->headers_len);
-  for (auto it = headers.begin(); it != headers.end(); ++it) {
-    auto kv = *it;
-    builder.header(kv.first, kv.second);
-  }
+  parse_server_headers(builder, ctx->headers, ctx->headers_len);
   return builder.body(Body::from_channel(std::move(channel.second), {}, upload.request->error))
     .unwrap();
 }
