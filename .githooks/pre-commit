@@ -15,14 +15,14 @@
 # picked up automatically. To bypass for a single commit:
 #   git commit --no-verify
 #
-# Scope: only files under libx/ and libdlproxy/ are formatted. Other
+# Scope: only files under libx/ are formatted. Other
 # paths (docs/, examples/, scripts/, .github/) are left untouched.
 
 set -euo pipefail
 
-# Collect staged .c/.h/.cpp files under libx/ or libdlproxy/.
+# Collect staged .c/.h/.cpp files under libx/.
 files=$(
-  git diff --cached --name-only --diff-filter=ACMR -- 'libx/' 'libdlproxy/' \
+  git diff --cached --name-only --diff-filter=ACMR -- 'libx/' \
     | grep -E '\.(c|h|cpp)$' || true
 )
 

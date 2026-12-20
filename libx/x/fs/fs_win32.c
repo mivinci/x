@@ -58,7 +58,7 @@ static xFile win32_open(const char *path, int oflag, int mode) {
 }
 
 static inline HANDLE xfile_to_handle(xFile f) {
-  /* Cache / dlproxy open files via CRT open() → int fd.
+  /* Callers may open files via CRT open() → int fd.
    * Convert to Win32 HANDLE so ReadFile / WriteFile work. */
   return (HANDLE)_get_osfhandle((int)(intptr_t)f);
 }

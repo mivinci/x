@@ -41,11 +41,11 @@ Each group separated by a blank line; entries sorted alphabetically within each 
 
 ```bash
 # Format all C/C++ source files
-find libx libdlproxy \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
+find libx \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
   | xargs -0 clang-format -i
 
 # Check formatting without modifying (used by CI)
-find libx libdlproxy \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
+find libx \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
   | xargs -0 clang-format --dry-run --Werror
 ```
 
@@ -59,7 +59,7 @@ The repo includes a `.githooks/pre-commit` script that auto-formats staged C/C++
 git config core.hooksPath .githooks
 ```
 
-The hook runs `clang-format -i` on each staged `.c`/`.h`/`.cpp` file under `libx/` or `libdlproxy/`, then re-stages the result. If no formatting is needed, the commit proceeds untouched. To bypass for a single commit: `git commit --no-verify`.
+The hook runs `clang-format -i` on each staged `.c`/`.h`/`.cpp` file under `libx/`, then re-stages the result. If no formatting is needed, the commit proceeds untouched. To bypass for a single commit: `git commit --no-verify`.
 
 ## CMake Options
 
@@ -160,8 +160,6 @@ xbase   — Core primitives: event loop, memory (VTable/slab/MPSC), strings, con
 ```
 
 An aggregated `x` INTERFACE target links all modules: `target_link_libraries(myapp x)`. Fine-grained linking (`xbase`, `xhttp`, etc.) is also supported.
-
-**External library**: `libdlproxy` — VOD download proxy (depends on xhttp, xfs, xbase).
 
 ### Core Pattern: Backend Selection
 

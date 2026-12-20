@@ -2,7 +2,7 @@
 # run-clang-tidy.sh — Run clang-tidy on the project's test files.
 #
 # Reads the .clang-tidy config at the repo root and applies it to all
-# *_test.cpp files under libx/ and libdlproxy/. Requires build/compile_commands.json
+# *_test.cpp files under libx/. Requires build/compile_commands.json
 # (run `cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` first if missing).
 #
 # Exit code: 0 if no diagnostics, 1 otherwise. Used by CI.
@@ -52,7 +52,7 @@ done
 if [ ${#FILES[@]} -eq 0 ]; then
   while IFS= read -r line; do
     FILES+=("$line")
-  done < <(find "$ROOT/libx" "$ROOT/libdlproxy" -name '*_test.cpp')
+  done < <(find "$ROOT/libx" -name '*_test.cpp')
 fi
 
 if [ ! -f "$BUILD/compile_commands.json" ]; then
