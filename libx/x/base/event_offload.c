@@ -8,48 +8,35 @@
  */
 
 #include "event_private.h"
+#include "task_private.h"
 
-#include <stdlib.h>
-
-/* ───────────────────── Worker wrapper ───────────────────── */
+/* Publishing transfers ownership of w to the loop. Drop the liveness
+ * count before waking: the loop may dispatch the item and check for
+ * more work before the wake syscall returns. Keep the backend alive
+ * separately until this publisher's last access to the loop. */
+static void offload_publish(struct xEventLoop_ *loop, struct xWork_ *w) {
+  xAtomicFetchAdd(&loop->work_wakers, 1, xAtomicRelaxed);
+  xMpscPush(&loop->done_head, &loop->done_tail, &w->mpsc);
+  xAtomicFetchSub(&loop->inflight, 1, xAtomicRelease);
+  xEventLoopWake((xEventLoop)loop);
+  xAtomicFetchSub(&loop->work_wakers, 1, xAtomicRelease);
+}
 
 static void *offload_worker(void *arg) {
-  struct xWork_ *w = (struct xWork_ *)arg;
-
-  /*
-   * Cache the loop pointer before anything else: once w is pushed to
-   * the done queue its ownership transfers to the consumer side (the
-   * event loop thread, which may free it in loop_wait_inflight /
-   * loop_run_done), so w must not be touched after the push.
-   */
+  struct xWork_      *w    = (struct xWork_ *)arg;
   struct xEventLoop_ *loop = (struct xEventLoop_ *)w->loop;
+  w->result                = w->work_fn(w->arg);
 
-  /* Execute the user's work function on the worker thread. */
-  w->result = w->work_fn(w->arg);
-
-  /* Enqueue the work item into the done queue (lock-free). */
-  xMpscPush(&loop->done_head, &loop->done_tail, &w->mpsc);
-
-  /*
-   * Wake the event loop so it drains the done queue promptly.
-   *
-   * Return value intentionally ignored: EAGAIN means the pipe already
-   * has data so the loop will wake anyway; a real failure (closed fd)
-   * is a bug in the caller.  Either way the done-queue item is not
-   * lost — it will be picked up on the next loop iteration.
-   */
-  xEventLoopWake((xEventLoop)loop);
-
-  /*
-   * Decrement inflight only AFTER the wake completes — this is the
-   * worker's last access to the loop.  inflight == 0 therefore means
-   * every worker has finished touching the loop, so the destroy path
-   * (loop_wait_inflight → ep_destroy → free(loop)) is safe.  Release
-   * ordering makes the wake's writes visible to the destroyer, which
-   * Acquire-loads the counter in loop_wait_inflight.
-   */
-  xAtomicFetchSub(&loop->inflight, 1, xAtomicRelease);
-
+  /* A fast worker can finish before submission returns. The second
+   * side to arrive publishes the item, so the submitter never writes
+   * through a slot that the loop has already dispatched and recycled.
+   * Retire the borrowed task handle before the group can reclaim it. */
+  event_work_lock(loop);
+  int submitted = w->task != NULL;
+  w->task       = NULL;
+  w->finished   = 1;
+  event_work_unlock(loop);
+  if (submitted) offload_publish(loop, w);
   return NULL;
 }
 
@@ -58,7 +45,7 @@ static void *offload_worker(void *arg) {
 xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
                   xWorkCancelFunc on_cancel, void *arg) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
-  if (!loop || !work_fn) return NULL;
+  if (!loop || !work_fn || loop_closing(loop)) return NULL;
 
   if (!group) {
     xTaskGroup g = loop->task_group;
@@ -74,26 +61,21 @@ xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
   w->done_fn   = done_fn;
   w->on_cancel = on_cancel;
   w->arg       = arg;
-  w->result    = NULL;
   w->loop      = (xEventLoop)loop;
 
-  /*
-   * Increment inflight BEFORE xTaskSubmit: a fast worker may finish
-   * (push + wake + decrement) before xTaskSubmit returns, so the
-   * increment must already be visible to keep the counter balanced.
-   * Rolled back on submit failure.
-   */
   xAtomicFetchAdd(&loop->inflight, 1, xAtomicRelease);
-
-  xTask t = xTaskSubmit(group, offload_worker, w);
+  xTask t = task_submit_detached(group, offload_worker, w);
   if (!t) {
-    xAtomicFetchSub(&loop->inflight, 1, xAtomicRelaxed);
     event_work_free(loop, w);
+    xAtomicFetchSub(&loop->inflight, 1, xAtomicRelease);
     return NULL;
   }
 
-  w->task = t;
-
+  event_work_lock(loop);
+  int finished = w->finished;
+  if (!finished) w->task = t;
+  event_work_unlock(loop);
+  if (finished) offload_publish(loop, w);
   return (xWork)w;
 }
 
@@ -103,25 +85,19 @@ xErrno xWorkCancel(xWork work) {
   struct xWork_      *w    = (struct xWork_ *)work;
   struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
 
-  /* The work item must belong to this loop. */
-  if (w->loop != (xEventLoop)loop) return xErrno_InvalidContext;
-
-  /* Mark as cancelled — done_fn will be skipped regardless of task state. */
-  w->cancelled = 1;
-
-  /* Attempt to cancel the underlying task. If successful, the
-   * offload_worker will never execute and we must push the work item
-   * to the done queue ourselves for cleanup.  Use the local l after
-   * the push — w's ownership has transferred to the consumer.
-   * The worker never runs, so we also own the inflight decrement. */
-  xErrno err = xTaskCancel(w->task);
-  if (err == xErrno_Ok) {
-    struct xEventLoop_ *l = (struct xEventLoop_ *)xEventLoopCurrent();
-    w->result = NULL;
-    xMpscPush(&l->done_head, &l->done_tail, &w->mpsc);
-    xEventLoopWake((xEventLoop)l);
-    xAtomicFetchSub(&l->inflight, 1, xAtomicRelease);
+  if (!loop || w->loop != (xEventLoop)loop) return xErrno_InvalidContext;
+  event_work_lock(loop);
+  if (w->state == WORK_DISPATCHING) {
+    event_work_unlock(loop);
+    return xErrno_InvalidState;
   }
 
+  /* Only a successful queued cancellation takes over publication from
+   * the worker. A running worker keeps the argument until it returns. */
+  w->state   = WORK_CANCELLED;
+  int queued = w->task && xTaskCancel(w->task) == xErrno_Ok;
+  if (queued) w->task = NULL;
+  event_work_unlock(loop);
+  if (queued) offload_publish(loop, w);
   return xErrno_Ok;
 }

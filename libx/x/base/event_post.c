@@ -12,15 +12,13 @@
 xErrno xEventLoopPost(xEventLoop loop_, xEventLoopPostFunc fn, void *arg) {
   struct xEventLoop_ *l = (struct xEventLoop_ *)loop_;
   if (!l || !fn) return xErrno_InvalidArg;
+  if (loop_closing(l)) return xErrno_InvalidState;
 
   struct xWork_ *w = event_work_alloc(l);
   if (!w) return xErrno_NoMemory;
 
   w->post_fn = fn;
   w->arg     = arg;
-  w->result  = NULL;
-  w->loop    = (xEventLoop)l;
-  w->task    = NULL; /* distinguishes post from offload */
 
   /* Enqueue into the done queue (lock-free). */
   xMpscPush(&l->done_head, &l->done_tail, &w->mpsc);

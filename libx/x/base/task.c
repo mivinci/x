@@ -10,6 +10,10 @@
  * configured max. Beyond that, tasks are queued.
  */
 
+#include "task.h"
+
+#include "task_private.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,7 +21,6 @@
 #include <x/base/mpsc.h>
 #include <x/base/note.h>
 #include <x/base/slab.h>
-#include <x/base/task.h>
 #include <x/base/thread.h>
 
 /* ───────────────────── Internal types ───────────────────── */
@@ -42,6 +45,7 @@ struct xTask_ {
   /* Task lifecycle state — used for cancel and drain.
    * Type is long for xAtomic* portability (MSVC Interlocked* operates on long). */
   long state;
+  bool detached; /* internal offloads have no xTaskWait caller */
 };
 
 struct xTaskGroup_ {
@@ -68,8 +72,7 @@ struct xTaskGroup_ {
    * idle > 0, we signal qcond to wake one instead of spawning. */
   size_t idle;
 
-  long pending;    /* submitted - finished (was atomic_size_t) */
-  long done_count; /* tasks that have completed (was atomic_size_t) */
+  long pending; /* submitted minus finished or cancelled */
 
   /* Dedicated condition for xTaskGroupWait(), separate from qcond
    * which is shared with idle workers.  Using a single cond caused
@@ -116,10 +119,29 @@ static inline void task_free(struct xTaskGroup_ *g, struct xTask_ *t) {
   xSlabMtFree(g->task_pool, t);
 }
 
+static void task_finished(struct xTaskGroup_ *g) {
+  if (xAtomicFetchSub(&g->pending, 1, xAtomicAcqRel) == 1) {
+    xMutexLock(&g->qlock);
+    xCondBroadcast(&g->wcond);
+    xMutexUnlock(&g->qlock);
+  }
+}
+
 /* ───────────────────── Worker ───────────────────── */
+
+#ifdef _WIN32
+static __declspec(thread) bool tl_task_worker;
+#else
+static __thread bool tl_task_worker;
+#endif
+
+bool xTaskIsWorker(void) {
+  return tl_task_worker;
+}
 
 static void *worker_loop(void *arg) {
   struct xTaskGroup_ *g = grp(arg);
+  tl_task_worker        = true;
 
   for (;;) {
     xMutexLock(&g->qlock);
@@ -133,6 +155,7 @@ static void *worker_loop(void *arg) {
 
     if (g->shutdown && !g->qhead) {
       xMutexUnlock(&g->qlock);
+      tl_task_worker = false;
       return NULL;
     }
 
@@ -147,30 +170,24 @@ static void *worker_loop(void *arg) {
     /* Try to transition QUEUED → RUNNING.  If the task was cancelled
      * between enqueue and here, the CAS fails and we skip execution. */
     long expected = TASK_QUEUED;
-    int  executed = 0;
-    if (xAtomicCasStrong(&task->state, &expected, TASK_RUNNING, xAtomicAcqRel)) {
-      /* Execute the task */
-      void *result = task->fn(task->arg);
-      task->result = result;
-      xAtomicStore(&task->state, TASK_DONE, xAtomicRelease);
-      executed = 1;
-    }
-    /* else: task was cancelled — xTaskCancel already decremented pending */
+    bool executed = xAtomicCasStrong(&task->state, &expected, TASK_RUNNING, xAtomicAcqRel);
+    if (executed) task->result = task->fn(task->arg);
 
-    /* Append to done list (lock-free) BEFORE signaling the note. */
-    xMpscPush(&g->done_head, &g->done_tail, &task->done_link);
-    xNoteSignal(&task->note);
-
-    /* Update counters only for executed tasks. Cancelled tasks
-     * have their pending decremented by xTaskCancel. */
-    if (executed) {
-      xAtomicFetchAdd(&g->done_count, 1, xAtomicRelaxed);
-      if (xAtomicFetchSub(&g->pending, 1, xAtomicRelaxed) == 1) {
-        xMutexLock(&g->qlock);
-        xCondSignal(&g->wcond);
-        xMutexUnlock(&g->qlock);
+    if (task->detached) {
+      /* CAS failure is relaxed. Acquire the canceller's last access
+       * before making this slot available to another submission. */
+      if (!executed) (void)xAtomicLoad(&task->state, xAtomicAcquire);
+      task_free(g, task);
+    } else {
+      if (executed) {
+        xAtomicStore(&task->state, TASK_DONE, xAtomicRelease);
+        xNoteSignal(&task->note);
       }
+      /* A cancelled task was already signalled by xTaskCancel. Publishing
+       * the done link must be the worker's last access to the slot. */
+      xMpscPush(&g->done_head, &g->done_tail, &task->done_link);
     }
+    if (executed) task_finished(g);
   }
 }
 
@@ -194,11 +211,14 @@ static bool spawn_one_worker(struct xTaskGroup_ *g) {
   new_workers = (xThread *)realloc(g->workers, (g->nthreads + 1) * sizeof(xThread));
   if (!new_workers) return false;
 
+  /* realloc may have moved the array even if thread creation below
+   * fails. Keep the enlarged array on the group so the old pointer is
+   * never left dangling and a later retry can reuse the slot. */
+  g->workers = new_workers;
   if (xThreadCreate(&new_workers[g->nthreads], worker_loop, g) != 0) {
     return false;
   }
 
-  g->workers = new_workers;
   g->nthreads++;
   return true;
 }
@@ -231,7 +251,6 @@ xTaskGroup xTaskGroupCreate(const xTaskGroupConf *conf) {
   }
 
   xAtomicStore(&g->pending, 0, xAtomicSeqCst);
-  xAtomicStore(&g->done_count, 0, xAtomicSeqCst);
   g->idle     = 0;
   g->shutdown = false;
 
@@ -271,7 +290,7 @@ void xTaskGroupDestroy(xTaskGroup g_) {
   free(g);
 }
 
-xTask xTaskSubmit(xTaskGroup g_, xTaskFunc fn, void *arg) {
+static xTask task_submit(xTaskGroup g_, xTaskFunc fn, void *arg, bool detached) {
   struct xTaskGroup_ *g = grp(g_);
   struct xTask_      *task;
 
@@ -280,18 +299,19 @@ xTask xTaskSubmit(xTaskGroup g_, xTaskFunc fn, void *arg) {
   task = task_alloc(g);
   if (!task) return NULL;
 
-  task->fn     = fn;
-  task->arg    = arg;
-  task->note   = (xNote)X_NOTE_INIT;
-  task->result = NULL;
-  task->group  = g;
-  task->next   = NULL;
+  task->fn       = fn;
+  task->arg      = arg;
+  task->note     = (xNote)X_NOTE_INIT;
+  task->result   = NULL;
+  task->group    = g;
+  task->detached = detached;
+  task->next     = NULL;
   xAtomicStore(&task->state, TASK_QUEUED, xAtomicRelaxed);
 
   xMutexLock(&g->qlock);
 
   /* Check queue capacity */
-  if (g->qcap > 0 && g->qsize >= g->qcap) {
+  if (g->shutdown || (g->qcap > 0 && g->qsize >= g->qcap)) {
     xMutexUnlock(&g->qlock);
     xSlabMtFree(g->task_pool, task);
     return NULL;
@@ -318,12 +338,43 @@ xTask xTaskSubmit(xTaskGroup g_, xTaskFunc fn, void *arg) {
   /* No idle worker — try to spawn a new one if under the cap */
   if (spawn_one_worker(g)) {
     xCondSignal(&g->qcond);
+  } else if (g->nthreads == 0) {
+    /* No worker exists and the first one could not be started. Leaving
+     * the task queued would hand out a handle that can never complete
+     * (and xWorkSubmit would borrow a slot that xTaskGroupDestroy later
+     * frees while xWork still references it). Roll the submission back. */
+    struct xTask_ *prev = NULL;
+    if (g->qhead == task) {
+      g->qhead = NULL;
+      g->qtail = NULL;
+    } else {
+      prev = g->qhead;
+      while (prev && prev->next != task)
+        prev = prev->next;
+      if (prev) {
+        prev->next = NULL;
+        g->qtail   = prev;
+      }
+    }
+    g->qsize--;
+    xAtomicFetchSub(&g->pending, 1, xAtomicRelaxed);
+    xMutexUnlock(&g->qlock);
+    task_free(g, task);
+    return NULL;
   }
-  /* If at cap, just leave the task in the queue; existing workers
-   * or future spawns will pick it up. */
+  /* If at cap with existing workers, leave the task in the queue;
+   * they will pick it up. */
 
   xMutexUnlock(&g->qlock);
   return task;
+}
+
+xTask xTaskSubmit(xTaskGroup g, xTaskFunc fn, void *arg) {
+  return task_submit(g, fn, arg, false);
+}
+
+xTask task_submit_detached(xTaskGroup g, xTaskFunc fn, void *arg) {
+  return task_submit(g, fn, arg, true);
 }
 
 xErrno xTaskWait(xTask t_, void **result) {
@@ -331,9 +382,7 @@ xErrno xTaskWait(xTask t_, void **result) {
 
   if (!t) return xErrno_InvalidArg;
 
-  /* Wait for the worker to signal completion.  In the common
-   * event-loop offload path the note is already signaled by the
-   * time we get here, so this is a single atomic load. */
+  /* The fast path for an already signalled note is a single atomic load. */
   xNoteWait(&t->note);
 
   long s = xAtomicLoad(&t->state, xAtomicAcquire);
@@ -358,12 +407,14 @@ xErrno xTaskCancel(xTask t_) {
    * If the CAS fails the task is already RUNNING or DONE — we
    * return xErrno_InProgress so the caller knows fn() is (or was) in
    * flight and must xTaskWait() before releasing the arg. */
-  long expected = TASK_QUEUED;
+  /* Detached slots may be recycled as soon as the worker observes
+   * CANCELLED. Read everything that path needs before the CAS. */
+  struct xTaskGroup_ *g        = t->group;
+  bool                detached = t->detached;
+  long                expected = TASK_QUEUED;
   if (xAtomicCasStrong(&t->state, &expected, TASK_CANCELLED, xAtomicAcqRel)) {
-    /* Signal the note so xTaskWait unblocks immediately. */
-    xNoteSignal(&t->note);
-    /* Decrement pending — the worker will skip this task. */
-    xAtomicFetchSub(&t->group->pending, 1, xAtomicRelaxed);
+    if (!detached) xNoteSignal(&t->note);
+    task_finished(g);
     return xErrno_Ok;
   }
 
@@ -379,19 +430,21 @@ xErrno xTaskGroupWait(xTaskGroup g_) {
   while (xAtomicLoad(&g->pending, xAtomicAcquire) > 0) {
     xCondWait(&g->wcond, &g->qlock);
   }
-  xMutexUnlock(&g->qlock);
-
-  /* All tasks finished — drain the done queue to reclaim memory.
-   * No workers are producing into the done queue at this point
-   * (pending == 0), so single-consumer drain is safe. */
+  /* The done queue has a single consumer. Keep competing waiters and
+   * new submissions out until this generation has been reclaimed. */
   drain_done(g);
+  xMutexUnlock(&g->qlock);
 
   return xErrno_Ok;
 }
 
 size_t xTaskGroupThreads(xTaskGroup g_) {
   if (!g_) return 0;
-  return grp(g_)->nthreads;
+  struct xTaskGroup_ *g = grp(g_);
+  xMutexLock(&g->qlock);
+  size_t threads = g->nthreads;
+  xMutexUnlock(&g->qlock);
+  return threads;
 }
 
 size_t xTaskGroupPending(xTaskGroup g_) {

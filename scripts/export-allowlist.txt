@@ -153,10 +153,12 @@ xEventLoopDestroy
 xEventLoopEnter
 xEventLoopFd
 xEventLoopGlobal
+xEventLoopGetScheduler
 xEventLoopLeave
 xEventLoopNextTimeout
 xEventLoopPost
 xEventLoopRun
+xEventLoopRunDepth
 xEventLoopStop
 xEventLoopWake
 xEventMod
@@ -511,6 +513,7 @@ xTaskGroupGlobal
 xTaskGroupPending
 xTaskGroupThreads
 xTaskGroupWait
+xTaskIsWorker
 xTaskSubmit
 xTaskWait
 xTcpConnClose
@@ -530,6 +533,7 @@ xTcpListenerSocket
 xThreadCreate
 xThreadJoin
 xTimerStart
+xTimerStartManaged
 xTimerStop
 xTlsCtxCreate
 xTlsCtxDestroy

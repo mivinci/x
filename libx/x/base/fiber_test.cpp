@@ -25,6 +25,7 @@
  */
 
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -39,11 +40,11 @@
 struct TestCtx {
   xFiber main_fiber;
   bool   visited;
-  int    value;        /* value received from / passed to proc       */
-  xFiber self;         /* xFiberCurrent() as seen from inside fiber  */
-  int    counter;      /* incremented on each yield                  */
-  xFiber next_fiber;   /* for chaining tests                        */
-  void  *proc_arg;     /* opaque argument for incrementAndSwitchProc */
+  int    value;      /* value received from / passed to proc       */
+  xFiber self;       /* xFiberCurrent() as seen from inside fiber  */
+  int    counter;    /* incremented on each yield                  */
+  xFiber next_fiber; /* for chaining tests                        */
+  void  *proc_arg;   /* opaque argument for incrementAndSwitchProc */
 };
 
 /* ── Fiber proc templates ────────────────────────────────────────────── */
@@ -58,9 +59,9 @@ static void basicProc(void *arg) {
 
 /** Stores the int value in ctx->value, switches back. */
 static void passValueProc(void *arg) {
-  TestCtx *ctx  = static_cast<TestCtx *>(arg);
-  ctx->value    = 42;
-  ctx->visited  = true;
+  TestCtx *ctx = static_cast<TestCtx *>(arg);
+  ctx->value   = 42;
+  ctx->visited = true;
   xFiberSwitch(ctx->main_fiber);
 }
 
@@ -80,8 +81,8 @@ static void yieldNProc(void *arg) {
 /** Runs, increments an externally-provided counter pointer. Uses a
  *  TestCtx to also hold the main fiber handle. */
 static void incrementAndSwitchProc(void *arg) {
-  TestCtx *ctx = static_cast<TestCtx *>(arg);
-  int *counter = static_cast<int *>(ctx->proc_arg);
+  TestCtx *ctx     = static_cast<TestCtx *>(arg);
+  int     *counter = static_cast<int *>(ctx->proc_arg);
   (*counter)++;
   xFiberSwitch(ctx->main_fiber);
 }
@@ -126,8 +127,12 @@ TEST(FiberTest, MainIsNotNull) {
  *  xFiberCreate() tests
  * ═══════════════════════════════════════════════════════════════════════ */
 
+TEST(FiberTest, CreateRequiresEntryPoint) {
+  EXPECT_EQ(xFiberCreate(0, nullptr, nullptr), nullptr);
+}
+
 TEST(FiberTest, CreateDefaultStack) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber f = xFiberCreate(0, basicProc, &ctx);
@@ -137,7 +142,7 @@ TEST(FiberTest, CreateDefaultStack) {
 }
 
 TEST(FiberTest, CreateCustomStack) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   /* 4 KiB — very small but should be enough for basicProc */
@@ -148,7 +153,7 @@ TEST(FiberTest, CreateCustomStack) {
 }
 
 TEST(FiberTest, CreateLargeStack) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   /* 1 MiB — tests alignment / mmap edge cases */
@@ -168,7 +173,7 @@ TEST(FiberTest, DeleteNull) {
 }
 
 TEST(FiberTest, DeleteFinishedFiber) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber f = xFiberCreate(0, basicProc, &ctx);
@@ -183,7 +188,7 @@ TEST(FiberTest, DeleteFinishedFiber) {
 }
 
 TEST(FiberTest, DeleteMultipleFibers) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber a = xFiberCreate(0, basicProc, &ctx);
@@ -204,7 +209,7 @@ TEST(FiberTest, DeleteMultipleFibers) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, SwitchMainToChild) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber child = xFiberCreate(0, basicProc, &ctx);
@@ -241,9 +246,8 @@ TEST(FiberTest, SwitchImplicitMain) {
 }
 
 TEST(FiberTest, SwitchDeepRoundTrip) {
-  /* Switch main → fiber, fiber → main, main → fiber, fiber → main.
-   * This tests the _setjmp/_longjmp path (second switch to same fiber). */
-  TestCtx ctx  = {};
+  /* Switch repeatedly to the same fiber after its initial entry. */
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber child = xFiberCreate(0, yieldNProc, &ctx);
@@ -272,7 +276,7 @@ TEST(FiberTest, CurrentInMain) {
 }
 
 TEST(FiberTest, CurrentInFiber) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber child = xFiberCreate(0, basicProc, &ctx);
@@ -290,16 +294,31 @@ TEST(FiberTest, CurrentInFiber) {
 }
 
 TEST(FiberTest, CurrentUnconverted) {
-  /* In a brand-new test thread (not this one, since we already called
-   * xFiberMain in other tests), but in the same test process we already
-   * converted this thread. Due to thread-local, this IS converted.
-   *
-   * For a true unconverted test, we'd need a separate pthread, which
-   * is overkill for this. We document that unconverted threads return
-   * NULL, and trust the TLS initialization (tl_fiber starts as NULL). */
-  /* At this point the thread is likely already converted from a prior
-   * test. We can't meaningfully test "unconverted" without a new thread. */
-  SUCCEED() << "Unconverted test requires a separate thread — deferred";
+  xFiber      main = xFiberMain();
+  std::thread worker([main] {
+    EXPECT_EQ(xFiberCurrent(), nullptr);
+    TestCtx ctx   = {};
+    auto    child = xFiberCreate(
+      0,
+      [](void *arg) {
+        auto *ctx       = static_cast<TestCtx *>(arg);
+        ctx->main_fiber = xFiberMain();
+        ctx->self       = xFiberCurrent();
+        xFiberDestroy(ctx->main_fiber);
+        xFiberYield();
+      },
+      &ctx);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(xFiberProcArg(child), &ctx);
+    xFiberSwitch(child);
+    EXPECT_EQ(ctx.self, child);
+    EXPECT_NE(ctx.main_fiber, main);
+    EXPECT_EQ(xFiberCurrent(), ctx.main_fiber);
+    EXPECT_EQ(xFiberMain(), ctx.main_fiber);
+    xFiberDestroy(child);
+  });
+  worker.join();
+  EXPECT_EQ(xFiberCurrent(), main);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -307,9 +326,9 @@ TEST(FiberTest, CurrentUnconverted) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, YieldSingle) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
-  ctx.value = 1; /* 1 yield */
+  ctx.value      = 1; /* 1 yield */
 
   xFiber f = xFiberCreate(0, yieldNProc, &ctx);
   ASSERT_NE(f, (xFiber)NULL);
@@ -328,9 +347,9 @@ TEST(FiberTest, YieldSingle) {
 }
 
 TEST(FiberTest, YieldMany) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
-  ctx.value = 100; /* 100 yields */
+  ctx.value      = 100; /* 100 yields */
 
   xFiber f = xFiberCreate(0, yieldNProc, &ctx);
   ASSERT_NE(f, (xFiber)NULL);
@@ -353,10 +372,10 @@ TEST(FiberTest, YieldMany) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, MultipleFibersSequential) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
-  int results[3] = {0, 0, 0};
+  int     results[3] = {0, 0, 0};
   TestCtx ctxs[3];
   for (int i = 0; i < 3; i++) {
     ctxs[i].main_fiber = ctx.main_fiber;
@@ -381,13 +400,13 @@ TEST(FiberTest, MultipleFibersSequential) {
 }
 
 TEST(FiberTest, MultipleFibersInterleaved) {
-  TestCtx ctxA = {};
+  TestCtx ctxA    = {};
   ctxA.main_fiber = xFiberMain();
-  ctxA.value = 3; /* 3 yields */
+  ctxA.value      = 3; /* 3 yields */
 
-  TestCtx ctxB = {};
+  TestCtx ctxB    = {};
   ctxB.main_fiber = ctxA.main_fiber;
-  ctxB.value = 3;
+  ctxB.value      = 3;
 
   xFiber a = xFiberCreate(0, yieldNProc, &ctxA);
   xFiber b = xFiberCreate(0, yieldNProc, &ctxB);
@@ -414,9 +433,9 @@ TEST(FiberTest, MultipleFibersInterleaved) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, PassValue) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
-  ctx.value = 0; /* fiber will set to 42 */
+  ctx.value      = 0; /* fiber will set to 42 */
 
   xFiber f = xFiberCreate(0, passValueProc, &ctx);
   ASSERT_NE(f, (xFiber)NULL);
@@ -430,9 +449,9 @@ TEST(FiberTest, PassValue) {
 }
 
 TEST(FiberTest, PassValueThroughArg) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
-  ctx.value = 100;
+  ctx.value      = 100;
 
   /* yieldNProc uses ctx->value as the yield count */
   xFiber f = xFiberCreate(0, yieldNProc, &ctx);
@@ -464,7 +483,7 @@ TEST(FiberTest, ChainFiberToFiber) {
   /* Fiber A: sets ctxA.visited, switches to fiberB.
    * fiberB then switches to main. */
   ctxA.next_fiber = fiberB;
-  xFiber fiberA = xFiberCreate(0, chainProc, &ctxA);
+  xFiber fiberA   = xFiberCreate(0, chainProc, &ctxA);
 
   /* Switch to A → A chains to B → B returns to main.
    * When B switches to main, we're back here. */
@@ -483,14 +502,14 @@ TEST(FiberTest, ChainFiberToFiber) {
 
 /** Fiber proc: sets visited, records self, yields (not switches to main). */
 static void yieldProc(void *arg) {
-  TestCtx *ctx       = static_cast<TestCtx *>(arg);
-  ctx->visited       = true;
-  ctx->self          = xFiberCurrent();
+  TestCtx *ctx = static_cast<TestCtx *>(arg);
+  ctx->visited = true;
+  ctx->self    = xFiberCurrent();
   xFiberYield();
 }
 
 TEST(FiberTest, YieldFromRootFiber) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber child = xFiberCreate(0, yieldProc, &ctx);
@@ -514,17 +533,17 @@ struct NestedYieldCtx {
 };
 
 static void childYieldProc(void *arg) {
-  NestedYieldCtx *ctx  = static_cast<NestedYieldCtx *>(arg);
-  ctx->child_visited    = true;
-  ctx->child_fiber      = xFiberCurrent();
+  NestedYieldCtx *ctx = static_cast<NestedYieldCtx *>(arg);
+  ctx->child_visited  = true;
+  ctx->child_fiber    = xFiberCurrent();
   EXPECT_NE(xFiberCurrent(), ctx->parent_fiber);
   EXPECT_EQ(xFiberCurrent(), ctx->child_fiber);
-  xFiberYield();  /* yield to parent, not directly to main */
+  xFiberYield(); /* yield to parent, not directly to main */
 }
 
 static void parentYieldProc(void *arg) {
   NestedYieldCtx *ctx = static_cast<NestedYieldCtx *>(arg);
-  ctx->parent_fiber    = xFiberCurrent();
+  ctx->parent_fiber   = xFiberCurrent();
 
   /* Spawn a child fiber. xFiberCreate captures current fiber as parent. */
   ctx->child_fiber = xFiberCreate(0, childYieldProc, ctx);
@@ -544,7 +563,7 @@ static void parentYieldProc(void *arg) {
 
 TEST(FiberTest, YieldNestedParentChild) {
   NestedYieldCtx ctx = {};
-  ctx.main_fiber      = xFiberMain();
+  ctx.main_fiber     = xFiberMain();
 
   xFiber parent = xFiberCreate(0, parentYieldProc, &ctx);
   ASSERT_NE(parent, (xFiber)NULL);
@@ -575,18 +594,18 @@ TEST(FiberTest, YieldFromMainIsNoop) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, ManyFibers) {
-  xFiber main = xFiberMain();
-  constexpr int N = 50;
+  xFiber        main = xFiberMain();
+  constexpr int N    = 50;
 
-  int             counters[N];
-  TestCtx         ctxs[N];
-  xFiber          fibers[N];
+  int     counters[N];
+  TestCtx ctxs[N];
+  xFiber  fibers[N];
 
   for (int i = 0; i < N; i++) {
     counters[i]        = 0;
     ctxs[i].main_fiber = main;
     ctxs[i].proc_arg   = &counters[i];
-    fibers[i]   = xFiberCreate(4096, incrementAndSwitchProc, &ctxs[i]);
+    fibers[i]          = xFiberCreate(4096, incrementAndSwitchProc, &ctxs[i]);
     ASSERT_NE(fibers[i], (xFiber)NULL) << "create fiber " << i;
   }
 
@@ -607,15 +626,18 @@ TEST(FiberTest, ManyFibers) {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, DestroyCurrentFiber) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   /* A fiber that attempts to delete itself — should be a silent no-op. */
-  xFiber f = xFiberCreate(0, [](void *arg) {
-    xFiber *self = static_cast<xFiber *>(arg);
-    xFiberDestroy(*self);  /* no-op: silently ignored */
-    xFiberSwitch(xFiberMain());
-  }, &f);
+  xFiber f = xFiberCreate(
+    0,
+    [](void *arg) {
+      xFiber *self = static_cast<xFiber *>(arg);
+      xFiberDestroy(*self); /* no-op: silently ignored */
+      xFiberSwitch(xFiberMain());
+    },
+    &f);
   ASSERT_NE(f, (xFiber)NULL);
 
   xFiberSwitch(f);
@@ -625,7 +647,7 @@ TEST(FiberTest, DestroyCurrentFiber) {
 }
 
 TEST(FiberTest, SwitchNullIsNoop) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
 
   xFiber child = xFiberCreate(0, basicProc, &ctx);
@@ -665,9 +687,9 @@ static void deepRecursionProc(void *arg) {
 }
 
 TEST(FiberTest, DeepRecursion) {
-  TestCtx ctx = {};
+  TestCtx ctx    = {};
   ctx.main_fiber = xFiberMain();
-  ctx.value = 20; /* recursion depth */
+  ctx.value      = 20; /* recursion depth */
 
   xFiber f = xFiberCreate(0, deepRecursionProc, &ctx);
   ASSERT_NE(f, (xFiber)NULL);
@@ -702,16 +724,15 @@ static void statefulProc(void *arg) {
 
 TEST(FiberTest, StatePreservationAcrossYields) {
   StatefulCtx ctx = {};
-  ctx.main_fiber = xFiberMain();
-  ctx.limit = 10;
+  ctx.main_fiber  = xFiberMain();
+  ctx.limit       = 10;
 
   xFiber f = xFiberCreate(0, statefulProc, &ctx);
   ASSERT_NE(f, (xFiber)NULL);
 
   for (int i = 0; i < ctx.limit; i++) {
     xFiberSwitch(f);
-    EXPECT_EQ(ctx.accumulator, (i + 1) * (i + 2) / 2)
-        << "accumulator after yield " << i;
+    EXPECT_EQ(ctx.accumulator, (i + 1) * (i + 2) / 2) << "accumulator after yield " << i;
     EXPECT_FALSE(ctx.done) << "done should be false until last iteration";
   }
   xFiberSwitch(f);

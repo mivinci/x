@@ -10,6 +10,7 @@
 #include <cstdlib>
 
 #include <gtest/gtest.h>
+
 #include <x/base/arena.h>
 
 /* ── Basic Allocation ────────────────────────────────────────────────── */
@@ -351,4 +352,6 @@ TEST(ArenaTest, AlignmentLargerThanDefault) {
   void *p = xArenaAllocAligned(a, 64, 256);
   ASSERT_NE(p, nullptr);
   EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % 256, 0u);
+
+  xArenaDestroy(a);
 }

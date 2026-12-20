@@ -11,7 +11,7 @@
  * the event loop drives I/O, and the waker switches the fiber back in.
  *
  * Modeled after Windows Fiber API semantics, but unified across Unix
- * (mmap + _setjmp/_longjmp + makecontext/setcontext) and Windows
+ * (mmap + makecontext/swapcontext) and Windows
  * (CreateFiber / SwitchToFiber).
  *
  * Fiber stacks are allocated with a guard page (PROT_NONE) for stack
@@ -28,7 +28,7 @@
  * C++11-safe (safe to include from C++).
  *
  * Portability:
- *   Unix    (Linux / macOS / BSD) — fiber.c: mmap + _setjmp + makecontext
+ *   Unix    (Linux / macOS / BSD) — fiber.c: mmap + swapcontext + makecontext
  *   Windows                       — fiber_win.c: CreateFiber / SwitchToFiber
  */
 
@@ -62,8 +62,8 @@ typedef void (*xFiberProc)(void *arg);
 /**
  * @brief Convert the current thread and return the "main fiber" handle.
  *
- * Must be called once per thread before any xFiberCreate / xFiberSwitch.
- * Idempotent: subsequent calls return the same handle without side effects.
+ * The first switch initializes the thread implicitly if needed.
+ * Subsequent calls return the same borrowed handle until thread exit.
  *
  * The main fiber represents the thread's original stack. When a child
  * fiber suspends (via xFiberSwitch back to main), execution resumes in
@@ -81,7 +81,7 @@ XCAPI(xFiber) xFiberMain(void);
  * does NOT begin execution — use xFiberSwitch() to enter.
  *
  * @param stack_size  Stack size in bytes. 0 uses the default (64 KiB).
- * @param proc       Function to execute on the fiber's stack.
+ * @param proc       Non-NULL function to execute on the fiber's stack.
  * @param arg        Opaque argument passed to @p proc.
  * @return A new fiber handle, or NULL on allocation failure.
  */
@@ -90,9 +90,8 @@ XCAPI(xFiber) xFiberCreate(size_t stack_size, xFiberProc proc, void *arg);
 /**
  * @brief Delete a fiber and free its stack memory.
  *
- * Must NOT be called on the currently executing fiber. Safe to call
- * with NULL (no-op). The main fiber (from xFiberMain()) can be passed
- * — its stack pointer is NULL so only the handle struct is freed.
+ * Calls with NULL, the current fiber or the thread-owned main fiber
+ * have no effect.
  *
  * @param fiber  Fiber to destroy. NULL is silently ignored.
  */
@@ -128,9 +127,8 @@ XCAPI(void) xFiberSwitch(xFiber target);
  * switches back to the parent so it can continue execution. Otherwise,
  * switches to the main fiber (the thread's event loop).
  *
- * This is the preferred way for a fiber to voluntarily suspend itself.
- * Used internally by PromiseWaker::park() for fiber-aware waiting and
- * by the xpp::fiber trampoline for cleanup.
+ * The parent must still be alive. To yield to a different resumer,
+ * save its handle and call xFiberSwitch() explicitly.
  */
 XCAPI(void) xFiberYield(void);
 

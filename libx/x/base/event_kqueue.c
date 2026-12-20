@@ -26,36 +26,37 @@ static int set_nonblock(int fd) {
   return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-/*
- * Register or update filters for a source on the kqueue fd.
- * Uses EV_CLEAR for edge-triggered, omits it for level-triggered.
- */
+/* Darwin's zero timespec can still sleep for a timer tick on an empty
+ * queue. Only kevent64 has an explicit immediate flag, and Darwin rejects
+ * mixing the two event formats on the same descriptor. */
+#if defined(__APPLE__) && defined(KEVENT_FLAG_IMMEDIATE)
+#define X_KQUEUE_64 1
+typedef struct kevent64_s KqEvent;
+#else
+typedef struct kevent KqEvent;
+#endif
+
+static int kq_change(int fd, uintptr_t ident, int16_t filter, uint16_t flags, uint32_t fflags,
+                     void *data) {
+  KqEvent event;
+#ifdef X_KQUEUE_64
+  EV_SET64(&event, ident, filter, flags, fflags, 0, (uintptr_t)data, 0, 0);
+  return kevent64(fd, &event, 1, NULL, 0, 0, NULL);
+#else
+  EV_SET(&event, ident, filter, flags, fflags, 0, data);
+  return kevent(fd, &event, 1, NULL, 0, NULL);
+#endif
+}
+
+/* Register or update both interests. A missing filter is already deleted. */
 static int kq_apply(int kqfd, struct xEventSource_ *src, xEventMask mask) {
-  struct kevent changes[2];
-  int           n     = 0;
-  int           flags = EV_ADD | (src->level_triggered ? 0 : EV_CLEAR);
-
-  if (mask & xEvent_Read) {
-    EV_SET(&changes[n], src->fd, EVFILT_READ, flags, 0, 0, src);
-    n++;
-  } else {
-    /* Remove read filter if it was previously set */
-    EV_SET(&changes[n], src->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    n++;
-  }
-
-  if (mask & xEvent_Write) {
-    EV_SET(&changes[n], src->fd, EVFILT_WRITE, flags, 0, 0, src);
-    n++;
-  } else {
-    EV_SET(&changes[n], src->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    n++;
-  }
-
-  /* Ignore ENOENT errors from deleting filters that don't exist */
-  for (int i = 0; i < n; i++) {
-    if (kevent(kqfd, &changes[i], 1, NULL, 0, NULL) < 0 && errno != ENOENT) return -1;
-  }
+  uint16_t flags = EV_ADD | (src->level_triggered ? 0 : EV_CLEAR);
+  if (kq_change(kqfd, src->fd, EVFILT_READ, mask & xEvent_Read ? flags : EV_DELETE, 0, src) < 0 &&
+      errno != ENOENT)
+    return -1;
+  if (kq_change(kqfd, src->fd, EVFILT_WRITE, mask & xEvent_Write ? flags : EV_DELETE, 0, src) < 0 &&
+      errno != ENOENT)
+    return -1;
   return 0;
 }
 
@@ -107,9 +108,7 @@ static xErrno kq_init(struct xEventLoop_ *loop) {
   if (kl->kqfd < 0) goto fail;
 
   /* Register EVFILT_USER for lightweight wake (no pipe needed). */
-  struct kevent ev;
-  EV_SET(&ev, KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  if (kevent(kl->kqfd, &ev, 1, NULL, 0, NULL) < 0) goto fail;
+  if (kq_change(kl->kqfd, KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, NULL) < 0) goto fail;
 
   return xErrno_Ok;
 
@@ -142,7 +141,7 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
                    int timeout_ms) {
   struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
 
-  struct kevent    kevents[X_EVENT_IO_BATCH_MAX];
+  KqEvent          kevents[X_EVENT_IO_BATCH_MAX];
   struct timespec  ts;
   struct timespec *tsp = NULL;
 
@@ -154,7 +153,12 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
 
   XDEBUGL1("kq: poll timeout=%d", timeout_ms);
 
+#ifdef X_KQUEUE_64
+  unsigned int flags = timeout_ms == 0 ? KEVENT_FLAG_IMMEDIATE : 0;
+  int          n     = kevent64(kl->kqfd, NULL, 0, kevents, X_EVENT_IO_BATCH_MAX, flags, tsp);
+#else
   int n = kevent(kl->kqfd, NULL, 0, kevents, X_EVENT_IO_BATCH_MAX, tsp);
+#endif
   if (n < 0) n = 0; /* treat EINTR as no events */
 
   if (n > 0) XDEBUGL1("kq: got %d events", n);
@@ -163,13 +167,7 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
   for (int i = 0; i < n && count < max_events; i++) {
     /* EVFILT_USER wake event */
     if (kevents[i].filter == EVFILT_USER && kevents[i].ident == KQ_WAKE_IDENT) {
-      loop_clear_wake_pending(loop);
-      loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-      events[count].type      = X_POLL_WAKE;
-      events[count].fd        = 0;
-      events[count].mask      = 0;
-      events[count].user_data = NULL;
-      count++;
+      loop_record_wake(loop);
       continue;
     }
 
@@ -185,7 +183,7 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
     }
 
     /* FD event */
-    struct xEventSource_ *src = (struct xEventSource_ *)kevents[i].udata;
+    struct xEventSource_ *src = (struct xEventSource_ *)(uintptr_t)kevents[i].udata;
     if (!src || src->deleted) continue;
 
     xEventMask mask = 0;
@@ -208,9 +206,9 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
 static void kq_wake(struct xEventLoop_ *loop) {
   struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
 
-  struct kevent ev;
-  EV_SET(&ev, KQ_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  kevent(kl->kqfd, &ev, 1, NULL, 0, NULL);
+  while (kq_change(kl->kqfd, KQ_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, NULL) < 0 &&
+         errno == EINTR)
+    ;
 }
 
 static int kq_fd(struct xEventLoop_ *loop) {
@@ -241,12 +239,8 @@ static xErrno kq_del(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
 
   /* Remove all filters */
-  struct kevent changes[2];
-  EV_SET(&changes[0], src->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  EV_SET(&changes[1], src->fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-  /* Ignore ENOENT */
-  kevent(kl->kqfd, &changes[0], 1, NULL, 0, NULL);
-  kevent(kl->kqfd, &changes[1], 1, NULL, 0, NULL);
+  kq_change(kl->kqfd, src->fd, EVFILT_READ, EV_DELETE, 0, NULL);
+  kq_change(kl->kqfd, src->fd, EVFILT_WRITE, EV_DELETE, 0, NULL);
 
   source_array_remove(&loop->sources, src);
   return xErrno_Ok;
@@ -258,16 +252,12 @@ static xErrno kq_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
   if (fn) {
     signal(signo, signal_noop);
 
-    struct kevent ev;
-    EV_SET(&ev, signo, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(kl->kqfd, &ev, 1, NULL, 0, NULL) < 0) {
+    if (kq_change(kl->kqfd, signo, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, NULL) < 0) {
       signal(signo, SIG_DFL);
       return xErrno_SysError;
     }
   } else {
-    struct kevent ev;
-    EV_SET(&ev, signo, EVFILT_SIGNAL, EV_DELETE, 0, 0, NULL);
-    kevent(kl->kqfd, &ev, 1, NULL, 0, NULL); /* ignore ENOENT */
+    kq_change(kl->kqfd, signo, EVFILT_SIGNAL, EV_DELETE, 0, NULL);
 
     signal(signo, SIG_DFL);
   }

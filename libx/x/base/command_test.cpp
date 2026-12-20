@@ -83,7 +83,8 @@ TEST(Command, CaptureStdout) {
   conf.stdout_mode = xCommandOutput_Capture;
   conf.stderr_mode = xCommandOutput_Discard;
 
-  xErrno err = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, &ctx);
+  uint64_t start = xMonoMs();
+  xErrno   err   = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, &ctx);
   ASSERT_EQ(err, xErrno_Ok);
 
   {
@@ -102,7 +103,8 @@ TEST(Command, CaptureStdout) {
   EXPECT_NE(strstr(ctx.result.stdout_buf, "hello world"), nullptr);
   EXPECT_EQ(ctx.result.stderr_len, 0u);
   EXPECT_EQ(ctx.result.stderr_buf, nullptr);
-  EXPECT_GT(ctx.result.elapsed_ms, 0u);
+  // A fast echo can start and finish in the same millisecond.
+  EXPECT_LE(ctx.result.elapsed_ms, xMonoMs() - start);
 
   xCommandExecutorDestroy(exec);
   xEventLoopLeave();
@@ -365,6 +367,8 @@ TEST(Command, Timeout) {
   EXPECT_EQ(ctx.result.timed_out, 1);
   EXPECT_LT(elapsed, 5000u);
   EXPECT_GE(elapsed, 150u);
+  EXPECT_GE(ctx.result.elapsed_ms, 150u);
+  EXPECT_LE(ctx.result.elapsed_ms, elapsed);
 
   xCommandExecutorDestroy(exec);
   xEventLoopLeave();
@@ -1509,18 +1513,6 @@ TEST(Command, PipeStdinIsBlocking) {
    * write the input after a short delay.  If stdin is blocking the
    * child blocks on input() until we write; if non-blocking it
    * exits with EOFError before we get a chance. */
-  xEventLoop loop = xEventLoopCreate();
-  ASSERT_NE(loop, nullptr);
-  xEventLoopEnter(loop);
-  xCommandExecutor exec = xCommandExecutorCreate(loop);
-  ASSERT_NE(exec, nullptr);
-
-  struct TestCtx ctx = {};
-  ctx.loop           = loop;
-
-  const char  *argv[] = {"-c", "print(input())", nullptr};
-  xCommandConf conf   = {};
-
   /* Find a working python3 — /usr/bin/python3 is a stub on macOS CI */
   static const char *python_paths[] = {
     "/opt/homebrew/bin/python3",
@@ -1537,12 +1529,23 @@ TEST(Command, PipeStdinIsBlocking) {
   }
   if (!python) GTEST_SKIP() << "python3 not found";
 
-  conf.cmd         = python;
-  conf.argv        = argv;
-  conf.stdout_mode = xCommandOutput_Capture;
-  conf.stderr_mode = xCommandOutput_Capture;
-  conf.input_mode  = xCommandInput_Pipe;
-  conf.timeout_ms  = 5000;
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  xCommandExecutor exec = xCommandExecutorCreate(loop);
+  ASSERT_NE(exec, nullptr);
+
+  struct TestCtx ctx = {};
+  ctx.loop           = loop;
+
+  const char  *argv[] = {"-c", "print(input())", nullptr};
+  xCommandConf conf   = {};
+  conf.cmd            = python;
+  conf.argv           = argv;
+  conf.stdout_mode    = xCommandOutput_Capture;
+  conf.stderr_mode    = xCommandOutput_Capture;
+  conf.input_mode     = xCommandInput_Pipe;
+  conf.timeout_ms     = 5000;
 
   xErrno err = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, &ctx);
   ASSERT_EQ(err, xErrno_Ok);

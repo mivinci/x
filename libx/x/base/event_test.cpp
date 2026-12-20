@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -23,6 +25,8 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+
+#include "event_private.h"
 
 #include <gtest/gtest.h>
 
@@ -481,6 +485,438 @@ TEST(EventWake, NullArg) {
   EXPECT_EQ(xEventLoopWake(nullptr), xErrno_InvalidArg);
 }
 
+/* ───────────────────── X_RUN_WAIT ───────────────────── */
+
+/* An idle loop (no sources, no timers): X_RUN_WAIT must block until a
+ * post from another thread arrives — and must not spin meanwhile. */
+TEST(EventRunWait, BlocksOnIdleLoopUntilPost) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  std::atomic<bool> ran{false};
+  std::thread       poster([&]() {
+    sleep_ms(100);
+    xEventLoopPost(loop, [](void *a) { static_cast<std::atomic<bool> *>(a)->store(true); }, &ran);
+  });
+
+  auto    start = std::chrono::steady_clock::now();
+  clock_t cpu0  = clock();
+  while (!ran.load())
+    xEventLoopRun(loop, X_RUN_WAIT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  long cpu_ms  = static_cast<long>((clock() - cpu0) * 1000 / CLOCKS_PER_SEC);
+
+  EXPECT_GE(elapsed, 80);
+  EXPECT_LT(elapsed, 2000);
+  EXPECT_LT(cpu_ms, 50) << "X_RUN_WAIT spun instead of blocking";
+
+  poster.join();
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(EventRunWait, ReturnsOnWake) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  std::thread waker([&]() {
+    sleep_ms(50);
+    xEventLoopWake(loop);
+  });
+
+  auto start = std::chrono::steady_clock::now();
+  xEventLoopRun(loop, X_RUN_WAIT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_GE(elapsed, 30);
+  EXPECT_LT(elapsed, 2000);
+
+  waker.join();
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+/* Queued posts are drained without blocking. */
+TEST(EventRunWait, DoesNotBlockWithPendingPost) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  bool ran = false;
+  xEventLoopPost(loop, [](void *a) { *static_cast<bool *>(a) = true; }, &ran);
+  auto start = std::chrono::steady_clock::now();
+  xEventLoopRun(loop, X_RUN_WAIT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_TRUE(ran);
+  EXPECT_LT(elapsed, 500);
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+/* A waiter parking inside a callback (nested X_RUN_WAIT) must not
+ * swallow a stop aimed at the outer X_RUN_DEFAULT run. */
+TEST(EventRunWait, NestedWaitKeepsOuterStop) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  /* Guard: a long timer keeps the outer run alive; if the stop is
+   * swallowed the outer run only returns when this fires. */
+  bool   guard_fired = false;
+  xTimer guard =
+    xTimerStart([](void *a) { *static_cast<bool *>(a) = true; }, &guard_fired, nullptr, 3000, 0);
+  ASSERT_NE(guard, nullptr);
+
+  struct Ctx {
+    xEventLoop loop;
+  } ctx{loop};
+  xEventLoopPost(
+    loop,
+    [](void *a) {
+      auto *c = static_cast<Ctx *>(a);
+      xEventLoopStop(c->loop);
+      xEventLoopRun(c->loop, X_RUN_WAIT); /* nested park step */
+    },
+    &ctx);
+
+  auto start = std::chrono::steady_clock::now();
+  xEventLoopRun(loop, X_RUN_DEFAULT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_FALSE(guard_fired);
+  EXPECT_LT(elapsed, 1500) << "outer run did not stop: nested WAIT swallowed the stop";
+
+  xTimerStop(guard);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+/* A nested run inside an I/O callback must not sweep (free) a source
+ * that the outer dispatch still holds in its current event batch. */
+TEST(EventRunWait, NestedRunDoesNotSweepOuterBatch) {
+  int a[2], b[2];
+  ASSERT_EQ(make_pipe(a), 0);
+  ASSERT_EQ(make_pipe(b), 0);
+
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  struct Ctx {
+    xEventLoop   loop;
+    xEventSource src_a = nullptr, src_b = nullptr;
+    int          hits = 0;
+  } ctx;
+  ctx.loop = loop;
+
+  auto cb = [](int, xEventMask, void *arg) {
+    auto *c = static_cast<Ctx *>(arg);
+    if (++c->hits > 1) return; /* the other source must not fire after Del */
+    /* Delete both sources (whichever fired first), then run the loop
+     * nested — the other source may still sit in the outer batch. */
+    xEventDel(c->src_a);
+    xEventDel(c->src_b);
+    xEventLoopWake(c->loop);
+    xEventLoopRun(c->loop, X_RUN_WAIT);
+  };
+  ctx.src_a = xEventAdd(a[0], xEvent_Read, cb, &ctx);
+  ctx.src_b = xEventAdd(b[0], xEvent_Read, cb, &ctx);
+  ASSERT_NE(ctx.src_a, nullptr);
+  ASSERT_NE(ctx.src_b, nullptr);
+
+  write_fd(a[1], "x", 1);
+  write_fd(b[1], "x", 1);
+  xEventLoopRun(loop, X_RUN_ONCE); /* ASan: use-after-free if swept early */
+  EXPECT_EQ(ctx.hits, 1);
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  close_fd(a[0]);
+  close_fd(a[1]);
+  close_fd(b[0]);
+  close_fd(b[1]);
+}
+
+/* The caller may do work between runs: an overdue timer must fire on
+ * the next run, not after a timeout computed from a stale clock. */
+TEST(EventRunWait, OverdueTimerFiresPromptlyAfterCallerWork) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  bool   fired = false;
+  xTimer t = xTimerStart([](void *a) { *static_cast<bool *>(a) = true; }, &fired, nullptr, 200, 0);
+  ASSERT_NE(t, nullptr);
+  xEventLoopRun(loop, X_RUN_NOWAIT); /* loop->time sampled now */
+  sleep_ms(300);                     /* caller work: timer is now overdue */
+
+  auto start = std::chrono::steady_clock::now();
+  xEventLoopRun(loop, X_RUN_WAIT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_TRUE(fired);
+  EXPECT_LT(elapsed, 50) << "overdue timer waited on a stale clock";
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+/* With only a timer pending, X_RUN_WAIT blocks until its deadline. */
+TEST(EventRunWait, WakesForTimer) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  bool   fired = false;
+  xTimer t = xTimerStart([](void *a) { *static_cast<bool *>(a) = true; }, &fired, nullptr, 50, 0);
+  ASSERT_NE(t, nullptr);
+  auto start = std::chrono::steady_clock::now();
+  while (!fired)
+    xEventLoopRun(loop, X_RUN_WAIT);
+  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_GE(elapsed, 40);
+  EXPECT_LT(elapsed, 2000);
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+class EventRunRegression : public ::testing::Test {
+protected:
+  xEventLoop loop = nullptr;
+
+  void SetUp() override {
+    loop = xEventLoopCreate();
+    ASSERT_NE(loop, nullptr);
+    xEventLoopEnter(loop);
+  }
+
+  void TearDown() override {
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+  }
+
+  void run_with_watchdog(int mode) {
+    std::promise<void> finished;
+    auto               signal = finished.get_future();
+    std::thread        watchdog([&] {
+      if (signal.wait_for(ms(2000)) == std::future_status::timeout) {
+        ADD_FAILURE() << "event loop blocked with work ready or all handles closed";
+        xEventLoopStop(loop);
+      }
+    });
+    xEventLoopRun(loop, mode);
+    finished.set_value();
+    watchdog.join();
+  }
+
+  static void nested_wait(void *arg) {
+    auto loop = static_cast<xEventLoop>(arg);
+    xEventLoopWake(loop);
+    xEventLoopRun(loop, X_RUN_WAIT);
+  }
+};
+
+TEST_F(EventRunRegression, DrainsCoalescedPostsAcrossBatches) {
+  // With a batch size of 16, the first iteration drains 48 posts. The
+  // next pre-poll drain either empties the queue or leaves one more post.
+  for (int total : {49, 65, 257}) {
+    SCOPED_TRACE(total);
+    int calls = 0;
+    for (int index = 0; index < total; ++index) {
+      ASSERT_EQ(
+        xEventLoopPost(loop, [](void *arg) { ++*static_cast<int *>(arg); }, &calls), xErrno_Ok);
+    }
+    run_with_watchdog(X_RUN_DEFAULT);
+    EXPECT_EQ(calls, total);
+  }
+}
+
+TEST_F(EventRunRegression, RemainingPostsKeepExternalPollRunnable) {
+  int calls = 0;
+  for (int index = 0; index < 257; ++index) {
+    ASSERT_EQ(
+      xEventLoopPost(loop, [](void *arg) { ++*static_cast<int *>(arg); }, &calls), xErrno_Ok);
+  }
+  // The single backend wake has been consumed, but callbacks still remain.
+  ASSERT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 1);
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+  run_with_watchdog(X_RUN_DEFAULT);
+  EXPECT_EQ(calls, 257);
+  EXPECT_EQ(xEventLoopNextTimeout(loop), -1);
+}
+
+TEST_F(EventRunRegression, NestedWaitConsumesLastPostWake) {
+  ASSERT_EQ(xEventLoopPost(loop, nested_wait, loop), xErrno_Ok);
+  run_with_watchdog(X_RUN_DEFAULT);
+}
+
+TEST_F(EventRunRegression, LastTimerFinishesAtDefaultEntry) {
+  ASSERT_NE(xTimerStart(nested_wait, loop, nullptr, 0, 0), nullptr);
+  run_with_watchdog(X_RUN_DEFAULT);
+}
+
+TEST_F(EventRunRegression, NestedWaitDispatchesRemainingTimers) {
+  int  calls = 0;
+  auto fire  = [](void *arg) {
+    auto &count = *static_cast<int *>(arg);
+    if (++count == 1) {
+      xEventLoopRun(xEventLoopCurrent(), X_RUN_WAIT);
+      EXPECT_EQ(count, 2);
+    }
+  };
+  ASSERT_NE(xTimerStart(fire, &calls, nullptr, 0, 0), nullptr);
+  ASSERT_NE(xTimerStart(fire, &calls, nullptr, 0, 0), nullptr);
+  run_with_watchdog(X_RUN_NOWAIT);
+  EXPECT_EQ(calls, 2);
+}
+
+TEST_F(EventRunRegression, NestedWaitDispatchesRemainingIO) {
+  int  pipes[2][2];
+  int  calls      = 0;
+  auto read_ready = [](int fd, xEventMask, void *arg) {
+    drain_fd(fd);
+    auto &count = *static_cast<int *>(arg);
+    if (++count == 1) {
+      xEventLoopRun(xEventLoopCurrent(), X_RUN_WAIT);
+      EXPECT_EQ(count, 2);
+    }
+  };
+  xEventSource sources[2];
+  for (int index = 0; index < 2; ++index) {
+    ASSERT_EQ(make_pipe(pipes[index]), 0);
+    sources[index] = xEventAdd(pipes[index][0], xEvent_Read, read_ready, &calls);
+    ASSERT_NE(sources[index], nullptr);
+    write_fd(pipes[index][1], "x", 1);
+  }
+  run_with_watchdog(X_RUN_WAIT);
+  EXPECT_EQ(calls, 2);
+  for (int index = 0; index < 2; ++index) {
+    xEventDel(sources[index]);
+    close_fd(pipes[index][0]);
+    close_fd(pipes[index][1]);
+  }
+}
+
+TEST_F(EventRunRegression, WakeCallbackCanWaitForAlreadyPolledIO) {
+  int fds[2];
+  ASSERT_EQ(make_pipe(fds), 0);
+  bool read = false;
+  auto src  = xEventAdd(
+    fds[0], xEvent_Read,
+    [](int fd, xEventMask, void *arg) {
+      drain_fd(fd);
+      *static_cast<bool *>(arg) = true;
+    },
+    &read);
+  ASSERT_NE(src, nullptr);
+
+  // Queue the read first. Fill the pre-poll batch so the last post runs
+  // when the wake and the read have both been collected by the backend.
+  write_fd(fds[1], "x", 1);
+  for (int i = 0; i < EVENT_DONE_BATCH_MAX; ++i)
+    ASSERT_EQ(xEventLoopPost(loop, [](void *) {}, nullptr), xErrno_Ok);
+  auto on_wake = [](void *arg) {
+    auto &read = *static_cast<bool *>(arg);
+    ASSERT_FALSE(read);
+    xEventLoopRun(xEventLoopCurrent(), X_RUN_WAIT);
+    EXPECT_TRUE(read);
+  };
+  ASSERT_EQ(xEventLoopPost(loop, on_wake, &read), xErrno_Ok);
+  run_with_watchdog(X_RUN_ONCE);
+  EXPECT_TRUE(read);
+  xEventDel(src);
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
+TEST_F(EventRunRegression, ExplicitDisableSurvivesCallbackReturn) {
+  int fds[2];
+  ASSERT_EQ(make_pipe(fds), 0);
+  struct Context {
+    xEventSource source = nullptr;
+    int          calls  = 0;
+  } ctx;
+  auto disable = [](int fd, xEventMask, void *arg) {
+    auto *ctx = static_cast<Context *>(arg);
+    ++ctx->calls;
+    drain_fd(fd);
+    EXPECT_EQ(xEventMod(ctx->source, 0), xErrno_Ok);
+  };
+  ctx.source = xEventAdd(fds[0], xEvent_Read, disable, &ctx);
+  ASSERT_NE(ctx.source, nullptr);
+  write_fd(fds[1], "a", 1);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(ctx.calls, 1);
+  write_fd(fds[1], "b", 1);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(ctx.calls, 1);
+  ASSERT_EQ(xEventMod(ctx.source, xEvent_Read), xErrno_Ok);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(ctx.calls, 2);
+  xEventDel(ctx.source);
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
+TEST_F(EventRunRegression, CancelsTimerAlreadyInReadyBatch) {
+  xTimer pending = nullptr;
+  auto   cancel  = [](void *arg) { EXPECT_EQ(xTimerStop(*static_cast<xTimer *>(arg)), xErrno_Ok); };
+  ASSERT_NE(xTimerStart(cancel, &pending, nullptr, 0, 0), nullptr);
+  pending =
+    xTimerStart([](void *) { ADD_FAILURE() << "cancelled timer fired"; }, nullptr, nullptr, 1, 0);
+  ASSERT_NE(pending, nullptr);
+  sleep_ms(5);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+}
+
+TEST_F(EventRunRegression, FiresBatchLargerThanTimerPool) {
+  int calls = 0;
+  for (int index = 0; index < 300; ++index) {
+    ASSERT_NE(xTimerStart([](void *arg) { ++*static_cast<int *>(arg); }, &calls, nullptr, 0, 0),
+              nullptr);
+  }
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  EXPECT_EQ(calls, 300);
+}
+
+TEST_F(EventRunRegression, PendingStopAllowsWaitToSleepUntilTimer) {
+  bool fired = false;
+  ASSERT_NE(
+    xTimerStart([](void *arg) { *static_cast<bool *>(arg) = true; }, &fired, nullptr, 50, 0),
+    nullptr);
+  std::thread stopper([&] { xEventLoopStop(loop); });
+  stopper.join();
+  for (int iteration = 0; !fired && iteration < 8; ++iteration) {
+    xEventLoopRun(loop, X_RUN_WAIT);
+  }
+  EXPECT_TRUE(fired);
+  bool ran = false;
+  ASSERT_EQ(
+    xEventLoopPost(loop, [](void *arg) { *static_cast<bool *>(arg) = true; }, &ran), xErrno_Ok);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_DEFAULT), 1);
+  EXPECT_FALSE(ran);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_TRUE(ran);
+}
+
+TEST_F(EventRunRegression, CrossThreadStopInterruptsDefaultRun) {
+  std::promise<void> started;
+  auto               signal = started.get_future();
+  auto notify = [](void *arg) { static_cast<std::promise<void> *>(arg)->set_value(); };
+  ASSERT_EQ(xEventLoopPost(loop, notify, &started), xErrno_Ok);
+  auto guard = xTimerStart([](void *) { ADD_FAILURE() << "stop did not interrupt poll"; }, nullptr,
+                           nullptr, 2000, 0);
+  ASSERT_NE(guard, nullptr);
+  std::thread stopper([&] {
+    signal.wait();
+    xEventLoopStop(loop);
+  });
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_DEFAULT), 1);
+  stopper.join();
+  EXPECT_EQ(xTimerStop(guard), xErrno_Ok);
+}
+
 /* ───────────────────── Edge-triggered semantics ───────────────────── */
 
 TEST(EventEdgeTriggered, NoRenotifyWithoutDrain) {
@@ -557,6 +993,33 @@ TEST(EventEdgeTriggered, RefiresOnNewData) {
   close_fd(fds[0]);
   close_fd(fds[1]);
 }
+
+#ifndef _WIN32
+TEST_F(EventRunRegression, PipeHangupDoesNotRepeatWhileIdle) {
+  int fds[2];
+  ASSERT_EQ(make_pipe(fds), 0);
+  int  calls = 0;
+  auto src   = xEventAdd(
+    fds[0], xEvent_Read,
+    [](int, xEventMask mask, void *arg) {
+      EXPECT_TRUE(mask & xEvent_Read);
+      ++*static_cast<int *>(arg);
+    },
+    &calls);
+  ASSERT_NE(src, nullptr);
+  close_fd(fds[1]);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(calls, 1);
+  // A read can itself generate a new event on kqueue. Leave the pipe
+  // untouched between polls to isolate a persistent hangup notification.
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(calls, 1);
+  char byte;
+  EXPECT_EQ(read(fds[0], &byte, 1), 0);
+  xEventDel(src);
+  close_fd(fds[0]);
+}
+#endif
 
 /* ───────────────────── Concurrent usage ───────────────────── */
 
@@ -1135,6 +1598,66 @@ TEST(EventLoopConf, ThreadNameClearedAfterLeave) {
   pthread_getname_np(pthread_self(), name, sizeof(name));
   EXPECT_STREQ(name, "") << "Thread name should be cleared after outermost Leave";
 #endif
+}
+
+TEST(EventLoopConf, DestroyClearsCurrentAndSavedBindingsUntilLeave) {
+  xEventLoop outer = xEventLoopCreate();
+  xEventLoop inner = xEventLoopCreate();
+  ASSERT_NE(outer, nullptr);
+  ASSERT_NE(inner, nullptr);
+  xEventLoopEnter(outer);
+  for (int i = 0; i < 40; ++i)
+    xEventLoopEnter(inner);
+  xEventLoopDestroy(inner);
+  for (int i = 0; i < 40; ++i) {
+    EXPECT_EQ(xEventLoopCurrent(), nullptr);
+    xEventLoopLeave();
+  }
+  EXPECT_EQ(xEventLoopCurrent(), outer);
+  xEventLoopLeave();
+  xEventLoopDestroy(outer);
+}
+
+TEST(EventLoopConf, CleanupRejectsNewWorkBeforeReleasingTheBackend) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  bool cancelled = false;
+  auto cleanup   = [](void *arg) {
+    *static_cast<bool *>(arg) = true;
+    auto current              = xEventLoopCurrent();
+    ASSERT_NE(current, nullptr);
+    EXPECT_GT(xEventLoopRunDepth(), 0u);
+    EXPECT_EQ(xEventLoopGetScheduler(current), nullptr);
+    EXPECT_EQ(xTimerStart([](void *) {}, nullptr, nullptr, 1000, 0), nullptr);
+    EXPECT_EQ(xWorkSubmit(
+                nullptr, [](void *) -> void   *{ return nullptr; }, nullptr, nullptr, nullptr),
+                nullptr);
+    EXPECT_EQ(xEventLoopPost(current, [](void *) {}, nullptr), xErrno_InvalidState);
+    EXPECT_EQ(xEventLoopRun(current, X_RUN_NOWAIT), 0);
+  };
+  ASSERT_NE(xTimerStart([](void *) {}, &cancelled, cleanup, 60000, 0), nullptr);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(xEventLoopRunDepth(), 0u);
+}
+
+TEST(EventLoopConf, DeepBindingsRestoreEveryPreviousLoop) {
+  xEventLoop previous = xEventLoopCurrent();
+  xEventLoop loops[]  = {xEventLoopCreate(), xEventLoopCreate()};
+  ASSERT_NE(loops[0], nullptr);
+  ASSERT_NE(loops[1], nullptr);
+
+  for (int i = 0; i < 97; ++i)
+    xEventLoopEnter(loops[i % 2]);
+  for (int i = 96; i >= 0; --i) {
+    EXPECT_EQ(xEventLoopCurrent(), loops[i % 2]) << "at depth " << i + 1;
+    xEventLoopLeave();
+  }
+  EXPECT_EQ(xEventLoopCurrent(), previous);
+  xEventLoopDestroy(loops[1]);
+  xEventLoopDestroy(loops[0]);
 }
 
 TEST(EventLoopConf, ThreadNameRestoredOnNestedLeave) {
