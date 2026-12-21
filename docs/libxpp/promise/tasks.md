@@ -4,6 +4,8 @@
 
 Use `xpp::JoinSet<T>` to collect independently scheduled tasks in completion order. Use `xpp::sync::Semaphore` to limit how many operations run at once. A group can contain more tasks than there are permits.
 
+For a large range, [`for_each_concurrent`](combinators.md#bounded-traversal) bounds the number of resident operations, including those waiting for a permit or a retry delay. In `xpp_http_batch`, up to four URL operations share two permits. Each permit covers one GET through its final body byte. Delays between attempts use only a traversal slot.
+
 ## Collect tasks in completion order
 
 Include `<xpp/join_set.h>`. A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.

@@ -60,13 +60,14 @@ xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpStream &stream) {
 
 ## Reading through EOF
 
-Both utilities start on the first poll and borrow their endpoints until completion or cancellation. A read yielding `Ok(0)` signals EOF. An error from either endpoint ends the operation with that error, even after earlier reads or writes succeeded. Dropping the promise cancels the pending child and discards its buffered suffix. Bytes already delivered to the writer stay delivered.
+These utilities start on the first poll and borrow their endpoints until completion or cancellation. A read yielding `Ok(0)` signals EOF. An error from either endpoint ends the operation with that error, even after earlier reads or writes succeeded. Dropping the promise cancels the pending child and discards its buffered suffix. Bytes already delivered to the writer stay delivered.
 
 | Operation | Return type | Storage |
 | --- | --- | --- |
 | `read_all(reader)` | `Promise<io::Result<Vec<uint8_t>>>` | An 8 KiB read buffer plus the accumulated bytes |
 | `copy(reader, writer)` | `Promise<io::Result<void>>` | One reusable 8 KiB buffer |
 | `copy<Capacity>(reader, writer)` | `Promise<io::Result<void>>` | One reusable buffer of `Capacity` bytes, a positive compile-time constant |
+| `copy_counted(reader, writer, max_bytes, progress)` | `Promise<io::Result<uint64_t>>` | One reusable buffer, 8 KiB by default or `copy_counted<Capacity>` |
 
 `read_all` reads from the current position. Use [`Take`](take.md) to bound memory use on an open-ended stream. This C++11 example reads four bytes from an infinite reader.
 
@@ -109,6 +110,33 @@ int main() {
 ```
 
 See the [C++20 file copy](../fs.md#copy-a-file-with-c20) for a coroutine that keeps both endpoints alive across suspensions.
+
+## Byte counts and limits
+
+`io::copy_counted(reader, writer)` returns the total number of bytes accepted by the writer through EOF. The optional third argument sets the maximum, defaulting to `UINT64_MAX`. The optional fourth argument is a callback that receives the cumulative `uint64_t` count after each successful, nonempty write, including short writes. It runs on the polling thread. The copy stores the callback by value and accepts move-only callables.
+
+At exactly the limit, the operation reads one more byte to distinguish EOF from excess input. EOF succeeds. An extra byte is consumed and discarded, and the copy returns [`LimitExceeded`](error.md). With a limit of zero only an empty input succeeds. A peer that keeps the stream open can leave this final read pending. Use [`timeout`](../promise/timers.md#apply-a-timeout) to bound the wait. Use [`Take`](take.md) to read just a prefix and leave the next byte available.
+
+```cpp
+#include <cstdint>
+
+#include <xpp/io/repeat.h>
+#include <xpp/io/sink.h>
+#include <xpp/io/take.h>
+#include <xpp/io/utils.h>
+
+int main() {
+    xpp::io::Take<xpp::io::Repeat> input(xpp::io::repeat('x'), 11);
+    auto output = xpp::io::sink();
+    uint64_t accepted = 0;
+    auto copied = xpp::io::copy_counted<4>(input, output, 11,
+        [&](uint64_t total) { accepted = total; }).await();
+    if (!copied) return 1;
+    return *copied == 11 && accepted == 11 ? 0 : 1;
+}
+```
+
+The callback sees 4, 8 and 11. On a later error or cancellation the last count still describes accepted writes. A buffered writer may require a separate flush. The [HTTP downloader](../#download-files) uses a temporary file and publishes it only after EOF and a successful close.
 
 ## Custom endpoints
 

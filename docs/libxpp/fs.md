@@ -47,14 +47,11 @@ This program opens a new destination with `O_EXCL`. The coroutine keeps both fil
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
 
-using Done = xpp::io::Result<void>;
-using xpp::fs::File;
-
-xpp::Promise<Done> copy_new(const char *source, const char *destination) {
-    auto input = co_await File::open(source);
-    if (!input) co_return Done(xpp::err, input.unwrap_err());
-    auto output = co_await File::open(destination, O_WRONLY | O_CREAT | O_EXCL);
-    if (!output) co_return Done(xpp::err, output.unwrap_err());
+xpp::Promise<xpp::io::Result<void>> copy_new(const char *source, const char *destination) {
+    auto input = co_await xpp::fs::File::open(source);
+    if (!input) co_return xpp::err(input.unwrap_err());
+    auto output = co_await xpp::fs::File::open(destination, O_WRONLY | O_CREAT | O_EXCL);
+    if (!output) co_return xpp::err(output.unwrap_err());
     auto copied = co_await xpp::io::copy(*input, *output);
     if (!copied) co_return copied;
     co_return co_await output->close();

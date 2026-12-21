@@ -2,12 +2,12 @@
 
 [← HTTP](./)
 
-`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>` and `namespace http = xpp::http;`.
+`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>`.
 
 ## Construction
 
 ```cpp
-auto client = http::Client::builder()
+auto client = xpp::http::Client::builder()
     .timeout(5000)
     .connect_timeout(3000)
     .read_timeout(2000)
@@ -27,7 +27,7 @@ All timeouts use milliseconds. `timeout` covers the transfer and defaults to no 
 By default, statuses 400 through 599 produce `Err` with `Error::Kind::Protocol` and a value in `error.status()`. A proxy may need the upstream headers and body even for these statuses. Use the following settings to receive the original response, including redirects.
 
 ```cpp
-auto built = http::Client::builder()
+auto built = xpp::http::Client::builder()
     .redirect(0)
     .error_for_status(false)
     .build();
@@ -39,13 +39,13 @@ Check `response.status_code()` on success. Connection errors and failures while 
 
 ## Making requests
 
-`get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<http::Result<http::Response>>`. The URL can be a C string, `xpp::String` or `std::string_view` when available. The next examples take a URL pointing at a POST endpoint that echoes the request body.
+`get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<xpp::http::Result<xpp::http::Response>>`. The URL can be a C string, `xpp::String` or `std::string_view` when available. The next examples take a URL pointing at a POST endpoint that echoes the request body.
 
-Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `http::Result<http::Request>`. Invalid UTF-8 in a URL or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same checks apply to defaults passed to `ClientBuilder::header` when building the client.
+Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `xpp::http::Result<xpp::http::Request>`. Invalid UTF-8 in a URL or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same checks apply to defaults passed to `ClientBuilder::header` when building the client.
 
 ```cpp
-auto request = http::Request::builder()
-    .method(http::Method::Post)
+auto request = xpp::http::Request::builder()
+    .method(xpp::http::Method::Post)
     .url(url)
     .header("Content-Type", "application/json")
     .header("Accept", "application/json")
@@ -58,10 +58,10 @@ The request is already submitted. Choose one of the following functions to trans
 ### C++11 with `.then()`
 
 ```cpp
-xpp::Promise<http::Result<uint16_t>> status_of(
-    xpp::Promise<http::Result<http::Response>> pending) {
-    return pending.then([](http::Result<http::Response> response) {
-        return std::move(response).map([](http::Response r) { return r.status_code(); });
+xpp::Promise<xpp::http::Result<uint16_t>> status_of(
+    xpp::Promise<xpp::http::Result<xpp::http::Response>> pending) {
+    return pending.then([](xpp::http::Result<xpp::http::Response> response) {
+        return std::move(response).map([](xpp::http::Response r) { return r.status_code(); });
     });
 }
 ```
@@ -69,10 +69,10 @@ xpp::Promise<http::Result<uint16_t>> status_of(
 ### C++20 with `co_await`
 
 ```cpp
-xpp::Promise<http::Result<uint16_t>> status_of(
-    xpp::Promise<http::Result<http::Response>> pending) {
+xpp::Promise<xpp::http::Result<uint16_t>> status_of(
+    xpp::Promise<xpp::http::Result<xpp::http::Response>> pending) {
     auto response = co_await std::move(pending);
-    co_return std::move(response).map([](http::Response r) { return r.status_code(); });
+    co_return std::move(response).map([](xpp::http::Response r) { return r.status_code(); });
 }
 ```
 
@@ -101,7 +101,7 @@ For an end-to-end [timeout](../promise/timers.md#apply-a-timeout), include body 
 
 ## Request bodies
 
-`post(url, body)`, `put(url, body)`, `patch(url, body)` and `RequestBuilder::body` accept a C string, `xpp::String`, `xpp::Bytes`, `xpp::Vec<uint8_t>` or `http::Body`. For example, these calls submit the same three bytes.
+`post(url, body)`, `put(url, body)`, `patch(url, body)` and `RequestBuilder::body` accept a C string, `xpp::String`, `xpp::Bytes`, `xpp::Vec<uint8_t>` or `xpp::http::Body`. For example, these calls submit the same three bytes.
 
 ```cpp
 auto a = client.post(url, "abc");

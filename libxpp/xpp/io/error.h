@@ -66,6 +66,7 @@ enum class ErrorKind : uint8_t {
   IsDirectory,       ///< A regular file was required.
   NotDirectory,      ///< A path component is not a directory.
   OutOfMemory,       ///< Allocation failed.
+  LimitExceeded,     ///< Input exceeds an explicit byte limit.
 };
 
 /** @brief Human-readable name of an ErrorKind. */
@@ -111,6 +112,8 @@ inline const char *error_kind_message(ErrorKind k) noexcept {
     return "not a directory";
   case ErrorKind::OutOfMemory:
     return "out of memory";
+  case ErrorKind::LimitExceeded:
+    return "byte limit exceeded";
   default:
     return "unknown error";
   }

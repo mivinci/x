@@ -326,6 +326,24 @@ TEST(RepeatWhileTest, KeepsPendingStepThroughSiblingWakesAndDropsItOnTimeout) {
   EXPECT_FALSE(step.second.is_pending());
 }
 
+TEST(RepeatWhileTest, DirectWaitDispatchesAReadyTimerWithoutConsumingLoopStop) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  int       calls = 0;
+  auto      steps = repeat_while([&] { return resolve(++calls < 4096); });
+  loop.stop();
+  race(after(0), std::move(steps)).await();
+  EXPECT_GT(calls, 0);
+  EXPECT_LT(calls, 4096);
+
+  bool ran     = false;
+  auto pending = spawn([&] { ran = true; });
+  loop.run(RunMode::NoWait);
+  EXPECT_FALSE(ran);
+  pending.await();
+  EXPECT_TRUE(ran);
+}
+
 TEST(RepeatWhileTest, RetainsMoveOnlyStateAndReleasesEachStepBeforeTheNext) {
   struct Steps {
     Own<int> value;

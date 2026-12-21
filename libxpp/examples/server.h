@@ -7,16 +7,14 @@
 #ifndef XPP_EXAMPLES_SERVER_H
 #define XPP_EXAMPLES_SERVER_H
 
-#include <csignal>
+#include "shutdown.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <utility>
 
 #include <xpp/io/error.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise.h>
-
-#include <x/base/event.h>
 
 namespace example {
 
@@ -49,40 +47,6 @@ inline xpp::io::Result<xpp::net::TcpListener> listen(const char *port) {
   std::fflush(stdout);
   return bound;
 }
-
-// xSignal dispatches on the current loop. The resolver stays at a fixed
-// address until both signal handlers have been unregistered.
-class Shutdown {
-public:
-  xpp::io::Result<void> install() {
-    auto rc = xSignal(SIGINT, stop, &signal.second);
-    if (rc != xErrno_Ok) return xpp::err(xpp::io::Error::from_xerrno(rc));
-    rc = xSignal(SIGTERM, stop, &signal.second);
-    if (rc != xErrno_Ok) {
-      xSignal(SIGINT, nullptr, nullptr);
-      return xpp::err(xpp::io::Error::from_xerrno(rc));
-    }
-    installed = true;
-    return xpp::ok;
-  }
-
-  ~Shutdown() {
-    if (!installed) return;
-    xSignal(SIGINT, nullptr, nullptr);
-    xSignal(SIGTERM, nullptr, nullptr);
-  }
-
-  xpp::Promise<void> wait() {
-    return std::move(signal.first);
-  }
-
-private:
-  static void stop(int, void *arg) {
-    static_cast<xpp::PromiseResolver<void> *>(arg)->resolve();
-  }
-  decltype(xpp::async<void>()) signal    = xpp::async<void>();
-  bool                         installed = false;
-};
 
 } // namespace example
 

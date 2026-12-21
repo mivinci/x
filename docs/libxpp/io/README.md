@@ -6,6 +6,7 @@ The byte-stream APIs in `xpp::io`, [files](../fs.md), [TCP](../net/tcp.md) and [
 | --- | --- |
 | Read or write a fixed number of bytes | [`read_exact` and `write_all`](utils.md#exact-transfers) |
 | Collect through EOF or stream to a writer | [`read_all` and `copy`](utils.md#reading-through-eof) |
+| Report progress and enforce a maximum stream size | [`copy_counted`](utils.md#byte-counts-and-limits) |
 | Wrap a non-blocking descriptor | [AsyncFd](async_fd.md) |
 | Coalesce small transfers | [BufReader](buf_reader.md) and [BufWriter](buf_writer.md) |
 | Bound a read | [Take](take.md) |

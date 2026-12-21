@@ -16,12 +16,9 @@
 
 namespace {
 
-namespace http = xpp::http;
-using Reply    = http::Result<http::Response>;
-
 // Copy end-to-end metadata only. Each connection decides its own framing.
 template <class Builder>
-void copy_header(const http::HeaderMap &from, Builder &to, const char *name) {
+void copy_header(const xpp::http::HeaderMap &from, Builder &to, const char *name) {
   if (auto value = from.get(name)) {
     xpp::String key;
     key.push_str(name);
@@ -29,21 +26,22 @@ void copy_header(const http::HeaderMap &from, Builder &to, const char *name) {
   }
 }
 
-Reply downstream(Reply upstream) {
+xpp::http::Result<xpp::http::Response> downstream(xpp::http::Result<xpp::http::Response> upstream) {
   if (upstream.is_err()) {
-    auto status = upstream.unwrap_err().is_timeout() ? http::StatusCode::GatewayTimeout
-                                                     : http::StatusCode::BadGateway;
-    return Reply(xpp::ok, http::Response::builder().status(status).body());
+    auto status = upstream.unwrap_err().is_timeout() ? xpp::http::StatusCode::GatewayTimeout
+                                                     : xpp::http::StatusCode::BadGateway;
+    return xpp::ok(xpp::http::Response::builder().status(status).body());
   }
   auto &response = upstream.unwrap();
-  auto  output   = http::Response::builder();
+  auto  output   = xpp::http::Response::builder();
   output.status(response.status());
   for (auto name : {"Content-Type", "Content-Encoding", "Location", "Retry-After"})
     copy_header(response.headers(), output, name);
-  return Reply(xpp::ok, output.body(response.into_body()));
+  return xpp::ok(output.body(response.into_body()));
 }
 
-xpp::Promise<Reply> forward(http::Client &client, http::Request request) {
+xpp::Promise<xpp::http::Result<xpp::http::Response>> forward(xpp::http::Client &client,
+                                                             xpp::http::Request request) {
 #if XPP_HAS_COROUTINES
   co_return downstream(co_await client.send(std::move(request)));
 #else
@@ -66,7 +64,7 @@ int main(int argc, char **argv) {
   xpp::WaitScope    scope(loop);
   example::Shutdown stop;
   if (stop.install().is_err()) return example::fail("cannot register shutdown signals");
-  auto built = http::Client::builder()
+  auto built = xpp::http::Client::builder()
                  .redirect(0)
                  .error_for_status(false)
                  .no_proxy("127.0.0.1")
@@ -74,30 +72,41 @@ int main(int argc, char **argv) {
                  .build();
   if (built.is_err()) return example::fail("cannot create upstream client");
   auto client   = std::move(built).unwrap();
-  auto router   = http::Router().fallback([&](http::Request incoming) {
+  auto router   = xpp::http::Router().fallback([&](xpp::http::Request incoming) {
     auto method = incoming.method();
-    if (method != http::Method::Get && method != http::Method::Post)
-      return xpp::resolve(Reply(xpp::ok, http::Response::builder()
-                                             .status(http::StatusCode::MethodNotAllowed)
-                                             .header("Allow", "GET, POST")
-                                             .body()));
-    if (!incoming.url().starts_with("/"))
-      return xpp::resolve(
-        Reply(xpp::ok, http::Response::builder().status(http::StatusCode::BadRequest).body()));
+    if (method != xpp::http::Method::Get && method != xpp::http::Method::Post) {
+      auto reply = xpp::http::Response::builder()
+                     .status(xpp::http::StatusCode::MethodNotAllowed)
+                     .header("Allow", "GET, POST")
+                     .body();
+      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(xpp::ok(std::move(reply)));
+    }
+    if (!incoming.url().starts_with("/")) {
+      auto reply = xpp::http::Response::builder().status(xpp::http::StatusCode::BadRequest).body();
+      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(xpp::ok(std::move(reply)));
+    }
     auto url = base;
     url.push_str(incoming.url());
-    auto request = http::Request::builder();
+    auto request = xpp::http::Request::builder();
     request.method(method).url(std::move(url));
     for (auto name : {"Accept", "Content-Type", "Content-Encoding"})
       copy_header(incoming.headers(), request, name);
-    auto body     = method == http::Method::Post ? incoming.into_body() : http::Body::empty();
+    auto body = method == xpp::http::Method::Post ? incoming.into_body() : xpp::http::Body::empty();
     auto outgoing = request.body(std::move(body));
-    if (outgoing.is_err()) return xpp::resolve(Reply(xpp::err, std::move(outgoing).unwrap_err()));
+    if (outgoing.is_err())
+      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(
+        xpp::err(std::move(outgoing).unwrap_err()));
     return forward(client, std::move(outgoing).unwrap());
   });
   auto listener = example::listen(argc == 3 ? argv[2] : "0");
   if (listener.is_err()) return example::fail(listener.unwrap_err().message());
-  auto result = http::serve(std::move(listener).unwrap(), std::move(router), stop.wait()).await();
-  if (result.is_err()) return example::fail("proxy stopped with an error");
-  return 0;
+  int  status = 0;
+  auto service =
+    xpp::http::serve(std::move(listener).unwrap(), std::move(router), stop.signal.cancelled())
+      .then([&](xpp::http::Result<void> result) {
+        if (!result) status = example::fail("proxy stopped with an error");
+      });
+  if (!stop.drain(std::move(service)).await())
+    std::fprintf(stderr, "Closing unfinished requests after shutdown timeout\n");
+  return status;
 }

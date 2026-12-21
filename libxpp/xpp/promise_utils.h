@@ -68,7 +68,7 @@ private:
       }
       // A long list of immediately failing candidates must give other
       // scheduled tasks a turn, including a caller cancelling this one.
-      cx.waker().wake();
+      cx.reschedule();
       return none;
     }
 

@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Body` is a move-only [asynchronous reader](../io/). It can hold an empty body, a single byte buffer or the receiving end of a channel. The examples use `#include <xpp/http/body.h>`, `#include <xpp/spawn.h>` and `namespace http = xpp::http;`.
+`xpp::http::Body` is a move-only [asynchronous reader](../io/). It can hold an empty body, a single byte buffer or the receiving end of a channel. The examples use `#include <xpp/http/body.h>` and `#include <xpp/spawn.h>`.
 
 ## Kinds
 
@@ -15,17 +15,17 @@
 `Body::from` accepts `xpp::Bytes`, `xpp::Vec<uint8_t>`, `xpp::String` or a C string. To send a known chunk immediately, check the result of `try_send`.
 
 ```cpp
-auto empty = http::Body::empty();
-auto once = http::Body::from("hello");
+auto empty = xpp::http::Body::empty();
+auto once = xpp::http::Body::from("hello");
 auto channel = xpp::sync::mpsc::channel<xpp::Bytes>(1);
-auto stream = http::Body::from_channel(std::move(channel.second));
+auto stream = xpp::http::Body::from_channel(std::move(channel.second));
 channel.first.try_send(xpp::Bytes::from("chunk")).unwrap();
 channel.first.close();
 ```
 
 ## Reading
 
-`bytes()` consumes the body and returns `xpp::Promise<http::Result<xpp::Bytes>>`. `text()` also consumes the body and decodes UTF-8, reporting `Error::Kind::Body` for invalid text. At a synchronous entry point with a `WaitScope`, read the two separate bodies above as follows.
+`bytes()` consumes the body and returns `xpp::Promise<xpp::http::Result<xpp::Bytes>>`. `text()` also consumes the body and decodes UTF-8, reporting `Error::Kind::Body` for invalid text. At a synchronous entry point with a `WaitScope`, read the two separate bodies above as follows.
 
 ```cpp
 auto bytes = once.bytes().await();
@@ -34,29 +34,27 @@ auto text = stream.text().await();
 
 For incremental processing, `read(buf, len)` returns `xpp::Promise<xpp::io::Result<size_t>>`. It borrows both the body and the destination. Keep them alive and in place through completion or cancellation. The first poll starts the read. Dropping an unpolled read leaves both untouched.
 
-`Ok(n)` reports the number of bytes read. `Ok(0)` means EOF for a nonempty buffer. A zero-length request succeeds immediately. A null buffer with a positive length returns `InvalidInput`. After buffered chunks drain, an interrupted transfer produces `io::ErrorKind::Other`. Use `bytes()` or `text()` when you need the original HTTP error.
+`Ok(n)` reports the number of bytes read. `Ok(0)` means EOF for a nonempty buffer. A zero-length request succeeds immediately. A null buffer with a positive length returns `InvalidInput`. After buffered chunks drain, a transfer timeout produces `io::ErrorKind::TimedOut` and other transfer failures produce `io::ErrorKind::Other`. Use `bytes()` or `text()` when you need the original HTTP error.
 
 A C++20 coroutine can keep the body and its read buffer in the coroutine frame.
 
 ```cpp
-using Count = xpp::io::Result<size_t>;
-
-xpp::Promise<Count> count_bytes(http::Body body) {
+xpp::Promise<xpp::io::Result<size_t>> count_bytes(xpp::http::Body body) {
     char buffer[4096];
     size_t total = 0;
     for (;;) {
         auto n = co_await body.read(buffer, sizeof(buffer));
         if (!n) co_return n;
-        if (*n == 0) co_return Count(xpp::ok, total);
+        if (*n == 0) co_return xpp::ok(total);
         total += *n;
     }
 }
 ```
 
-For C++11, pass an owned body to `bytes()` and use `map_ok` to count the bytes on success. This version accumulates the body in memory and propagates HTTP errors. Use [`io::copy`](../io/utils.md) with a long-lived writer to stream large bodies.
+For C++11, pass an owned body to `bytes()` and use `map_ok` to count the bytes on success. This version accumulates the body in memory and propagates HTTP errors. For large bodies, [`io::copy_counted`](../io/utils.md#byte-counts-and-limits) can report progress as each write completes. Use `io::sink()` as the writer to count and discard bytes. Keep the body and writer alive through completion or cancellation.
 
 ```cpp
-xpp::Promise<http::Result<size_t>> count_bytes(http::Body body) {
+xpp::Promise<xpp::http::Result<size_t>> count_bytes(xpp::http::Body body) {
     return body.bytes().map_ok([](xpp::Bytes bytes) { return bytes.size(); });
 }
 ```
@@ -64,6 +62,8 @@ xpp::Promise<http::Result<size_t>> count_bytes(http::Body body) {
 ## Observers
 
 `is_empty()` reports the empty storage state. A channel may be open with no queued chunks or already closed, so read it to observe EOF. `is_channel()` identifies a channel-backed body. `into_once_bytes()` extracts an in-memory buffer and leaves that body empty. Calling it on a channel returns an empty buffer and leaves the channel available for reading.
+
+`remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to drain a receiver or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and streams the rest through `io::copy_counted`.
 
 ## Streaming request bodies
 
@@ -80,7 +80,7 @@ Each implementation of `make_stream()` returns the same reader. The capacity of 
 ### C++11 with `.then()`
 
 ```cpp
-http::Body make_stream() {
+xpp::http::Body make_stream() {
     auto channel = xpp::sync::mpsc::channel<xpp::Bytes>(1);
     auto tx = std::move(channel.first);
     xpp::spawn([tx]() mutable {
@@ -88,21 +88,21 @@ http::Body make_stream() {
             .then([tx]() mutable { return tx.send(xpp::Bytes::from("-part2")); })
             .then([tx]() mutable { tx.close(); });
     });
-    return http::Body::from_channel(std::move(channel.second));
+    return xpp::http::Body::from_channel(std::move(channel.second));
 }
 ```
 
 ### C++20 with `co_await`
 
 ```cpp
-http::Body make_stream() {
+xpp::http::Body make_stream() {
     auto channel = xpp::sync::mpsc::channel<xpp::Bytes>(1);
     xpp::spawn([tx = std::move(channel.first)]() mutable -> xpp::Promise<void> {
         co_await tx.send(xpp::Bytes::from("part1"));
         co_await tx.send(xpp::Bytes::from("-part2"));
         tx.close();
     });
-    return http::Body::from_channel(std::move(channel.second));
+    return xpp::http::Body::from_channel(std::move(channel.second));
 }
 ```
 

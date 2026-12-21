@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_combinators.h - xpp::all(), race(), timeout() and repeat_while().
+ * promise_combinators.h - Combine promises and drive asynchronous loops.
  *
  * all(Promise<Ts>...) waits for all input promises and collects results
  * into a std::tuple. All-void inputs return Promise<void>.
@@ -19,9 +19,13 @@
 #ifndef XPP_PROMISE_COMBINATORS_H
 #define XPP_PROMISE_COMBINATORS_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
+#include <iterator>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -31,7 +35,13 @@
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise_node.h>
+#include <xpp/result.h>
+#include <xpp/scheduler.h>
+#include <xpp/vec.h>
 #include <xpp/void.h>
+
+#include <x/base/event.h>
+#include <x/base/list.h>
 
 namespace xpp {
 
@@ -141,7 +151,8 @@ public:
   template <class T> Option<typename PromiseNode<T>::ValueType> poll(OwnPromiseNode<T> &child) {
     m_cx.m_undriven = false;
     auto result     = child->poll(m_cx);
-    m_all_undriven  = m_all_undriven && m_cx.m_undriven;
+    // A completed input cannot wake a traversal that still has work.
+    if (!result) m_all_undriven = m_all_undriven && m_cx.m_undriven;
     return result;
   }
 
@@ -234,7 +245,7 @@ public:
       m_child.reset();
       if (!more.unwrap()) return Void{};
     }
-    cx.waker().wake();
+    cx.reschedule();
     return none;
   }
 
@@ -242,6 +253,132 @@ private:
   // A child may borrow the callable, including across coroutine suspensions.
   Func                 m_fn;
   OwnPromiseNode<bool> m_child;
+};
+
+// Require an explicit decision about each value. A void step always
+// continues, while an error ends the traversal and cancels its siblings.
+template <class Step> struct ConcurrentStep;
+
+template <> struct ConcurrentStep<Promise<void>> {
+  using Type = void;
+  static bool failed(Void) {
+    return false;
+  }
+  static Void done() {
+    return {};
+  }
+};
+
+template <class E> struct ConcurrentStep<Promise<Result<void, E>>> {
+  using Type = Result<void, E>;
+  static bool failed(const Type &result) {
+    return result.is_err();
+  }
+  static Type done() {
+    return ok;
+  }
+};
+
+// A worker publishes its result before its captures are released on the
+// loop. Put the next refill behind queued completions, even when other
+// ready tasks keep waking the batch. Plain posts are discarded at shutdown,
+// so the loop owns the entry until dispatch or cancellation.
+struct BatchRefill final : LoopTask {
+  explicit BatchRefill(PromiseResolver<void> &&ready) : ready(std::move(ready)) {
+    cancel = [](LoopTask *task) {
+      Own<BatchRefill> entry(static_cast<BatchRefill *>(task));
+      xListDel(entry.get());
+      if (entry->ready.is_pending()) entry->ready.reject(std::make_exception_ptr(TaskCancelled()));
+    };
+  }
+
+  static void resume(void *arg) {
+    Own<BatchRefill> entry(static_cast<BatchRefill *>(arg));
+    xListDel(entry.get());
+    entry->ready.resolve();
+  }
+
+  static OwnPromiseNode<void> post(xEventLoop loop) {
+    const auto      &owner = LoopState::get(loop);
+    auto             next  = manual_promise<void>(&owner);
+    Own<BatchRefill> entry(new BatchRefill(std::move(next.second)));
+    if (xEventLoopPost(loop, resume, entry.get()) != xErrno_Ok)
+      throw std::runtime_error("could not schedule for_each_concurrent() refill");
+    owner->track(entry.release());
+    return _extract_node(std::move(next.first));
+  }
+
+  PromiseResolver<void> ready;
+};
+
+template <class Iterator, class Func,
+          class Step = ConcurrentStep<StoredResult<Func, decltype(*std::declval<Iterator &>())>>>
+class ForEachConcurrentNode final : public PromiseNode<typename Step::Type> {
+public:
+  using T     = typename Step::Type;
+  using Value = typename FixVoid<T>::Type;
+
+  template <class F>
+  ForEachConcurrentNode(Iterator first, Iterator last, size_t limit, F &&fn)
+      : m_next(std::move(first)), m_end(std::move(last)), m_limit(limit),
+        m_fn(std::forward<F>(fn)) {}
+
+  Option<Value> poll(const PromiseContext &cx) override {
+    // Any pending child can free a slot or fail the batch. A discarded
+    // sibling's loop must not constrain the continuation after an error.
+    RacePoll progress(cx);
+    // Amortize dispatch for immediately ready inputs. With pending children,
+    // revisit them sooner, but grow a large window geometrically to avoid
+    // rescanning its entire pending prefix for every few new items.
+    const size_t budget = m_active.empty() ? 32 : std::max<size_t>(4, m_active.len() / 2);
+    size_t       i      = 0;
+    while (i < m_active.len() || (i < m_limit && m_next != m_end)) {
+      if (i == m_active.len()) {
+        // Count admissions across polls, including unrelated wakes.
+        if (m_started >= budget) {
+          m_started = 0;
+          auto loop = xEventLoopCurrent();
+          if (!loop) {
+            cx.reschedule();
+            return none;
+          }
+          m_refill = BatchRefill::post(loop);
+        }
+        if (m_refill) {
+          if (!progress.poll(m_refill)) return progress.pending();
+          m_refill.reset();
+        }
+        m_active.push(
+          _extract_node(m_fn(*m_next), "for_each_concurrent() received an empty promise"));
+        ++m_next;
+        ++m_started;
+      }
+      auto result = progress.poll(m_active[i]);
+      if (!result) {
+        ++i;
+        continue;
+      }
+      m_active.swap_remove(i);
+      if (Step::failed(result.unwrap())) {
+        m_refill.reset();
+        m_active.clear();
+        return result;
+      }
+    }
+
+    if (m_active.len()) return progress.pending();
+    return Step::done();
+  }
+
+private:
+  Iterator             m_next;
+  Iterator             m_end;
+  size_t               m_limit;
+  size_t               m_started = 0;
+  Func                 m_fn;
+  OwnPromiseNode<void> m_refill;
+  // A child may borrow the callable. Destroy all children before it.
+  Vec<OwnPromiseNode<T>> m_active;
 };
 
 } // namespace _
@@ -320,6 +457,31 @@ template <class Func> Promise<void> repeat_while(Func &&fn) {
   using Node = _::RepeatWhileNode<typename std::decay<Func>::type>;
   auto *node = _::promise::allocate<Node>(nullptr, std::forward<Func>(fn));
   return Promise<void>(_::OwnPromiseNode<void>(node));
+}
+
+/// Lazily run up to limit child promises on the calling task. A step
+/// returns Promise<void> or Promise<Result<void, E>>. The first observed
+/// Err drops the other children before returning it. Keep the input and
+/// any borrowed elements valid through completion or cancellation.
+template <class Iterator, class Func>
+auto for_each_concurrent(Iterator first, Iterator last, size_t limit,
+                         Func &&fn) -> _::StoredResult<Func, decltype(*first)> {
+  if (!limit) throw std::invalid_argument("for_each_concurrent() requires a positive limit");
+  using Node = _::ForEachConcurrentNode<Iterator, typename std::decay<Func>::type>;
+  using T    = typename Node::T;
+  auto *node = _::promise::allocate<Node>(nullptr, std::move(first), std::move(last), limit,
+                                          std::forward<Func>(fn));
+  return Promise<T>(_::OwnPromiseNode<T>(node));
+}
+
+/// Borrow a named range. A temporary container would expire before the first poll.
+template <class Range, class Func>
+auto for_each_concurrent(Range &range, size_t limit,
+                         Func &&fn) -> decltype(xpp::for_each_concurrent(std::begin(range),
+                                                                         std::end(range), limit,
+                                                                         std::forward<Func>(fn))) {
+  return xpp::for_each_concurrent(std::begin(range), std::end(range), limit,
+                                  std::forward<Func>(fn));
 }
 
 } // namespace xpp
