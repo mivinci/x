@@ -1,14 +1,68 @@
 # I/O Utilities
 
-## Introduction
+Include `<xpp/io/utils.h>`. Readers provide `read(void*, size_t)` and writers provide `write(const void*, size_t)`. Both return `xpp::Promise<ssize_t>`. C++20 checks these signatures with the `AsyncReader` and `AsyncWriter` concepts. C++11 uses the same operations through templates.
 
-`xpp::io::read_all` and `xpp::io::copy` are template utility functions that work on any type with `read(void*, size_t) → Promise<ssize_t>` and `write(const void*, size_t) → Promise<ssize_t>` — duck-typed, no traits or inheritance required. Both use an 8KB internal buffer (matching Rust's `DEFAULT_BUF_SIZE`) and are poll-driven in C++11 and C++20; there is no internal `.await()`.
+## Exact transfers
 
-The operation owns its buffer and at most one pending child read or write. The reader and writer are borrowed and must remain alive and unmoved until the returned promise completes or is destroyed. Buffers borrowed by the underlying endpoint must also remain valid until their operation completes.
+| Operation | Completion |
+| --- | --- |
+| `read_exact(reader, dst, len)` | Fills exactly `len` bytes and leaves the next frame in the stream |
+| `write_all(writer, src, len)` | Submits all `len` bytes, retrying short writes. Call `flush()` separately for a buffered writer |
 
-Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`. Return or chain the promise in an ordinary `spawn` task or `.then()` callback. In a C++20 coroutine use `co_await`.
+Both return `xpp::Promise<xpp::io::Result<void>>`. I/O starts on the first poll. Keep the endpoint and the buffer alive and unmoved until the promise completes or is dropped. Each operation holds at most one pending read or write. After 64 consecutive ready transfers, it yields before starting another.
 
-The TCP examples expect a local server on port 9090 that sends data on connection and then closes its write side. Both helpers wait for EOF. For a stream that stays open, wrap the reader in [Take](take.md) with the expected byte count. The examples assume a successful connection and writable output paths. See [TCP result handling](../net/tcp.md#result-unwrapping) and [file operations](../fs.md) for error handling.
+A zero length succeeds immediately, even with a null buffer. A nonzero length with a null buffer produces `InvalidInput`. A negative byte count produces `Other`. A zero write produces `WriteZero`. EOF produces `EndOfStream` before the first byte or `UnexpectedEof` after a partial read. An endpoint that reports more bytes than requested violates the API and raises `std::logic_error`. See [I/O errors](error.md).
+
+Cancellation drops the pending child. Bytes already read into the destination or delivered to the writer stay transferred. Retrying the whole operation can skip or duplicate data. A framed protocol can close the connection when a transfer times out.
+
+### One frame with a two-byte pipe
+
+This complete example transfers four bytes through a pipe that can buffer only two. The reader and writer progress together, so neither side needs a blocking wait inside a callback.
+
+```cpp
+#include <cstring>
+#include <tuple>
+#include <utility>
+
+#include <xpp/event.h>
+#include <xpp/io/simplex.h>
+#include <xpp/io/utils.h>
+#include <xpp/promise_combinators.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto pipe = xpp::io::simplex(2);
+    char frame[4] = {};
+    auto input = xpp::io::read_exact(pipe.first, frame, sizeof(frame))
+        .then([&](xpp::io::Result<void> result) {
+            return result.is_ok() && std::memcmp(frame, "ping", sizeof(frame)) == 0;
+        });
+    auto output = xpp::io::write_all(pipe.second, "ping", sizeof(frame));
+    auto done = xpp::all(std::move(input), std::move(output)).await();
+    return std::get<0>(done) && std::get<1>(done).is_ok() ? 0 : 1;
+}
+```
+
+In a C++20 coroutine, the frame can live in the coroutine itself. This function reads and echoes one four-byte frame, propagating either transfer error.
+
+```cpp
+#include <xpp/io/utils.h>
+#include <xpp/net/tcp.h>
+
+xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpStream &stream) {
+    char frame[4];
+    auto input = co_await xpp::io::read_exact(stream, frame, sizeof(frame));
+    if (input.is_err()) co_return input;
+    co_return co_await xpp::io::write_all(stream, frame, sizeof(frame));
+}
+```
+
+## Reading through EOF
+
+`read_all` and `copy` own an 8 KiB scratch buffer and borrow their endpoints. Keep the reader and writer alive and unmoved while the operation is pending. Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`. Return a promise from an ordinary task or continuation, or use `co_await` in a coroutine.
+
+The TCP examples below expect a local server on port 9090 that sends data and then closes its write side. [Take](take.md) limits how much to consume from a longer stream. See [TCP result handling](../net/tcp.md#result-unwrapping) and [file operations](../fs.md) for error handling.
 
 ## Example — `.await()`
 
@@ -44,7 +98,7 @@ template <class R>
 Promise<xpp::Vec<uint8_t>> read_all(R &reader);
 ```
 
-Reads the entire byte stream into an `xpp::Vec<uint8_t>`. Stops when `read` returns ≤ 0: `0` is EOF, and a negative count also ends the result without throwing. Uses an 8KB buffer. The reader is borrowed; keep it alive until the promise completes.
+Reads the entire byte stream into an `xpp::Vec<uint8_t>`. A zero or negative read returns the bytes collected so far. Use `read_exact` for a known length when the caller must detect truncation.
 
 The reader must have `read(void*, size_t) → Promise<ssize_t>`. Compatible with `TcpStream`, `fs::File` (cursor mode), and any user-defined type matching the signature.
 
@@ -55,11 +109,11 @@ template <class R, class W>
 Promise<void> copy(R &reader, W &writer);
 ```
 
-Pipes all content from reader to writer. Uses an 8KB buffer.
+Pipes all content from reader to writer. Uses an 8 KiB buffer.
 
 The reader must have `read(void*, size_t) → Promise<ssize_t>`. The writer must have `write(const void*, size_t) → Promise<ssize_t>`.
 
-`copy` retries short writes and resumes at the first unsent byte. It completes on read EOF (`0`). A negative read count or a zero or negative write count throws `std::runtime_error`; an I/O operation reporting more bytes than requested throws `std::logic_error`. Within a live copy, a failed write leaves the buffered suffix intact for the next poll; cancelling or dropping the copy destroys that internal suffix. When one task copies eagerly ready sources such as `repeat()` to `sink()`, the implementation yields after every 64 completed child transfers so other tasks and cancellation can run.
+`copy` retries short writes and resumes at the first unsent byte. It completes on read EOF (`0`). A negative read count or a zero or negative write count throws `std::runtime_error`. An I/O operation reporting more bytes than requested throws `std::logic_error`. Dropping the copy discards any buffered suffix. When one task copies eagerly ready sources such as `repeat()` to `sink()`, the implementation yields after every 64 completed child transfers so other tasks and cancellation can run.
 
 ## Usage Examples
 

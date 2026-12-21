@@ -37,8 +37,9 @@
 #include <stdexcept>
 #include <utility>
 
-#include <xpp/promise.h>      // Promise<T>, async(), PromiseResolver<T>
-#include <xpp/promise_node.h> // _::FixVoid
+#include <xpp/own.h>
+#include <xpp/promise.h>
+#include <xpp/promise_allocator.h>
 
 #if XPP_FIBER
 #include <x/base/event.h>
@@ -133,7 +134,9 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
   struct State final : _::fiber::Context {
     State(const _::LoopRef &owner, Func &&fn, PromiseResolver<T> &&r)
         : Context(owner), func(std::forward<Func>(fn)), resolver(std::move(r)) {
-      destroy = [](Context *ctx) { delete static_cast<State *>(ctx); };
+      destroy = [](Context *ctx) {
+        Own<State, _::PromiseNodeAllocator> owner(static_cast<State *>(ctx));
+      };
     }
 
     static void trampoline(void *arg) {
@@ -150,15 +153,15 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
     PromiseResolver<T>              resolver;
   };
 
-  auto *state         = new State(loop, std::forward<Func>(func), std::move(pair.second));
-  state->waker->fiber = xFiberCreate(stack_size, &State::trampoline, state);
+  Own<State, _::PromiseNodeAllocator> state(
+    _::promise::allocate<State>(nullptr, loop, std::forward<Func>(func), std::move(pair.second)));
+  state->waker->fiber = xFiberCreate(stack_size, &State::trampoline, state.get());
   if (!state->waker->fiber) {
     state->resolver.reject(std::make_exception_ptr(std::runtime_error("xFiberCreate failed")));
-    delete state;
     return std::move(pair.first);
   }
-  loop->track_fiber(state);
-  state->resume();
+  loop->track_fiber(state.get());
+  state.release()->resume();
   return std::move(pair.first);
 }
 

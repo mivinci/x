@@ -12,7 +12,6 @@
 #include <poll.h>
 
 #include <map>
-#include <set>
 
 #include <nghttp2/nghttp2.h>
 
@@ -151,6 +150,10 @@ public:
     return closed_streams_.count(stream_id) > 0;
   }
 
+  uint32_t stream_error(int32_t stream_id) const {
+    return closed_streams_.at(stream_id);
+  }
+
   int32_t goaway_last_stream() const {
     return goaway_last_stream_;
   }
@@ -183,7 +186,7 @@ private:
   nghttp2_session            *session_;
   int                         fd_;
   std::map<int32_t, Response> responses_;
-  std::set<int32_t>           closed_streams_;
+  std::map<int32_t, uint32_t> closed_streams_;
   int32_t                     goaway_last_stream_ = -1;
   bool                        eof_                = false;
   struct Upload {
@@ -269,9 +272,8 @@ private:
   static int on_stream_close_cb(nghttp2_session *session, int32_t stream_id, uint32_t error_code,
                                 void *user_data) {
     (void)session;
-    (void)error_code;
     H2Client *self = reinterpret_cast<H2Client *>(user_data);
-    self->closed_streams_.insert(stream_id);
+    self->closed_streams_[stream_id] = error_code;
     return 0;
   }
 
@@ -425,6 +427,78 @@ TEST_F(HttpServerH2Test, DeferredResponsesCompleteWithoutAnotherRead) {
   EXPECT_TRUE(client.stream_closed(second));
   EXPECT_EQ(client.response_body(first), "first");
   EXPECT_EQ(client.response_body(second), "second");
+}
+
+TEST_F(HttpServerH2Test, WriteWaitsForStreamCreditAndRetriesOnlyTheUnacceptedChunk) {
+  struct Writer {
+    std::string      payload = std::string(160 * 1024, 's');
+    std::atomic<int> calls{0};
+    int              ready = 0;
+
+    static void resume(xHttpCtx *ctx, void *arg) {
+      ++static_cast<Writer *>(arg)->ready;
+      EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, resume, arg), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+    }
+  } writer;
+  route(
+    "GET /data",
+    [](xHttpCtx *ctx, void *arg) {
+      auto &state = *static_cast<Writer *>(arg);
+      ++state.calls;
+      EXPECT_EQ(
+        xHttpCtxTryWrite(ctx, state.payload.data(), state.payload.size(), Writer::resume, arg),
+        xErrno_Ok);
+      EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, Writer::resume, arg), xErrno_Again);
+      EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, Writer::resume, arg), xErrno_Busy);
+      EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Busy);
+    },
+    &writer);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_get("/data");
+  run_until_count(loop, writer.calls, 1, 1000);
+  ASSERT_EQ(writer.calls, 1);
+  ASSERT_EQ(writer.ready, 0);
+  for (int i = 0; i < 50 && !client.stream_closed(id); ++i) {
+    client.perform_io();
+    run_for(loop, 5);
+  }
+  ASSERT_TRUE(client.stream_closed(id));
+  EXPECT_EQ(client.stream_error(id), NGHTTP2_NO_ERROR);
+  EXPECT_EQ(writer.ready, 1);
+  EXPECT_EQ(client.response_body(id), writer.payload + "end");
+}
+
+TEST_F(HttpServerH2Test, AbortingAWaitingWriterDisarmsItAndPreservesTheConnection) {
+  int            closed = 0;
+  xHttpRouteConf conf   = {};
+  conf.pattern          = "GET /interrupt";
+  conf.arg              = &closed;
+  conf.on_done          = [](xHttpCtx *ctx, void *) {
+    auto        resume = [](xHttpCtx *, void *) { FAIL() << "aborted response resumed"; };
+    std::string payload(160 * 1024, 'a');
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, payload.data(), payload.size(), resume, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, resume, nullptr), xErrno_Again);
+    EXPECT_EQ(xHttpCtxAbortStream(ctx), xErrno_Ok);
+  };
+  conf.on_close = [](xHttpCtx *, void *arg) { ++*static_cast<int *>(arg); };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  route("GET /ok", h2_hello_handler);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto first  = client.submit_get("/interrupt");
+  auto second = client.submit_get("/ok");
+  for (int i = 0; i < 50 && (!client.stream_closed(first) || !client.stream_closed(second)); ++i) {
+    run_for(loop, 5);
+    client.perform_io();
+  }
+  ASSERT_TRUE(client.stream_closed(first));
+  EXPECT_EQ(client.stream_error(first), NGHTTP2_INTERNAL_ERROR);
+  EXPECT_EQ(closed, 1);
+  EXPECT_EQ(client.response_body(second), "hello h2");
 }
 
 TEST_F(HttpServerH2Test, PausedUploadWithholdsOnlyItsOwnWindow) {

@@ -11,20 +11,22 @@
 #include <atomic>
 #include <cstdint>
 #include <future>
-#include <memory>
 #include <stdexcept>
 #include <thread>
-#include <vector>
+#include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/executor.h>
 #include <xpp/fiber.h>
+#include <xpp/own.h>
 #include <xpp/timer.h>
+#include <xpp/vec.h>
 
 #include <x/base/log.h>
 
+namespace xpp {
 namespace {
-using namespace xpp;
 
 TEST(ExecutorTest, CurrentDefersAndBindsToLoop) {
   EventLoop loop;
@@ -317,15 +319,14 @@ TEST(ExecutorTest, AbortBeforeFirstPollAndAfterSuspension) {
   first.abort();
   EXPECT_THROW(first.join().await(), TaskCancelled);
   EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
-  auto               token = std::make_shared<int>(3);
-  std::weak_ptr<int> watch(token);
-  auto               pending = executor.spawn([token] { return after(60000); });
-  token.reset();
+  auto         token   = Arc<int>::make(3);
+  ArcWeak<int> watch   = Arc<int>::downgrade(token);
+  auto         pending = executor.spawn([token = std::move(token)] { return after(60000); });
   loop.run(RunMode::NoWait);
   auto result = pending.join();
   pending.abort();
   EXPECT_THROW(result.await(), TaskCancelled);
-  EXPECT_TRUE(watch.expired());
+  EXPECT_TRUE(watch.is_expired());
   EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
 }
 
@@ -379,6 +380,26 @@ TEST(ExecutorTest, HandlesLargeAndOverAlignedCallables) {
   EXPECT_TRUE(executor.spawn(Aligned{}).join().await());
 }
 
+TEST(ExecutorTest, MoveOnlyCallableStaysAliveUntilItsArcResultIsPublished) {
+  struct Job {
+    Own<int>          input;
+    Promise<Arc<int>> operator()() {
+      return after(1).then([this] { return Arc<int>::make(*input); });
+    }
+  };
+  EventLoop loop;
+  WaitScope scope(loop);
+  Job       job{Own<int>(new int(42))};
+  auto      task = Executor::current().spawn(std::move(job));
+  EXPECT_FALSE(job.input);
+  auto value = task.join().await();
+  EXPECT_EQ(*value, 42);
+  Runtime runtime(1);
+  auto    remote = runtime.spawn(Job{Own<int>(new int(17))});
+  auto    result = remote.join().await();
+  EXPECT_EQ(*result, 17);
+}
+
 TEST(ExecutorTest, FailedResultMoveSettlesThePromise) {
   struct Payload {
     Payload() = default;
@@ -417,8 +438,7 @@ TEST(ExecutorTest, RemoteJoinWakesLoopAndPropagatesFailure) {
   EventLoop loop;
   WaitScope scope(loop);
   Runtime   runtime(1);
-  auto      task =
-    runtime.spawn([] { return after(2).then([] { return std::unique_ptr<int>(new int(17)); }); });
+  auto task  = runtime.spawn([] { return after(2).then([] { return Own<int>(new int(17)); }); });
   auto value = task.join().await();
   ASSERT_TRUE(value);
   EXPECT_EQ(*value, 17);
@@ -454,8 +474,8 @@ TEST(ExecutorTest, StandaloneTimerFailureIsReportedAndWorkerKeepsRunning) {
     xLogSetCallback([](const char *, const char *, void *arg) { ++*static_cast<int *>(arg); },
                     &reports);
     auto done   = xpp::async<void>();
-    auto signal = std::make_shared<PromiseResolver<void>>(std::move(done.second));
-    auto timer  = std::make_shared<Timer>(0, 0, [signal] {
+    auto signal = Arc<PromiseResolver<void>>::make(std::move(done.second));
+    auto timer  = Arc<Timer>::make(0, 0, [signal] {
       signal->resolve();
       resolve().await();
     });
@@ -491,11 +511,12 @@ TEST(ExecutorTest, ShutdownReleasesPendingChainOnItsOwner) {
     entered_on = std::this_thread::get_id();
     struct Guard {
       std::thread::id &released;
+      explicit Guard(std::thread::id &released) : released(released) {}
       ~Guard() {
         released = std::this_thread::get_id();
       }
     };
-    auto guard = std::shared_ptr<Guard>(new Guard{released_on});
+    auto guard = Arc<Guard>::make(released_on);
     auto never = xpp::async<void>();
     entered.set_value();
     return never.first.then([guard] {});
@@ -521,14 +542,14 @@ TEST(ExecutorTest, WorkerCanRequestShutdown) {
 
 TEST(ExecutorTest, ConcurrentSubmissionAndShutdownSettleEveryJoin) {
   for (int round = 0; round < 5; ++round) {
-    Runtime                  runtime(2);
-    std::atomic<int>         started{0};
-    std::vector<std::thread> submitters;
+    Runtime          runtime(2);
+    std::atomic<int> started{0};
+    Vec<std::thread> submitters;
     for (int i = 0; i < 4; ++i) {
-      submitters.emplace_back([&] {
-        std::vector<Promise<int>> results;
+      submitters.push(std::thread([&] {
+        Vec<Promise<int>> results;
         for (int n = 0; n < 128; ++n) {
-          results.push_back(runtime.spawn([n] { return n; }).join());
+          results.push(runtime.spawn([n] { return n; }).join());
           if (n == 15) ++started;
         }
         for (int n = 0; n < 128; ++n) {
@@ -537,7 +558,7 @@ TEST(ExecutorTest, ConcurrentSubmissionAndShutdownSettleEveryJoin) {
           } catch (const TaskCancelled &) {
           } catch (const ExecutorClosed &) {}
         }
-      });
+      }));
     }
     while (started.load() < 4)
       std::this_thread::yield();
@@ -553,11 +574,11 @@ TEST(ExecutorTest, ConcurrentSubmissionAndShutdownSettleEveryJoin) {
 TEST(ExecutorTest, ShutdownUnwindsParkedFiberBeforeReleasingCaptures) {
   Runtime            runtime(1);
   std::promise<void> entered;
-  std::weak_ptr<int> capture;
+  ArcWeak<int>       capture;
   auto               owner = runtime.executor();
   auto               task  = owner.spawn([&] {
-    auto value = std::make_shared<int>(17);
-    capture    = value;
+    auto value = Arc<int>::make(17);
+    capture    = Arc<int>::downgrade(value);
     return fiber([&entered, value] {
       auto never = xpp::async<void>();
       entered.set_value();
@@ -568,7 +589,7 @@ TEST(ExecutorTest, ShutdownUnwindsParkedFiberBeforeReleasingCaptures) {
   entered.get_future().wait();
   runtime.shutdown();
   EXPECT_THROW(task.join().await(), TaskCancelled);
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
 }
 
 TEST(ExecutorTest, FiberJoinAcrossLoops) {
@@ -587,3 +608,4 @@ TEST(ExecutorTest, FiberJoinAcrossLoops) {
 #endif
 
 } // namespace
+} // namespace xpp

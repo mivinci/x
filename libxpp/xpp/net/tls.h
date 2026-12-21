@@ -19,11 +19,12 @@
 #define XPP_NET_TLS_H
 
 #include <cstddef>
-#include <cstring>
 #include <string>
+#include <utility>
 
-#include <xpp/option.h>
-#include <xpp/result.h>
+#include <xpp/c_string.h>
+#include <xpp/handle.h>
+#include <xpp/string.h>
 #include <xpp/vec.h>
 
 #include <x/base/error.h>
@@ -69,10 +70,8 @@ public:
   /** @brief Server config with certificate and private key paths. */
   static TlsConfig server(const char *cert_path, const char *key_path) {
     TlsConfig c;
-    c.m_cert      = cert_path;
-    c.m_key       = key_path;
-    c.m_conf.cert = c.m_cert.c_str();
-    c.m_conf.key  = c.m_key.c_str();
+    c.with_cert(cert_path);
+    c.with_key(key_path);
     return c;
   }
 
@@ -80,8 +79,7 @@ public:
   static TlsConfig server(const char *cert_path, const char *key_path, const char *ca_path) {
     TlsConfig c = server(cert_path, key_path);
     if (ca_path) {
-      c.m_ca      = ca_path;
-      c.m_conf.ca = c.m_ca.c_str();
+      c.with_ca(ca_path);
     }
     return c;
   }
@@ -91,8 +89,8 @@ public:
 
   TlsConfig(TlsConfig &&o) noexcept
       : m_cert(std::move(o.m_cert)), m_key(std::move(o.m_key)), m_ca(std::move(o.m_ca)),
-        m_key_password(std::move(o.m_key_password)), m_alpn(std::move(o.m_alpn)), m_conf(o.m_conf) {
-    rebuild_alpn_ptrs();
+        m_key_password(std::move(o.m_key_password)), m_alpn(std::move(o.m_alpn)),
+        m_alpn_ptrs(std::move(o.m_alpn_ptrs)), m_conf(o.m_conf) {
     fixup_ptrs();
     o.m_conf = xTlsConf{};
   }
@@ -104,8 +102,8 @@ public:
       m_ca           = std::move(o.m_ca);
       m_key_password = std::move(o.m_key_password);
       m_alpn         = std::move(o.m_alpn);
+      m_alpn_ptrs    = std::move(o.m_alpn_ptrs);
       m_conf         = o.m_conf;
-      rebuild_alpn_ptrs();
       fixup_ptrs();
       o.m_conf = xTlsConf{};
     }
@@ -119,8 +117,8 @@ public:
 
   /** @brief Set the certificate (PEM) file path. */
   TlsConfig &with_cert(const char *path) & {
-    m_cert      = path ? path : "";
-    m_conf.cert = m_cert.c_str();
+    m_cert      = xpp::_::copy_c_string(path);
+    m_conf.cert = c_str(m_cert);
     return *this;
   }
   TlsConfig &&with_cert(const char *path) && {
@@ -129,8 +127,8 @@ public:
   }
   /** @brief Set the private key (PEM) file path. */
   TlsConfig &with_key(const char *path) & {
-    m_key      = path ? path : "";
-    m_conf.key = m_key.c_str();
+    m_key      = xpp::_::copy_c_string(path);
+    m_conf.key = c_str(m_key);
     return *this;
   }
   TlsConfig &&with_key(const char *path) && {
@@ -139,8 +137,8 @@ public:
   }
   /** @brief Set the CA certificate (PEM) file path. */
   TlsConfig &with_ca(const char *path) & {
-    m_ca      = path ? path : "";
-    m_conf.ca = m_ca.c_str();
+    m_ca      = xpp::_::copy_c_string(path);
+    m_conf.ca = c_str(m_ca);
     return *this;
   }
   TlsConfig &&with_ca(const char *path) && {
@@ -149,8 +147,8 @@ public:
   }
   /** @brief Set the password for the private key. */
   TlsConfig &with_key_password(const char *password) & {
-    m_key_password      = password ? password : "";
-    m_conf.key_password = m_key_password.c_str();
+    m_key_password      = xpp::_::copy_c_string(password);
+    m_conf.key_password = c_str(m_key_password);
     return *this;
   }
   TlsConfig &&with_key_password(const char *password) && {
@@ -159,11 +157,19 @@ public:
   }
   /** @brief Set ALPN protocol list (e.g. {"h2", "http/1.1"}). */
   TlsConfig &with_alpn(const Vec<std::string> &protocols) & {
-    m_alpn = protocols;
-    rebuild_alpn_ptrs();
+    set_alpn(protocols);
     return *this;
   }
   TlsConfig &&with_alpn(const Vec<std::string> &protocols) && {
+    with_alpn(protocols);
+    return std::move(*this);
+  }
+  /** @brief Set ALPN protocol list from xpp::String protocols. */
+  TlsConfig &with_alpn(const Vec<String> &protocols) & {
+    set_alpn(protocols);
+    return *this;
+  }
+  TlsConfig &&with_alpn(const Vec<String> &protocols) && {
     with_alpn(protocols);
     return std::move(*this);
   }
@@ -205,30 +211,47 @@ public:
   }
 
 private:
-  std::string       m_cert;
-  std::string       m_key;
-  std::string       m_ca;
-  std::string       m_key_password;
-  Vec<std::string>  m_alpn;
+  Vec<char>         m_cert;
+  Vec<char>         m_key;
+  Vec<char>         m_ca;
+  Vec<char>         m_key_password;
+  Vec<Vec<char>>    m_alpn;
   Vec<const char *> m_alpn_ptrs;
   xTlsConf          m_conf{};
 
-  void fixup_ptrs() {
-    m_conf.cert         = m_cert.empty() ? nullptr : m_cert.c_str();
-    m_conf.key          = m_key.empty() ? nullptr : m_key.c_str();
-    m_conf.ca           = m_ca.empty() ? nullptr : m_ca.c_str();
-    m_conf.key_password = m_key_password.empty() ? nullptr : m_key_password.c_str();
+  static const char *c_str(const Vec<char> &storage) noexcept {
+    return storage.empty() ? nullptr : storage.data();
   }
 
-  void rebuild_alpn_ptrs() {
-    m_alpn_ptrs.clear();
-    if (!m_alpn.empty()) {
-      m_alpn_ptrs.reserve(m_alpn.len() + 1);
-      for (auto &p : m_alpn)
-        m_alpn_ptrs.push(p.c_str());
-      m_alpn_ptrs.push(nullptr);
+  static Vec<char> copy_protocol(const std::string &protocol) {
+    return xpp::_::copy_c_string(protocol.data(), protocol.size());
+  }
+  static Vec<char> copy_protocol(const String &protocol) {
+    return xpp::_::copy_c_string(protocol);
+  }
+
+  template <class Protocol> void set_alpn(const Vec<Protocol> &protocols) {
+    Vec<Vec<char>>    owned(protocols.len());
+    Vec<const char *> pointers;
+    if (!protocols.empty()) {
+      pointers.reserve(protocols.len() + 1);
+      for (const auto &protocol : protocols) {
+        owned.push(copy_protocol(protocol));
+        pointers.push(owned.last().unwrap().data());
+      }
+      pointers.push(nullptr);
     }
-    m_conf.alpn = m_alpn_ptrs.empty() ? nullptr : m_alpn_ptrs.data();
+    m_alpn      = std::move(owned);
+    m_alpn_ptrs = std::move(pointers);
+    m_conf.alpn = m_alpn_ptrs.data();
+  }
+
+  void fixup_ptrs() noexcept {
+    m_conf.cert         = c_str(m_cert);
+    m_conf.key          = c_str(m_key);
+    m_conf.ca           = c_str(m_ca);
+    m_conf.key_password = c_str(m_key_password);
+    m_conf.alpn         = m_alpn_ptrs.empty() ? nullptr : m_alpn_ptrs.data();
   }
 };
 
@@ -251,38 +274,25 @@ public:
   /** @brief Create a TLS context from a raw xTlsConf. NULL on failure. */
   explicit TlsContext(const xTlsConf *conf) : m_ctx(xTlsCtxCreate(conf)) {}
 
-  TlsContext() : m_ctx(nullptr) {}
-
-  ~TlsContext() {
-    if (m_ctx) xTlsCtxDestroy(m_ctx);
-  }
-
-  TlsContext(TlsContext &&o) noexcept : m_ctx(o.m_ctx) {
-    o.m_ctx = nullptr;
-  }
-  TlsContext &operator=(TlsContext &&o) noexcept {
-    if (this != &o) {
-      if (m_ctx) xTlsCtxDestroy(m_ctx);
-      m_ctx   = o.m_ctx;
-      o.m_ctx = nullptr;
-    }
-    return *this;
-  }
-  TlsContext(const TlsContext &)            = delete;
-  TlsContext &operator=(const TlsContext &) = delete;
+  TlsContext()                                  = default;
+  ~TlsContext()                                 = default;
+  TlsContext(TlsContext &&) noexcept            = default;
+  TlsContext &operator=(TlsContext &&) noexcept = default;
+  TlsContext(const TlsContext &)                = delete;
+  TlsContext &operator=(const TlsContext &)     = delete;
 
   /** @brief Hot-reload certificates. Returns 0 on success, -1 on failure. */
   int reload(const TlsConfig &conf) {
-    return xTlsCtxReload(m_ctx, conf.raw());
+    return xTlsCtxReload(raw(), conf.raw());
   }
 
   /** @brief Raw xTlsCtx handle (may be nullptr if construction failed). */
   xTlsCtx raw() const {
-    return m_ctx;
+    return m_ctx.get();
   }
   /** @brief Returns true if the context was created successfully. */
   bool is_valid() const {
-    return m_ctx != nullptr;
+    return m_ctx.get() != nullptr;
   }
   /** @brief Same as is_valid(). */
   explicit operator bool() const {
@@ -290,7 +300,13 @@ public:
   }
 
 private:
-  xTlsCtx m_ctx;
+  struct Destroy {
+    void deallocate(void *p, xpp::Layout) const noexcept {
+      xTlsCtxDestroy(static_cast<xTlsCtx>(p));
+    }
+  };
+
+  OwnedHandle<Destroy> m_ctx;
 };
 
 } // namespace net

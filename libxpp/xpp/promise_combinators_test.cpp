@@ -6,15 +6,21 @@
  * promise_combinators_test.cpp - Tests for xpp::all() and xpp::race()
  */
 #include <chrono>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
+#include <xpp/own.h>
 #include <xpp/promise_combinators.h>
 #include <xpp/promise_test_helper.h>
+#include <xpp/spawn.h>
 
 #include <x/base/event.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────── all: immediate ───────────────────── */
 
@@ -220,3 +226,129 @@ TEST(RaceTest, ThenChain) {
                   .await();
   EXPECT_EQ(doubled, 42);
 }
+
+TEST(TimeoutTest, ReadyValuesNeedNoLoopAndKeepTheirType) {
+  auto owned = timeout(1, resolve(Own<int>(new int(42)))).await();
+  ASSERT_TRUE(owned);
+  EXPECT_EQ(*owned.unwrap(), 42);
+  int value                                          = 3;
+  timeout(0, resolve<int &>(value)).await().unwrap() = 7;
+  EXPECT_EQ(value, 7);
+  EXPECT_TRUE(timeout(0, resolve()).await());
+  auto empty = timeout(0, resolve(Option<int>(none))).await();
+  ASSERT_TRUE(empty);
+  EXPECT_FALSE(empty.unwrap());
+  EXPECT_THROW(timeout(1, Promise<int>()), std::logic_error);
+}
+
+TEST(TimeoutTest, ZeroPollsOnceAndDropsPendingInputBeforeThen) {
+  int  polls     = 0;
+  auto pair      = async<void>();
+  auto operation = lazy([&] {
+    ++polls;
+    return std::move(pair.first);
+  });
+  auto result    = timeout(0, std::move(operation));
+  EXPECT_EQ(polls, 0);
+  result
+    .then([&](Option<Void> done) {
+      EXPECT_FALSE(done);
+      EXPECT_FALSE(pair.second.is_pending());
+    })
+    .await();
+  EXPECT_EQ(polls, 1);
+}
+
+TEST(TimeoutTest, ALocalTimerCanWinAgainstAnUndrivenLoop) {
+  EventLoop owner;
+  EventLoop other;
+  WaitScope outer(owner);
+  auto      suspended = after(60000);
+  auto      timed     = timeout(2, std::move(suspended));
+  WaitScope inner(other);
+  EXPECT_FALSE(timed.await());
+}
+
+TEST(TimeoutTest, DropsLoserAndPropagatesExceptions) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      pair = async<int>();
+  EXPECT_FALSE(timeout(1, std::move(pair.first)).await());
+  EXPECT_FALSE(pair.second.is_pending());
+  EXPECT_TRUE(timeout(60000, after(1)).await());
+  auto failed = after(1).then([]() -> int { throw std::domain_error("failed"); });
+  EXPECT_THROW(timeout(60000, std::move(failed)).await(), std::domain_error);
+  // Default mode returns as soon as the last live timer is removed.
+  loop.run();
+}
+
+#if XPP_HAS_COROUTINES
+TEST(TimeoutTest, CoroutineCanRetryAfterExpiry) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      run = []() -> Promise<int> {
+    auto expired = co_await timeout(1, after(60000));
+    if (expired) co_return -1;
+    auto result = co_await timeout(60000, after(1).then([] { return 42; }));
+    co_return result.unwrap();
+  };
+  EXPECT_EQ(run().await(), 42);
+}
+#endif
+
+TEST(RepeatWhileTest, ReadyStepsShareATurnAndYieldToOtherTasks) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  int       calls     = 0;
+  auto      operation = repeat_while([&] { return resolve(++calls < 32769); });
+  EXPECT_EQ(calls, 0);
+  auto task  = spawn(std::move(operation));
+  auto other = spawn([&] {
+    EXPECT_GT(calls, 0);
+    EXPECT_LT(calls, 32769);
+  });
+  all(std::move(task), std::move(other)).await();
+  EXPECT_EQ(calls, 32769);
+}
+
+TEST(RepeatWhileTest, KeepsPendingStepThroughSiblingWakesAndDropsItOnTimeout) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  int       calls     = 0;
+  auto      step      = async<bool>();
+  auto      operation = repeat_while([&] {
+    ++calls;
+    return std::move(step.first);
+  });
+  auto      result    = timeout(5, all(after(1), std::move(operation))).await();
+  EXPECT_FALSE(result);
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(step.second.is_pending());
+}
+
+TEST(RepeatWhileTest, RetainsMoveOnlyStateAndReleasesEachStepBeforeTheNext) {
+  struct Steps {
+    Own<int> value;
+    int     &live;
+
+    Promise<bool> operator()() {
+      EXPECT_EQ(live, 0);
+      ++live;
+      struct Step {
+        explicit Step(int &live) : live(live) {}
+        int &live;
+        ~Step() {
+          --live;
+        }
+      };
+      auto guard = Arc<Step>::make(live);
+      return resolve().then([this, guard] { return ++*value < 3; });
+    }
+  };
+  int live = 0;
+  repeat_while(Steps{Own<int>(new int(0)), live}).await();
+  EXPECT_EQ(live, 0);
+}
+
+} // namespace
+} // namespace xpp

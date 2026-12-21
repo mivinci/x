@@ -7,8 +7,9 @@
 #include <gtest/gtest.h>
 #include <xpp/http/response.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Default construction
@@ -160,3 +161,7 @@ TEST(HttpResponseMoveTest, MoveAssignmentTransfersOwnership) {
   EXPECT_EQ(r2.status(), StatusCode::Ok);
   EXPECT_TRUE(r2.has_body());
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

@@ -10,6 +10,12 @@
 # ── Sub - modules ─────────────────────────────────────────────────────
 add_subdirectory(xpp)
 
+# Build an example explicitly with --target xpp_<name>.
+foreach(example framed_echo http_batch stream_proxy)
+  add_executable(xpp_${example} EXCLUDE_FROM_ALL examples/${example}.cpp)
+  target_link_libraries(xpp_${example} PRIVATE xpp)
+endforeach()
+
 # ── End-to-end benchmark servers/clients (wrk/ab/hey) ────────────────
 # Controlled by libx's X_BUILD_BENCHMARKS (defined in libx/CMakeLists.txt,
 # added before this subdirectory).

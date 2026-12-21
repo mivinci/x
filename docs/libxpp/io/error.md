@@ -29,7 +29,12 @@ printf("%s\n", err.message());  // "Address already in use"
 | `ConnectionReset` | ECONNRESET |
 | `BrokenPipe` | EPIPE |
 | `TimedOut` | ETIMEDOUT |
-| `Other` | Other syscall error |
+| `Other` | Other system errors, including a negative byte count from a reader or writer |
+| `EndOfStream` | EOF before the first byte of a nonempty `read_exact` |
+| `UnexpectedEof` | EOF after receiving part of the requested range |
+| `WriteZero` | A writer returned zero with bytes still left to send |
+
+For a length-prefixed protocol, `EndOfStream` at the start of a header can mean a clean shutdown. Once a header announces a nonempty payload, either EOF result indicates an incomplete frame. See [exact transfers](utils.md#exact-transfers).
 
 ### Error
 

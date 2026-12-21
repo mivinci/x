@@ -24,6 +24,7 @@
 
 #define XHTTP_DEFAULT_IDLE_TIMEOUT_MS 60000
 #define XHTTP_DEFAULT_MAX_HEADER_SIZE 8192
+#define XHTTP_WRITE_HIGH_WATER        (64 * 1024)
 
 /* ───────────────────── Route segment (mux) ───────────────────── */
 
@@ -87,7 +88,11 @@ XDEF_STRUCT(xHttpResponseWriter_) {
   struct xHttpHeader_ *headers_tail; /**< Tail for O(1) append            */
   int                  sent;         /**< Whether response has been sent  */
   int                  streaming;    /**< Whether in streaming mode       */
+  int                  framed;       /**< xHttpCtxTryWrite owns response framing */
   struct xHttpStream_ *stream;       /**< Back-pointer to the stream      */
+  xIOBuffer           *pending;      /**< HTTP/2 DATA awaiting window credit */
+  xHttpDoneFunc        on_writable;
+  void                *writable_arg;
 };
 
 /* ───────────────────── Protocol handler vtable ───────────────────── */
@@ -109,6 +114,7 @@ XDEF_STRUCT(xHttpProto) {
                        const char *body, size_t body_len);
   int (*write_data)(struct xHttpStream_ *stream, const char *data, size_t len);
   int (*end_stream)(struct xHttpStream_ *stream);
+  int (*abort_stream)(struct xHttpStream_ *stream);
   void *state; /**< Opaque protocol state (e.g. xHttpProtoH1*) */
 };
 
@@ -173,6 +179,7 @@ XDEF_STRUCT(xHttpConn_) {
   int      write_failed;   /**< Close after the current request callback returns. */
   int      closed;         /**< Detached by close or protocol upgrade */
   unsigned dispatch_depth; /**< Parser and route callbacks still using the HTTP state */
+  unsigned waiting_writers;
 
   /* Linked list of active connections */
   struct xHttpConn_ *prev;
@@ -229,8 +236,32 @@ static inline int xHttpStreamAcceptHeaderBytes(struct xHttpStream_ *stream, size
   return 1;
 }
 
+static inline int xHttpStreamWritable(struct xHttpStream_ *stream) {
+  return xIOBufferLen(&stream->conn->write_buf) < XHTTP_WRITE_HIGH_WATER &&
+         (!stream->writer.pending || xIOBufferLen(stream->writer.pending) < XHTTP_WRITE_HIGH_WATER);
+}
+
+static inline void xHttpStreamCancelWait(struct xHttpStream_ *stream) {
+  if (!stream->writer.on_writable) return;
+  stream->writer.on_writable  = NULL;
+  stream->writer.writable_arg = NULL;
+  --stream->conn->waiting_writers;
+}
+
+/* Called outside the protocol parser with the connection pinned. The
+ * callback can register another wait, finish the stream or close the server. */
+static inline int xHttpStreamNotifyWritable(struct xHttpStream_ *stream) {
+  xHttpDoneFunc ready = stream->writer.on_writable;
+  if (!ready || !xHttpStreamWritable(stream)) return 0;
+  void *arg = stream->writer.writable_arg;
+  xHttpStreamCancelWait(stream);
+  ready(&stream->ctx, arg);
+  return 1;
+}
+
 static inline void xHttpStreamNotifyClose(struct xHttpStream_ *stream) {
   if (!stream || !stream->route_info) return;
+  xHttpStreamCancelWait(stream);
   const xHttpRouteInfo *route = stream->route_info;
   stream->route_info          = NULL;
   if (route->on_close) route->on_close(&stream->ctx, route->arg);

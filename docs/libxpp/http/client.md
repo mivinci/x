@@ -22,11 +22,26 @@ All timeouts use milliseconds. `timeout` covers the transfer and defaults to no 
 
 `redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. The builder also accepts `proxy` and `no_proxy`. A request header overrides a default of the same name, with case-insensitive matching.
 
+## Status handling
+
+By default, statuses 400 through 599 produce `Err` with `Error::Kind::Protocol` and a value in `error.status()`. A proxy may need the upstream headers and body even for these statuses. Use the following settings to receive the original response, including redirects.
+
+```cpp
+auto built = http::Client::builder()
+    .redirect(0)
+    .error_for_status(false)
+    .build();
+if (built.is_err()) return 1;
+auto client = std::move(built).unwrap();
+```
+
+Check `response.status_code()` on success. Connection errors and failures while reading the body still reach the corresponding `Result`.
+
 ## Making requests
 
 `get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<http::Result<http::Response>>`. The URL can be a C string, `xpp::String` or `std::string_view` when available. The next examples take a URL pointing at a POST endpoint that echoes the request body.
 
-Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `http::Result<http::Request>`.
+Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `http::Result<http::Request>`. Invalid UTF-8 in a URL or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same checks apply to defaults passed to `ClientBuilder::header` when building the client.
 
 ```cpp
 auto request = http::Request::builder()
@@ -65,23 +80,24 @@ At a synchronous entry point, `status_of(std::move(pending)).await()` consumes t
 
 ## Reading the response
 
-The client delivers the response when the first body chunk arrives, or when a bodyless transfer completes. In this separate example a synchronous caller inspects the response and then consumes the body as UTF-8 text.
+This synchronous caller checks the request and status, then reads the body as UTF-8 text.
 
 ```cpp
 auto result = client.post(url, "hello").await();
-if (result.is_ok()) {
-    auto response = std::move(result).unwrap();
-    uint16_t code = response.status_code();
-    const auto &headers = response.headers();
-    const auto &effective_url = response.url();
-    auto text = response.text().await();
-    if (text.is_err()) return 1;
-}
+if (result.is_err()) return 1;
+auto response = std::move(result).unwrap();
+if (response.status_code() != 200) return 1;
+auto text = response.text().await();
+if (text.is_err() || text.unwrap() != "hello") return 1;
 ```
 
-`response.url()` holds the effective URL after redirects when available. The URL and header references borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
+`response.url()` holds the effective URL after redirects when available. `response.url()` and `response.headers()` borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
 
-A bounded channel buffers the response. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 streams can continue on the same connection. The reader receives the pending bytes once, in order. Dropping the receiver wakes a waiting producer. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
+The client publishes a response on the first body chunk, or on completion for an empty body. It keeps the first chunk directly and opens a 256-slot channel when a second chunk arrives or the reader starts before EOF. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 streams can continue on the same connection. The reader receives the pending bytes once, in order. A transfer failure after publication reaches the body reader after the buffered bytes.
+
+The send promise owns the transfer until the caller takes the response. Its body then takes over, including while `bytes()` or `text()` is pending. Dropping the current owner cancels an unfinished transfer on the client loop, even if the drop occurs on another thread. A paused sender wakes when its receiver goes away. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
+
+For an end-to-end [timeout](../promise/timers.md#apply-a-timeout), include body consumption in the timed operation. Timing only `client.get(url)` limits the wait for the initial response. A [semaphore](../promise/tasks.md) can cover the whole attempt, including body reads, and release its permit before a retry delay.
 
 ## Request bodies
 
@@ -112,7 +128,7 @@ Let the client choose HTTP/1.1 chunked framing or HTTP/2 DATA frames. Supplying 
 
 ## Error types
 
-Connection, DNS and timeout errors can fail the request before a response is available. HTTP 4xx and 5xx statuses produce `Error::Kind::Protocol` and `error.status()` carries the status. A later transfer failure reaches the body reader. See [error.h](../../api/xpp/html/http_2error_8h_source.html) for the full list.
+Connection, DNS and timeout errors can fail the request before a response is available. A later transfer failure reaches the body reader. See [error.h](../../api/xpp/html/http_2error_8h_source.html) for the full list.
 
 ## Related
 

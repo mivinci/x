@@ -6,6 +6,7 @@
  * promise_adapter_work_test.cpp - Tests for WorkAdapter / Promise::work()
  */
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <thread>
 
@@ -13,7 +14,8 @@
 #include <xpp/promise.h>
 #include <xpp/promise_combinators.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────── work() tests ───────────────────── */
 
@@ -22,6 +24,35 @@ TEST(PromiseWorkTest, BasicWork) {
   WaitScope scope(loop);
   int       result = work([] { return 42; }).await();
   EXPECT_EQ(result, 42);
+}
+
+TEST(PromiseWorkTest, PreservesAlignmentOfMoveOnlyCallbacksAndResults) {
+  struct alignas(128) Payload {
+    explicit Payload(std::uintptr_t address) : job(address) {}
+    Payload(Payload &&other) noexcept : job(other.job) {
+      aligned = other.aligned && reinterpret_cast<std::uintptr_t>(this) % alignof(Payload) == 0;
+    }
+    std::uintptr_t job;
+    bool           aligned = true;
+  };
+  struct alignas(128) Job {
+    Job()       = default;
+    Job(Job &&) = default;
+
+    Payload operator()() & {
+      return Payload(reinterpret_cast<std::uintptr_t>(this));
+    }
+  };
+  EventLoop        loop;
+  WaitScope        scope(loop);
+  Promise<Payload> jobs[16];
+  for (auto &job : jobs)
+    job = work(Job{});
+  for (auto &job : jobs) {
+    auto value = job.await();
+    EXPECT_EQ(value.job % alignof(Job), 0u);
+    EXPECT_TRUE(value.aligned);
+  }
 }
 
 TEST(PromiseWorkTest, WorkWithString) {
@@ -64,3 +95,6 @@ TEST(PromiseWorkTest, WorkRaceWithTimer) {
                  .await();
   EXPECT_EQ(result, -1);
 }
+
+} // namespace
+} // namespace xpp

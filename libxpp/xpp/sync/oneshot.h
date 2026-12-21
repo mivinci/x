@@ -119,8 +119,8 @@ public:
  * can be called from there without additional synchronization.
  *
  * @code
- * auto [tx, rx] = xpp::sync::oneshot::channel<std::string>();
- * tx.send(std::string("hello"));
+ * auto [tx, rx] = xpp::sync::oneshot::channel<xpp::String>();
+ * tx.send(xpp::String::from_utf8("hello").unwrap());
  * auto val = co_await std::move(rx).recv();
  * @endcode
  */

@@ -17,7 +17,8 @@
 #include <xpp/spawn.h>
 #include <xpp/sync/mpsc.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Synchronous lambda — runs on the first poll step
@@ -333,3 +334,6 @@ TEST(SpawnTest, ReturnedPromiseWakesFromAnotherTask) {
   EXPECT_EQ(reader.await(), 7);
   writer.await();
 }
+
+} // namespace
+} // namespace xpp

@@ -12,7 +12,9 @@
 #include <xpp/spawn.h>
 #include <xpp/sync/watch.h>
 
-using namespace xpp::sync::watch;
+using xpp::sync::watch::channel;
+using xpp::sync::watch::RecvError;
+using xpp::sync::watch::SendError;
 
 // ── W-2: send returns old value ─────────────────────────────────────
 

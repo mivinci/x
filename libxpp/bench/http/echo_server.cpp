@@ -20,14 +20,17 @@
  */
 
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <utility>
 
+#include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/http/server.h>
+#include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
+#include <xpp/vec.h>
 
 #include <x/base/event.h>
 
@@ -61,21 +64,25 @@ int main(int argc, char *argv[]) {
   }
   xpp::WaitScope scope(loop);
 
-  auto address = "0.0.0.0:" + std::to_string(port);
-  auto bound   = xpp::net::TcpListener::bind(address.c_str()).await();
+  auto address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::unspecified(), port);
+  auto bound   = xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address)).await();
   if (bound.is_err()) {
-    fprintf(stderr, "Failed to bind %s: %s\n", address.c_str(), bound.unwrap_err().message());
+    fprintf(stderr, "Failed to bind 0.0.0.0:%u: %s\n", static_cast<unsigned>(port),
+            bound.unwrap_err().message());
     return 1;
   }
   auto listener = std::move(bound).unwrap();
   auto app =
     http::Router()
       .route("GET /ping", [](http::Request) { return http::Response::ok("pong"); })
-      .route("GET /echo",
-             [](http::Request req) {
-               std::string body(parse_size(req.url()), 'x');
-               return http::Response::ok(xpp::Bytes::copy(body.data(), body.size()));
-             })
+      .route(
+        "GET /echo",
+        [](http::Request req) {
+          xpp::Vec<uint8_t> body;
+          if (body.try_resize(parse_size(req.url()), 'x').is_err())
+            return http::Response::builder().status(http::StatusCode::ServiceUnavailable).body();
+          return http::Response::ok(xpp::Bytes::from(std::move(body)));
+        })
       .route("POST /echo", [](http::Request req) -> xpp::Promise<http::Result<http::Response>> {
         return req.into_body().bytes().then(
           [](http::Result<xpp::Bytes> b) -> http::Result<http::Response> {

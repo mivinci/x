@@ -14,8 +14,8 @@
  *   test::Recorder rec([](Request) { return Response::ok("ok"); });
  *   test::Server ts(rec.handler());
  *
- *   client.get(url_of(ts, "/a").c_str()).await();
- *   client.post(url_of(ts, "/b").c_str(), "x").await();
+ *   client.get(test::url_for(ts.port(), "/a")).await();
+ *   client.post(test::url_for(ts.port(), "/b"), "x").await();
  *
  *   EXPECT_EQ(rec.count(), 2);
  *   EXPECT_EQ(rec.at(0).unwrap().method, "GET");
@@ -30,7 +30,8 @@
 #ifndef XPP_HTTP_TEST_RECORDER_H
 #define XPP_HTTP_TEST_RECORDER_H
 
-#include <functional>
+#include <cstddef>
+#include <utility>
 
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
@@ -73,12 +74,10 @@ public:
    * @p handler: (Request) → Response / Result<Response> /
    * Promise<Result<Response>> (the standard handler forms).
    */
-  template <class H> explicit Recorder(H &&handler) {
-    using H_t = typename std::decay<H>::type;
-    m_handler = Router::HandlerFn([handler](Request req) -> Promise<Result<Response>> {
-      return _::adapt_handler_result(handler(std::move(req)));
-    });
-  }
+  template <class H>
+  explicit Recorder(H &&handler)
+      : m_handler(
+          [handler](Request req) { return _::adapt_handler_result(handler(std::move(req))); }) {}
 
   /**
    * @brief The handler to hand to test::Server (or Router::fallback).
@@ -120,8 +119,8 @@ public:
   }
 
 private:
-  std::function<Promise<Result<Response>>(Request)> m_handler;
-  Vec<RecordedRequest>                              m_recorded;
+  Router::HandlerFn    m_handler;
+  Vec<RecordedRequest> m_recorded;
 };
 
 } // namespace test

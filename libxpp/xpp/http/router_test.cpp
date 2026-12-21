@@ -8,15 +8,14 @@
  * no sockets (the "Router is a handler" unit-test form).
  */
 
-#include <memory>
-#include <string>
-
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/http/router.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ── Helpers ───────────────────────────────────────────────────────── */
 
@@ -28,11 +27,10 @@ static Request get(const char *path) {
   return make_req(Method::Get, path);
 }
 
-/// Response body as std::string (Once bodies resolve synchronously).
-static std::string body_str(xpp::http::Result<Response> &&r) {
+static String body_str(xpp::http::Result<Response> &&r) {
   Response resp = std::move(r).unwrap();
   Bytes    b    = resp.into_body().into_once_bytes();
-  return std::string(reinterpret_cast<const char *>(b.data()), b.size());
+  return b.to_string().unwrap();
 }
 
 static uint16_t status_of(xpp::http::Result<Response> &&r) {
@@ -42,16 +40,14 @@ static uint16_t status_of(xpp::http::Result<Response> &&r) {
 /// A layer that appends @p tag to the response body (outermost layers
 /// append last — tower ordering).
 static Router::LayerFn tag_layer(const char *tag) {
-  std::string t(tag);
+  auto t = String::from_utf8(tag).unwrap();
   return [t](Router::HandlerFn next) -> Router::HandlerFn {
     return [t, next](Request req) -> Promise<xpp::http::Result<Response>> {
       return next(std::move(req))
         .then([t](xpp::http::Result<Response> r) -> Promise<xpp::http::Result<Response>> {
-          Response    resp = std::move(r).unwrap();
-          Bytes       b    = resp.into_body().into_once_bytes();
-          std::string s(reinterpret_cast<const char *>(b.data()), b.size());
-          s += t;
-          return xpp::resolve(http::Result<Response>(xpp::ok, Response::ok(s.c_str())));
+          auto s = body_str(std::move(r));
+          s.push_str(t);
+          return xpp::resolve(http::Result<Response>(xpp::ok, Response::ok(std::move(s))));
         });
     };
   };
@@ -392,39 +388,38 @@ TEST(RouterTest, ComposedEndpointOutlivesTheRouter) {
 
 TEST(RouterTest, PendingResponseOwnsTheInvokedHandler) {
   struct Handler {
-    std::shared_ptr<std::string> text;
+    Arc<String> text;
 
     Promise<http::Result<Response>> operator()(Request) const {
-      return after(1).then(
-        [this] { return http::Result<Response>(ok, Response::ok(text->c_str())); });
+      return after(1).then([this] { return http::Result<Response>(ok, Response::ok(*text)); });
     }
   };
   EventLoop                       loop;
   WaitScope                       scope(loop);
-  std::weak_ptr<std::string>      text;
+  ArcWeak<String>                 text;
   Promise<http::Result<Response>> result;
   {
     Router  router;
-    Handler handler{std::make_shared<std::string>("hello")};
-    text = handler.text;
+    Handler handler{Arc<String>::make(String::from_utf8("hello").unwrap())};
+    text = Arc<String>::downgrade(handler.text);
     router.route("/a", handler);
     result = router(get("/a"));
   }
-  ASSERT_FALSE(text.expired());
+  ASSERT_FALSE(text.is_expired());
   EXPECT_EQ(body_str(result.await()), "hello");
-  EXPECT_TRUE(text.expired());
+  EXPECT_TRUE(text.is_expired());
 }
 
 #if XPP_HAS_COROUTINES
 TEST(RouterTest, NestedCoroutineLayerSurvivesUntilCompletionOrCancellation) {
   EventLoop                  loop;
   WaitScope                  scope(loop);
-  std::weak_ptr<std::string> active;
+  ArcWeak<String>            active;
   Router                     child;
   child.route("/a", [](Request) { return Response::ok("a"); });
   child.layer([&active](Router::HandlerFn next) -> Router::HandlerFn {
-    auto capture = std::make_shared<std::string>("layer");
-    active       = capture;
+    auto capture = Arc<String>::make(String::from_utf8("layer").unwrap());
+    active       = Arc<String>::downgrade(capture);
     return [next, capture](Request req) -> Promise<http::Result<Response>> {
       co_await after(1);
       EXPECT_EQ(*capture, "layer");
@@ -434,13 +429,17 @@ TEST(RouterTest, NestedCoroutineLayerSurvivesUntilCompletionOrCancellation) {
   Router router;
   router.nest("/api", std::move(child));
   auto result = router(get("/api/a"));
-  ASSERT_FALSE(active.expired());
+  ASSERT_FALSE(active.is_expired());
   EXPECT_EQ(body_str(result.await()), "a");
-  EXPECT_TRUE(active.expired());
+  EXPECT_TRUE(active.is_expired());
   {
     auto dropped = router(get("/api/a"));
-    EXPECT_FALSE(active.expired());
+    EXPECT_FALSE(active.is_expired());
   }
-  EXPECT_TRUE(active.expired());
+  EXPECT_TRUE(active.is_expired());
 }
 #endif
+
+} // namespace
+} // namespace http
+} // namespace xpp

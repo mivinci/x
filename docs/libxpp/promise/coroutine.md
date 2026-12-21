@@ -39,13 +39,13 @@ The outer `.await()` drives the loop from the synchronous entry point. Inside `c
 
 ```cpp
 #include <cassert>
-#include <string>
+#include <xpp/bytes.h>
 #include <xpp/promise_combinators.h>
 
 xpp::Promise<int> fetch_both() {
     auto [status, body] = co_await xpp::all(
         xpp::work([] { return 200; }),
-        xpp::work([] { return std::string("ok"); })
+        xpp::work([] { return xpp::Bytes::from("ok"); })
     );
     co_return status + static_cast<int>(body.size());
 }

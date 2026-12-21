@@ -245,9 +245,33 @@ XCAPI(xErrno) xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len);
 XCAPI(xErrno) xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len);
 
 /**
+ * @brief Write one streaming response chunk when both queues have capacity.
+ *
+ * On the server loop, xErrno_Ok accepts the entire chunk. At 64 KiB
+ * queued on the connection or stream, xErrno_Again consumes no bytes
+ * and arms @p ready once. Retry the same chunk when the callback runs
+ * with @p ctx and @p arg. Closing the stream disarms the callback.
+ * Another write or end while waiting returns xErrno_Busy.
+ *
+ * HTTP/1.1 uses chunked framing and permits connection reuse. HTTP/1.0
+ * closes after the response. HTTP/2 uses DATA frames.
+ * Use it for every chunk of a response. Finish with xHttpCtxEndStream.
+ */
+XCAPI(xErrno) xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHttpDoneFunc ready,
+                               void *arg);
+
+/**
+ * @brief Terminate a failed streaming response without a successful EOF.
+ *
+ * Closes the HTTP/1 connection or resets only this HTTP/2 stream. This
+ * can invoke on_close synchronously. Stop using the context on success.
+ */
+XCAPI(xErrno) xHttpCtxAbortStream(xHttpCtx *ctx);
+
+/**
  * @brief End a streaming response and finalize the connection.
  *
- * Must be called after xHttpCtxWrite() to signal that the response
+ * Must be called after xHttpCtxWrite() or xHttpCtxTryWrite() to signal that the response
  * is complete.  For xHttpCtxSend(), finalization is implicit.
  * If a handler returns without calling send/write/endstream, the
  * connection stays open until idle timeout or explicit close.

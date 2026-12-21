@@ -12,15 +12,23 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
+#include <xpp/own.h>
 #include <xpp/vec.h>
 
-using namespace xpp;
+using xpp::AllocError;
+using xpp::err;
+using xpp::Layout;
+using xpp::none;
+using xpp::ok;
+using xpp::Result;
+using xpp::Span;
+using xpp::Vec;
 
 /* ── Trivial type tests ────────────────────────────────────────────── */
 
@@ -754,8 +762,8 @@ TEST(VecGrowth, CopiesAndMovesFromAnElementAcrossReallocation) {
   for (const auto &word : words)
     EXPECT_EQ(word, std::string(64, 'x'));
 
-  Vec<std::unique_ptr<int>> values(1);
-  values.push(std::unique_ptr<int>(new int(42)));
+  Vec<xpp::Own<int>> values(1);
+  values.push(xpp::Own<int>(new int(42)));
   values.push(std::move(values[0]));
   EXPECT_FALSE(values[0]);
   ASSERT_TRUE(values[1]);
@@ -764,21 +772,21 @@ TEST(VecGrowth, CopiesAndMovesFromAnElementAcrossReallocation) {
 
 TEST(VecGrowth, ThrowingCallbackCopyReleasesPartialBuffer) {
   struct Callback {
-    std::shared_ptr<int> token;
-    explicit Callback(std::shared_ptr<int> value) : token(std::move(value)) {}
+    xpp::Option<xpp::Arc<int>> token;
+    explicit Callback(xpp::Option<xpp::Arc<int>> value) : token(std::move(value)) {}
     Callback(Callback &&) noexcept = default;
     Callback(const Callback &other) : token(other.token) {
       if (!token) throw std::runtime_error("copy failed");
     }
     void operator()() const {}
   };
-  auto                       token = std::make_shared<int>(42);
+  auto                       token = xpp::Arc<int>::make(42);
   Vec<std::function<void()>> callbacks;
   callbacks.push(Callback(token));
-  callbacks.push(Callback(nullptr));
-  EXPECT_EQ(token.use_count(), 2);
+  callbacks.push(Callback(none));
+  EXPECT_EQ(token.strong_count(), 2);
   EXPECT_THROW(auto copy = callbacks, std::runtime_error);
-  EXPECT_EQ(token.use_count(), 2);
+  EXPECT_EQ(token.strong_count(), 2);
 }
 
 TEST(VecGrowth, OversizedReservePreservesStorage) {
@@ -794,7 +802,6 @@ TEST(VecGrowth, OversizedReservePreservesStorage) {
 
 TEST(VecGrowth, MoveAssignmentPreservesAllocatorAndDestroysSourceOnce) {
   struct AllocatorState {
-    std::shared_ptr<int> tag;
     mutable int          allocs = 0;
     mutable int          frees  = 0;
   };

@@ -31,7 +31,7 @@
 #define XPP_HTTP_TEST_SERVER_H
 
 #include <cstdint>
-#include <string>
+#include <cstdio>
 #include <utility>
 
 #include <xpp/bytes.h>
@@ -49,6 +49,20 @@
 namespace xpp {
 namespace http {
 namespace test {
+
+inline String url_for(uint16_t port, const char *path = "/") {
+  char base[32];
+  std::snprintf(base, sizeof(base), "http://127.0.0.1:%u", static_cast<unsigned>(port));
+  auto url = String::from_utf8(base).unwrap();
+  url.push_str(path);
+  return url;
+}
+
+inline Bytes payload_of(size_t size, uint8_t value) {
+  Vec<uint8_t> bytes;
+  bytes.resize(size, value);
+  return Bytes::from(std::move(bytes));
+}
 
 /* ── First-arg trait (constructor dispatch) — must precede Server ── */
 
@@ -103,7 +117,7 @@ struct TestResponseSpec {
  * @code
  *   // Handler-driven (any behavior):
  *   test::Server ts([](Request req) { return Response::ok("hello"); });
- *   auto r = client.get(ts.url().c_str()).await();
+ *   auto r = client.get(ts.url()).await();
  *
  *   // Multi-route (Router capabilities: :params, layers, async handlers):
  *   test::Server routed([](ServerBuilder &b) {
@@ -157,8 +171,7 @@ public:
 
   /** @brief "http://127.0.0.1:<port>" — ready to hand to a client. */
   String url() const {
-    std::string u = "http://127.0.0.1:" + std::to_string(port());
-    return String::from_utf8(u.c_str()).unwrap();
+    return url_for(port(), "");
   }
 
   /** @brief The kernel-assigned port. */

@@ -149,7 +149,7 @@ If you want to dive into the details behind each piece:
 - **[Promise Model](libxpp/promise/)** — how `.then()` and `co_await` share a poll-and-waker state machine, how errors and cancellation propagate, and where synchronous `.await()` is allowed.
 - **[Async I/O](libxpp/io/)** — the layering from raw `AsyncFd` up through `BufReader`/`BufWriter` to type-safe `TcpStream` and `File`, plus utilities like `io::copy` and in-process `Duplex`/`Simplex` pipes.
 - **[Channels](libxpp/channels/)** — the full Tokio-aligned suite: `oneshot`, `mpsc` (bounded via lock-free ring buffer, unbounded via lock-free linked list), `broadcast` with lag recovery, `watch` with version-tracked "seen" semantics, and `Notify` as a reusable wake primitive.
-- **[Threading Model](libxpp/promise/executor.md)** — `Executor` and `Runtime` pin tasks to their owning event loops; `Arc<T>` (atomic refcount) backs all shared library state while `Rc<T>` remains for explicit single-threaded use; the `loom` module provides swappable primitives for future concurrency testing, with RAII close semantics across all channels.
+- **[Threading Model](libxpp/promise/executor.md)** — `Executor` and `Runtime` pin tasks to their owning event loops. Use [`Arc<T>` and `sys::Mutex<T>`](libxpp/smart-pointers/shared.md) to share mutable state across threads. Tasks can wait asynchronously on [channels](libxpp/channels/) and [semaphores](libxpp/promise/tasks.md).
 - **[Network](libxpp/net/)** — async TCP, UDP, DNS, and TLS, all built on the same `Promise<T>` foundation.
 - **[Filesystem](libxpp/fs.md)** — async file I/O with cursor tracking, `stat`, and directory operations.
 - **[Timers and timeouts](libxpp/promise/timers.md)** — use `after()` for a delay and `race()` to set a deadline.

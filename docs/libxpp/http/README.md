@@ -7,7 +7,7 @@
 The C++11 program below starts a local server on a kernel-assigned port, fetches a path parameter and checks the text returned by the handler. The caller submits the GET before passing its promise to `read_text`. The continuation returns a second promise, which `.then()` flattens.
 
 ```cpp
-#include <string>
+#include <cstdio>
 #include <utility>
 
 #include <xpp/http/client.h>
@@ -39,9 +39,12 @@ int main() {
     auto running = xpp::spawn(http::serve(
         std::move(listener), std::move(app), std::move(stop.first)));
 
-    auto client = http::Client::builder().timeout(5000).build().unwrap();
-    auto url = "http://127.0.0.1:" + std::to_string(port) + "/users/42";
-    auto text = read_text(client.get(url.c_str())).await();
+    auto client = http::Client::builder().timeout(5000).build();
+    if (client.is_err()) return 1;
+    char url[64];
+    std::snprintf(url, sizeof(url), "http://127.0.0.1:%u/users/42",
+                  static_cast<unsigned>(port));
+    auto text = read_text(client.unwrap().get(url)).await();
 
     stop.second.resolve();
     if (running.await().is_err()) return 1;
@@ -72,15 +75,15 @@ xpp::Promise<Text> read_text(Reply request) {
 | `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error, or completes when `stop()` is called or the server is destroyed |
 | `client.send(request)` | Submits the request during the call | Publishes a response on the first body chunk, at completion for a bodyless response, or reports an error |
 | `body.read(buf, len)` | Reads on the first poll | Returns a byte count, zero for EOF or a negative count on failure |
-| `body.bytes()` or `body.text()` | Takes ownership immediately and starts reading when polled | Returns the accumulated body or a read or decoding error |
+| `body.bytes()` or `body.text()` | Takes ownership immediately and polls a live stream on demand | Returns the accumulated body or a read or decoding error |
 
 The example starts an independent task and keeps the shutdown resolver. Resolving it stops new connections and gives active requests time to finish. Dropping a spawned task's result detaches the task. For details about direct cancellation and the handle API, see [Server](server.md).
 
-Keep the client alive through the transfer. Already buffered bytes belong to the response.
+Keep the client alive through the transfer. The send promise owns cancellation until it delivers the response. The body then owns cancellation. Dropping either owner during a transfer schedules cancellation on the client loop. A fully buffered response can outlive the client.
 
 ## Error handling
 
-HTTP statuses from 400 through 599 reach the client as `Error::Kind::Protocol` with a status code. A request can succeed initially and then fail while reading its body. Check both results. The server answers 500 for a handler error or an uncaught exception before a response is produced. The default router answers 404 for a missing path and 405 for a method mismatch.
+By default, HTTP statuses from 400 through 599 produce `Error::Kind::Protocol` with a status code. Set [`error_for_status(false)`](client.md#status-handling) to read or forward these responses. A request can succeed initially and then fail while reading its body. Check both results. The server answers 500 for a handler error or an uncaught exception before a response is produced. The default router answers 404 for a missing path and 405 for a method mismatch.
 
 ## Related
 

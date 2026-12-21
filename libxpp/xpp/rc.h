@@ -79,6 +79,7 @@
 
 #include <xpp/allocator.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/panic.h>
 
 namespace xpp {
@@ -95,9 +96,8 @@ namespace _ {
  * Layout (non-EBO): { strong, weak, value, alloc }
  * Layout (EBO):     inherits Allocator, then { strong, weak, value }
  *
- * In both cases strong is at offset 0, weak at offset 8, value at
- * offset 16 — so covariant reinterpret_casts between RcInner<T, A>
- * and RcInner<U, A> (for T/U related by inheritance) are valid.
+ * The compiler may insert padding before value for extended alignment.
+ * Covariant handles require compatible control block and value layouts.
  *
  * Lifecycle:
  *   - Rc<T, Allocator>::make(...) allocates the inner with strong=1, weak=1.
@@ -157,11 +157,7 @@ template <class T, class Allocator>
 inline void rc_dec_weak_and_maybe_dealloc(RcInner<T, Allocator> *inner) noexcept {
   XPP_DEBUG_ASSERT(inner != nullptr, "internal: rc_dec_weak called with null inner");
   if (--inner->weak == 0) {
-    // Move alloc out before deallocating the memory that contains it.
-    // For empty Allocs (the common case) this is a no-op.
-    Allocator a      = std::move(inner->alloc_ref());
-    Layout    layout = Layout::of<RcInner<T, Allocator>>();
-    a.deallocate(inner, layout);
+    SharedBlock<RcInner<T, Allocator>, Allocator>::deallocate(inner);
   }
 }
 
@@ -392,10 +388,8 @@ public:
    * constructor. For the ambiguous case (T's first ctor arg is
    * convertible to Allocator), use `make_in` explicitly.
    *
-   * libx++ does not use exceptions for control flow (see README), so
-   * make expects T's constructor not to throw. If T can fail to
-   * construct, model that with a static factory returning
-   * Result<T, Error> and call make on the unwrapped success path.
+   * Model expected failures with a factory returning Result<T, Error>.
+   * If a constructor throws, make returns the block to its allocator.
    */
   template <class... Args,
             class = typename std::enable_if<!_::FirstIsAlloc<Allocator, Args...>::value>::type>
@@ -419,13 +413,8 @@ public:
    * about which argument is the allocator.
    */
   template <class AllocArg, class... Args> static Rc make_in(AllocArg &&alloc, Args &&...args) {
-    Layout layout = Layout::of<_::RcInner<T, Allocator>>();
-    auto   r      = alloc.allocate(layout);
-    XPP_ASSERT(r.is_ok(), "Rc::make_in: allocation failed");
-    void                     *mem   = r.unwrap().data();
-    _::RcInner<T, Allocator> *inner = ::new (mem)
-      _::RcInner<T, Allocator>(std::forward<AllocArg>(alloc), std::forward<Args>(args)...);
-    return Rc(inner);
+    using Block = _::SharedBlock<_::RcInner<T, Allocator>, Allocator>;
+    return Rc(Block::make(std::forward<AllocArg>(alloc), std::forward<Args>(args)...));
   }
 };
 

@@ -9,29 +9,21 @@
  * exercise Client::send end-to-end: request submission, push→pull
  * body bridge, header parsing, error mapping, and timeout.
  *
- * test::Server uses libx C API (xTcpListener + synchronous accept
- * callback), so no fibers are involved. client.send(req).await()
- * runs on the main thread via the non-fiber park() path
- * (xEventLoopRun), which is safe because no fiber switches occur
- * inside the EventLoop callbacks.
+ * test::Server runs on the client's loop. A top-level await drives the
+ * server handlers and the client transfer on the same thread.
  */
-
-#include <string>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
+#include <xpp/executor.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/evil_server.h>
 #include <xpp/http/test/server.h>
+#include <xpp/promise_combinators.h>
 
-using namespace xpp;
-using namespace xpp::http;
-
-/* ── Helper: build a URL for the test::Server ─────────────────────── */
-
-static std::string url_for(uint16_t port, const char *path = "/") {
-  return "http://127.0.0.1:" + std::to_string(port) + path;
-}
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Client construction
@@ -70,7 +62,7 @@ TEST(ClientSendTest, GetReturns200WithBody) {
   test::Server server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().build();
   ASSERT_TRUE(client_r.is_ok());
@@ -98,13 +90,73 @@ TEST(ClientSendTest, BufferedBodyOutlivesClient) {
   Body         body;
   {
     auto client   = Client::builder().build().unwrap();
-    auto response = client.get(url_for(server.port()).c_str()).await();
+    auto response = client.get(test::url_for(server.port())).await();
     ASSERT_TRUE(response.is_ok());
     body = response.unwrap().into_body();
   }
   auto result = body.text().await();
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result.unwrap(), String::from_utf8("hello").unwrap());
+}
+
+TEST(ClientSendTest, CompletedChunkKeepsStreamSemanticsWithoutAQueue) {
+  EventLoop   loop;
+  WaitScope   scope(loop);
+  const auto &owner = xpp::_::LoopState::get(xEventLoopCurrent());
+  for (bool truncated : {false, true}) {
+    Own<http::_::SendAdapter> adapter(new http::_::SendAdapter(nullptr, owner));
+    auto                      response = adapter->response();
+    xHttpCtx                  ctx      = {};
+    ctx.status_code                    = 200;
+    EXPECT_EQ(http::_::on_response_cb(&ctx, adapter.get()), 0);
+    EXPECT_EQ(http::_::on_data_cb("abc", 3, adapter.get()), 0);
+    EXPECT_FALSE(adapter->producer->input.tx);
+    if (truncated) ctx.curl_code = 18; // CURLE_PARTIAL_FILE
+    http::_::on_done_cb(&ctx, adapter.release());
+
+    auto body = response.await().unwrap().into_body();
+    EXPECT_TRUE(body.is_channel());
+    EXPECT_TRUE(body.into_once_bytes().empty());
+    char first = 0;
+    ASSERT_EQ(body.read(&first, 1).await(), 1);
+    EXPECT_EQ(first, 'a');
+    auto tail = body.bytes().await();
+    if (truncated) {
+      ASSERT_TRUE(tail.is_err());
+      EXPECT_EQ(tail.unwrap_err().kind(), Error::Kind::Io);
+    } else {
+      ASSERT_TRUE(tail.is_ok());
+      EXPECT_EQ(tail.unwrap().to_string().unwrap(), "bc");
+    }
+  }
+}
+
+TEST(ClientSendTest, AnotherExecutorCanReadBetweenHeadersAndTheFirstChunk) {
+  EventLoop                 loop;
+  WaitScope                 scope(loop);
+  const auto               &owner = xpp::_::LoopState::get(xEventLoopCurrent());
+  Own<http::_::SendAdapter> adapter(new http::_::SendAdapter(nullptr, owner));
+  auto                      response = adapter->response();
+  auto                      ready    = xpp::async<void>();
+  Runtime                   runtime(1);
+  auto                      download = runtime.spawn([&] {
+    return response.then([&](Result<Response> reply) {
+      auto bytes = reply.unwrap().bytes();
+      ready.second.resolve();
+      return bytes;
+    });
+  });
+  xHttpCtx                  ctx      = {};
+  ctx.status_code                    = 200;
+  EXPECT_EQ(http::_::on_response_cb(&ctx, adapter.get()), 0);
+  EXPECT_TRUE(timeout(2000, std::move(ready.first)).await());
+  EXPECT_EQ(http::_::on_data_cb("abc", 3, adapter.get()), 0);
+  EXPECT_EQ(http::_::on_data_cb("def", 3, adapter.get()), 0);
+  http::_::on_done_cb(&ctx, adapter.release());
+  auto result = timeout(2000, download.join()).await();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result.unwrap().is_ok());
+  EXPECT_EQ(result.unwrap().unwrap().to_string().unwrap(), "abcdef");
 }
 
 TEST(ClientSendTest, PausedFinalChunkArrivesExactlyOnceAfterCompletion) {
@@ -114,9 +166,11 @@ TEST(ClientSendTest, PausedFinalChunkArrivesExactlyOnceAfterCompletion) {
   // Model libx finishing a transfer while the final chunk is paused.
   // A one-slot queue makes the callback order deterministic.
   auto  channel = sync::mpsc::channel<Bytes>(1);
-  auto *adapter = new http::_::SendAdapter(nullptr);
-  adapter->tx   = std::move(channel.first);
-  Body body     = Body::from_channel(std::move(channel.second), {}, adapter->xfer_error);
+  auto *adapter = new http::_::SendAdapter(nullptr, xpp::_::LoopState::get(xEventLoopCurrent()));
+  auto &input   = adapter->producer->input;
+  input.tx      = std::move(channel.first);
+  input.rx      = std::move(channel.second);
+  Body body     = input.take_body();
   EXPECT_EQ(http::_::on_data_cb("a", 1, adapter), 0);
   EXPECT_EQ(http::_::on_data_cb("b", 1, adapter), 1);
   EXPECT_EQ(http::_::on_data_cb("b", 1, adapter), 0);
@@ -140,7 +194,7 @@ TEST(ClientSendTest, PostWithBodyRoundTrips) {
 
   auto req = Request::builder()
                .method(Method::Post)
-               .url(url_for(server.port()).c_str())
+               .url(test::url_for(server.port()))
                .header("Content-Type", "text/plain")
                .body("payload")
                .unwrap();
@@ -169,7 +223,7 @@ TEST(ClientSendTest, NotFoundReturns400LevelStatus) {
   test::Server server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().build();
   ASSERT_TRUE(client_r.is_ok());
@@ -182,6 +236,23 @@ TEST(ClientSendTest, NotFoundReturns400LevelStatus) {
   EXPECT_TRUE(err.is_status_error());
   ASSERT_TRUE(err.status().is_some());
   EXPECT_EQ(err.status().unwrap(), StatusCode::NotFound);
+}
+
+TEST(ClientSendTest, ProxyCanKeepStatusHeadersAndErrorBody) {
+  EventLoop              loop;
+  WaitScope              scope(loop);
+  test::TestResponseSpec spec;
+  spec.status = StatusCode::NotFound;
+  spec.headers.push(
+    {String::from_utf8("Content-Type").unwrap(), String::from_utf8("text/plain").unwrap()});
+  spec.body = Bytes::from("not available");
+  test::Server server(spec);
+  auto         client   = Client::builder().error_for_status(false).build().unwrap();
+  auto         response = client.get(test::url_for(server.port())).await().unwrap();
+  EXPECT_EQ(response.status(), StatusCode::NotFound);
+  ASSERT_TRUE(response.header("content-type"));
+  EXPECT_EQ(response.header("content-type").unwrap(), "text/plain");
+  EXPECT_EQ(response.text().await().unwrap(), "not available");
 }
 
 TEST(ClientSendTest, TimeoutTriggersError) {
@@ -197,7 +268,7 @@ TEST(ClientSendTest, TimeoutTriggersError) {
   test::Server server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().timeout(50).build();
   ASSERT_TRUE(client_r.is_ok());
@@ -222,7 +293,7 @@ TEST(ClientSendTest, PostBodyIsTransmitted) {
 
   auto req = Request::builder()
                .method(Method::Post)
-               .url(url_for(server.port()).c_str())
+               .url(test::url_for(server.port()))
                .body("hello payload")
                .unwrap();
 
@@ -253,11 +324,11 @@ TEST(ClientSendTest, LargeBodyRoundTrips) {
 
   test::Server server(spec);
 
-  std::string payload(2 * 1024 * 1024, 'x');
-  auto        req = Request::builder()
+  auto payload = test::payload_of(2 * 1024 * 1024, 'x');
+  auto req     = Request::builder()
                .method(Method::Post)
-               .url(url_for(server.port()).c_str())
-               .body(payload.c_str())
+               .url(test::url_for(server.port()))
+               .body(payload)
                .unwrap();
 
   auto client_r = Client::builder().build();
@@ -271,7 +342,7 @@ TEST(ClientSendTest, LargeBodyRoundTrips) {
 
   auto body = resp.bytes().await();
   ASSERT_TRUE(body.is_ok()) << "body read failed";
-  EXPECT_EQ(body.unwrap().size(), payload.size());
+  EXPECT_EQ(body.unwrap(), payload);
 }
 
 TEST(ClientSendTest, RedirectFollowed) {
@@ -289,11 +360,8 @@ TEST(ClientSendTest, RedirectFollowed) {
 
   test::Server server(spec);
 
-  auto req = Request::builder()
-               .method(Method::Get)
-               .url(url_for(server.port(), "/a").c_str())
-               .body()
-               .unwrap();
+  auto req =
+    Request::builder().method(Method::Get).url(test::url_for(server.port(), "/a")).body().unwrap();
 
   auto client_r = Client::builder().build();
   ASSERT_TRUE(client_r.is_ok());
@@ -306,7 +374,7 @@ TEST(ClientSendTest, RedirectFollowed) {
 
   // Final URL after redirects (was always None — dead code).
   ASSERT_TRUE(resp.url().is_some());
-  EXPECT_EQ(resp.url().unwrap(), String::from_utf8(url_for(server.port(), "/b").c_str()).unwrap());
+  EXPECT_EQ(resp.url().unwrap(), test::url_for(server.port(), "/b"));
 
   // Headers from the FINAL response, not the 302's (was first-hop).
   auto x = resp.headers().get(String::from_utf8("x-final-hop").unwrap());
@@ -328,12 +396,12 @@ TEST(ClientSendTest, LargeBodyBackpressure) {
   // error; with it the transfer flows under backpressure.
   test::TestResponseSpec spec;
   spec.status = StatusCode::Ok;
-  spec.body   = Bytes::from(std::string(8 * 1024 * 1024, 'y').c_str());
+  spec.body   = test::payload_of(8 * 1024 * 1024, 'y');
 
   test::Server server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().build();
   ASSERT_TRUE(client_r.is_ok());
@@ -358,13 +426,13 @@ TEST(ClientSendTest, MidBodyDisconnectReportsError) {
   // reading the body must surface an error instead of a silent truncated
   // EOF.
   test::EvilSpec spec;
-  spec.body      = Bytes::copy(std::string(1024 * 1024, 'z').c_str(), 1024 * 1024);
+  spec.body      = test::payload_of(1024 * 1024, 'z');
   spec.send_only = 64 * 1024;
 
   test::EvilServer server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().build();
   ASSERT_TRUE(client_r.is_ok());
@@ -389,13 +457,13 @@ TEST(ClientSendTest, ReadTimeoutTriggersError) {
   // body read must fail with a timeout.
   test::TestResponseSpec spec;
   spec.status            = StatusCode::Ok;
-  spec.body              = Bytes::from(std::string(1024 * 1024, 'r').c_str());
+  spec.body              = test::payload_of(1024 * 1024, 'r');
   spec.mid_body_delay_ms = 2000;
 
   test::Server server(spec);
 
   auto req =
-    Request::builder().method(Method::Get).url(url_for(server.port()).c_str()).body().unwrap();
+    Request::builder().method(Method::Get).url(test::url_for(server.port())).body().unwrap();
 
   auto client_r = Client::builder().read_timeout(1000).build();
   ASSERT_TRUE(client_r.is_ok());
@@ -410,6 +478,71 @@ TEST(ClientSendTest, ReadTimeoutTriggersError) {
   EXPECT_TRUE(body.unwrap_err().is_timeout());
 }
 
+TEST(ClientSendTest, ReportsInvalidTextThroughResult) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      client  = Client::builder().build().unwrap();
+  auto      bad_url = client.get("http://localhost/\xff").await();
+  ASSERT_TRUE(bad_url.is_err());
+  EXPECT_EQ(bad_url.unwrap_err().kind(), Error::Kind::InvalidUrl);
+  auto bad_header = Client::builder().header("X-Test", "\xff").build();
+  ASSERT_TRUE(bad_header.is_err());
+  EXPECT_EQ(bad_header.unwrap_err().kind(), Error::Kind::Protocol);
+
+  const char headers[] = "HTTP/1.1 200 OK\r\nX-Test: \xff\r\n\r\n";
+  xHttpCtx   ctx       = {};
+  ctx.status_code      = 200;
+  ctx.headers          = headers;
+  ctx.headers_len      = sizeof(headers) - 1;
+  auto response        = http::_::make_response(ctx, true);
+  ASSERT_TRUE(response.is_err());
+  EXPECT_EQ(response.unwrap_err().kind(), Error::Kind::Protocol);
+}
+
+TEST(ClientSendTest, MergesDefaultsAndRoundTripsLargeAndRepeatedHeaders) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  auto         large = test::payload_of(2048, 'L').to_string().unwrap();
+  size_t       calls = 0;
+  test::Server server([&](Request request) {
+    ++calls;
+    const auto &headers = request.headers();
+    EXPECT_EQ(headers.get_all("x-override").size(), 1u);
+    EXPECT_EQ(headers.get("X-Override").unwrap(), "request");
+    EXPECT_EQ(headers.get("x-default").unwrap(), "default");
+    EXPECT_EQ(headers.get("X-Large").unwrap(), large);
+    EXPECT_EQ(headers.get("x-last").unwrap(), "end");
+    return Response::builder()
+      .header("Set-Cookie", "a=1")
+      .header(String::from_utf8("X-Large").unwrap(), large)
+      .header("set-cookie", "b=2")
+      .body("done");
+  });
+  auto         client = Client::builder()
+                  .header("x-override", "default")
+                  .header("X-Default", "default")
+                  .build()
+                  .unwrap();
+  for (int i = 0; i < 2; ++i) {
+    auto req = Request::builder()
+                 .url(server.url())
+                 .header("X-Override", "request")
+                 .header(String::from_utf8("X-Large").unwrap(), large)
+                 .header("X-Last", "end")
+                 .body()
+                 .unwrap();
+    auto response = client.send(std::move(req)).await().unwrap();
+    EXPECT_EQ(response.headers().get("x-large").unwrap(), large);
+    auto cookies = response.headers().get_all("SET-COOKIE");
+    ASSERT_EQ(cookies.size(), 2u);
+    auto it = cookies.begin();
+    EXPECT_EQ(*it, "a=1");
+    EXPECT_EQ(*++it, "b=2");
+    EXPECT_EQ(response.text().await().unwrap(), "done");
+  }
+  EXPECT_EQ(calls, 2u);
+}
+
 TEST(ClientSendTest, CustomHeaderSent) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -421,7 +554,7 @@ TEST(ClientSendTest, CustomHeaderSent) {
 
   auto req = Request::builder()
                .method(Method::Get)
-               .url(url_for(server.port()).c_str())
+               .url(test::url_for(server.port()))
                .header("X-Custom", "value123")
                .body()
                .unwrap();
@@ -434,3 +567,7 @@ TEST(ClientSendTest, CustomHeaderSent) {
   ASSERT_TRUE(resp_r.is_ok());
   EXPECT_EQ(resp_r.unwrap().status(), StatusCode::Ok);
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

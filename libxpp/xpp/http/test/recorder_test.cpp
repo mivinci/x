@@ -6,20 +6,15 @@
  * recorder_test.cpp — Tests for xpp::http::test::Recorder.
  */
 
-#include <string>
-
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/recorder.h>
 #include <xpp/http/test/server.h>
 
-using namespace xpp;
-using namespace xpp::http;
-
-static std::string url_of(const test::Server &ts, const char *path = "") {
-  return "http://127.0.0.1:" + std::to_string(ts.port()) + path;
-}
+namespace xpp {
+namespace http {
+namespace {
 
 TEST(RecorderTest, RecordsMethodAndPath) {
   EventLoop loop;
@@ -29,8 +24,8 @@ TEST(RecorderTest, RecordsMethodAndPath) {
   test::Server   ts(rec.handler());
 
   auto client = Client::builder().build().unwrap();
-  client.get(url_of(ts, "/a").c_str()).await();
-  client.post(url_of(ts, "/b").c_str(), "x").await();
+  client.get(test::url_for(ts.port(), "/a")).await();
+  client.post(test::url_for(ts.port(), "/b"), "x").await();
 
   EXPECT_EQ(rec.count(), 2);
   auto first = rec.at(0);
@@ -52,7 +47,7 @@ TEST(RecorderTest, QueryStrippedFromPath) {
   test::Server   ts(rec.handler());
 
   auto client = Client::builder().build().unwrap();
-  client.get(url_of(ts, "/search?q=hello&x=1").c_str()).await();
+  client.get(test::url_for(ts.port(), "/search?q=hello&x=1")).await();
 
   EXPECT_EQ(rec.count(), 1);
   auto req = rec.at(0);
@@ -68,7 +63,7 @@ TEST(RecorderTest, OutOfRangeReturnsNone) {
   test::Server   ts(rec.handler());
 
   auto client = Client::builder().build().unwrap();
-  client.get(url_of(ts).c_str()).await();
+  client.get(ts.url()).await();
 
   EXPECT_EQ(rec.count(), 1);
   EXPECT_TRUE(rec.at(1).is_none());
@@ -83,7 +78,11 @@ TEST(RecorderTest, ClearResets) {
   test::Server   ts(rec.handler());
 
   auto client = Client::builder().build().unwrap();
-  client.get(url_of(ts, "/first").c_str()).await();
+  client.get(test::url_for(ts.port(), "/first")).await();
   rec.clear();
   EXPECT_EQ(rec.count(), 0);
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

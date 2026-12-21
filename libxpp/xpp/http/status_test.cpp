@@ -5,8 +5,9 @@
 #include <gtest/gtest.h>
 #include <xpp/http/status.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Classification predicates
@@ -126,3 +127,7 @@ TEST(StatusFromString, OutOfRange) {
   EXPECT_TRUE(StatusCode::from_string(String::from_utf8("abc").unwrap()).is_none());
   EXPECT_TRUE(StatusCode::from_string(String::from_utf8("").unwrap()).is_none());
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

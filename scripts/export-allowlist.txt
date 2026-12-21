@@ -190,6 +190,7 @@ xHttpClientGetSse
 xHttpClientPost
 xHttpClientResume
 xHttpClientResumeUpload
+xHttpCtxAbortStream
 xHttpCtxEndStream
 xHttpCtxPauseBody
 xHttpCtxResumeBody
@@ -199,6 +200,7 @@ xHttpCtxParam
 xHttpCtxSend
 xHttpCtxSetHeader
 xHttpCtxSetStatus
+xHttpCtxTryWrite
 xHttpCtxWrite
 xHttpMuxCreate
 xHttpMuxDestroy

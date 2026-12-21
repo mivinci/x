@@ -15,20 +15,21 @@ consumers want the *latest* value, not every intermediate value.
 
 ```cpp
 #include <iostream>
-#include <string>
+#include <utility>
 
 #include <xpp/event.h>
+#include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
 xpp::EventLoop loop;
 xpp::WaitScope scope(loop);
 
-auto ch = xpp::sync::watch::channel<std::string>("localhost:8080");
+auto ch = xpp::sync::watch::channel<xpp::String>(xpp::String::from_utf8("localhost:8080").unwrap());
 auto tx = std::move(ch.first);
 auto rx = std::move(ch.second);
 
 // Wait for changes
-tx.send("0.0.0.0:9090");
+tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap());
 for (int i = 0; i < 2; ++i) {
     auto r = rx.changed().await();
     if (r.is_err()) break;  // sender dropped or receiver deactivated
@@ -37,7 +38,7 @@ for (int i = 0; i < 2; ++i) {
         auto ref = rx.borrow_and_update();
         std::cout << *ref << "\n";
     }
-    if (i == 0) tx.send("localhost:9090");
+    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap());
 }
 ```
 
@@ -45,14 +46,15 @@ for (int i = 0; i < 2; ++i) {
 
 ```cpp
 #include <iostream>
-#include <string>
+#include <utility>
 #include <xpp/event.h>
+#include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
-auto ch = xpp::sync::watch::channel<std::string>("localhost:8080");
+auto ch = xpp::sync::watch::channel<xpp::String>(xpp::String::from_utf8("localhost:8080").unwrap());
 auto tx = std::move(ch.first);
 auto rx = std::move(ch.second);
-tx.send("0.0.0.0:9090");
+tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap());
 for (int i = 0; i < 2; ++i) {
     auto r = co_await rx.changed();
     if (r.is_err()) break;
@@ -60,7 +62,7 @@ for (int i = 0; i < 2; ++i) {
         auto ref = rx.borrow_and_update();
         std::cout << *ref << "\n";
     }
-    if (i == 0) tx.send("localhost:9090");
+    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap());
 }
 ```
 
@@ -147,8 +149,8 @@ valid even after both original handles are dropped.
 
 ## Thread safety
 
-- `loom::Mutex<T>` protects the shared value (exclusive write + exclusive read).
-- `Ref<T>` automatically releases the lock on destruction.
+- An `xpp::sys::Mutex` protects the value and its version. Readers and writers take the same exclusive lock.
+- `Ref<T>` releases the lock on destruction. Drop it on the borrowing thread before suspending a task.
 - Cross-thread wakeup uses the channel's shared `WaitList`; each wake re-polls
   the readiness predicate before parking.
 
@@ -162,20 +164,21 @@ outside a fiber parks on the event loop; stackful non-blocking waits require
 
 ```cpp
 #include <cassert>
-#include <string>
+#include <utility>
 
 #include <xpp/event.h>
+#include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
 int main() {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto ch = xpp::sync::watch::channel<std::string>("old");
+  auto ch = xpp::sync::watch::channel<xpp::String>(xpp::String::from_utf8("old").unwrap());
   auto tx = std::move(ch.first);
   auto rx = std::move(ch.second);
 
-  tx.send("new");
+  tx.send(xpp::String::from_utf8("new").unwrap());
   auto result = rx.changed().await();
   assert(result.is_ok());
   {
@@ -190,7 +193,7 @@ int main() {
 
   auto moved = std::move(rx);
   auto pending = moved.changed();
-  tx.send("latest");
+  tx.send(xpp::String::from_utf8("latest").unwrap());
   assert(pending.await().is_ok());
   {
     auto value = moved.borrow();
@@ -200,7 +203,7 @@ int main() {
 
   auto late = tx.subscribe();
   assert(!late.has_changed().unwrap());
-  tx.send("final");
+  tx.send(xpp::String::from_utf8("final").unwrap());
   assert(late.changed().await().is_ok());
   {
     auto value = late.borrow_and_update();

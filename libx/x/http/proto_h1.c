@@ -190,47 +190,63 @@ static int h1_send_response(struct xHttpStream_ *stream, int status, struct xHtt
   return 0;
 }
 
+static int h1_chunked(struct xHttpStream_ *stream) {
+  xHttpProtoH1 *h1 = (xHttpProtoH1 *)stream->conn->proto.state;
+  return stream->writer.framed && h1->parser.http_major == 1 && h1->parser.http_minor >= 1;
+}
+
 static int h1_write_data(struct xHttpStream_ *stream, const char *data, size_t len) {
   struct xHttpConn_           *conn = stream->conn;
   struct xHttpResponseWriter_ *w    = &stream->writer;
+  xIOBuffer                   *wb   = &conn->write_buf;
 
+  int chunked = h1_chunked(stream);
   if (!w->streaming) {
-    w->streaming     = 1;
-    conn->keep_alive = 0;
-
-    xIOBuffer *wb = &conn->write_buf;
+    w->streaming = 1;
+    /* Only a self-delimiting response can share a connection. Respect both
+     * the request's policy and shutdown while the handler was suspended. */
+    if (!chunked) conn->keep_alive = 0;
 
     char status_line[64];
     int  slen = snprintf(status_line, sizeof(status_line), "HTTP/1.1 %d %s\r\n", w->status_code,
                          xHttpStatusReason(w->status_code));
-    xIOBufferAppend(wb, status_line, (size_t)slen);
-
-    xIOBufferAppendStr(wb, "Connection: close\r\n");
+    if (xIOBufferAppend(wb, status_line, (size_t)slen) != xErrno_Ok ||
+        xIOBufferAppendStr(wb, conn->keep_alive ? "Connection: keep-alive\r\n"
+                                                : "Connection: close\r\n") != xErrno_Ok)
+      return -1;
+    if (chunked && xIOBufferAppendStr(wb, "Transfer-Encoding: chunked\r\n") != xErrno_Ok) return -1;
 
     /* Skip user-supplied "Connection" header — see h1_send_response. */
-    struct xHttpHeader_ *h = w->headers;
-    while (h) {
-      if (strcasecmp(h->key, "Connection") != 0) {
-        xIOBufferAppendStr(wb, h->key);
-        xIOBufferAppendStr(wb, ": ");
-        xIOBufferAppendStr(wb, h->value);
-        xIOBufferAppendStr(wb, "\r\n");
-      }
-      h = h->next;
+    for (struct xHttpHeader_ *h = w->headers; h; h = h->next) {
+      if (!strcasecmp(h->key, "Connection")) continue;
+      if (w->framed &&
+          (!strcasecmp(h->key, "Content-Length") || !strcasecmp(h->key, "Transfer-Encoding")))
+        continue;
+      if (xIOBufferAppendStr(wb, h->key) != xErrno_Ok ||
+          xIOBufferAppendStr(wb, ": ") != xErrno_Ok ||
+          xIOBufferAppendStr(wb, h->value) != xErrno_Ok ||
+          xIOBufferAppendStr(wb, "\r\n") != xErrno_Ok)
+        return -1;
     }
 
-    xIOBufferAppendStr(wb, "\r\n");
+    if (xIOBufferAppendStr(wb, "\r\n") != xErrno_Ok) return -1;
   }
 
-  if (data && len > 0) {
-    xIOBufferAppend(&conn->write_buf, data, len);
+  if (!data || !len) return 0;
+  if (chunked) {
+    char size[2 * sizeof(size_t) + 3];
+    int  n = snprintf(size, sizeof(size), "%zx\r\n", len);
+    if (xIOBufferAppend(wb, size, (size_t)n) != xErrno_Ok) return -1;
   }
-
+  if (xIOBufferAppend(wb, data, len) != xErrno_Ok) return -1;
+  if (chunked && xIOBufferAppendStr(wb, "\r\n") != xErrno_Ok) return -1;
   return 0;
 }
 
 static int h1_end_stream(struct xHttpStream_ *stream) {
   stream->writer.sent = 1;
+  if (h1_chunked(stream) && xIOBufferAppendStr(&stream->conn->write_buf, "0\r\n\r\n") != xErrno_Ok)
+    return -1;
   return 0;
 }
 

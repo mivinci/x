@@ -149,8 +149,8 @@ namespace serde {
 /**
  * @brief Declare `var` with the Ok value of `expr`, propagating on Err.
  *
- *   XPP_SERDE_TRY_VAR(name, deserializer.next_value<std::string>());
- *   // `name` is now in scope as std::string
+ *   XPP_SERDE_TRY_VAR(name, deserializer.next_value<xpp::String>());
+ *   // `name` is now in scope as xpp::String
  */
 #define XPP_SERDE_TRY_VAR(var, expr)                               \
   auto _xpp_serde_try_##var = (expr);                              \

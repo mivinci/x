@@ -26,6 +26,7 @@
  */
 
 #include <atomic>
+#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -436,6 +437,20 @@ TEST(RcAllocTest, MakeInWithStatefulAllocator) {
   EXPECT_EQ(deallocs.load(), 1) << "deallocated when last strong drops";
 }
 
+TEST(RcAllocTest, ThrowingConstructorReturnsTheBlockToItsAllocator) {
+  struct Failure {};
+  struct Item {
+    Item() {
+      throw Failure{};
+    }
+  };
+  std::atomic<int> allocs{0}, deallocs{0};
+  RcCountingAlloc  alloc(&allocs, &deallocs);
+  EXPECT_THROW((xpp::Rc<Item, RcCountingAlloc>::make_in(alloc)), Failure);
+  EXPECT_EQ(allocs.load(), 1);
+  EXPECT_EQ(deallocs.load(), 1);
+}
+
 TEST(RcAllocTest, MakeSfinaeDispatchesOnFirstArg) {
   std::atomic<int> allocs{0}, deallocs{0};
   RcCountingAlloc  alloc(&allocs, &deallocs);
@@ -444,6 +459,26 @@ TEST(RcAllocTest, MakeSfinaeDispatchesOnFirstArg) {
   xpp::Rc<int, RcCountingAlloc> r = xpp::Rc<int, RcCountingAlloc>::make(alloc, 42);
   EXPECT_EQ(*r, 42);
   EXPECT_EQ(allocs.load(), 1);
+}
+
+TEST(RcAllocTest, OverAlignedValueDropsBeforeItsLastWeakReference) {
+  struct alignas(128) Value {
+    explicit Value(int &drops) : drops(drops) {}
+    ~Value() {
+      ++drops;
+    }
+    int &drops;
+  };
+  int              drops = 0;
+  xpp::Weak<Value> weak;
+  {
+    auto value = xpp::Rc<Value>::make(drops);
+    weak       = xpp::Rc<Value>::downgrade(value);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(value.get()) % alignof(Value), 0u);
+    EXPECT_TRUE(weak.upgrade());
+  }
+  EXPECT_EQ(drops, 1);
+  EXPECT_FALSE(weak.upgrade());
 }
 
 TEST(RcAllocTest, StatefulAllocatorSurvivesWeakOutlivingStrong) {

@@ -510,6 +510,7 @@ struct xHttpStream_ *xHttpStreamCreate(struct xHttpConn_ *conn, int32_t stream_i
   stream->writer.headers_tail = NULL;
   stream->writer.sent         = 0;
   stream->writer.streaming    = 0;
+  stream->writer.framed       = 0;
   stream->writer.stream       = stream;
 
   return stream;
@@ -566,6 +567,7 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   stream->writer.headers_tail = NULL;
   stream->writer.sent         = 0;
   stream->writer.streaming    = 0;
+  stream->writer.framed       = 0;
 }
 
 static void conn_reset_request_state(struct xHttpConn_ *conn) {
@@ -1086,6 +1088,7 @@ xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len) {
   struct xHttpResponseWriter_ *w = &stream->writer;
 
   if (stream->conn->closed || w->sent || w->streaming) return xErrno_InvalidState;
+  if (w->on_writable) return xErrno_Busy;
   w->sent = 1;
 
   struct xHttpConn_ *conn = stream->conn;
@@ -1100,10 +1103,50 @@ xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len) {
   struct xHttpResponseWriter_ *w = &stream->writer;
 
   if (stream->conn->closed || w->sent) return xErrno_InvalidState;
+  if (w->on_writable) return xErrno_Busy;
+  if (w->framed) return xErrno_InvalidState;
 
   struct xHttpConn_ *conn = stream->conn;
   int                rc   = conn->proto.write_data(stream, data, len);
   return conn_write_response(conn, rc, 0);
+}
+
+xErrno xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHttpDoneFunc ready,
+                        void *arg) {
+  if (!ctx || !ctx->internal_ || !ready || (!data && len)) return xErrno_InvalidArg;
+  struct xHttpStream_         *stream = (struct xHttpStream_ *)ctx->internal_;
+  struct xHttpResponseWriter_ *w      = &stream->writer;
+  struct xHttpConn_           *conn   = stream->conn;
+  if (conn->closed || !stream->route_info || (w->streaming && !w->framed) || w->sent)
+    return xErrno_InvalidState;
+  if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (w->on_writable) return xErrno_Busy;
+  w->framed = 1;
+  if (xHttpStreamWritable(stream)) {
+    int rc = conn->proto.write_data(stream, data, len);
+    return conn_write_response(conn, rc, 0);
+  }
+  w->on_writable  = ready;
+  w->writable_arg = arg;
+  ++conn->waiting_writers;
+  return xErrno_Again;
+}
+
+xErrno xHttpCtxAbortStream(xHttpCtx *ctx) {
+  if (!ctx || !ctx->internal_) return xErrno_InvalidArg;
+  struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
+  struct xHttpConn_   *conn   = stream->conn;
+  if (conn->closed || !stream->route_info ||
+      (!stream->writer.streaming && !stream->writer.on_writable) || stream->writer.sent)
+    return xErrno_InvalidState;
+  if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  xHttpStreamCancelWait(stream);
+  if (!conn->proto.abort_stream) {
+    xHttpConnClose(conn);
+    return xErrno_Ok;
+  }
+  stream->writer.sent = 1;
+  return conn_write_response(conn, conn->proto.abort_stream(stream), 1);
 }
 
 xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
@@ -1112,6 +1155,7 @@ xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
   struct xHttpConn_   *conn   = stream->conn;
 
   if (conn->closed) return xErrno_InvalidState;
+  if (stream->writer.on_writable) return xErrno_Busy;
   if (stream->writer.streaming && !stream->writer.sent) {
     int rc = conn->proto.end_stream(stream);
     return conn_write_response(conn, rc, 1);
@@ -1260,7 +1304,22 @@ static int conn_finish_response(struct xHttpConn_ *conn) {
 }
 
 int xHttpConnFlushWriteInternal(struct xHttpConn_ *conn) {
-  xHttpConnTryFlush(conn);
+  if (!conn->waiting_writers) {
+    xHttpConnTryFlush(conn);
+  } else {
+    ++conn->dispatch_depth;
+    if (conn->proto.flush_frames) {
+      if (conn->proto.flush_frames(conn) < 0) conn->write_failed = 1;
+    } else {
+      xHttpConnTryFlush(conn);
+      if (!conn->write_failed) xHttpStreamNotifyWritable(conn->stream);
+    }
+    --conn->dispatch_depth;
+    if (conn->closed) {
+      if (!conn->dispatch_depth) conn_destroy(conn);
+      return 1;
+    }
+  }
   return conn_finish_response(conn);
 }
 

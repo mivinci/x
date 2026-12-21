@@ -35,10 +35,10 @@
 
 #include <cstdint>
 #include <functional>
-#include <string>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/c_string.h>
 #include <xpp/http/client.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
@@ -75,37 +75,10 @@ struct ServerLifetime {
 struct ReqState {
   explicit ReqState(Arc<ServerLifetime> server) : server(std::move(server)) {}
 
-  // The parser and the first handler poll run on the same loop. Only
-  // allocate the queue if a second chunk arrives or the handler starts
-  // before EOF. Framing and the request method need no special cases.
-  void open_channel() {
-    auto channel = sync::mpsc::channel<Bytes>(256);
-    tx           = std::move(channel.first);
-    rx           = std::move(channel.second);
-    if (!first.empty()) tx.unwrap().try_send(std::move(first)).unwrap();
-  }
-
-  Body take_body() {
-    if (!rx) {
-      if (finished) return Body::closed_channel(std::move(first), error);
-      open_channel();
-    }
-    return Body::from_channel(std::move(rx).unwrap(), {}, error);
-  }
-
-  void finish() {
-    finished = true;
-    tx       = none;
-  }
-
-  Arc<ServerLifetime>                 server;
-  Arc<Option<Error>>                  error = Arc<Option<Error>>::make();
-  Option<PromiseWaker>                waiter;
-  Bytes                               first;
-  Option<sync::mpsc::Sender<Bytes>>   tx;
-  Option<sync::mpsc::Receiver<Bytes>> rx;
-  bool                                finished = false;
-  bool                                closed   = false;
+  Arc<ServerLifetime>  server;
+  IncomingBody         input;
+  Option<PromiseWaker> waiter;
+  bool                 closed = false;
 };
 
 // The C context owns its upload until on_close. Only the owner loop
@@ -156,7 +129,7 @@ public:
 
   xHttpServer                           m_server = nullptr;
   xEventLoop                            m_loop   = nullptr;
-  String                                m_host;
+  Vec<char>                             m_host;
   uint16_t                              m_port            = 0;
   uint64_t                              m_idle_timeout_ms = 60000;
   Router                                m_router; ///< all routing + middleware
@@ -164,32 +137,6 @@ public:
   Option<PromiseResolver<Result<void>>> m_stop_resolver;
   Arc<ServerLifetime>                   lifetime = Arc<ServerLifetime>::make();
 };
-
-/* ── Raw header parsing ("Name: Value\r\n", no request line) ───────── */
-
-inline void parse_server_headers(RequestBuilder &builder, const char *raw, size_t len) {
-  if (!raw || len == 0) return;
-  const char *p   = raw;
-  const char *end = raw + len;
-  while (p < end) {
-    const char *line_end = p;
-    while (line_end < end && line_end[0] != '\r' && line_end[0] != '\n')
-      ++line_end;
-    if (line_end == p) break; // blank line
-    const char *colon = p;
-    while (colon < line_end && *colon != ':')
-      ++colon;
-    if (colon < line_end) {
-      const char *val = colon + 1;
-      while (val < line_end && (*val == ' ' || *val == '\t'))
-        ++val;
-      builder.header(String::from_utf8(p, static_cast<size_t>(colon - p)).unwrap(),
-                     String::from_utf8(val, static_cast<size_t>(line_end - val)).unwrap());
-    }
-    if (line_end >= end) break;
-    p = line_end + ((line_end[0] == '\r' && line_end + 1 < end && line_end[1] == '\n') ? 2 : 1);
-  }
-}
 
 /* ── Response writing (handler completed) ──────────────────────────── */
 
@@ -204,11 +151,11 @@ struct ServerHandler final : xpp::_::PromiseNode<Result<Response>> {
     // Let a pending body read observe an interrupted upload. If the handler
     // suspends again, there is no client left to run it for.
     if (conn->server->cancel_handlers && conn->closed &&
-        (conn->server->destroyed || !child || conn->error->is_none()))
+        (conn->server->destroyed || !child || conn->input.error->is_none()))
       return Result<Response>(xpp::err, Error{});
     try {
       if (!child) {
-        request.body() = conn->take_body();
+        request.body() = conn->input.take_body();
         child          = xpp::_::_extract_node(endpoint(std::move(request)));
       }
       auto result = child->poll(cx);
@@ -235,26 +182,56 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
   StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Body body)
       : ctx(ctx), conn(std::move(conn)), body(std::move(body)) {}
 
+  // The C request owns ReqState through on_close, even if the task ends
+  // before a queued write can resume.
+  static void writable(xHttpCtx *, void *arg) {
+    auto &request = *static_cast<ReqState *>(arg);
+    if (request.waiter) request.waiter.unwrap().wake();
+  }
+
+  void finish(bool failed) {
+    if (!started) {
+      if (failed) xHttpCtxSetStatus(ctx, 500);
+      xHttpCtxSend(ctx, nullptr, 0);
+    } else if (failed) {
+      xHttpCtxAbortStream(ctx);
+    } else {
+      xHttpCtxEndStream(ctx);
+    }
+  }
+
   Option<Void> poll(const PromiseContext &cx) override {
     conn->waiter = none;
     while (!conn->closed) {
-      auto n = pending.read(cx, body, buffer, sizeof(buffer));
-      // A user-supplied on_drain callback can close the server.
-      if (conn->closed) break;
-      if (!n) {
+      if (!buffered) {
+        Option<ssize_t> n;
+        try {
+          n = pending.read(cx, body, buffer, sizeof(buffer));
+        } catch (...) {
+          if (!conn->closed) finish(true);
+          break;
+        }
+        // A user-supplied on_drain callback can close the server.
+        if (conn->closed) break;
+        if (!n) {
+          conn->waiter = cx.waker();
+          return none;
+        }
+        if (n.unwrap() <= 0) {
+          finish(n.unwrap() < 0);
+          break;
+        }
+        buffered = static_cast<size_t>(n.unwrap());
+      }
+      auto rc = xHttpCtxTryWrite(ctx, buffer, buffered, writable, conn.get());
+      if (rc == xErrno_Again || rc == xErrno_Busy) {
+        // An unrelated wake can repoll this task while the same callback
+        // is armed. Retain these bytes until the writer accepts them.
         conn->waiter = cx.waker();
         return none;
       }
-      if (n.unwrap() <= 0) {
-        if (started) {
-          xHttpCtxEndStream(ctx);
-        } else {
-          if (n.unwrap() < 0) xHttpCtxSetStatus(ctx, 500);
-          xHttpCtxSend(ctx, nullptr, 0);
-        }
-        break;
-      }
-      if (xHttpCtxWrite(ctx, buffer, static_cast<size_t>(n.unwrap())) != xErrno_Ok) break;
+      if (rc != xErrno_Ok) break;
+      buffered = 0;
       started = true;
     }
     return Void{};
@@ -264,6 +241,7 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
   Arc<ReqState>    conn;
   Body             body;
   char             buffer[4096];
+  size_t           buffered = 0;
   bool             started = false;
   io::_::PendingIo pending;
 };
@@ -277,13 +255,13 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
   }
   Response resp = std::move(r).unwrap();
   xHttpCtxSetStatus(ctx, resp.status_code());
-  for (auto it = resp.headers().begin(); it != resp.headers().end(); ++it) {
-    auto        kv = *it;
-    auto        kb = kv.first.as_bytes();
-    auto        vb = kv.second.as_bytes();
-    std::string n(reinterpret_cast<const char *>(kb.data()), kb.size());
-    std::string v(reinterpret_cast<const char *>(vb.data()), vb.size());
-    xHttpCtxSetHeader(ctx, n.c_str(), v.c_str());
+  HeaderBuffer text;
+  for (auto kv : resp.headers()) {
+    char *name                            = text.space(kv.first.len() + kv.second.len() + 2);
+    char *value                           = HeaderBuffer::copy(name, kv.first);
+    *value++                              = '\0';
+    *HeaderBuffer::copy(value, kv.second) = '\0';
+    xHttpCtxSetHeader(ctx, name, value);
   }
   Body body = std::move(resp).into_body();
   if (!body.is_channel()) {
@@ -296,16 +274,16 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
 
 /* ── C callback trampolines ────────────────────────────────────────── */
 
-inline Request make_request(xHttpCtx *ctx) {
-  Method::Value method = Method::Get;
-  if (ctx->method) {
-    auto m = Method::from_string(String::from_utf8(ctx->method).unwrap());
-    if (m.is_some()) method = m.unwrap();
-  }
-  RequestBuilder builder = std::move(
-    Request::builder().method(method).url(String::from_utf8(ctx->url ? ctx->url : "/").unwrap()));
-  parse_server_headers(builder, ctx->headers, ctx->headers_len);
-  return builder.body().unwrap();
+inline Result<Request> make_request(xHttpCtx *ctx) {
+  auto builder = Request::builder();
+  auto method  = Method::from_string(ctx->method);
+  if (!method)
+    return err(Error(Error::Kind::Protocol, String::from_utf8("invalid request method").unwrap()));
+  builder.method(method.unwrap());
+  builder.url(ctx->url ? ctx->url : "/");
+  if (!parse_header_lines(builder, ctx->headers, ctx->headers_len))
+    return err(Error(Error::Kind::Protocol, String::from_utf8("invalid request header").unwrap()));
+  return builder.body();
 }
 
 inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
@@ -313,9 +291,15 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
   if (!impl->m_server) return 1;
 
   try {
+    auto parsed = make_request(ctx);
+    if (parsed.is_err()) {
+      xHttpCtxSetStatus(ctx, 400);
+      xHttpCtxSend(ctx, nullptr, 0);
+      return 1;
+    }
+    auto        req  = std::move(parsed).unwrap();
     auto        conn = Arc<ReqState>::make(impl->lifetime);
     Own<Upload> upload(new Upload{ctx, conn});
-    auto        req      = make_request(ctx);
     auto        endpoint = impl->m_router.compose(req);
     if (conn->server->destroyed) return 1;
     auto handler =
@@ -333,18 +317,10 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
 
 inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
   auto &upload  = *static_cast<Upload *>(arg);
-  auto &request = *upload.request;
+  auto &request = upload.request->input;
   if (request.finished) return 0;
   try {
-    if (!request.tx) {
-      if (request.first.empty()) {
-        request.first = Bytes::copy(data, len);
-        return 0;
-      }
-      request.open_channel();
-    }
-    auto &tx   = request.tx.unwrap();
-    auto  sent = tx.try_send(Bytes::copy(data, len));
+    auto sent = request.push(Bytes::copy(data, len));
     if (sent.is_ok()) return 0;
     auto &failure = sent.unwrap_err();
     if (failure.kind == sync::mpsc::TrySendError<Bytes>::Full) {
@@ -353,7 +329,7 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
       auto *ctx   = upload.ctx;
       auto  state = upload.request;
       if (xHttpCtxPauseBody(ctx) != xErrno_Ok) return 1;
-      xpp::spawn(tx.send(std::move(failure.value)).then([ctx, state] {
+      xpp::spawn(request.tx.unwrap().send(std::move(failure.value)).then([ctx, state] {
         if (!state->closed) xHttpCtxResumeBody(ctx);
       }));
       return 0;
@@ -368,7 +344,7 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
 }
 
 inline void srv_on_done_cb(xHttpCtx *, void *arg) {
-  static_cast<Upload *>(arg)->request->finish();
+  static_cast<Upload *>(arg)->request->input.finish();
 }
 
 inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
@@ -377,12 +353,12 @@ inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
   xHttpCtxSetUser(ctx, nullptr);
   auto &state  = *upload->request;
   state.closed = true;
-  if (!state.finished) {
+  if (!state.input.finished) {
     // A disconnect during an upload skips on_done. Publish the error
     // before dropping the sender and waking the pending body reader.
-    *state.error =
+    *state.input.error =
       xpp::some(Error(Error::Kind::Body, String::from_utf8("request body interrupted").unwrap()));
-    state.finish();
+    state.input.finish();
   }
   if (state.waiter) state.waiter.unwrap().wake();
 }
@@ -532,9 +508,7 @@ public:
    */
   Promise<Result<void>> serve() {
     if (!m_impl || !m_impl->m_server) return xpp::resolve(Result<void>(xpp::err, err_listen()));
-    auto        hb = m_impl->m_host.as_bytes();
-    std::string hst(reinterpret_cast<const char *>(hb.data()), hb.size());
-    xErrno      rc = xHttpServerListen(m_impl->m_server, hst.c_str(), m_impl->m_port);
+    xErrno rc = xHttpServerListen(m_impl->m_server, m_impl->m_host.data(), m_impl->m_port);
     if (rc != xErrno_Ok) return xpp::resolve(Result<void>(xpp::err, err_listen()));
     m_impl->m_port = xHttpServerPort(m_impl->m_server);
     auto pr = xpp::_::manual_promise<Result<void>>(&xpp::_::LoopState::get(EventLoop::current()));
@@ -609,7 +583,7 @@ public:
 
   /** @brief Listen address (default 127.0.0.1:8080). Port 0 = kernel-assigned. */
   ServerBuilder &bind(const char *host, uint16_t port) {
-    m_host = String::from_utf8(host).unwrap();
+    m_host = xpp::_::copy_c_string(host);
     m_port = port;
     return *this;
   }
@@ -625,6 +599,8 @@ public:
    * listen — call Server::serve().
    */
   Result<Server> build() {
+    if (m_host.empty())
+      return err(Error(Error::Kind::Io, String::from_utf8("missing listen address").unwrap()));
     auto impl               = Own<_::ServerImpl>(new _::ServerImpl());
     impl->m_host            = m_host;
     impl->m_port            = m_port;
@@ -640,7 +616,7 @@ public:
   }
 
 private:
-  String   m_host            = String::from_utf8("127.0.0.1").unwrap();
+  Vec<char> m_host            = xpp::_::copy_c_string("127.0.0.1");
   uint16_t m_port            = 8080;
   uint64_t m_idle_timeout_ms = 60000;
   Router   m_router;

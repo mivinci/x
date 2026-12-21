@@ -12,7 +12,8 @@
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────── after() tests ───────────────────── */
 
@@ -125,3 +126,6 @@ TEST(TimerAdapterTest, AfterIndependentTimers) {
   EXPECT_EQ(a, 42);
   EXPECT_EQ(b, 99);
 }
+
+} // namespace
+} // namespace xpp

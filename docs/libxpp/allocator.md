@@ -83,6 +83,8 @@ struct GlobalAllocator {
 
 For ordinary alignment, `GlobalAllocator` uses `::operator new` and `::operator delete`. With C++17 aligned allocation support, requests above `__STDCPP_DEFAULT_NEW_ALIGNMENT__` use the matching aligned overloads. This follows the allocation rules of `new T` for pointers adopted by `Own<T>` or `Box<T>`. In C++11 the global allocator supports fundamental alignment.
 
+With the default allocator, `Arc` and `Rc` also support over-aligned values in C++11. When aligned allocation is unavailable, they reserve extra space in the same allocation, align the control block and save the original pointer just before it. The last weak reference releases that original block. A custom allocator must honor the requested alignment.
+
 ## API Reference
 
 ### Required methods
@@ -132,13 +134,13 @@ Result<Span<uint8_t>, AllocError> default_shrink(const A &alloc, void *ptr,
 ## Usage Examples
 
 These snippets use `<xpp/arc.h>`, `<xpp/own.h>`, `<atomic>`, `<cassert>`,
-`<cstdio>`, `<new>` and `<string>`. Run the statements inside a function.
+`<cstdio>`, `<new>` and `<xpp/string.h>`. Run the statements inside a function.
 
 ### Arc with default allocator
 
 ```cpp
-auto a = xpp::Arc<std::string>::make("hello");
-// sizeof(a) == sizeof(std::string*)
+auto a = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
+// sizeof(a) == sizeof(xpp::String*)
 ```
 
 ### Arc with stateful allocator
@@ -247,10 +249,10 @@ EBO is gated on `is_empty<A> && !is_final<A>` — final classes can't be inherit
 
 ### Deallocation lifecycle (Arc/Rc)
 
-The trickiest part of the stateful-allocator path: the `Allocator` lives **inside** the control block that it's about to free. The deallocator moves the `Allocator` out before freeing:
+The allocator lives inside the control block. When the final weak reference drops, `SharedBlock` moves the allocator out before freeing its storage. The following example shows the ordinary layout.
 
 ```cpp
-// In arc_dec_weak_and_maybe_dealloc:
+// Ordinary Arc control block, with no extra alignment padding.
 if (inner->weak.fetch_sub(1, std::memory_order_acq_rel) == 1) {
   Allocator a = std::move(inner->alloc_ref());   // move out
   Layout layout = Layout::of<ArcInner<T, Allocator>>();

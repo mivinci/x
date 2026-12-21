@@ -7,20 +7,27 @@
  * handlers, path-parameter injection, request body streaming, lifecycle.
  */
 
+#include <cstring>
 #include <stdexcept>
-#include <string>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
+#include <xpp/http/test/server.h>
 #include <xpp/net/tcp.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
-static std::string url_for(uint16_t port, const char *path = "/") {
-  return "http://127.0.0.1:" + std::to_string(port) + path;
+TEST(ServerTest, AnUnknownMethodCannotSelectAGetRoute) {
+  xHttpCtx ctx = {};
+  ctx.method   = "PROPFIND";
+  ctx.url      = "/";
+  auto request = http::_::make_request(&ctx);
+  ASSERT_TRUE(request.is_err());
+  EXPECT_EQ(request.unwrap_err().kind(), Error::Kind::Protocol);
 }
 
 /* ───────────────────────────────────────────────────────────────────
@@ -47,7 +54,7 @@ TEST(ServerTest, SyncHandlerWithParam) {
   ASSERT_GT(server.port(), 0u);
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/hello/world").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/hello/world")).await();
   ASSERT_TRUE(r.is_ok()) << "GET /hello/world failed";
   auto body = r.unwrap().bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("world").unwrap());
@@ -79,7 +86,7 @@ TEST(ServerTest, MultipleParams) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/users/42/posts/7").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/users/42/posts/7")).await();
   ASSERT_TRUE(r.is_ok());
   auto body = r.unwrap().bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("42/7").unwrap());
@@ -113,7 +120,7 @@ TEST(ServerTest, AsyncHandlerEchoBody) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.post(url_for(server.port(), "/echo").c_str(), "payload-123").await();
+  auto r      = client.post(test::url_for(server.port(), "/echo"), "payload-123").await();
   ASSERT_TRUE(r.is_ok());
   auto body = r.unwrap().bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("payload-123").unwrap());
@@ -148,7 +155,7 @@ TEST(ServerTest, RequestMetadata) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.put(url_for(server.port(), "/meta").c_str(), Bytes::from("x")).await();
+  auto r      = client.put(test::url_for(server.port(), "/meta"), Bytes::from("x")).await();
   ASSERT_TRUE(r.is_ok());
   auto body = r.unwrap().bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("method=PUT").unwrap());
@@ -179,7 +186,7 @@ TEST(ServerTest, RequestHeadersOverrideClientDefaults) {
   auto running = server.serve();
   auto client  = Client::builder().header("X-Name", "demo").header("X-Mode", "a").build().unwrap();
   auto request = Request::builder()
-                   .url(url_for(server.port()).c_str())
+                   .url(test::url_for(server.port()))
                    .header("x-mode", "b")
                    .header("X-Extra", "c")
                    .body()
@@ -209,7 +216,7 @@ TEST(ServerTest, HandlerErrorIs500) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/boom").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/boom")).await();
   ASSERT_TRUE(r.is_err());
   EXPECT_TRUE(r.unwrap_err().is_status_error());
   // Status 500 surfaced via the error.
@@ -247,7 +254,7 @@ TEST(ServerTest, HandlerExceptionsReturn500AndTheNextRequestSucceeds) {
   auto client  = Client::builder().timeout(2000).build().unwrap();
   auto expect_failure = [&](const char *path) {
     SCOPED_TRACE(path);
-    auto r = client.get(url_for(server.port(), path).c_str()).await();
+    auto r = client.get(test::url_for(server.port(), path)).await();
     ASSERT_TRUE(r.is_err());
     ASSERT_TRUE(r.unwrap_err().is_status_error());
     EXPECT_EQ(r.unwrap_err().status().unwrap(), StatusCode::InternalServerError);
@@ -259,7 +266,7 @@ TEST(ServerTest, HandlerExceptionsReturn500AndTheNextRequestSucceeds) {
 #if XPP_HAS_COROUTINES
   expect_failure("/coro");
 #endif
-  auto reply = client.get(url_for(server.port(), "/ok").c_str()).await().unwrap();
+  auto reply = client.get(test::url_for(server.port(), "/ok")).await().unwrap();
   EXPECT_EQ(reply.text().await().unwrap(), "ready");
   server.stop();
   EXPECT_TRUE(running.await().is_ok());
@@ -277,7 +284,7 @@ TEST(ServerTest, UnmatchedRouteIs404) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/nope").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/nope")).await();
   ASSERT_TRUE(r.is_err());
   EXPECT_EQ(r.unwrap_err().status().unwrap(), static_cast<StatusCode::Value>(404));
 
@@ -323,7 +330,7 @@ TEST(ServerTest, ListenAndSendRequireTheOwnerLoop) {
   {
     EventLoop other;
     WaitScope inner(other);
-    auto      result = client.get(url_for(server.port()).c_str()).await();
+    auto      result = client.get(test::url_for(server.port())).await();
     ASSERT_TRUE(result.is_err());
     EXPECT_EQ(result.unwrap_err().kind(), Error::Kind::Io);
   }
@@ -370,8 +377,8 @@ TEST(ServerTest, ConcurrentBodiesStaySeparate) {
 
   auto client = Client::builder().build().unwrap();
   // Fire two requests concurrently (same route) and verify each echoes its own body.
-  auto first  = client.post(url_for(server.port(), "/echo").c_str(), "alpha");
-  auto second = client.post(url_for(server.port(), "/echo").c_str(), "beta");
+  auto first  = client.post(test::url_for(server.port(), "/echo"), "alpha");
+  auto second = client.post(test::url_for(server.port(), "/echo"), "beta");
   auto p1     = first.await();
   auto p2     = second.await();
   ASSERT_TRUE(p1.is_ok());
@@ -404,13 +411,15 @@ TEST(ServerTest, InterruptedUploadFinishesTheBodyWithAnError) {
                   .unwrap();
   auto running = server.serve();
   {
-    std::string address   = "127.0.0.1:" + std::to_string(server.port());
-    auto        stream    = net::TcpStream::connect(address.c_str()).await().unwrap();
+    auto        address = net::SocketAddrV4::from(net::Ipv4Addr::localhost(), server.port());
+    auto        stream  = net::TcpStream::connect(net::SocketAddr::from(address)).await().unwrap();
     const char  request[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nab";
     ASSERT_EQ(stream.write(request, sizeof(request) - 1).await(), sizeof(request) - 1);
     started.first.await();
   }
-  EXPECT_TRUE(xpp::race(std::move(failed.first), after(2000).then([] { return false; })).await());
+  auto error = timeout(2000, std::move(failed.first)).await();
+  ASSERT_TRUE(error);
+  EXPECT_TRUE(error.unwrap());
   server.stop();
   running.await();
 }
@@ -444,7 +453,7 @@ TEST(ServerTest, DestroyWithInflightHandlerDoesNotCrash) {
     auto running = server.serve();
 
     auto client = Client::builder().build().unwrap();
-    auto p      = client.get(url_for(server.port(), "/slow").c_str());
+    auto p      = client.get(test::url_for(server.port(), "/slow"));
     // A fixed number of loop steps can run past the handler and then
     // wait for the HTTP idle timeout. Hold it pending across destruction.
     started.first.await();
@@ -482,7 +491,7 @@ TEST(ServerTest, StreamingResponseBody) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/stream").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/stream")).await();
   ASSERT_TRUE(r.is_ok()) << "GET /stream failed";
   auto resp = std::move(r).unwrap();
   EXPECT_EQ(200, resp.status_code());
@@ -507,7 +516,7 @@ TEST(ServerTest, EmptyResponseChannelSendsHeadersAndEof) {
                   .unwrap();
   auto running = server.serve();
   auto client  = Client::builder().timeout(2000).build().unwrap();
-  auto r       = client.get(url_for(server.port()).c_str()).await();
+  auto r       = client.get(test::url_for(server.port())).await();
   ASSERT_TRUE(r.is_ok());
   EXPECT_EQ(r.unwrap().status(), StatusCode::Ok);
   EXPECT_TRUE(r.unwrap().bytes().await().unwrap().empty());
@@ -530,7 +539,7 @@ TEST(ServerTest, ClosingServerReleasesAParkedResponseReader) {
         .build()
         .unwrap();
     auto running = server.serve();
-    auto result  = client.get(url_for(server.port()).c_str()).await();
+    auto result  = client.get(test::url_for(server.port())).await();
     ASSERT_TRUE(result.is_ok());
     server.stop();
     running.await();
@@ -551,17 +560,15 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  std::string big(3000, 'A'); // two chunks = 6000 > 4096 (2 read() hops)
+  auto        big    = test::payload_of(3000, 'A'); // two chunks = 6000 > 4096 (2 read() hops)
   auto        server = Server::builder()
                   .route("GET /big",
                          [big](Request req) -> http::Result<Response> {
                            auto channel = sync::mpsc::channel<Bytes>(4);
                            auto tx      = std::move(channel.first);
                            xpp::spawn([tx, big]() mutable -> Promise<void> {
-                             return tx.send(Bytes::copy(big.data(), big.size()))
-                               .then([tx, big]() mutable {
-                                 return tx.send(Bytes::copy(big.data(), big.size()));
-                               })
+                             return tx.send(big)
+                               .then([tx, big]() mutable { return tx.send(big); })
                                .then([tx]() mutable { tx.close(); });
                            });
                            Body b = Body::from_channel(std::move(channel.second));
@@ -573,17 +580,14 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/big").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/big")).await();
   ASSERT_TRUE(r.is_ok()) << "GET /big failed";
   auto resp = std::move(r).unwrap();
   EXPECT_EQ(200, resp.status_code());
   auto body = resp.bytes().await().unwrap();
-  EXPECT_EQ(body.size(), static_cast<size_t>(6000));
-  std::string s(reinterpret_cast<const char *>(body.data()), body.size());
-  EXPECT_EQ(s.size(), 6000);
-  EXPECT_EQ(s[0], 'A');
-  EXPECT_EQ(s[5999], 'A');
-  EXPECT_EQ(s.find("AAAA"), 0);
+  ASSERT_EQ(body.size(), 2 * big.size());
+  EXPECT_EQ(std::memcmp(body.data(), big.data(), big.size()), 0);
+  EXPECT_EQ(std::memcmp(body.data() + big.size(), big.data(), big.size()), 0);
 
   server.stop();
   running.await();
@@ -642,7 +646,7 @@ TEST(ServerTest, CoroutineStreamingProducer) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/stream").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/stream")).await();
   ASSERT_TRUE(r.is_ok()) << "GET /stream failed";
   auto resp = std::move(r).unwrap();
   EXPECT_EQ(200, resp.status_code());
@@ -679,7 +683,7 @@ TEST(ServerTest, CoroutineHandlerStreamingResponse) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto r      = client.get(url_for(server.port(), "/async-stream").c_str()).await();
+  auto r      = client.get(test::url_for(server.port(), "/async-stream")).await();
   ASSERT_TRUE(r.is_ok()) << "GET /async-stream failed";
   auto resp = std::move(r).unwrap();
   EXPECT_EQ(200, resp.status_code());
@@ -705,10 +709,9 @@ TEST(ServerTest, PrecomposedRouterViaBuilder) {
   Router r;
   r.route("GET /users/:id",
           [](Request, String id) {
-            auto b = id.as_bytes();
-            return Response::ok((std::string("user-") +
-                                 std::string(reinterpret_cast<const char *>(b.data()), b.size()))
-                                  .c_str());
+            auto user = String::from_utf8("user-").unwrap();
+            user.push_str(id);
+            return Response::ok(std::move(user));
           })
     .route("/health", [](Request) { return Response::ok("fine"); });
 
@@ -717,11 +720,11 @@ TEST(ServerTest, PrecomposedRouterViaBuilder) {
 
   auto client = Client::builder().build().unwrap();
 
-  auto h = client.get(url_for(server.port(), "/health").c_str()).await();
+  auto h = client.get(test::url_for(server.port(), "/health")).await();
   ASSERT_TRUE(h.is_ok());
   EXPECT_EQ(h.unwrap().bytes().await().unwrap().to_string().unwrap(), "fine");
 
-  auto u = client.get(url_for(server.port(), "/users/7").c_str()).await();
+  auto u = client.get(test::url_for(server.port(), "/users/7")).await();
   ASSERT_TRUE(u.is_ok());
   EXPECT_EQ(u.unwrap().bytes().await().unwrap().to_string().unwrap(), "user-7");
 
@@ -743,9 +746,10 @@ TEST(ServerTest, BuilderLayerSugarOverHttp) {
             .then([](xpp::http::Result<Response> r) -> Promise<xpp::http::Result<Response>> {
               Response    resp = std::move(r).unwrap();
               Bytes       b    = resp.into_body().into_once_bytes();
-              std::string s(reinterpret_cast<const char *>(b.data()), b.size());
-              s += "-mw";
-              return xpp::resolve(xpp::http::Result<Response>(xpp::ok, Response::ok(s.c_str())));
+              auto        text = b.to_string().unwrap();
+              text.push_str("-mw");
+              return xpp::resolve(
+                xpp::http::Result<Response>(xpp::ok, Response::ok(std::move(text))));
             });
         };
       })
@@ -756,7 +760,7 @@ TEST(ServerTest, BuilderLayerSugarOverHttp) {
   auto running = server.serve();
 
   auto client = Client::builder().build().unwrap();
-  auto resp   = client.get(url_for(server.port(), "/plain").c_str()).await();
+  auto resp   = client.get(test::url_for(server.port(), "/plain")).await();
   ASSERT_TRUE(resp.is_ok());
   EXPECT_EQ(resp.unwrap().bytes().await().unwrap().to_string().unwrap(), "plain-mw");
 
@@ -776,7 +780,7 @@ TEST(ServerTest, MethodMismatchAnswers405OverHttp) {
   auto running = server.serve();
 
   auto client  = Client::builder().build().unwrap();
-  auto blocked = client.post(url_for(server.port(), "/only-get").c_str(), "").await();
+  auto blocked = client.post(test::url_for(server.port(), "/only-get"), "").await();
   // 405 surfaces as a Protocol error carrying the status (4xx/5xx rule).
   ASSERT_TRUE(blocked.is_err());
   auto st = blocked.unwrap_err().status();
@@ -786,3 +790,7 @@ TEST(ServerTest, MethodMismatchAnswers405OverHttp) {
   server.stop();
   running.await();
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

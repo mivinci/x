@@ -252,11 +252,11 @@ auto tail = v.split_off(2);
 ### swap_remove (fast unordered removal)
 
 ```cpp
-xpp::Vec<std::string> v;
-v.push("a"); v.push("b"); v.push("c");
+xpp::Vec<char> v;
+v.push('a'); v.push('b'); v.push('c');
 
-auto removed = v.swap_remove(0);  // removes "a", swaps "c" to position 0
-// v == {"c", "b"}   (order not preserved!)
+auto removed = v.swap_remove(0);  // removes 'a', swaps 'c' to position 0
+// v == {'c', 'b'}
 ```
 
 ### retain (in-place filter)

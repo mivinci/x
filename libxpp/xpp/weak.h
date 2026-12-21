@@ -33,12 +33,12 @@
  *   //  BAD — strong cycle, never freed
  *   struct Node {
  *     Option<Rc<Node>>              parent;   // strong upward
- *     std::vector<Rc<Node>>         children; // strong downward
+ *     Vec<Rc<Node>>                 children; // strong downward
  *   };
  *
  *   Rc<Node> root  = Rc<Node>::make();
  *   Rc<Node> child = Rc<Node>::make();
- *   root->children.push_back(child);      // root → child  (root.strong = 1, child.strong = 2)
+ *   root->children.push(child);           // root → child  (root.strong = 1, child.strong = 2)
  *   child->parent  = Option<Rc<Node>>(root); // child → root (root.strong = 2)
  *
  *   // When `root` and `child` go out of scope each still has +1 from the
@@ -49,20 +49,20 @@
  *   //  GOOD — Rc<Child>, Weak<Parent>
  *   struct Node {
  *     Weak<Node>                    parent;   // weak upward
- *     std::vector<Rc<Node>>         children; // strong downward
+ *     Vec<Rc<Node>>                 children; // strong downward
  *   };
  *
  *   Rc<Node> root  = Rc<Node>::make();
  *   Rc<Node> child = Rc<Node>::make();
  *   child->parent = Rc<Node>::downgrade(root);   // Weak does not bump strong
- *   root->children.push_back(std::move(child));
+ *   root->children.push(std::move(child));
  *
  *   // root.strong_count() == 1, root.weak_count() == 1
  *   // child.strong_count() == 1 (held by root->children alone)
  *
  *   // To walk back up:
- *   if (Option<Rc<Node>> p = some_child->parent.upgrade()) {
- *     p.unwrap()->do_something();           // got a strong handle, parent alive
+ *   if (auto p = root->children[0]->parent.upgrade()) {
+ *     auto parent = std::move(p).unwrap();  // strong handle to the live parent
  *   } else {
  *     // parent already dropped; do nothing.
  *   }

@@ -27,6 +27,7 @@
 #include <xpp/compressed_pair.h>
 #include <xpp/meta.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/result.h>
 #include <xpp/span.h>
@@ -402,20 +403,19 @@ private:
   }
 
   void relocate_construct(T *dst, size_t count, std::false_type) {
-    size_t built = 0;
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
-    try {
-#endif
-      for (; built < count; ++built) {
-        ::new (dst + built) T(std::move_if_noexcept(ptr()[built]));
+    struct Prefix {
+      T     *data;
+      size_t built;
+      ~Prefix() {
+        while (built)
+          data[--built].~T();
       }
-#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
-    } catch (...) {
-      for (size_t i = built; i > 0; --i)
-        dst[i - 1].~T();
-      throw;
+    } pending{dst, 0};
+    while (pending.built < count) {
+      ::new (dst + pending.built) T(std::move_if_noexcept(ptr()[pending.built]));
+      ++pending.built;
     }
-#endif
+    pending.built = 0; // All elements now belong to the new buffer.
   }
 
   void destroy_relocated(size_t /*count*/, std::true_type) noexcept {}
@@ -446,12 +446,10 @@ private:
     auto   block      = allocator().allocate(new_layout);
     if (block.is_err()) return Result<void, AllocError>(err, block.unwrap_err());
 
-    T   *new_ptr = reinterpret_cast<T *>(block.unwrap().data());
-    auto discard = [&](T *p) { allocator().deallocate(p, new_layout); };
-    std::unique_ptr<T, decltype(discard)> storage(new_ptr, discard);
-    relocate_construct(new_ptr, len(), Relocatable{});
+    auto storage = _::own_block(allocator(), block.unwrap().data(), new_layout);
+    relocate_construct(static_cast<T *>(storage.get()), len(), Relocatable{});
     release_buffer();
-    ptr_() = storage.release();
+    ptr_() = static_cast<T *>(storage.release());
     cap_() = new_cap;
     return ok;
   }

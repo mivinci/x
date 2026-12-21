@@ -8,7 +8,10 @@
 #include <xpp/bytes.h>
 #include <xpp/string.h>
 
-using namespace xpp;
+using xpp::Bytes;
+using xpp::Span;
+using xpp::String;
+using xpp::Vec;
 
 /* ───────────────────────────────────────────────────────────────────
  *  Construction

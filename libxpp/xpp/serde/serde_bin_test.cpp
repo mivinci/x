@@ -132,8 +132,16 @@ XPP_SERDE(Combined, (public_name, XPP_FIELD_RENAME(public_name, "name")),
 
 namespace {
 
-using namespace xpp;
-using namespace xpp::serde;
+namespace bin   = xpp::serde::bin;
+namespace json  = xpp::serde::json;
+namespace serde = xpp::serde;
+using xpp::none;
+using xpp::Option;
+using xpp::Result;
+using xpp::String;
+using xpp::Vec;
+using xpp::serde::Error;
+using xpp::serde::ErrorKind;
 
 String S(const char *s) {
   return String::from_utf8(s).unwrap();

@@ -13,7 +13,15 @@
 #include <xpp/allocator.h>
 #include <xpp/span.h>
 
-using namespace xpp;
+using xpp::AllocError;
+using xpp::default_grow;
+using xpp::default_shrink;
+using xpp::err;
+using xpp::GlobalAllocator;
+using xpp::Layout;
+using xpp::ok;
+using xpp::Result;
+using xpp::Span;
 
 /* ───────────────────── Layout ───────────────────── */
 

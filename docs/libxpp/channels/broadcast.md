@@ -14,21 +14,22 @@ receivers that fall behind get `RecvError::Lagged`.
 ## Example — `.await()`
 
 ```cpp
-#include <string>
+#include <utility>
 
 #include <xpp/event.h>
+#include <xpp/string.h>
 #include <xpp/sync/broadcast.h>
 
 xpp::EventLoop loop;
 xpp::WaitScope scope(loop);
 
-auto ch = xpp::sync::broadcast::channel<std::string>(16);
+auto ch = xpp::sync::broadcast::channel<xpp::String>(16);
 auto tx = std::move(ch.first);
 auto rx1 = std::move(ch.second);
 auto rx2 = tx.subscribe();
 
-tx.send("hello");
-tx.send("world");
+tx.send(xpp::String::from_utf8("hello").unwrap());
+tx.send(xpp::String::from_utf8("world").unwrap());
 
 // Both receivers see both values
 auto v1 = rx1.recv().await();  // Ok("hello")
@@ -38,22 +39,23 @@ auto v4 = rx2.recv().await();  // Ok("world")
 
 // Late subscriber only sees future values
 auto rx3 = tx.subscribe();
-tx.send("!");
+tx.send(xpp::String::from_utf8("!").unwrap());
 auto v5 = rx3.recv().await();  // Ok("!") — didn't see hello/world
 ```
 
 ## Example — `co_await` (C++20)
 
 ```cpp
-#include <string>
+#include <utility>
+#include <xpp/string.h>
 #include <xpp/sync/broadcast.h>
 
-auto ch = xpp::sync::broadcast::channel<std::string>(16);
+auto ch = xpp::sync::broadcast::channel<xpp::String>(16);
 auto tx = std::move(ch.first);
 auto rx1 = std::move(ch.second);
 auto rx2 = tx.subscribe();
-tx.send("hello");
-tx.send("world");
+tx.send(xpp::String::from_utf8("hello").unwrap());
+tx.send(xpp::String::from_utf8("world").unwrap());
 auto v1 = co_await rx1.recv();  // Ok("hello")
 auto v2 = co_await rx2.recv();  // Ok("hello")
 ```
@@ -150,29 +152,30 @@ outside a fiber parks on the event loop; stackful non-blocking waits require
 
 ```cpp
 #include <cassert>
-#include <string>
+#include <utility>
 
 #include <xpp/event.h>
+#include <xpp/string.h>
 #include <xpp/sync/broadcast.h>
 
 int main() {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto ch = xpp::sync::broadcast::channel<std::string>(2);
+  auto ch = xpp::sync::broadcast::channel<xpp::String>(2);
   auto tx = std::move(ch.first);
   auto rx1 = std::move(ch.second);
   auto rx2 = tx.subscribe();
 
-  tx.send("hello");
-  tx.send("world");
+  tx.send(xpp::String::from_utf8("hello").unwrap());
+  tx.send(xpp::String::from_utf8("world").unwrap());
   assert(rx1.recv().await().unwrap() == "hello");
   assert(rx2.recv().await().unwrap() == "hello");
   assert(rx1.recv().await().unwrap() == "world");
   assert(rx2.recv().await().unwrap() == "world");
 
   auto late = tx.subscribe();
-  tx.send("!");
+  tx.send(xpp::String::from_utf8("!").unwrap());
   assert(late.recv().await().unwrap() == "!");
 
   auto lag = xpp::sync::broadcast::channel<int>(2);

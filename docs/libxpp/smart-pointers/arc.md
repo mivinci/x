@@ -126,13 +126,14 @@ Same niche optimization as `Option<Rc<T>>`: `nullptr` = `None`, `sizeof == sizeo
 
 ## Usage Examples
 
-The examples use `<xpp/arc.h>`, `<cassert>`, `<functional>`, `<mutex>`,
-`<string>`, `<thread>`, `<vector>` and `using namespace xpp;`.
+The examples use `<xpp/arc.h>`, `<xpp/string.h>`, `<xpp/sys/mutex.h>`, `<xpp/vec.h>`,
+`<cassert>`, `<functional>`, `<thread>` and `<utility>`. Types from `xpp` are
+qualified explicitly with `xpp::`.
 
 ### Cross-thread ownership
 
 ```cpp
-auto shared = Arc<std::string>::make("hello");
+auto shared = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
 
 std::thread t([shared]() {               // copy — strong += 1 (relaxed)
     assert(*shared == "hello");
@@ -146,32 +147,28 @@ assert(shared.strong_count() == 1);
 
 ```cpp
 struct Subscriber {
-    std::function<void(const std::string&)> on_event;
+    std::function<void(const xpp::String&)> on_event;
 };
 
 class Publisher {
-    std::mutex                     m_lock;
-    std::vector<ArcWeak<Subscriber>> m_subs;
+    xpp::sys::Mutex<xpp::Vec<xpp::ArcWeak<Subscriber>>> m_subs;
 
 public:
-    void subscribe(const Arc<Subscriber>& s) {
-        std::lock_guard<std::mutex> lk(m_lock);
-        m_subs.push_back(Arc<Subscriber>::downgrade(s));
+    void subscribe(const xpp::Arc<Subscriber>& s) {
+        m_subs.lock()->push(xpp::Arc<Subscriber>::downgrade(s));
     }
 
-    void publish(const std::string& event) {
-        std::vector<Arc<Subscriber>> live;
+    void publish(const xpp::String& event) {
+        xpp::Vec<xpp::Arc<Subscriber>> live;
         {
-            std::lock_guard<std::mutex> lk(m_lock);
-            auto write = m_subs.begin();
-            for (auto it = m_subs.begin(); it != m_subs.end(); ++it) {
-                if (auto s = it->upgrade()) {
-                    live.push_back(std::move(s).unwrap());
-                    if (write != it) *write = std::move(*it);
-                    ++write;
+            auto subs = m_subs.lock();
+            subs->retain([&live](const xpp::ArcWeak<Subscriber>& weak) {
+                if (auto s = weak.upgrade()) {
+                    live.push(std::move(s).unwrap());
+                    return true;
                 }
-            }
-            m_subs.erase(write, m_subs.end());
+                return false;
+            });
         }
         // A callback can subscribe again without holding the mutex.
         for (auto& s : live) s->on_event(event);
@@ -186,10 +183,10 @@ object alive. Once the strong count reaches zero, `upgrade()` returns
 `None`. A scope makes that ordering deterministic.
 
 ```cpp
-ArcWeak<int> weak;
+xpp::ArcWeak<int> weak;
 {
-    auto owner = Arc<int>::make(42);
-    weak = Arc<int>::downgrade(owner);
+    auto owner = xpp::Arc<int>::make(42);
+    weak = xpp::Arc<int>::downgrade(owner);
     assert(weak.upgrade().is_some());
 }
 assert(weak.upgrade().is_none());
@@ -198,10 +195,10 @@ assert(weak.upgrade().is_none());
 ### Niche-optimized Option
 
 ```cpp
-static_assert(sizeof(Option<Arc<int>>) == sizeof(int*), "one pointer");
+static_assert(sizeof(xpp::Option<xpp::Arc<int>>) == sizeof(int*), "one pointer");
 
-Option<Arc<int>> opt = Arc<int>::make(42);
-Arc<int> taken = std::move(opt).unwrap();          // move out, no double-count
+xpp::Option<xpp::Arc<int>> opt = xpp::Arc<int>::make(42);
+xpp::Arc<int> taken = std::move(opt).unwrap();     // move out, no double-count
 assert(opt.is_none());
 ```
 

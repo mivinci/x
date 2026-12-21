@@ -2,9 +2,9 @@
 
 ## Introduction
 
-`enum.h` provides `Enum<Types...>`, a type-safe tagged union holding exactly one of the specified types. It is the C++11 replacement for `std::variant` (C++17), serving as the storage foundation for `Result<T, E>`.
+`enum.h` provides `Enum<Types...>`, a type-safe tagged union for the specified types. It is the C++11 replacement for `std::variant` (C++17), serving as the storage foundation for `Result<T, E>`.
 
-Always holds a value — no empty/default state. The active alternative is tracked by a runtime `size_t` index. Accessing the wrong alternative panics.
+Construction selects one alternative. If a replacement constructor throws after the previous value was destroyed, `index()` returns the number of alternatives and every `is<T>()` returns false. Assign a new value before accessing the contents. Checked access to an inactive alternative triggers a panic.
 
 ## API Reference
 
@@ -21,7 +21,7 @@ Always holds a value — no empty/default state. The active alternative is track
 |---|---|
 | `is<T>()` | True if holding type T. |
 | `is<N>()` | True if holding the N-th alternative. |
-| `index()` | Zero-based runtime index of the active type. |
+| `index()` | Zero-based index of the active type, or `sizeof...(Types)` after a failed replacement. |
 
 ### Access (checked — panics on mismatch)
 
@@ -39,10 +39,12 @@ Always holds a value — no empty/default state. The active alternative is track
 
 ## Usage Examples
 
+Include `<xpp/enum.h>` and `<xpp/string.h>`.
+
 ### Basic usage
 
 ```cpp
-xpp::Enum<int, float, std::string> v(42);
+xpp::Enum<int, float, xpp::String> v(42);
 assert(v.is<int>());
 assert(v.index() == 0);
 
@@ -63,9 +65,9 @@ assert(b.get<1>() == 99);
 ### In-place construction
 
 ```cpp
-xpp::Enum<int, std::string> v(
-    xpp::InPlaceIndex<1>{}, "hello world");
-assert(v.get<std::string>() == "hello world");
+xpp::Enum<int, xpp::String> v(
+    xpp::InPlaceIndex<1>{}, xpp::String::from_utf8("hello world").unwrap());
+assert(v.get<xpp::String>() == "hello world");
 ```
 
 ### Unchecked access on hot paths
@@ -82,7 +84,7 @@ if (v.is<int>()) {
 | | `xpp::Enum<T...>` | `std::variant<T...>` (C++17) | Rust `enum` |
 |---|---|---|---|
 | Standard | C++11 | C++17 | — |
-| Empty state | None | `valueless_by_exception` possible | None |
+| Empty state | Possible after a failed replacement | `valueless_by_exception` possible | None |
 | Access | `get<T>()` / `get<N>()` | `std::get<T>()` / `std::get<N>()` | Pattern matching |
 | Error on wrong type | Panic | `std::bad_variant_access` | Compile-time |
 | Visit | Not exposed (internal only) | `std::visit` | `match` |

@@ -8,7 +8,9 @@
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/string.h>
 #include <xpp/sync/oneshot.h>
 
 xpp::Promise<void> do_send_recv() {
@@ -26,8 +28,8 @@ TEST(OneshotTest, SendRecv) {
 }
 
 xpp::Promise<void> do_string() {
-  auto [tx, rx] = xpp::sync::oneshot::channel<std::string>();
-  tx.send(std::string("hello"));
+  auto [tx, rx] = xpp::sync::oneshot::channel<xpp::String>();
+  tx.send(xpp::String::from_utf8("hello").unwrap());
   auto val = co_await std::move(rx).recv();
   EXPECT_EQ(val, "hello");
   co_return;
@@ -98,9 +100,9 @@ TEST(OneshotMtTest, ResolveBeforeAwait) {
 }
 
 TEST(OneshotMtTest, MoveOnlyType) {
-  auto [tx, rx] = xpp::sync::oneshot::channel<std::unique_ptr<int>>();
+  auto [tx, rx] = xpp::sync::oneshot::channel<xpp::Own<int>>();
 
-  std::thread worker([&tx] { tx.send(std::make_unique<int>(42)); });
+  std::thread worker([&tx] { tx.send(xpp::Own<int>(new int(42))); });
 
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);

@@ -51,7 +51,9 @@ This standalone program binds two loopback port-0 UDP sockets, exercises `send_t
 ```cpp
 #include <cassert>
 #include <cstddef>
-#include <string>
+#include <cstring>
+#include <utility>
+#include <xpp/bytes.h>
 
 #include <xpp/event.h>
 #include <xpp/net/udp.h>
@@ -75,48 +77,48 @@ int main() {
   assert(server_addr.port() != 0 && client_addr.port() != 0);
 
   // send_to/recv_from deliver a datagram and its sender address.
-  const std::string first = "first";
+  const auto first = xpp::Bytes::from("first");
   if (client.send_to(first.data(), first.size(), server_addr).await() !=
       static_cast<ssize_t>(first.size())) return 4;
   char buffer[64];
   auto received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.first != static_cast<ssize_t>(first.size())) return 5;
-  assert(std::string(buffer, static_cast<std::size_t>(received.first)) == first);
+  assert(std::memcmp(buffer, first.data(), first.size()) == 0);
   assert(received.second == client_addr);
 
   // peek_from leaves the datagram queued; a following recv_from consumes it.
-  const std::string second = "second";
+  const auto second = xpp::Bytes::from("second");
   if (client.send_to(second.data(), second.size(), server_addr).await() !=
       static_cast<ssize_t>(second.size())) return 6;
   auto peeked = server.peek_from(buffer, sizeof(buffer)).await();
   if (peeked.first != static_cast<ssize_t>(second.size())) return 7;
   assert(peeked.second == client_addr);
-  assert(std::string(buffer, static_cast<std::size_t>(peeked.first)) == second);
+  assert(std::memcmp(buffer, second.data(), second.size()) == 0);
   received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.first != static_cast<ssize_t>(second.size())) return 8;
-  assert(std::string(buffer, static_cast<std::size_t>(received.first)) == second);
+  assert(std::memcmp(buffer, second.data(), second.size()) == 0);
 
   // A successful connect records a peer and enables connected recv/send.
   if (client.connect(server_addr) != xErrno_Ok) return 9;
   assert(client.peer_addr().is_some());
   assert(client.peer_addr().unwrap() == server_addr);
-  const std::string third = "third";
+  const auto third = xpp::Bytes::from("third");
   if (client.send(third.data(), third.size()).await() !=
       static_cast<ssize_t>(third.size())) return 10;
   received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.first != static_cast<ssize_t>(third.size())) return 11;
-  assert(std::string(buffer, static_cast<std::size_t>(received.first)) == third);
+  assert(std::memcmp(buffer, third.data(), third.size()) == 0);
 
   // Send directly to the connected peer, then reply from the unconnected server.
   if (client.try_send("try", 3) != 3) return 12;
   server.readable().await();
   auto direct = server.try_recv_from(buffer, sizeof(buffer));
   if (direct.first != 3) return 13;
-  assert(std::string(buffer, 3) == "try");
+  assert(std::memcmp(buffer, "try", 3) == 0);
   if (server.try_send_to("loop", 4, client_addr) != 4) return 14;
   client.readable().await();
   if (client.try_recv(buffer, sizeof(buffer)) != 4) return 15;
-  assert(std::string(buffer, 4) == "loop");
+  assert(std::memcmp(buffer, "loop", 4) == 0);
 
   client.close();
   assert(!client.is_open());

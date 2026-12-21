@@ -20,6 +20,7 @@
 #define XPP_HTTP_METHOD_H
 
 #include <cstdint>
+#include <cstring>
 
 #include <xpp/option.h>
 #include <xpp/string.h>
@@ -31,16 +32,14 @@ namespace _ {
 
 /// ASCII case-insensitive comparison against a lowercase reference token.
 /// Accepts "GET", "get", "Get". Only ASCII letters are folded.
-inline bool eq_ci_ascii(const char *p, size_t n, const char *lower_token) {
-  // lower_token is a lowercase literal like "get"; strlen gives its length.
-  size_t i = 0;
-  for (; i < n; ++i) {
+template <size_t N> inline bool eq_ci_ascii(const char *p, size_t n, const char (&lower_token)[N]) {
+  if (n != N - 1) return false;
+  for (size_t i = 0; i < n; ++i) {
     char c = p[i];
     if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     if (c != lower_token[i]) return false;
   }
-  // Must have consumed exactly the token — no prefix matches.
-  return lower_token[i] == '\0';
+  return true;
 }
 
 } // namespace _
@@ -92,12 +91,8 @@ constexpr Value Connect = Value::Connect;
  * "GET" / "get" / "Get" → Method::Get. Unknown tokens return None.
  * Non-ASCII bytes always return None.
  */
-inline Option<Value> from_string(const String &s) noexcept {
-  const char *p = reinterpret_cast<const char *>(s.as_bytes().data());
-  size_t      n = s.len();
-
-  // RFC 9110 method tokens are case-sensitive, but servers and proxies
-  // commonly receive mixed case; accepting it here matches reqwest/hyper.
+inline Option<Value> from_string(const char *p, size_t n) noexcept {
+  if (!p) return none;
   if (_::eq_ci_ascii(p, n, "get")) return Value::Get;
   if (_::eq_ci_ascii(p, n, "post")) return Value::Post;
   if (_::eq_ci_ascii(p, n, "put")) return Value::Put;
@@ -108,6 +103,14 @@ inline Option<Value> from_string(const String &s) noexcept {
   if (_::eq_ci_ascii(p, n, "trace")) return Value::Trace;
   if (_::eq_ci_ascii(p, n, "connect")) return Value::Connect;
   return none;
+}
+
+inline Option<Value> from_string(const String &s) noexcept {
+  return from_string(reinterpret_cast<const char *>(s.as_bytes().data()), s.len());
+}
+
+inline Option<Value> from_string(const char *s) noexcept {
+  return from_string(s, s ? std::strlen(s) : 0);
 }
 
 } // namespace Method

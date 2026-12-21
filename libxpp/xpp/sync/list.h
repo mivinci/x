@@ -22,12 +22,16 @@
 
 #include <cstddef>
 #include <limits>
-#include <memory>
+#include <new>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
-#include <xpp/loom/internal.h>
+#include <xpp/arena.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
+#include <xpp/promise_allocator.h>
+#include <xpp/sys/internal.h>
 
 namespace xpp {
 namespace sync {
@@ -52,26 +56,39 @@ namespace _ {
  */
 template <class T> struct Core {
   struct Slot {
-    loom::_::Atomic<bool> ready{false}; ///< Set by producer when write completes.
+    sys::_::Atomic<bool>  ready{false}; ///< Set by producer when write completes.
     Option<T>             data;         ///< Empty slots need no default-constructed T.
   };
 
+  Own<void>               m_storage; ///< Original allocation before alignment.
   Slot                   *m_buf;     ///< Pre-allocated slot array.
   size_t                  m_cap;     ///< Maximum number of in-flight values.
-  loom::_::Atomic<size_t> m_wpos{0}; ///< Next write position (CAS'd by producers).
+  sys::_::Atomic<size_t>  m_wpos{0}; ///< Next write position (CAS'd by producers).
   // Closing and reserving a slot must be ordered by a single CAS. An
   // admitted writer keeps the queue non-empty until its slot is read.
   static constexpr size_t Closed = size_t(1) << (std::numeric_limits<size_t>::digits - 1);
-  loom::_::Atomic<size_t> m_count{0}; // reserved slots plus the closed bit
+  sys::_::Atomic<size_t>  m_count{0}; // reserved slots plus the closed bit
 
   size_t count() const {
     return m_count.load(std::memory_order_acquire) & ~Closed;
   }
 
   /** @brief Allocate and default-construct `cap` slots. */
-  Core(size_t cap) : m_buf(new Slot[cap]), m_cap(cap) {}
+  Core(size_t cap) : m_cap(cap) {
+    // Atomic slots cannot move. Construct one fixed array in storage with
+    // enough padding for extended alignment even with C++11 operator new.
+    const size_t extra = alignof(Slot) > alignof(std::max_align_t) ? alignof(Slot) - 1 : 0;
+    if (cap > (std::numeric_limits<size_t>::max() - extra) / sizeof(Slot))
+      throw std::bad_array_new_length();
+    auto block = GlobalAllocator{}.allocate(Layout::array(cap * sizeof(Slot) + extra, 1));
+    if (block.is_err()) throw std::bad_alloc();
+    m_storage.reset(block.unwrap().data());
+    auto *start = xpp::_::align_up(static_cast<char *>(m_storage.get()), alignof(Slot));
+    m_buf       = ::new (start) Slot[cap];
+  }
   ~Core() {
-    delete[] m_buf;
+    for (size_t i = m_cap; i > 0; --i)
+      m_buf[i - 1].~Slot();
   }
 };
 
@@ -261,22 +278,22 @@ template <class T> struct UnboundedCore {
     /* Atomic: producers release-store `next` to publish a node (the
      * consumer acquire-loads it in try_pop) — a plain pointer here is
      * a data race under cross-thread use. */
-    loom::_::Atomic<Node *> next{nullptr}; ///< Next node in the list.
+    sys::_::Atomic<Node *>  next{nullptr}; ///< Next node in the list.
     T                       data;          ///< Stored value.
 
-    explicit Node(T v) : data(std::move(v)) {}
+    explicit Node(T &&v) : data(std::move(v)) {}
   };
 
-  loom::_::Atomic<Node *> m_head{nullptr}; ///< First node (consumer reads).
-  loom::_::Atomic<Node *> m_tail{nullptr}; ///< Last node (producers append).
+  // Pair the aligned allocation used by JoinSet with its matching deleter.
+  using OwnedNode = Own<Node, xpp::_::PromiseNodeAllocator>;
+
+  sys::_::Atomic<Node *> m_head{nullptr}; ///< First node (consumer reads).
+  sys::_::Atomic<Node *> m_tail{nullptr}; ///< Last node (producers append).
 
   ~UnboundedCore() {
-    Node *n = m_head.load(std::memory_order_relaxed);
-    while (n) {
-      Node *next = n->next.load(std::memory_order_acquire);
-      delete n;
-      n = next;
-    }
+    OwnedNode node(m_head.load(std::memory_order_relaxed));
+    while (node)
+      node.reset(node->next.load(std::memory_order_acquire));
   }
 };
 
@@ -308,8 +325,8 @@ public:
    * @param value The value to enqueue.
    */
   void push(T value) {
-    auto *node = new typename UnboundedCore<T>::Node(std::move(value));
-    node->next.store(nullptr, std::memory_order_relaxed);
+    using Node = typename UnboundedCore<T>::Node;
+    auto *node = xpp::_::promise::allocate<Node>(nullptr, std::move(value));
 
     auto *old_tail = m_core->m_tail.exchange(node, std::memory_order_acq_rel);
     if (old_tail) {
@@ -372,7 +389,7 @@ public:
       m_core->m_head.store(next, std::memory_order_release);
     }
 
-    std::unique_ptr<typename UnboundedCore<T>::Node> removed(head);
+    typename UnboundedCore<T>::OwnedNode removed(head);
     return xpp::some(std::move(removed->data));
   }
 

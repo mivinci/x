@@ -18,12 +18,12 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/option.h>
+#include <xpp/vec.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
 
@@ -204,11 +204,10 @@ TEST_F(ArcTrackerTest, ClonesAndDropsAcrossThreadsDoNotLeak) {
 
   {
     xpp::Arc<Tracker>        root = xpp::Arc<Tracker>::make(0);
-    std::vector<std::thread> ts;
-    ts.reserve(k_threads);
+    xpp::Vec<std::thread>    ts(k_threads);
 
     for (int i = 0; i < k_threads; ++i) {
-      ts.emplace_back([root]() {
+      ts.push(std::thread([root]() {
         // Each thread takes a copy on entry, then clones & drops in a
         // loop. If any drop/clone races corrupt the count, total
         // alive Trackers at the end won't be 1.
@@ -216,7 +215,7 @@ TEST_F(ArcTrackerTest, ClonesAndDropsAcrossThreadsDoNotLeak) {
           xpp::Arc<Tracker> local = root.clone();
           (void)local; // dropped immediately
         }
-      });
+      }));
     }
     for (auto &t : ts)
       t.join();
@@ -240,17 +239,16 @@ TEST_F(ArcTrackerTest, UpgradeRacesWithLastDropEitherSomeOrNone) {
     xpp::ArcWeak<Tracker> w = xpp::Arc<Tracker>::downgrade(a);
 
     std::atomic<int>         observed_some{0};
-    std::vector<std::thread> ts;
-    ts.reserve(k_threads);
+    xpp::Vec<std::thread>    ts(k_threads);
 
     for (int i = 0; i < k_threads; ++i) {
-      ts.emplace_back([&w, &observed_some]() {
+      ts.push(std::thread([&w, &observed_some]() {
         xpp::Option<xpp::Arc<Tracker>> r = w.upgrade();
         if (r.is_some()) {
           observed_some.fetch_add(1, std::memory_order_relaxed);
           // dropped here
         }
-      });
+      }));
     }
 
     // Main thread drops the only strong reference concurrent with

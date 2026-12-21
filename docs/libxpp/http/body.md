@@ -68,7 +68,9 @@ xpp::Promise<ssize_t> count_bytes(http::Body body) {
 
 A [server handler](server.md#request-body) can consume `req.into_body()` as chunks arrive. When the 256-slot queue fills, the server waits for room before accepting more data on that request. Dropping the reader lets the server discard the remaining upload and reuse the connection. An interrupted upload reports an error after the reader drains the queued bytes.
 
-The [client](client.md#request-bodies) accepts channel bodies for uploads and exposes responses through a bounded channel. The reader skips empty chunks. The optional `on_drain` callback runs once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
+The [client](client.md#request-bodies) accepts channel bodies for uploads. Both client responses and server requests keep streaming semantics even when all bytes arrive in one chunk before the reader starts. In that case, `bytes()` can take the remaining chunk directly. Partial reads advance the same cursor. A recorded transfer error still makes `bytes()` fail.
+
+For a body created with `from_channel`, the reader skips empty chunks. The optional `on_drain` callback runs once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
 
 ## Streaming response bodies
 
@@ -102,6 +104,8 @@ http::Body make_stream() {
     return http::Body::from_channel(std::move(channel.second));
 }
 ```
+
+The server reads only as far as the response writer permits. A slow downstream peer can pause the writer, which eventually fills a bounded producer channel. When forwarding a client response directly, dropping that body also cancels an unfinished upstream transfer. See [streaming responses](server.md#streaming-responses) for framing and failure behavior.
 
 Pass the coroutine lambda itself to `spawn`. The task then owns its captures through suspension. A named coroutine taking the sender by value also keeps it in the frame. See [Coroutine lifetimes](../promise/coroutine.md).
 

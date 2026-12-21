@@ -41,10 +41,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/loom/internal.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/list.h>
+#include <xpp/sys/internal.h>
 
 namespace xpp {
 namespace sync {
@@ -84,7 +84,7 @@ template <class T> class SendPromiseNode; // fwd — parks in Chan's writer FIFO
 class ReceiveGuard {
 public:
   ReceiveGuard() = default;
-  explicit ReceiveGuard(loom::_::Atomic<bool> &active) {
+  explicit ReceiveGuard(sys::_::Atomic<bool> &active) {
     acquire(active);
   }
   ReceiveGuard(const ReceiveGuard &)            = delete;
@@ -93,7 +93,7 @@ public:
     release();
   }
 
-  void acquire(loom::_::Atomic<bool> &active) {
+  void acquire(sys::_::Atomic<bool> &active) {
     if (m_active) return; // Resuming the pending receive.
     if (active.exchange(true, std::memory_order_acquire))
       throw std::logic_error("mpsc receiver already has an active receive");
@@ -106,7 +106,7 @@ public:
   }
 
 private:
-  loom::_::Atomic<bool> *m_active = nullptr;
+  sys::_::Atomic<bool> *m_active = nullptr;
 };
 
 // Pending receive nodes and the public receiver both own the read end.
@@ -160,18 +160,18 @@ template <class T> struct Chan {
   list::Rx<T> m_rx;
 
   /// Parked-receiver wake slot (see AtomicPromiseWaker).
-  loom::_::Atomic<bool> m_receiving{false};
+  sys::_::Atomic<bool>  m_receiving{false};
   AtomicPromiseWaker    m_rx_waker;
 
   /// Suspended senders (buffer full): intrusive doubly-linked FIFO.
   /// All guarded by m_tx_mtx.
-  loom::_::Mutex               m_tx_mtx;
+  sys::_::Mutex                m_tx_mtx;
   SendPromiseNode<T>          *m_tx_head = nullptr;
   SendPromiseNode<T>          *m_tx_tail = nullptr;
-  xpp::loom::_::Atomic<size_t> m_tx_waiter_count{0};
+  xpp::sys::_::Atomic<size_t>  m_tx_waiter_count{0};
 
-  xpp::loom::_::Atomic<size_t> m_sender_count{1};
-  xpp::loom::_::Atomic<size_t> m_receiver_count{1};
+  xpp::sys::_::Atomic<size_t> m_sender_count{1};
+  xpp::sys::_::Atomic<size_t> m_receiver_count{1};
 
   Chan(list::Tx<T> tx, list::Rx<T> rx) : m_tx(std::move(tx)), m_rx(std::move(rx)) {}
 
@@ -183,7 +183,7 @@ template <class T> struct Chan {
     return closed() && m_rx.empty();
   }
 
-  bool try_push(T &value, loom::_::Lock *held = nullptr) {
+  bool try_push(T &value, sys::_::Lock *held = nullptr) {
     try {
       return m_tx.try_push(value);
     } catch (...) {
@@ -218,7 +218,7 @@ template <class T> struct Chan {
     if (m_tx_waiter_count.load() == 0) return false;
     Option<PromiseWaker> wake;
     {
-      loom::_::Lock g(m_tx_mtx);
+      sys::_::Lock  g(m_tx_mtx);
       auto         *writer = m_tx_head;
       if (!writer) return false;
       writer->unregister_locked();
@@ -295,7 +295,7 @@ public:
 
   ~SendPromiseNode() {
     if (!m_waiting) return;
-    loom::_::Lock g(m_chan->m_tx_mtx);
+    sys::_::Lock g(m_chan->m_tx_mtx);
     if (m_waker) {
       unregister_locked();
     } else if (!m_chan->closed()) {
@@ -315,7 +315,7 @@ public:
       return Option<Void>(Void{});
     }
 
-    loom::_::Lock g(m_chan->m_tx_mtx);
+    sys::_::Lock g(m_chan->m_tx_mtx);
     // Publish the waiter before the final capacity check. The paired
     // sequence on pop frees capacity before checking the waiter count.
     // Sequential consistency prevents both sides from missing each other.
@@ -552,15 +552,15 @@ template <class T> struct UnboundedChan {
   list::UnboundedTx<T> m_tx;
   list::UnboundedRx<T> m_rx;
 
-  loom::_::Atomic<bool> m_receiving{false};
+  sys::_::Atomic<bool>  m_receiving{false};
   AtomicPromiseWaker    m_rx_waker;
 
-  xpp::loom::_::Atomic<size_t> m_sender_count{1};
-  xpp::loom::_::Atomic<size_t> m_receiver_count{1};
+  xpp::sys::_::Atomic<size_t> m_sender_count{1};
+  xpp::sys::_::Atomic<size_t> m_receiver_count{1};
 
   // Bit zero closes admission. Each accepted producer holds two units
   // until its node is fully linked, including while constructing T.
-  xpp::loom::_::Atomic<size_t> m_writers{0};
+  xpp::sys::_::Atomic<size_t> m_writers{0};
 
   UnboundedChan(list::UnboundedTx<T> tx, list::UnboundedRx<T> rx)
       : m_tx(std::move(tx)), m_rx(std::move(rx)) {}

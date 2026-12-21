@@ -15,7 +15,7 @@
 #ifndef XPP_HTTP_ERROR_H
 #define XPP_HTTP_ERROR_H
 
-#include <string>
+#include <cstdio>
 
 #include <xpp/http/status.h>
 #include <xpp/option.h>
@@ -129,13 +129,13 @@ public:
    */
   String to_string() const {
     String s = String::from_utf8(kind_name(m_kind)).unwrap();
-    s.push_str(String::from_utf8(": ").unwrap());
+    s.push_str(": ");
     s.push_str(m_message);
     if (m_status.is_some()) {
-      s.push_str(String::from_utf8(" (status ").unwrap());
-      s.push_str(String::from_utf8(std::to_string(static_cast<uint16_t>(m_status.unwrap())).c_str())
-                   .unwrap());
-      s.push_str(String::from_utf8(")").unwrap());
+      char suffix[24];
+      std::snprintf(suffix, sizeof(suffix), " (status %u)",
+                    static_cast<unsigned>(m_status.unwrap()));
+      s.push_str(suffix);
     }
     return s;
   }

@@ -16,7 +16,7 @@ Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver
 
 4. **Streaming Request Body** — Request body chunks arrive via `on_data`; the request is complete when `on_done` fires. There is no `body`/`body_len` field on `xHttpCtx` and no `max_body_size` limit — the application decides how much to buffer.
 
-5. **Responses** — Call `xHttpCtxSend` once or use `xHttpCtxWrite` followed by `xHttpCtxEndStream`. An asynchronous handler can do this later on the same loop.
+5. **Responses** — Call `xHttpCtxSend` once or stream chunks with `xHttpCtxTryWrite` and finish with `xHttpCtxEndStream`. An asynchronous handler can do this later on the same loop.
 
 6. **Request limits** — The default header budget is 8 KiB per request. An oversized request receives 431. An idle connection closes after 60 seconds by default.
 
@@ -65,7 +65,7 @@ graph TD
     STREAM --> RESOLVER
     RESOLVER --> MUX
     MUX -->|"first match"| HANDLER
-    HANDLER -->|"xHttpCtxSend / xHttpCtxWrite"| STREAM
+    HANDLER -->|"xHttpCtxSend / xHttpCtxTryWrite"| STREAM
     STREAM -->|"H1: xIOBuffer / H2: nghttp2 frames"| CONN
     CONN --> SOCK
     SOCK --> LOOP
@@ -201,12 +201,26 @@ Save the context in per-request state during `on_request`. Each accepted chunk i
 | `xHttpCtxSetHeader` | `xErrno xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value)` | Add a response header. Call before `Send` or the first `Write`. |
 | `xHttpCtxSend` | `xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len)` | Send a complete response (status + headers + body). Mutually exclusive with `Write`. May only be called once. |
 | `xHttpCtxWrite` | `xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len)` | Start or extend a streaming response. The first call writes the headers. |
+| `xHttpCtxTryWrite` | `xErrno xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHttpDoneFunc ready, void *arg)` | Accept a whole chunk or register a one-shot callback for capacity. |
+| `xHttpCtxAbortStream` | `xErrno xHttpCtxAbortStream(xHttpCtx *ctx)` | Stop a failed stream, including a writer waiting for capacity. |
 | `xHttpCtxEndStream` | `xErrno xHttpCtxEndStream(xHttpCtx *ctx)` | Finish a streaming response after the last write. |
 | `xHttpCtxSetUser` | `xErrno xHttpCtxSetUser(xHttpCtx *ctx, void *user)` | Set the per-request argument passed to `on_data` and `on_done`. |
 | `xHttpCtxUser` | `void *xHttpCtxUser(xHttpCtx *ctx)` | Retrieve the per-request argument. `on_close` receives the route argument. |
 | `xHttpCtxParam` | `const char *xHttpCtxParam(xHttpCtx *ctx, const char *name, size_t *len)` | Look up a path parameter by name. Returns a pointer (NOT NUL-terminated) and sets `*len`, or NULL if not found. |
 
 An accepted write may still be buffered. A permanent transport error during the call returns `xErrno_SysError` and closes the connection. A later write failure also closes it and releases the request through `on_close`. The drain callback reports that all HTTP connections have closed. It cannot confirm delivery to a peer that disconnected.
+
+### Response flow control
+
+Use `xHttpCtxTryWrite` on the server loop for each chunk of a streaming response. Supply a non-null `ready(ctx, arg)` callback. Let the server set the framing headers. The write checks the connection buffer and the current stream's pending buffer before accepting the chunk. The 64 KiB threshold applies to each buffer separately. An accepted chunk can take a buffer past the threshold, so choose bounded chunk sizes.
+
+| Return value | Producer action |
+| --- | --- |
+| `xErrno_Ok` | Advance by the whole chunk. Its input storage can be reused. |
+| `xErrno_Again` | Keep the current bytes and pause the producer. Retry the same chunk when `ready` runs. |
+| `xErrno_Busy` | A previous callback is still armed. Wait for that callback before another write or end. |
+
+The callback is disarmed before invocation, so a retry can register a new wait. Closing the request cancels the wait. Use `on_close` to release pending producer state. Finish a successful stream with `xHttpCtxEndStream`. If the source fails after streaming starts, `xHttpCtxAbortStream` closes the HTTP/1 connection or resets the affected HTTP/2 stream. It can invoke `on_close` synchronously. Release all references to the context on success.
 
 ### TLS Configuration
 
@@ -663,7 +677,7 @@ For an HTTP/1.1 response, `xHttpCtxSend()` writes the following fields in order.
 6. Body is appended.
 7. `xHttpConnTryFlush()` attempts an immediate write through the transport. On `EAGAIN`, the loop resumes the write when the socket becomes writable.
 
-The first `xHttpCtxWrite()` sends the status and headers. HTTP/1.1 streams send raw bytes and signal the end with connection close. HTTP/2 streams use DATA frames. Finish both with `xHttpCtxEndStream()`.
+Choose a single writing API per response. `xHttpCtxTryWrite` uses chunked framing on HTTP/1.1 and permits connection reuse. HTTP/1.0 uses connection close as the delimiter. The original `xHttpCtxWrite` sends raw HTTP/1 bytes and closes the connection at the end. Both APIs use DATA frames on HTTP/2. Finish a successful stream with `xHttpCtxEndStream()`.
 
 ### Keep-Alive & Pipelining
 

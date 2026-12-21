@@ -1,0 +1,120 @@
+# JoinSet and Semaphore
+
+[← Promise](./)
+
+Use `xpp::JoinSet<T>` to collect independently scheduled tasks in completion order. Use `xpp::sync::Semaphore` to limit how many operations run at once. A group can contain more tasks than there are permits.
+
+## Collect tasks in completion order
+
+Include `<xpp/join_set.h>`. A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.
+
+- `spawn(fn)` queues a task on the current loop. `spawn_on(executor, fn)` selects its loop explicitly. Both return `void`. Create loop-bound operations inside the callable.
+- `join_next()` returns `Promise<Option<T>>` or `Promise<Option<xpp::Void>>` for `void`. It takes the oldest queued completion, waits if only running tasks remain, and returns `None` for an empty set. The FIFO follows publication order. Across threads, either producer can publish first.
+- `size()` counts running tasks and uncollected completions. You can add tasks while draining the set or reuse it after `empty()` becomes true.
+
+In this C++11 example the first task waits for a signal, so the second result arrives first. A zero-duration [timeout](timers.md#apply-a-timeout) checks for a completion and releases the pending wait. Both tasks remain available to join.
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/join_set.h>
+#include <xpp/promise_combinators.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto signal = xpp::async<int>();
+    xpp::JoinSet<int> jobs;
+    jobs.spawn([&signal] { return std::move(signal.first); });
+    jobs.spawn([] { return 2; });
+
+    auto check = xpp::timeout(0, jobs.join_next()).await();
+    assert(!check && jobs.size() == 2);
+    auto first = jobs.join_next().await();
+    assert(first && first.unwrap() == 2);
+    signal.second.resolve(1);
+    auto second = jobs.join_next().await();
+    assert(second && second.unwrap() == 1 && jobs.empty());
+}
+```
+
+Use one consumer. Polling another `join_next()` while one wait is pending raises `std::logic_error`. Dropping a pending wait removes just that waiter. If publication races with the drop, the set retains the completion for the next call. With `timeout(ms, jobs.join_next())`, the outer `None` means expiry and `Some(None)` means an empty set.
+
+## Cancellation and errors
+
+`abort_all()` requests cooperative cancellation of every unfinished task. It preserves queued results and allows further submissions. Keep joining to observe each exit. An active poll can complete before cancellation takes effect.
+
+Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. The owner loops perform cleanup. Give tasks ownership of data they may still need. Dropping an ordinary [join promise](executor.md#join-detach-and-abort) detaches the task.
+
+For expected errors, use [`JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
+
+## Limit concurrency with a semaphore
+
+Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit count. Zero raises `std::invalid_argument`. Copies share the same pool, including across worker loops.
+
+In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the operation inside `fn` so admission controls when it starts. Here four tasks share two permits, with each permit held until its timer and continuation finish.
+
+```cpp
+#include <cassert>
+
+#include <xpp/join_set.h>
+#include <xpp/sync/semaphore.h>
+
+int main() {
+    xpp::Runtime runtime(2);
+    xpp::sync::Semaphore slots(2);
+    xpp::JoinSet<int> jobs;
+    for (int i = 1; i <= 4; ++i) {
+        jobs.spawn_on(runtime.executor(), [slots, i] {
+            return slots.with_permit([i] {
+                return xpp::after(1).then([i] { return i; });
+            });
+        });
+    }
+
+    int sum = 0;
+    while (auto next = jobs.join_next().await()) sum += next.unwrap();
+    assert(sum == 10 && slots.available_permits() == 2);
+}
+```
+
+`with_permit` accepts a [move-only callback](executor.md#move-only-callbacks) returning an owned value, `void` or a promise of either. It holds the permit through the returned promise and releases it before an outer `.then()` runs. On failure or drop it destroys the guarded operation before returning the permit. A separately spawned task or running worker can outlive that scope.
+
+Place `timeout` around `slots.with_permit(fn)` to include time spent waiting for a slot. If the wait expires before admission, `fn` never runs. Return `timeout(ms, operation)` from inside `fn` to start the timeout after admission.
+
+## Permit ownership and FIFO order
+
+- `acquire()` returns a lazy `Promise<Semaphore::Permit>`. Its first poll takes a free permit or joins the FIFO queue. Constructing the promise reserves nothing.
+- `try_acquire()` immediately returns an `Option<Semaphore::Permit>`. `available_permits()` is a snapshot of free slots.
+- Releasing a permit reserves it for the oldest waiter before waking that waiter. A concurrent `try_acquire()` can take only unreserved capacity. Dropping a queued acquisition removes it. Dropping a selected acquisition before its next poll hands the reservation to the next waiter or restores it to the pool.
+
+### Hold a permit across suspension (C++20)
+
+A move-only `Permit` returns its slot on destruction. Keep it in a coroutine local to cover several awaits. Leaving the block or destroying the suspended frame releases it. Here the task owns a coroutine lambda with a move-only capture. The input and permit both survive the timer wait.
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/join_set.h>
+#include <xpp/own.h>
+#include <xpp/sync/semaphore.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    xpp::sync::Semaphore slots(1);
+    xpp::JoinSet<int> jobs;
+    xpp::Own<int> input(new int(42));
+    jobs.spawn([slots, value = std::move(input)]() -> xpp::Promise<int> {
+        auto permit = co_await slots.acquire();
+        co_await xpp::after(1);
+        assert(!slots.try_acquire());
+        co_return *value;
+    });
+    auto result = jobs.join_next().await();
+    assert(result && result.unwrap() == 42);
+    assert(slots.available_permits() == 1);
+}
+```

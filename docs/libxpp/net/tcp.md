@@ -23,7 +23,7 @@ Check an `Err` before calling `unwrap()` in retryable code. Coroutine examples b
 | `connect(const char*, tls = none)` | `Promise<io::Result<TcpStream>>` | Parse an IP literal or let the C connector resolve a hostname and try the addresses in order. |
 | `connect(SocketAddr, tls = none)` | `Promise<io::Result<TcpStream>>` | Connect by address without another DNS lookup. IPv4 and IPv6 are supported by libx. |
 | `read(buf, len)` | `Promise<ssize_t>` | Wait on the read direction and call `xTcpConnRecv()`. Returns bytes, `0` on EOF, or `-1` on failure. |
-| `write(buf, len)` | `Promise<ssize_t>` | Wait on the write direction and call `xTcpConnSend()`. May return a short write; callers requiring all bytes must loop. |
+| `write(buf, len)` | `Promise<ssize_t>` | Wait on the write direction and call `xTcpConnSend()`. May complete with a short count. Use [write_all](../io/utils.md#exact-transfers) to send a full buffer. |
 | `try_read(buf, len)` | `ssize_t` | Non-blocking `xTcpConnRecv()`; `-1`/`EAGAIN` when no data is ready. |
 | `try_write(buf, len)` | `ssize_t` | Non-blocking `xTcpConnSend()`; `-1`/`EAGAIN` when the send buffer is full. |
 | `peek(buf, len)` | `Promise<ssize_t>` | Plain TCP only: wait on readability and call `recv(fd, ..., MSG_PEEK)`. TLS transports report `-1` with `EOPNOTSUPP`. |
@@ -106,10 +106,11 @@ This standalone program binds loopback port `0` (the OS chooses a free port), ac
 ```cpp
 #include <cassert>
 #include <cstddef>
-#include <string>
+#include <cstring>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
@@ -140,23 +141,11 @@ int main() {
   if (server.peek(&byte, 1).await() != 1 || byte != 'q') return 5;
   if (server.try_read(&byte, 1) != 1 || byte != 'q') return 6;
 
-  // A send loop handles short writes.
-  std::string message = "tcp-loopback";
-  std::size_t sent = 0;
-  while (sent < message.size()) {
-    ssize_t n = client.write(message.data() + sent, message.size() - sent).await();
-    if (n <= 0) return 7;
-    sent += static_cast<std::size_t>(n);
-  }
-
-  std::string received;
-  char buffer[64];
-  while (received.size() < message.size()) {
-    ssize_t n = server.read(buffer, sizeof(buffer)).await();
-    if (n <= 0) return 8;
-    received.append(buffer, static_cast<std::size_t>(n));
-  }
-  assert(received == message);
+  const char message[] = "tcp-loopback";
+  char received[sizeof(message) - 1];
+  if (xpp::io::write_all(client, message, sizeof(received)).await().is_err()) return 7;
+  if (xpp::io::read_exact(server, received, sizeof(received)).await().is_err()) return 8;
+  assert(std::memcmp(received, message, sizeof(received)) == 0);
   assert(client.local_addr().unwrap().port() != 0);
   assert(server.peer_addr().unwrap().port() == client.local_addr().unwrap().port());
 
@@ -172,24 +161,20 @@ int main() {
 ## Coroutine examples (C++20)
 
 ```cpp
+#include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 
-xpp::Promise<void> echo_one(xpp::net::TcpListener& listener) {
+xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpListener& listener) {
   auto accepted = co_await listener.accept();
   xpp::net::TcpStream server = std::move(accepted.first);
   char buffer[64];
-  ssize_t n = co_await server.read(buffer, sizeof(buffer));
-  if (n <= 0) co_return;
-  std::size_t sent = 0;
-  while (sent < static_cast<std::size_t>(n)) {
-    ssize_t written = co_await server.write(buffer + sent, static_cast<std::size_t>(n) - sent);
-    if (written <= 0) co_return;
-    sent += static_cast<std::size_t>(written);
-  }
+  auto input = co_await xpp::io::read_exact(server, buffer, sizeof(buffer));
+  if (input.is_err()) co_return input;
+  co_return co_await xpp::io::write_all(server, buffer, sizeof(buffer));
 }
 ```
 
-`co_await` on a `Promise<io::Result<T>>` yields the `Result`, not `T`; unwrap it explicitly. Asynchronous contexts must not call blocking `.await()`; use `co_await` in a C++20 coroutine, or schedule an `xpp::fiber` where an independent stack is appropriate.
+This coroutine echoes one 64-byte frame. `co_await` yields `io::Result<T>` for each fallible operation. Check the result before accessing its value. A short frame followed by EOF yields `UnexpectedEof`.
 
 ## Implementation notes
 

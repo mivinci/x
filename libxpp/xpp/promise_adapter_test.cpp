@@ -9,17 +9,39 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/promise_test_helper.h>
+#include <xpp/result.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────── PromiseResolver tests ───────────────────── */
+
+TEST(PromiseResolverTest, ThrowingResultMoveReachesTheWaiter) {
+  struct Failure {};
+  struct Payload {
+    Payload()                = default;
+    Payload(const Payload &) = default;
+    Payload(Payload &&) {
+      throw Failure{};
+    }
+  };
+  using Value = Result<Payload, int>;
+  static_assert(!std::is_nothrow_move_constructible<Value>::value, "payload can throw");
+  static_assert(std::is_nothrow_move_constructible<Result<int, int>>::value, "ordinary values");
+  auto    pair = async<Value>();
+  Payload original;
+  Value   result(ok, original);
+  pair.second.resolve(std::move(result));
+  EXPECT_THROW(pair.first.await(), Failure);
+}
 
 TEST(PromiseResolverTest, ResolveBeforeWait) {
   EventLoop loop;
@@ -138,3 +160,6 @@ TEST(PromiseAdaptTest, CustomAdapter) {
   }
   EXPECT_EQ(CountingAdapter::destruct_count, 1);
 }
+
+} // namespace
+} // namespace xpp

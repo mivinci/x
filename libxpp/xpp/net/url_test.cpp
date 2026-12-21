@@ -14,6 +14,18 @@
 using xpp::net::Url;
 using xpp::net::UrlParseError;
 
+TEST(UrlTest, AcceptsOwnedTextAndRejectsEmbeddedNul) {
+  auto parsed = Url::parse(xpp::String::from_utf8("https://example.com/a").unwrap());
+  ASSERT_TRUE(parsed.is_ok());
+  EXPECT_EQ(parsed.unwrap().path(), "/a");
+  const char raw[] = "https://example.com/a\0b";
+  auto       text  = xpp::String::from_utf8(raw, sizeof(raw) - 1).unwrap();
+  EXPECT_EQ(Url::parse(text).unwrap_err(), UrlParseError::InvalidFormat);
+  EXPECT_EQ(Url::parse(std::string(raw, sizeof(raw) - 1)).unwrap_err(),
+            UrlParseError::InvalidFormat);
+  EXPECT_EQ(Url::parse(xpp::String()).unwrap_err(), UrlParseError::Empty);
+}
+
 TEST(UrlTest, ParseValidUrl) {
   auto r = Url::parse("https://example.com:8080/path?q=1");
   ASSERT_TRUE(r.is_ok());

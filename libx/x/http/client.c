@@ -190,7 +190,24 @@ static void drive_client(struct xHttpClient_ *c, curl_socket_t fd, int events) {
 
 /* ── Oneshot HTTP request handlers ─────────────────────────────────────── */
 
+/* Some libcurl versions report CURLE_SEND_ERROR when sending an empty
+ * END_STREAM closes an HTTP/2 stream whose reply arrived first. Accept
+ * only an upload EOF and a response of exactly the declared size. */
+static int completed_early_reply(struct xHttpReq_ *req) {
+  long       version  = 0;
+  curl_off_t expected = -1, received = 0;
+  return req->upload_eof_after_response &&
+         curl_easy_getinfo(req->easy, CURLINFO_HTTP_VERSION, &version) == CURLE_OK &&
+         version == CURL_HTTP_VERSION_2_0 &&
+         curl_easy_getinfo(req->easy, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected) == CURLE_OK &&
+         expected > 0 &&
+         curl_easy_getinfo(req->easy, CURLINFO_SIZE_DOWNLOAD_T, &received) == CURLE_OK &&
+         received == expected;
+}
+
 static void oneshot_on_done(struct xHttpReq_ *req, CURLcode result) {
+  if (result == CURLE_SEND_ERROR && completed_early_reply(req)) result = CURLE_OK;
+
   /* If on_response hasn't been called yet (no body or error), call it now.
    * Ignore the return value since the transfer is already complete. */
   if (!req->headers_done) {
