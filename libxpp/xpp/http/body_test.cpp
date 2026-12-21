@@ -17,8 +17,9 @@
 #include <xpp/promise.h>
 #include <xpp/sync/mpsc.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Empty kind
@@ -76,19 +77,27 @@ Promise<void> do_once_slices_when_buffer_smaller() {
 
   ssize_t n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "0123");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "0123", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "4567");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "4567", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "89ab");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "89ab", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "cdef");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "cdef", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 0); // EOF
@@ -163,15 +172,21 @@ Promise<void> do_channel_multiple_chunks() {
   char    buf[64];
   ssize_t n = co_await b.read(buf, sizeof(buf));
   EXPECT_EQ(n, 3);
-  EXPECT_EQ(std::string(buf, 3), "AAA");
+  if (n == 3) {
+    EXPECT_EQ(std::memcmp(buf, "AAA", 3), 0);
+  }
 
   n = co_await b.read(buf, sizeof(buf));
   EXPECT_EQ(n, 3);
-  EXPECT_EQ(std::string(buf, 3), "BBB");
+  if (n == 3) {
+    EXPECT_EQ(std::memcmp(buf, "BBB", 3), 0);
+  }
 
   n = co_await b.read(buf, sizeof(buf));
   EXPECT_EQ(n, 2);
-  EXPECT_EQ(std::string(buf, 2), "CC");
+  if (n == 2) {
+    EXPECT_EQ(std::memcmp(buf, "CC", 2), 0);
+  }
 
   n = co_await b.read(buf, sizeof(buf));
   EXPECT_EQ(n, 0); // EOF
@@ -196,20 +211,28 @@ Promise<void> do_channel_slices_oversized_chunk() {
   // The first read pulls the 16-byte chunk, returns 4, keeps 12 as m_pending.
   ssize_t n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "0123");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "0123", 4), 0);
+  }
 
   // Next 3 reads drain the pending slice.
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "4567");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "4567", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "89ab");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "89ab", 4), 0);
+  }
 
   n = co_await b.read(buf, 4);
   EXPECT_EQ(n, 4);
-  EXPECT_EQ(std::string(buf, 4), "cdef");
+  if (n == 4) {
+    EXPECT_EQ(std::memcmp(buf, "cdef", 4), 0);
+  }
 
   // Now pending is drained. Next read pulls from the channel, which is closed → 0.
   n = co_await b.read(buf, 4);
@@ -365,3 +388,7 @@ Promise<void> do_body_composes_with_io_copy() {
   co_return;
 }
 #endif
+
+} // namespace
+} // namespace http
+} // namespace xpp

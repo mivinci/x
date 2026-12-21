@@ -17,12 +17,14 @@
 #define XPP_PROMISE_ADAPTER_WORK_H
 
 #include <exception>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/loom/mutex.h>
+#include <xpp/own.h>
 #include <xpp/promise_adapter.h>
+#include <xpp/promise_allocator.h>
 
 #include <x/base/event.h>
 
@@ -41,20 +43,24 @@ namespace _ {
  */
 template <class T, class Func> class WorkAdapter {
 public:
-  WorkAdapter(PromiseResolver<T> &&r, Func &&fn) : m_handle(Arc<Handle>::make()) {
-    auto                       *ctx = new Ctx{std::move(r), std::move(fn), m_handle};
-    std::lock_guard<std::mutex> lock(m_handle->mutex);
-    m_handle->work = xWorkSubmit(nullptr, &run, &finish, &finish, ctx);
-    if (!m_handle->work) {
-      ctx->resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
-      delete ctx;
+  WorkAdapter(PromiseResolver<T> &&r, Func &&fn) : m_handle(Arc<Handle>::make(nullptr)) {
+    // Func can require extended alignment even in C++11.
+    OwnedCtx ctx(promise::allocate<Ctx>(nullptr, std::move(r), std::move(fn), m_handle));
+    {
+      auto work = m_handle->lock();
+      *work     = xWorkSubmit(nullptr, &run, &finish, &finish, ctx.get());
+      if (*work) {
+        ctx.release();
+        return;
+      }
     }
+    ctx->resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
   }
 
   ~WorkAdapter() {
     // Keep the slot from being recycled between checking it and cancelling.
-    std::lock_guard<std::mutex> lock(m_handle->mutex);
-    if (m_handle->work) xWorkCancel(m_handle->work);
+    auto work = m_handle->lock();
+    if (*work) xWorkCancel(*work);
   }
 
   WorkAdapter(const WorkAdapter &)            = delete;
@@ -63,16 +69,17 @@ public:
   WorkAdapter &operator=(WorkAdapter &&)      = delete;
 
 private:
-  struct Handle {
-    std::mutex mutex;
-    xWork      work = nullptr;
-  };
+  using Handle = loom::Mutex<xWork>;
 
   struct Ctx {
+    Ctx(PromiseResolver<T> &&r, Func &&fn, const Arc<Handle> &h)
+        : resolver(std::move(r)), func(std::move(fn)), handle(h) {}
+
     PromiseResolver<T> resolver;
     Func               func;
     Arc<Handle>        handle;
   };
+  using OwnedCtx = Own<Ctx, PromiseNodeAllocator>;
 
   static void *run(void *a) {
     auto *ctx = static_cast<Ctx *>(a);
@@ -85,12 +92,8 @@ private:
     return nullptr;
   }
   static void finish(void *a, void *) {
-    auto *ctx = static_cast<Ctx *>(a);
-    {
-      std::lock_guard<std::mutex> lock(ctx->handle->mutex);
-      ctx->handle->work = nullptr;
-    }
-    delete ctx;
+    OwnedCtx ctx(static_cast<Ctx *>(a));
+    *ctx->handle->lock() = nullptr;
   }
 
   Arc<Handle> m_handle;

@@ -91,8 +91,10 @@ template <> struct Deserialize<Person> {
 
 namespace {
 
-using namespace xpp;
-using namespace xpp::serde;
+namespace json  = xpp::serde::json;
+namespace serde = xpp::serde;
+using xpp::Option;
+using xpp::String;
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -297,8 +299,10 @@ template <> struct Deserialize<Team> {
 
 namespace {
 
-using namespace xpp;
-using namespace xpp::serde;
+namespace json  = xpp::serde::json;
+namespace serde = xpp::serde;
+using xpp::Option;
+using xpp::String;
 
 TEST(SerdeJsonTest, VecOfStructRoundTrip) {
   xpp::Vec<Person> v;

@@ -28,6 +28,10 @@
 #ifndef XPP_OWN_H
 #define XPP_OWN_H
 
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -185,6 +189,67 @@ private:
 static_assert(sizeof(Own<int>) == sizeof(int *),
               "Own<T, GlobalAllocator> must be sizeof(T*) via niche-optimized Option storage");
 
+namespace _ {
+
+// Storage held during placement construction has a layout but no live T yet.
+// Borrow the allocator until construction transfers ownership to the object.
+template <class Alloc> struct BlockDeleter {
+  Alloc *allocator;
+  Layout layout;
+
+  void deallocate(void *ptr, Layout) const noexcept {
+    allocator->deallocate(ptr, layout);
+  }
+};
+
+template <class Alloc>
+Own<void, BlockDeleter<Alloc>> own_block(Alloc &allocator, void *ptr, Layout layout) noexcept {
+  return Own<void, BlockDeleter<Alloc>>(ptr, {std::addressof(allocator), layout});
+}
+
+// Arc and Rc create their own control blocks, so they can pad the allocation
+// in C++11 without changing how Own and Box release externally allocated T's.
+template <class Inner, class Allocator> struct SharedBlock {
+#if defined(__cpp_aligned_new)
+  static constexpr bool needs_padding = false;
+#else
+  static constexpr bool needs_padding = std::is_same<Allocator, GlobalAllocator>::value &&
+                                        alignof(Inner) > alignof(std::max_align_t);
+#endif
+
+  static Layout layout() {
+    if (!needs_padding) return Layout::of<Inner>();
+    return Layout::array(sizeof(void *) + alignof(Inner) - 1 + sizeof(Inner), alignof(void *));
+  }
+
+  template <class A, class... Args> static Inner *make(A &&alloc, Args &&...args) {
+    const auto block_layout = layout();
+    auto       r            = alloc.allocate(block_layout);
+    XPP_ASSERT(r.is_ok(), "control block allocation failed");
+    auto  storage = own_block(alloc, r.unwrap().data(), block_layout);
+    void *ptr     = storage.get();
+    if (needs_padding) {
+      void  *raw   = ptr;
+      size_t space = block_layout.size - sizeof(raw);
+      ptr          = static_cast<char *>(raw) + sizeof(raw);
+      std::align(alignof(Inner), sizeof(Inner), ptr, space);
+      std::memcpy(static_cast<char *>(ptr) - sizeof(raw), &raw, sizeof(raw));
+    }
+    auto *inner = ::new (ptr) Inner(std::forward<A>(alloc), std::forward<Args>(args)...);
+    storage.release();
+    return inner;
+  }
+
+  static void deallocate(Inner *inner) noexcept {
+    Allocator alloc = std::move(inner->alloc_ref());
+    void     *raw   = inner;
+    if (needs_padding)
+      std::memcpy(&raw, reinterpret_cast<char *>(inner) - sizeof(raw), sizeof(raw));
+    alloc.deallocate(raw, layout());
+  }
+};
+
+} // namespace _
 } // namespace xpp
 
 #endif // XPP_OWN_H

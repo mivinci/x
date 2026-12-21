@@ -9,8 +9,9 @@
 #include <gtest/gtest.h>
 #include <xpp/http/error.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Error construction
@@ -163,3 +164,7 @@ TEST(ErrorToString, AllKindsHaveNames) {
     EXPECT_FALSE(s.starts_with(String::from_utf8("unknown").unwrap()));
   }
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

@@ -10,12 +10,12 @@
 
 #include "promise_coroutine.h"
 
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/executor.h>
 #include <xpp/promise.h>
 #include <xpp/promise_combinators.h>
@@ -23,7 +23,8 @@
 
 #include <x/base/event.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
 
 /* ───────────────────── Coroutine functions ───────────────────── */
 
@@ -354,21 +355,21 @@ TEST(PromiseCoroutineTest, AbortDestroysSuspendedFrameBeforeItsClosureOnOwner) {
   Runtime            runtime(1);
   auto               owner   = runtime.executor();
   auto               gate    = xpp::async<void>();
-  auto               token   = std::make_shared<int>(42);
-  std::weak_ptr<int> capture = token;
+  auto               token   = Arc<int>::make(42);
+  auto               capture = Arc<int>::downgrade(token);
   std::thread::id    destroyed_on;
   bool               capture_alive = false;
 
   auto task = owner.spawn([&, token = std::move(token)]() -> Promise<int> {
     struct Frame {
-      std::weak_ptr<int> capture;
+      ArcWeak<int>       capture;
       std::thread::id   &destroyed_on;
       bool              &capture_alive;
       ~Frame() {
         destroyed_on  = std::this_thread::get_id();
-        capture_alive = !capture.expired();
+        capture_alive = !capture.is_expired();
       }
-    } frame{token, destroyed_on, capture_alive};
+    } frame{Arc<int>::downgrade(token), destroyed_on, capture_alive};
     co_await std::move(gate.first);
     co_return *token;
   });
@@ -378,7 +379,10 @@ TEST(PromiseCoroutineTest, AbortDestroysSuspendedFrameBeforeItsClosureOnOwner) {
   EXPECT_THROW(task.join().await(), TaskCancelled);
   EXPECT_EQ(destroyed_on, thread);
   EXPECT_TRUE(capture_alive);
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
   EXPECT_FALSE(gate.second.is_pending());
   gate.second.resolve();
 }
+
+} // namespace
+} // namespace xpp

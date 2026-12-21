@@ -15,8 +15,8 @@
  *     *g = 42;          // access through guard
  *   }                    // guard drops, mutex unlocked
  *
- * This is a prototype. Future modules should adopt it first; existing
- * code (Channel, Notify, etc.) can migrate incrementally.
+ * Keep the guard scoped to the shared state transition. Release it
+ * before polling another operation or calling user code.
  */
 
 #ifndef XPP_LOOM_MUTEX_H
@@ -61,15 +61,14 @@ private:
   T                 *m_data;
   xpp::loom::_::Lock m_lock;
 
-  MutexGuard(T *data, xpp::loom::_::Mutex &m) : m_data(data), m_lock(m) {}
+  MutexGuard(T *data, _::Lock lock) : m_data(data), m_lock(std::move(lock)) {}
 };
 
 /**
  * @brief A mutual exclusion primitive that owns its data.
  *
- * @tparam T The type of protected data. No special requirements beyond
- *           what MutexGuard needs (move-constructible for try_lock via
- *           Option).
+ * @tparam T The protected data, constructed in place. Moving a guard
+ *           transfers the lock and leaves T in place.
  *
  * @see MutexGuard
  */
@@ -79,11 +78,12 @@ public:
   explicit Mutex(Args &&...args) : m_data(std::forward<Args>(args)...) {}
 
   /**
-   * @brief Acquire the mutex, blocking until available.
+   * @brief Acquire the mutex, blocking the calling thread on contention.
+   * Release the guard before suspending an asynchronous task.
    * @return A MutexGuard providing access to the protected data.
    */
   MutexGuard<T> lock() {
-    return MutexGuard<T>(&m_data, m_mutex);
+    return MutexGuard<T>(&m_data, _::Lock(m_mutex));
   }
 
   /**
@@ -91,10 +91,9 @@ public:
    * @return Some(guard) if acquired, none otherwise.
    */
   xpp::Option<MutexGuard<T>> try_lock() {
-    if (m_mutex.try_lock()) {
-      return xpp::some(MutexGuard<T>(&m_data, m_mutex));
-    }
-    return xpp::none;
+    _::Lock lock(m_mutex, std::try_to_lock);
+    if (!lock) return xpp::none;
+    return xpp::some(MutexGuard<T>(&m_data, std::move(lock)));
   }
 
 private:

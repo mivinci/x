@@ -23,7 +23,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <exception>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -34,6 +33,7 @@
 #include <xpp/net/dns.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -234,7 +234,7 @@ private:
                                                      Option<const TlsContext &> tls);
 
   explicit TcpStream(xTcpConn conn)
-      : m_async(xTcpConnSocket(conn), io::_::AsyncFdState::SocketOwner(conn, xTcpConnClose)) {}
+      : m_async(xTcpConnSocket(conn), io::_::AsyncFdState::SocketOwner(conn, {xTcpConnClose})) {}
 };
 
 /* ── TcpListener ──────────────────────────────────────────────────── */
@@ -263,9 +263,10 @@ public:
     if (owner->stopping())
       return xpp::resolve(
         io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::Other)));
-    std::unique_ptr<Impl> impl(new Impl(loop));
-    std::string           ip = addr.ip().to_string();
-    impl->listener = xTcpListenerCreate(ip.c_str(), addr.port(), nullptr, on_accept, impl.get());
+    Own<Impl>   impl(new Impl(loop));
+    _::IpText   text;
+    const char *ip = _::format_ip(text, addr.ip());
+    impl->listener = xTcpListenerCreate(ip, addr.port(), nullptr, on_accept, impl.get());
     if (!impl->listener) {
       return xpp::resolve(
         io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::Other)));
@@ -417,8 +418,8 @@ private:
     PromiseResolver<Accepted> resolver;
   };
 
-  std::unique_ptr<Impl> m_impl;
-  explicit TcpListener(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
+  Own<Impl> m_impl;
+  explicit TcpListener(Own<Impl> impl) : m_impl(std::move(impl)) {}
 
   static void on_accept(xTcpListener, xTcpConn conn, const struct sockaddr *sa, socklen_t slen,
                         void *arg) {
@@ -452,11 +453,11 @@ inline Promise<io::Result<TcpStream>> TcpStream::connect_host(const char *host, 
     return xpp::resolve(Result(xpp::err, io::Error::from_xerrno(xErrno_Cancelled)));
 
   // Reserve the promise first, then transfer resolver ownership only when
-  // xTcpConnectManaged accepts submission. A synchronous error resolves the
-  // original promise and leaves the unique_ptr to reclaim the resolver.
+  // xTcpConnectManaged accepts submission. On a synchronous error the
+  // caller resolves the original promise and reclaims the resolver.
   auto pair     = xpp::_::manual_promise<Result>(&owner);
   auto complete = [](xTcpConn conn, xErrno err, void *arg) {
-    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    Own<Resolver> resolver(static_cast<Resolver *>(arg));
     if (!resolver->is_pending()) {
       xTcpConnClose(conn);
       return;
@@ -471,11 +472,11 @@ inline Promise<io::Result<TcpStream>> TcpStream::connect_host(const char *host, 
     }
   };
   auto cancel = [](void *arg) {
-    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    Own<Resolver> resolver(static_cast<Resolver *>(arg));
     resolver->reject(std::make_exception_ptr(TaskCancelled()));
   };
-  std::unique_ptr<Resolver> resolver(new Resolver(std::move(pair.second)));
-  auto err = xTcpConnectManaged(host, port, &conf, complete, cancel, resolver.get());
+  Own<Resolver> resolver(new Resolver(std::move(pair.second)));
+  auto          err = xTcpConnectManaged(host, port, &conf, complete, cancel, resolver.get());
   if (err == xErrno_Ok)
     resolver.release();
   else
@@ -505,7 +506,9 @@ inline Promise<io::Result<TcpStream>> TcpStream::connect(const char             
 
 inline Promise<io::Result<TcpStream>> TcpStream::connect(SocketAddr                 addr,
                                                          Option<const TlsContext &> tls) {
-  return connect_host(addr.ip().to_string().c_str(), addr.port(), tls);
+  _::IpText   text;
+  const char *ip = _::format_ip(text, addr.ip());
+  return connect_host(ip, addr.port(), tls);
 }
 
 } // namespace net

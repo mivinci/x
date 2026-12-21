@@ -5,23 +5,32 @@
  *
  * promise_utils_test.cpp - Tests for xpp::try_next()
  */
-#include <memory>
+#include <initializer_list>
 #include <stdexcept>
-#include <string>
-#include <vector>
 
 #include <gtest/gtest.h>
+#include <xpp/own.h>
 #include <xpp/promise_test_helper.h>
 #include <xpp/promise_utils.h>
 #include <xpp/spawn.h>
+#include <xpp/string.h>
+#include <xpp/vec.h>
 
 #include <x/base/event.h>
 
-using namespace xpp;
+namespace xpp {
+namespace {
+
+Vec<int> integers(std::initializer_list<int> values) {
+  Vec<int> items(values.size());
+  for (int value : values)
+    items.push(value);
+  return items;
+}
 
 TEST(TryNextTest, EmptyInputFailsBeforeCallingFunction) {
   int  calls = 0;
-  auto next  = xpp::try_next(std::vector<int>(), [&](int) {
+  auto next  = xpp::try_next(Vec<int>(), [&](int) {
     ++calls;
     return xpp::resolve(Result<int, int>(err, -1));
   });
@@ -30,7 +39,7 @@ TEST(TryNextTest, EmptyInputFailsBeforeCallingFunction) {
 }
 
 TEST(TryNextTest, CopiesLvaluesAndStartsFirstAttemptImmediately) {
-  std::vector<int> items = {2, 3};
+  auto             items = integers({2, 3});
   int              calls = 0;
   auto             fn    = [&](int value) {
     ++calls;
@@ -48,11 +57,13 @@ TEST(TryNextTest, CopiesLvaluesAndStartsFirstAttemptImmediately) {
 TEST(TryNextTest, LongSequenceYieldsAndSupportsMoveOnlyResults) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  using Value          = Result<std::unique_ptr<int>, int>;
+  using Value          = Result<Own<int>, int>;
   const int attempts   = 20000;
   int       calls      = 0;
-  auto      candidates = xpp::try_next(std::vector<int>(attempts, 7), [&](int value) {
-    if (++calls == attempts) return xpp::resolve(Value(ok, std::unique_ptr<int>(new int(value))));
+  Vec<int>  values;
+  values.resize(attempts, 7);
+  auto      candidates = xpp::try_next(std::move(values), [&](int value) {
+    if (++calls == attempts) return xpp::resolve(Value(ok, Own<int>(new int(value))));
     return xpp::resolve(Value(err, calls));
   })();
   auto      trial      = xpp::spawn(std::move(candidates));
@@ -71,7 +82,7 @@ TEST(TryNextTest, FirstSucceedsImmediate) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {10, 20, 30};
+  auto             items = integers({10, 20, 30});
   int              count = 0;
 
   auto r      = xpp::try_next(std::move(items), [&](int x) -> Promise<Result<int, int>> {
@@ -87,7 +98,7 @@ TEST(TryNextTest, SecondSucceeds) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {10, 20, 30};
+  auto             items = integers({10, 20, 30});
   int              count = 0;
 
   auto r      = xpp::try_next(std::move(items), [&](int x) -> Promise<Result<int, int>> {
@@ -106,7 +117,7 @@ TEST(TryNextTest, AllFailReturnsLastError) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {10, 20, 30};
+  auto             items = integers({10, 20, 30});
   int              count = 0;
 
   auto r      = xpp::try_next(std::move(items), [&](int x) -> Promise<Result<int, int>> {
@@ -122,7 +133,7 @@ TEST(TryNextTest, SingleItemSucceeds) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {99};
+  auto items = integers({99});
 
   auto r = xpp::try_next(std::move(items), [&](int x) -> Promise<Result<int, int>> {
     return xpp::resolve(Result<int, int>(ok, x));
@@ -134,7 +145,7 @@ TEST(TryNextTest, SingleItemFails) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {7};
+  auto items = integers({7});
 
   auto r = xpp::try_next(std::move(items), [&](int x) -> Promise<Result<int, int>> {
     return xpp::resolve(Result<int, int>(err, x));
@@ -148,7 +159,7 @@ TEST(TryNextTest, DeferredFirstSucceeds) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {10, 20, 30};
+  auto items = integers({10, 20, 30});
 
   auto async_result = xpp::async<Result<int, int>>();
   auto t            = schedule_resolve(async_result.second, Result<int, int>(ok, 42), 10);
@@ -162,7 +173,7 @@ TEST(TryNextTest, DeferredSecondSucceeds) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {10, 20, 30};
+  auto             items = integers({10, 20, 30});
   int              count = 0;
 
   auto ar1 = xpp::async<Result<int, int>>();
@@ -186,15 +197,16 @@ TEST(TryNextTest, StringItems) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<std::string> items = {"a", "b", "c"};
+  Vec<String> items;
+  for (auto text : {"a", "b", "c"})
+    items.push(String::from_utf8(text).unwrap());
 
-  auto r =
-    xpp::try_next(std::move(items), [](const std::string &s) -> Promise<Result<std::string, int>> {
-      if (s == "b") {
-        return xpp::resolve(Result<std::string, int>(ok, s));
-      }
-      return xpp::resolve(Result<std::string, int>(err, 0));
-    })();
+  auto r = xpp::try_next(std::move(items), [](const String &s) -> Promise<Result<String, int>> {
+    if (s == "b") {
+      return xpp::resolve(Result<String, int>(ok, s));
+    }
+    return xpp::resolve(Result<String, int>(err, 0));
+  })();
   EXPECT_EQ(r.await().unwrap(), "b");
 }
 
@@ -204,14 +216,17 @@ TEST(TryNextTest, OkAndErrDifferentTypes) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> items = {1, 2, 3};
+  auto items = integers({1, 2, 3});
 
-  // Ok = std::string, Err = int
-  auto r = xpp::try_next(std::move(items), [](int x) -> Promise<Result<std::string, int>> {
+  // Ok = String, Err = int
+  auto r = xpp::try_next(std::move(items), [](int x) -> Promise<Result<String, int>> {
     if (x == 2) {
-      return xpp::resolve(Result<std::string, int>(ok, "success"));
+      return xpp::resolve(Result<String, int>(ok, String::from_utf8("success").unwrap()));
     }
-    return xpp::resolve(Result<std::string, int>(err, x));
+    return xpp::resolve(Result<String, int>(err, x));
   })();
   EXPECT_EQ(r.await().unwrap(), "success");
 }
+
+} // namespace
+} // namespace xpp

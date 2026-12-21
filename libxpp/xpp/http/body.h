@@ -27,6 +27,7 @@
 
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include <xpp/bytes.h>
 #include <xpp/enum.h>
 #include <xpp/http/error.h>
+#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
@@ -50,8 +52,90 @@
 namespace xpp {
 namespace http {
 
+class Body;
+
 namespace _ {
-struct ReqState;
+struct SendResult;
+
+// The HTTP parser often delivers the entire body before its first poll.
+// Hold one chunk inline and open the bounded queue only for a second
+// chunk or a reader that starts before EOF.
+struct IncomingBody {
+  void open_channel() {
+    auto channel = sync::mpsc::channel<Bytes>(256);
+    tx           = std::move(channel.first);
+    rx           = std::move(channel.second);
+    if (!first.empty()) tx.unwrap().try_send(std::move(first)).unwrap();
+  }
+
+  xpp::Result<Void, sync::mpsc::TrySendError<Bytes>> push(Bytes chunk) {
+    if (!tx) {
+      if (first.empty()) {
+        first = std::move(chunk);
+        return ok(Void{});
+      }
+      open_channel();
+    }
+    return tx.unwrap().try_send(std::move(chunk));
+  }
+
+  Body take_body();
+
+  void finish() {
+    finished = true;
+    tx       = none;
+  }
+
+  Arc<Option<Error>>                  error = Arc<Option<Error>>::make();
+  Bytes                               first;
+  Option<sync::mpsc::Sender<Bytes>>   tx;
+  Option<sync::mpsc::Receiver<Bytes>> rx;
+  bool                                finished = false;
+};
+
+// One consumer owns the transfer, first the send promise and then the
+// response body. A drop can happen on any thread, including inside an
+// I/O callback. Only dispatch cancellation on the producer's loop.
+struct BodyProducer : xpp::_::ReadyTask {
+  enum State {
+    Active,
+    Cancelled,
+    Done
+  };
+
+  BodyProducer(xpp::_::LoopRef owner, void (*cancel)(void *), void *arg)
+      : owner(std::move(owner)), cancel(cancel), arg(arg) {
+    dispatch = [](ReadyTask *task, bool closing) {
+      auto *self       = static_cast<BodyProducer *>(task);
+      auto  keep_alive = self->queued.take();
+      if (!closing && self->state.load(std::memory_order_acquire) == Cancelled)
+        self->cancel(self->arg);
+    };
+  }
+
+  xpp::_::LoopRef owner;
+  void (*cancel)(void *);
+  void                     *arg;
+  std::atomic<State>        state{Active};
+  Option<Arc<BodyProducer>> queued;
+  // A different executor may poll the response as soon as headers
+  // arrive, including between the on_response and on_data callbacks.
+  loom::_::Mutex mutex;
+  IncomingBody   input;
+};
+
+struct BodyConsumer {
+  explicit BodyConsumer(Arc<BodyProducer> producer) : producer(std::move(producer)) {}
+  BodyConsumer(BodyConsumer &&) noexcept = default;
+  ~BodyConsumer() {
+    if (!producer) return;
+    auto expected = BodyProducer::Active;
+    if (!producer->state.compare_exchange_strong(expected, BodyProducer::Cancelled)) return;
+    producer->queued = producer;
+    if (!producer->owner->enqueue(producer.get())) producer->queued = none;
+  }
+  Arc<BodyProducer> producer;
+};
 }
 
 /**
@@ -175,8 +259,10 @@ public:
    * After this call, the Body is consumed (reads will return 0).
    */
   Promise<http::Result<Bytes>> bytes() {
-    if (m_storage && m_storage.unwrap().is<ClosedChannel>()) {
+    if (!is_channel()) return xpp::resolve(http::Result<Bytes>(xpp::ok, into_once_bytes()));
+    if (m_storage.unwrap().is<ClosedChannel>()) {
       m_storage = none;
+      m_consumer = none;
       if (channel_eof() < 0) return xpp::resolve(http::Result<Bytes>(xpp::err, m_error.unwrap()));
       return xpp::resolve(http::Result<Bytes>(xpp::ok, std::move(m_pending)));
     }
@@ -239,9 +325,10 @@ public:
   }
 
 private:
-  friend struct _::ReqState;
+  friend struct _::IncomingBody;
+  friend struct _::SendResult;
 
-  // A server upload may reach EOF before the handler starts. Preserve
+  // An incoming body may reach EOF before the reader starts. Preserve
   // channel semantics for forwarding, partial reads and into_once_bytes().
   struct ClosedChannel {};
   using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>, ClosedChannel>;
@@ -256,6 +343,7 @@ private:
 
   // None = Empty; Some(Once|Channel) holds the active source.
   Option<Storage> m_storage;
+  Option<_::BodyConsumer> m_consumer;
 
   // Backpressure hook: fired after each successful recv (see from_channel).
   std::function<void()> m_on_drain;
@@ -311,6 +399,14 @@ private:
     return static_cast<ssize_t>(n);
   }
 };
+
+inline Body _::IncomingBody::take_body() {
+  if (!rx) {
+    if (finished) return Body::closed_channel(std::move(first), error);
+    open_channel();
+  }
+  return Body::from_channel(std::move(rx).unwrap(), {}, error);
+}
 
 inline Promise<ssize_t> Body::read(void *buf, size_t len) {
   if (len == 0 || m_storage.is_none()) return xpp::resolve<ssize_t>(0);

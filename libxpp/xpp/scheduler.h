@@ -10,11 +10,11 @@
 
 #include <atomic>
 #include <exception>
-#include <mutex>
 #include <thread>
 
 #include <xpp/arc.h>
 #include <xpp/event.h>
+#include <xpp/loom/internal.h>
 
 #include <x/base/list.h>
 #include <x/base/mpsc.h>
@@ -111,7 +111,7 @@ public:
       if (xEventLoopGetScheduler(m_loop)->external_poll) xEventLoopWake(m_loop);
       return true;
     }
-    std::lock_guard<std::mutex> lock(m_gate);
+    loom::_::Lock lock(m_gate);
     if (stopping()) return false;
     xMpscPush(&m_head, &m_tail, task);
     xEventLoopWake(m_loop);
@@ -120,12 +120,12 @@ public:
 
   void wake() {
     if (is_owner()) return;
-    std::lock_guard<std::mutex> lock(m_gate);
+    loom::_::Lock lock(m_gate);
     if (m_loop) xEventLoopWake(m_loop);
   }
 
   void request_stop() {
-    std::lock_guard<std::mutex> lock(m_gate);
+    loom::_::Lock lock(m_gate);
     m_stopping.store(true, std::memory_order_release);
     if (m_loop) xEventLoopWake(m_loop);
   }
@@ -154,7 +154,7 @@ private:
     auto &state = **ref;
     XPP_ASSERT(state.is_owner(), "destroying a scheduler on another thread");
     {
-      std::lock_guard<std::mutex> lock(state.m_gate);
+      loom::_::Lock lock(state.m_gate);
       state.m_stopping.store(true, std::memory_order_release);
       state.m_loop = nullptr;
     }
@@ -173,7 +173,7 @@ private:
 
   xEventLoop            m_loop;
   const std::thread::id m_owner;
-  std::mutex            m_gate;
+  loom::_::Mutex        m_gate;
   std::atomic<bool>     m_stopping{false};
   xMpsc                *m_head = nullptr;
   xMpsc                *m_tail = nullptr;

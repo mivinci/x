@@ -9,15 +9,17 @@
  */
 
 #include <chrono>
-#include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/promise.h>
 #include <xpp/promise_test_helper.h>
 #include <xpp/spawn.h>
+#include <xpp/vec.h>
 
 #include <x/base/event.h>
 
@@ -443,11 +445,11 @@ TEST(PromiseTest, AfterSequentialWaitsInOrder) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  std::vector<int> order;
+  xpp::Vec<int> order;
 
-  xpp::after(10).then([&]() { order.push_back(0); }).await();
-  xpp::after(10).then([&]() { order.push_back(1); }).await();
-  xpp::after(10).then([&]() { order.push_back(2); }).await();
+  xpp::after(10).then([&]() { order.push(0); }).await();
+  xpp::after(10).then([&]() { order.push(1); }).await();
+  xpp::after(10).then([&]() { order.push(2); }).await();
 
   ASSERT_EQ(order.size(), 3u);
   EXPECT_EQ(order[0], 0);
@@ -575,13 +577,16 @@ TEST(PromiseTest, ThrowingContinuationReleasesItsArenaAndPredecessor) {
     }
   };
 
-  auto               token   = std::make_shared<int>(42);
-  std::weak_ptr<int> capture = token;
-  auto               chain   = xpp::resolve().then([token] { return *token; });
-  token.reset();
+  xpp::ArcWeak<int> capture;
+  xpp::Promise<int> chain;
+  {
+    auto token = xpp::Arc<int>::make(42);
+    capture    = xpp::Arc<int>::downgrade(token);
+    chain      = xpp::resolve().then([token] { return *token; });
+  }
   EXPECT_THROW(chain.then(ThrowOnMove{}), std::runtime_error);
   EXPECT_FALSE(chain);
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
 
   auto long_chain = xpp::resolve(0);
   for (int i = 0; i < 12; ++i)

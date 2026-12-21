@@ -5,7 +5,6 @@
  */
 
 #include <future>
-#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -19,16 +18,16 @@
 namespace {
 
 TEST(WorkAdapterLifecycleTest, PromiseOutlivesLoopWithoutDispatch) {
-  xpp::Promise<int>  promise;
-  std::weak_ptr<int> capture;
+  xpp::Promise<int> promise;
+  xpp::ArcWeak<int> capture;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    auto           value = std::make_shared<int>(42);
-    capture              = value;
+    auto           value = xpp::Arc<int>::make(42);
+    capture              = xpp::Arc<int>::downgrade(value);
     promise              = xpp::work([value] { return *value; });
   }
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
   EXPECT_EQ(promise.await(), 42);
 }
 
@@ -88,38 +87,43 @@ TEST(WorkAdapterLifecycleTest, CPoolCallbacksRejectWaitBeforeFirstPoll) {
 }
 
 TEST(WorkAdapterLifecycleTest, DropWhileRunningThenDestroyWithoutDispatch) {
-  std::weak_ptr<int> capture;
+  xpp::ArcWeak<int>  capture;
   std::promise<void> started;
   std::promise<void> release;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    auto           value = std::make_shared<int>(42);
-    capture              = value;
-    auto promise         = xpp::work([value, &started, &release] {
-      started.set_value();
-      release.get_future().wait();
-      return *value;
-    });
-    value.reset();
+    auto           promise = xpp::Promise<int>();
+    {
+      auto value = xpp::Arc<int>::make(42);
+      capture    = xpp::Arc<int>::downgrade(value);
+      promise    = xpp::work([value, &started, &release] {
+        started.set_value();
+        release.get_future().wait();
+        return *value;
+      });
+    }
     started.get_future().wait();
     promise = {};
-    EXPECT_FALSE(capture.expired());
+    EXPECT_FALSE(capture.is_expired());
     release.set_value();
   }
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
 }
 
 TEST(WorkAdapterLifecycleTest, CompletedVoidPromiseCannotCancelReusedWork) {
   xpp::EventLoop     loop;
   xpp::WaitScope     scope(loop);
-  auto               value   = std::make_shared<int>(0);
-  std::weak_ptr<int> capture = value;
-  auto               promise = xpp::work([value] { ++*value; });
-  value.reset();
+  xpp::ArcWeak<int>  capture;
+  xpp::Promise<void> promise;
+  {
+    auto value = xpp::Arc<int>::make(0);
+    capture    = xpp::Arc<int>::downgrade(value);
+    promise    = xpp::work([value] { ++*value; });
+  }
   promise.await();
   loop.run();
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
 
   // The next offload can reuse the completed promise's work slot.
   bool done = false;
@@ -133,13 +137,16 @@ TEST(WorkAdapterLifecycleTest, CompletedVoidPromiseCannotCancelReusedWork) {
 }
 
 TEST(WorkAdapterLifecycleTest, DropOnAnotherLoopWhileCompleting) {
-  xpp::EventLoop     loop;
-  xpp::EventLoop     other;
-  xpp::WaitScope     scope(loop);
-  auto               value   = std::make_shared<int>(42);
-  std::weak_ptr<int> capture = value;
-  auto               promise = xpp::work([value] { return *value; });
-  value.reset();
+  xpp::EventLoop    loop;
+  xpp::EventLoop    other;
+  xpp::WaitScope    scope(loop);
+  xpp::ArcWeak<int> capture;
+  xpp::Promise<int> promise;
+  {
+    auto value = xpp::Arc<int>::make(42);
+    capture    = xpp::Arc<int>::downgrade(value);
+    promise    = xpp::work([value] { return *value; });
+  }
   std::thread drop(
     [&](xpp::Promise<int> pending) {
       xpp::WaitScope binding(other);
@@ -148,16 +155,19 @@ TEST(WorkAdapterLifecycleTest, DropOnAnotherLoopWhileCompleting) {
     std::move(promise));
   loop.run();
   drop.join();
-  EXPECT_TRUE(capture.expired());
+  EXPECT_TRUE(capture.is_expired());
 }
 
 TEST(WorkAdapterLifecycleTest, SubmissionFailureReleasesCaptures) {
   ASSERT_EQ(xEventLoopCurrent(), nullptr);
-  auto               value   = std::make_shared<int>(42);
-  std::weak_ptr<int> capture = value;
-  auto               promise = xpp::work([value] { return *value; });
-  value.reset();
-  EXPECT_TRUE(capture.expired());
+  xpp::ArcWeak<int> capture;
+  xpp::Promise<int> promise;
+  {
+    auto value = xpp::Arc<int>::make(42);
+    capture    = xpp::Arc<int>::downgrade(value);
+    promise    = xpp::work([value] { return *value; });
+  }
+  EXPECT_TRUE(capture.is_expired());
   EXPECT_THROW(promise.await(), std::runtime_error);
 }
 

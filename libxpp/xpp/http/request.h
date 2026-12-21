@@ -9,6 +9,11 @@
 #ifndef XPP_HTTP_REQUEST_H
 #define XPP_HTTP_REQUEST_H
 
+#include <algorithm>
+#include <cstring>
+#if __cplusplus >= 201703L
+#include <string_view>
+#endif
 #include <utility>
 
 #include <xpp/http/body.h>
@@ -19,10 +24,53 @@
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
-#include <x/base/base64.h>
-
 namespace xpp {
 namespace http {
+
+namespace _ {
+
+inline bool has_nul(const String &text) {
+  return !text.empty() && std::memchr(text.as_bytes().data(), '\0', text.len());
+}
+
+inline bool insert_text_header(HeaderMap &headers, const char *key, const char *value) {
+  if (!key || !value) return false;
+  auto name  = String::from_utf8(key);
+  auto field = String::from_utf8(value);
+  if (name.is_err() || field.is_err()) return false;
+  headers.insert(std::move(name).unwrap(), std::move(field).unwrap());
+  return true;
+}
+
+// The C parsers deliver one header per line. Decode once into the destination
+// builder, preserving duplicate values and their original order.
+template <class Builder> bool parse_header_lines(Builder &builder, const char *p, size_t len) {
+  if (!len) return true;
+  if (!p || std::memchr(p, '\0', len)) return false;
+  const char *end = p + len;
+  while (p < end) {
+    const char *line_end = p;
+    while (line_end < end && *line_end != '\r' && *line_end != '\n')
+      ++line_end;
+    if (line_end == p) break;
+    const char *colon = std::find(p, line_end, ':');
+    if (colon != line_end) {
+      const char *start = colon + 1;
+      while (start < line_end && (*start == ' ' || *start == '\t'))
+        ++start;
+      auto key   = String::from_utf8(p, static_cast<size_t>(colon - p));
+      auto value = String::from_utf8(start, static_cast<size_t>(line_end - start));
+      if (key.is_err() || value.is_err()) return false;
+      builder.header(std::move(key).unwrap(), std::move(value).unwrap());
+    }
+    p = line_end;
+    if (p < end && *p == '\r') ++p;
+    if (p < end && *p == '\n') ++p;
+  }
+  return true;
+}
+
+} // namespace _
 
 class RequestBuilder;
 
@@ -134,31 +182,33 @@ public:
   }
 
   RequestBuilder &url(String u) {
+    m_invalid_url = _::has_nul(u);
     m_url = std::move(u);
     return *this;
   }
 
   RequestBuilder &url(const char *u) {
-    XPP_ASSERT(u != nullptr, "RequestBuilder::url(nullptr)");
-    m_url = String::from_utf8(u).unwrap();
-    return *this;
+    if (!u) {
+      m_invalid_url = true;
+      return *this;
+    }
+    return url_bytes(u, std::strlen(u));
   }
 
 #if __cpp_lib_string_view
   RequestBuilder &url(std::string_view u) {
-    m_url = String::from_utf8(u.data(), u.size()).unwrap();
-    return *this;
+    return url_bytes(u.data(), u.size());
   }
 #endif
 
   RequestBuilder &header(String key, String value) {
+    if (_::has_nul(key) || _::has_nul(value)) m_invalid_header = true;
     m_headers.insert(std::move(key), std::move(value));
     return *this;
   }
 
   RequestBuilder &header(const char *key, const char *value) {
-    XPP_ASSERT(key != nullptr && value != nullptr, "RequestBuilder::header(nullptr)");
-    m_headers.insert(String::from_utf8(key).unwrap(), String::from_utf8(value).unwrap());
+    if (!_::insert_text_header(m_headers, key, value)) m_invalid_header = true;
     return *this;
   }
 
@@ -171,8 +221,7 @@ public:
   RequestBuilder &bearer_auth(String token) {
     String value = String::from_utf8("Bearer ").unwrap();
     value.push_str(token);
-    m_headers.insert(String::from_utf8("Authorization").unwrap(), std::move(value));
-    return *this;
+    return header(String::from_utf8("Authorization").unwrap(), std::move(value));
   }
 
   /**
@@ -190,6 +239,11 @@ public:
   /* ── Body terminators (return Result<Request>) ─────────────────── */
 
   Result<Request> body(Body b) {
+    if (m_invalid_url)
+      return err(Error(Error::Kind::InvalidUrl, String::from_utf8("invalid request URL").unwrap()));
+    if (m_invalid_header)
+      return err(
+        Error(Error::Kind::Protocol, String::from_utf8("invalid request header").unwrap()));
     Request r;
     r.m_method  = m_method;
     r.m_url     = std::move(m_url);
@@ -218,7 +272,16 @@ public:
   }
 
 private:
+  RequestBuilder &url_bytes(const char *data, size_t len) {
+    auto text = String::from_utf8(data, len);
+    if (text.is_ok()) return url(std::move(text).unwrap());
+    m_invalid_url = true;
+    return *this;
+  }
+
   Method::Value m_method = Method::Get;
+  bool          m_invalid_url    = false;
+  bool          m_invalid_header = false;
   String        m_url;
   HeaderMap     m_headers;
 };

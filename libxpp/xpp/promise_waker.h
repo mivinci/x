@@ -13,12 +13,13 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
+#include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/loom/internal.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/scheduler.h>
 
 #if XPP_FIBER
@@ -35,17 +36,17 @@ class PromiseContext; // forward — friend declaration
 
 namespace _ {
 
-template <class T> struct SpawnState;
+template <class T, class Output> struct SpawnState;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
-  std::mutex              mutex;
+  loom::_::Mutex          mutex;
   std::condition_variable changed;
 };
 
 struct WakeState : ReadyTask {
-  Option<LoopRef>             loop;
-  std::unique_ptr<ThreadWait> waiter;
+  Option<LoopRef> loop;
+  Own<ThreadWait> waiter;
   // A loop waiter arms only when it may enter a blocking poll. Publication
   // before arming is consumed directly, without a redundant kernel wake.
   enum Notification : uint8_t {
@@ -119,8 +120,8 @@ struct CallbackTask : ReadyTask {
   }
 
   static void invoke(ReadyTask *task, bool closing) {
-    std::unique_ptr<CallbackTask> entry(static_cast<CallbackTask *>(task));
-    auto                         &s = *entry->waker;
+    Own<CallbackTask> entry(static_cast<CallbackTask *>(task));
+    auto             &s = *entry->waker;
     if (closing) {
       if (s.wake_release) s.wake_release(s.wake_arg);
       return;
@@ -221,12 +222,18 @@ private:
     return m_state.as_deref();
   }
 
+  void abort_task() const {
+    auto *s = state();
+    if (s && !s->aborted.exchange(true, std::memory_order_acq_rel)) wake();
+  }
+
   // Option retains Arc's one-word layout and supports copying a reset handle.
   // A const wake handle can still notify the shared state.
   mutable Option<Arc<_::WakeState>> m_state;
 
-  template <class T> friend struct _::SpawnState;
+  template <class T, class Output> friend struct _::SpawnState;
   template <class T> friend class JoinHandle;
+  template <class T> friend class JoinSet;
 
   friend class PromiseContext;
   friend class AtomicPromiseWaker;
@@ -272,7 +279,7 @@ inline void PromiseWaker::wake() const {
       loop->wake();
     }
   } else {
-    std::lock_guard<std::mutex> lock(s->waiter->mutex);
+    loom::_::Lock lock(s->waiter->mutex);
     s->notification.store(_::WakeState::Notified, std::memory_order_release);
     s->waiter->changed.notify_one();
   }

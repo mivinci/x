@@ -7,19 +7,15 @@
  * top-level xpp::http::get/post/... against the local test::Server.
  */
 
-#include <string>
-
 #include <gtest/gtest.h>
+#include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
 
-using namespace xpp;
-using namespace xpp::http;
-
-static std::string url_for(uint16_t port, const char *path = "/") {
-  return "http://127.0.0.1:" + std::to_string(port) + path;
-}
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Client convenience methods
@@ -40,7 +36,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
 
   // GET
   {
-    auto r = client.get(url_for(server.port(), "/a").c_str()).await();
+    auto r = client.get(test::url_for(server.port(), "/a")).await();
     ASSERT_TRUE(r.is_ok());
     auto resp = std::move(r).unwrap();
     auto m    = resp.headers().get(String::from_utf8("x-echo-method").unwrap());
@@ -49,7 +45,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
   }
   // POST with body
   {
-    auto r = client.post(url_for(server.port(), "/b").c_str(), "hello").await();
+    auto r = client.post(test::url_for(server.port(), "/b"), "hello").await();
     ASSERT_TRUE(r.is_ok());
     auto resp = std::move(r).unwrap();
     auto m    = resp.headers().get(String::from_utf8("x-echo-method").unwrap());
@@ -60,7 +56,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
   }
   // PUT with body
   {
-    auto r = client.put(url_for(server.port(), "/c").c_str(), Bytes::from("p")).await();
+    auto r = client.put(test::url_for(server.port(), "/c"), Bytes::from("p")).await();
     ASSERT_TRUE(r.is_ok());
     auto m = r.unwrap().headers().get(String::from_utf8("x-echo-method").unwrap());
     ASSERT_TRUE(m.is_some());
@@ -68,7 +64,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
   }
   // DELETE (del)
   {
-    auto r = client.del(url_for(server.port(), "/d").c_str()).await();
+    auto r = client.del(test::url_for(server.port(), "/d")).await();
     ASSERT_TRUE(r.is_ok());
     auto m = r.unwrap().headers().get(String::from_utf8("x-echo-method").unwrap());
     ASSERT_TRUE(m.is_some());
@@ -76,7 +72,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
   }
   // PATCH with body
   {
-    auto r = client.patch(url_for(server.port(), "/e").c_str(), "x").await();
+    auto r = client.patch(test::url_for(server.port(), "/e"), "x").await();
     ASSERT_TRUE(r.is_ok());
     auto m = r.unwrap().headers().get(String::from_utf8("x-echo-method").unwrap());
     ASSERT_TRUE(m.is_some());
@@ -84,7 +80,7 @@ TEST(ClientConvenienceTest, VerbsRoundTrip) {
   }
   // HEAD
   {
-    auto r = client.head(url_for(server.port(), "/f").c_str()).await();
+    auto r = client.head(test::url_for(server.port(), "/f")).await();
     ASSERT_TRUE(r.is_ok());
     auto m = r.unwrap().headers().get(String::from_utf8("x-echo-method").unwrap());
     ASSERT_TRUE(m.is_some());
@@ -101,22 +97,22 @@ TEST(ClientConvenienceTest, UrlOverloadsCompileAndRoundTrip) {
   test::Server server(spec);
   auto         client = Client::builder().build().unwrap();
 
-  // const char*
-  ASSERT_TRUE(client.get(url_for(server.port()).c_str()).await().is_ok());
-  // String
-  ASSERT_TRUE(
-    client.get(String::from_utf8(url_for(server.port()).c_str()).unwrap()).await().is_ok());
+  auto url     = server.url();
+  auto backing = xpp::_::copy_c_string(url);
+  ASSERT_TRUE(client.get(backing.data()).await().is_ok());
+  ASSERT_TRUE(client.get(url).await().is_ok());
   // post with Body / String / Vec / const char*
-  ASSERT_TRUE(client.post(url_for(server.port()).c_str(), Body::from("b")).await().is_ok());
-  ASSERT_TRUE(
-    client.post(url_for(server.port()).c_str(), String::from_utf8("s").unwrap()).await().is_ok());
+  ASSERT_TRUE(client.post(url, Body::from("b")).await().is_ok());
+  ASSERT_TRUE(client.post(url, String::from_utf8("s").unwrap()).await().is_ok());
   Vec<uint8_t> v;
   v.push('v');
-  ASSERT_TRUE(client.post(url_for(server.port()).c_str(), std::move(v)).await().is_ok());
+  ASSERT_TRUE(client.post(url, std::move(v)).await().is_ok());
 #if __cpp_lib_string_view
-  // std::string_view (must outlive the call — keep the backing string)
-  std::string      backing = url_for(server.port());
-  std::string_view sv      = backing;
+  std::string_view sv(backing.data(), url.len());
   ASSERT_TRUE(client.get(sv).await().is_ok());
 #endif
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

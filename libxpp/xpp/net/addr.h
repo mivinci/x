@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,7 @@
 #include <xpp/option.h>
 #include <xpp/result.h>
 #include <xpp/span.h>
+#include <xpp/string.h>
 
 namespace xpp {
 namespace net {
@@ -63,6 +65,49 @@ inline const char *addr_error_message(AddrParseError e) noexcept {
     return "unknown address error";
   }
 }
+
+namespace _ {
+
+struct IpText {
+  char data[INET6_ADDRSTRLEN];
+};
+
+inline Span<const char> address_text(const String &text) {
+  return Span<const char>(reinterpret_cast<const char *>(text.as_bytes().data()), text.len());
+}
+
+inline Result<uint16_t, AddrParseError> parse_port(const char *data, size_t len,
+                                                   bool allow_leading_zeros = false) {
+  if (!len) return err(AddrParseError::InvalidPort);
+  size_t start = 0;
+  if (allow_leading_zeros) {
+    while (start < len && data[start] == '0')
+      ++start;
+    if (start == len) return ok(static_cast<uint16_t>(0));
+  }
+  if (len - start > 5) return err(AddrParseError::InvalidPort);
+  uint32_t port = 0;
+  for (size_t i = start; i < len; ++i) {
+    if (data[i] < '0' || data[i] > '9') return err(AddrParseError::InvalidPort);
+    port = port * 10 + static_cast<unsigned>(data[i] - '0');
+  }
+  if (port > UINT16_MAX) return err(AddrParseError::InvalidPort);
+  return ok(static_cast<uint16_t>(port));
+}
+
+inline const char *format_ipv4(IpText &out, const uint8_t octets[4]) {
+  struct in_addr in;
+  memcpy(&in, octets, 4);
+  return inet_ntop(AF_INET, &in, out.data, sizeof(out.data));
+}
+
+inline const char *format_ipv6(IpText &out, const uint8_t octets[16]) {
+  struct in6_addr in;
+  memcpy(&in, octets, 16);
+  return inet_ntop(AF_INET6, &in, out.data, sizeof(out.data));
+}
+
+} // namespace _
 
 /* ── Forward declarations ──────────────────────────────────────────── */
 
@@ -126,9 +171,12 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<Ipv4Addr, AddrParseError> parse(Span<const char> s) {
-    if (s.is_empty()) return Result<Ipv4Addr, AddrParseError>(err, AddrParseError::InvalidIpv4);
+    if (s.is_empty() || !s.data())
+      return Result<Ipv4Addr, AddrParseError>(err, AddrParseError::InvalidIpv4);
     char   buf[16];
-    size_t len = s.size() < 15 ? s.size() : 15;
+    size_t len = s.size();
+    if (len >= sizeof(buf) || memchr(s.data(), '\0', len))
+      return Result<Ipv4Addr, AddrParseError>(err, AddrParseError::InvalidIpv4);
     memcpy(buf, s.data(), len);
     buf[len] = '\0';
     struct in_addr addr;
@@ -140,12 +188,18 @@ public:
 
   /** @overload */
   static inline Result<Ipv4Addr, AddrParseError> parse(const char *s) {
+    if (!s) return Result<Ipv4Addr, AddrParseError>(err, AddrParseError::InvalidIpv4);
     return parse(Span<const char>(s, strlen(s)));
   }
 
   /** @overload */
   static inline Result<Ipv4Addr, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+
+  /** @overload */
+  static inline Result<Ipv4Addr, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Four octet representation of an Ipv4Addr. */
@@ -208,15 +262,8 @@ public:
 
   /** @brief Returns the string representation ("a.b.c.d"). */
   inline std::string to_string() const {
-    char           buf[16];
-    struct in_addr addr;
-    uint8_t       *p = reinterpret_cast<uint8_t *>(&addr);
-    p[0]             = static_cast<uint8_t>(m_addr >> 24);
-    p[1]             = static_cast<uint8_t>(m_addr >> 16);
-    p[2]             = static_cast<uint8_t>(m_addr >> 8);
-    p[3]             = static_cast<uint8_t>(m_addr);
-    inet_ntop(AF_INET, &addr, buf, sizeof(buf));
-    return std::string(buf);
+    _::IpText text;
+    return std::string(_::format_ipv4(text, octets().data));
   }
 
   constexpr bool operator==(Ipv4Addr o) const noexcept {
@@ -272,9 +319,12 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<Ipv6Addr, AddrParseError> parse(Span<const char> s) {
-    if (s.is_empty()) return Result<Ipv6Addr, AddrParseError>(err, AddrParseError::InvalidIpv6);
+    if (s.is_empty() || !s.data())
+      return Result<Ipv6Addr, AddrParseError>(err, AddrParseError::InvalidIpv6);
     char   buf[48];
-    size_t len = s.size() < 47 ? s.size() : 47;
+    size_t len = s.size();
+    if (len >= sizeof(buf) || memchr(s.data(), '\0', len))
+      return Result<Ipv6Addr, AddrParseError>(err, AddrParseError::InvalidIpv6);
     memcpy(buf, s.data(), len);
     buf[len] = '\0';
     struct in6_addr addr;
@@ -293,12 +343,18 @@ public:
 
   /** @overload */
   static inline Result<Ipv6Addr, AddrParseError> parse(const char *s) {
+    if (!s) return Result<Ipv6Addr, AddrParseError>(err, AddrParseError::InvalidIpv6);
     return parse(Span<const char>(s, strlen(s)));
   }
 
   /** @overload */
   static inline Result<Ipv6Addr, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+
+  /** @overload */
+  static inline Result<Ipv6Addr, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Eight 16-bit segment representation of an Ipv6Addr. */
@@ -367,11 +423,8 @@ public:
 
   /** @brief Returns the string representation. */
   inline std::string to_string() const {
-    char            buf[48];
-    struct in6_addr addr;
-    memcpy(&addr, m_octets, 16);
-    inet_ntop(AF_INET6, &addr, buf, sizeof(buf));
-    return std::string(buf);
+    _::IpText text;
+    return std::string(_::format_ipv6(text, m_octets));
   }
 
   bool operator==(Ipv6Addr o) const noexcept {
@@ -442,6 +495,8 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<IpAddr, AddrParseError> parse(Span<const char> s) {
+    if (s.is_empty() || !s.data())
+      return Result<IpAddr, AddrParseError>(err, AddrParseError::InvalidFormat);
     auto v4 = Ipv4Addr::parse(s);
     if (v4.is_ok()) return Result<IpAddr, AddrParseError>(ok, IpAddr::from(v4.unwrap()));
     auto v6 = Ipv6Addr::parse(s);
@@ -451,12 +506,18 @@ public:
 
   /** @overload */
   static inline Result<IpAddr, AddrParseError> parse(const char *s) {
+    if (!s) return Result<IpAddr, AddrParseError>(err, AddrParseError::InvalidFormat);
     return parse(Span<const char>(s, strlen(s)));
   }
 
   /** @overload */
   static inline Result<IpAddr, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+
+  /** @overload */
+  static inline Result<IpAddr, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Returns true if this holds an Ipv4Addr. */
@@ -497,9 +558,7 @@ public:
   }
 
   /** @brief Returns the string representation. */
-  inline std::string to_string() const {
-    return is_ipv4() ? as_ipv4().to_string() : as_ipv6().to_string();
-  }
+  inline std::string to_string() const;
 
   bool operator==(const IpAddr &o) const noexcept {
     if (m_data.index() != o.m_data.index()) return false;
@@ -514,6 +573,20 @@ private:
 
   explicit IpAddr(Enum<Ipv4Addr, Ipv6Addr> data) noexcept : m_data(std::move(data)) {}
 };
+
+namespace _ {
+
+inline const char *format_ip(IpText &out, const IpAddr &addr) {
+  return addr.is_ipv4() ? format_ipv4(out, addr.as_ipv4().octets().data)
+                        : format_ipv6(out, addr.as_ipv6().octets().data);
+}
+
+} // namespace _
+
+inline std::string IpAddr::to_string() const {
+  _::IpText text;
+  return std::string(_::format_ip(text, *this));
+}
 
 /* ── SocketAddrV4 ──────────────────────────────────────────────────── */
 
@@ -541,42 +614,41 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<SocketAddrV4, AddrParseError> parse(Span<const char> s) {
+    if (s.is_empty() || !s.data())
+      return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidFormat);
     const char *data  = s.data();
-    int         len   = static_cast<int>(s.size());
-    int         colon = -1;
-    for (int i = len - 1; i >= 0; --i) {
-      if (data[i] == ':') {
-        colon = i;
+    size_t      len   = s.size();
+    size_t      colon = len;
+    for (size_t i = len; i > 0; --i) {
+      size_t pos = i - 1;
+      if (data[pos] == ':') {
+        colon = pos;
         break;
       }
     }
-    if (colon <= 0) return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidFormat);
+    if (colon == len || colon == 0)
+      return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidFormat);
 
-    auto ip = Ipv4Addr::parse(Span<const char>(data, static_cast<size_t>(colon)));
+    auto ip = Ipv4Addr::parse(Span<const char>(data, colon));
     if (ip.is_err()) return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidIpv4);
 
-    char port_buf[6];
-    int  port_len = len - colon - 1;
-    if (port_len <= 0 || port_len > 5)
-      return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidPort);
-    memcpy(port_buf, data + colon + 1, static_cast<size_t>(port_len));
-    port_buf[port_len] = '\0';
-    char *end;
-    long  port = strtol(port_buf, &end, 10);
-    if (*end != '\0' || port < 0 || port > 65535)
-      return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidPort);
-
-    return Result<SocketAddrV4, AddrParseError>(
-      ok, SocketAddrV4::from(ip.unwrap(), static_cast<uint16_t>(port)));
+    auto port = _::parse_port(data + colon + 1, len - colon - 1);
+    if (port.is_err()) return err(port.unwrap_err());
+    return ok(SocketAddrV4::from(ip.unwrap(), port.unwrap()));
   }
 
   /** @overload */
   static inline Result<SocketAddrV4, AddrParseError> parse(const char *s) {
+    if (!s) return Result<SocketAddrV4, AddrParseError>(err, AddrParseError::InvalidFormat);
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
   static inline Result<SocketAddrV4, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+  /** @overload */
+  static inline Result<SocketAddrV4, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Returns the IP address. */
@@ -649,45 +721,43 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<SocketAddrV6, AddrParseError> parse(Span<const char> s) {
+    if (s.is_empty() || !s.data())
+      return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidFormat);
     const char *data = s.data();
-    int         len  = static_cast<int>(s.size());
+    size_t      len  = s.size();
     if (len < 4 || data[0] != '[')
       return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidFormat);
 
-    int delim = -1;
-    for (int i = 1; i < len - 1; ++i) {
-      if (data[i] == ']' && i + 1 < len && data[i + 1] == ':') {
+    size_t delim = len;
+    for (size_t i = 1; i + 1 < len; ++i) {
+      if (data[i] == ']' && data[i + 1] == ':') {
         delim = i;
         break;
       }
     }
-    if (delim < 0) return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidFormat);
+    if (delim == len)
+      return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidFormat);
 
-    auto ip = Ipv6Addr::parse(Span<const char>(data + 1, static_cast<size_t>(delim - 1)));
+    auto ip = Ipv6Addr::parse(Span<const char>(data + 1, delim - 1));
     if (ip.is_err()) return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidIpv6);
 
-    char port_buf[6];
-    int  port_len = len - delim - 2;
-    if (port_len <= 0 || port_len > 5)
-      return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidPort);
-    memcpy(port_buf, data + delim + 2, static_cast<size_t>(port_len));
-    port_buf[port_len] = '\0';
-    char *end;
-    long  port = strtol(port_buf, &end, 10);
-    if (*end != '\0' || port < 0 || port > 65535)
-      return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidPort);
-
-    return Result<SocketAddrV6, AddrParseError>(
-      ok, SocketAddrV6::from(ip.unwrap(), static_cast<uint16_t>(port), 0, 0));
+    auto port = _::parse_port(data + delim + 2, len - delim - 2);
+    if (port.is_err()) return err(port.unwrap_err());
+    return ok(SocketAddrV6::from(ip.unwrap(), port.unwrap(), 0, 0));
   }
 
   /** @overload */
   static inline Result<SocketAddrV6, AddrParseError> parse(const char *s) {
+    if (!s) return Result<SocketAddrV6, AddrParseError>(err, AddrParseError::InvalidFormat);
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
   static inline Result<SocketAddrV6, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+  /** @overload */
+  static inline Result<SocketAddrV6, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Returns the IP address. */
@@ -789,7 +859,8 @@ public:
    * @return The parsed address, or an AddrParseError.
    */
   static inline Result<SocketAddr, AddrParseError> parse(Span<const char> s) {
-    if (s.is_empty()) return Result<SocketAddr, AddrParseError>(err, AddrParseError::InvalidFormat);
+    if (s.is_empty() || !s.data())
+      return Result<SocketAddr, AddrParseError>(err, AddrParseError::InvalidFormat);
     if (s.data()[0] == '[') {
       auto v6 = SocketAddrV6::parse(s);
       if (v6.is_ok()) return Result<SocketAddr, AddrParseError>(ok, SocketAddr::from(v6.unwrap()));
@@ -802,11 +873,16 @@ public:
 
   /** @overload */
   static inline Result<SocketAddr, AddrParseError> parse(const char *s) {
+    if (!s) return Result<SocketAddr, AddrParseError>(err, AddrParseError::InvalidFormat);
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
   static inline Result<SocketAddr, AddrParseError> parse(const std::string &s) {
     return parse(Span<const char>(s.data(), s.size()));
+  }
+  /** @overload */
+  static inline Result<SocketAddr, AddrParseError> parse(const String &s) {
+    return parse(_::address_text(s));
   }
 
   /** @brief Returns true if this holds a SocketAddrV4. */

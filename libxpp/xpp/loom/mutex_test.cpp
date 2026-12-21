@@ -1,6 +1,9 @@
 /*
- * mutex_test.cpp — Prototype test for xpp::loom::Mutex<T>.
+ * mutex_test.cpp — Tests for xpp::loom::Mutex<T>.
  */
+#include <thread>
+#include <utility>
+
 #include <gtest/gtest.h>
 #include <xpp/loom/mutex.h>
 
@@ -43,4 +46,21 @@ TEST(MutexTest, GuardIsMoveOnly) {
   *g     = 7;
   auto g2 = std::move(g); // move to another guard
   EXPECT_EQ(*g2, 7);
+}
+
+TEST(MutexTest, TryLockTransfersOwnershipToGuard) {
+  xpp::loom::Mutex<int> value(1);
+  {
+    auto acquired = value.try_lock();
+    ASSERT_TRUE(acquired);
+    auto guard            = std::move(acquired).unwrap();
+    *guard                = 42;
+    bool        contended = false;
+    std::thread contender([&] { contended = value.try_lock().is_none(); });
+    contender.join();
+    EXPECT_TRUE(contended);
+  }
+  auto again = value.try_lock();
+  ASSERT_TRUE(again);
+  EXPECT_EQ(*again.unwrap(), 42);
 }

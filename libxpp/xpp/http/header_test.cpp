@@ -5,8 +5,9 @@
 #include <gtest/gtest.h>
 #include <xpp/http/header.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  Construction & empty state
@@ -132,6 +133,30 @@ TEST(HeaderMapGetAll, CaseInsensitive) {
   EXPECT_EQ(*values.begin(), String::from_utf8("a=1").unwrap());
 }
 
+TEST(HeaderMapGetAll, BorrowsStoredNameAndFoldsOnlyAscii) {
+  HeaderMap h;
+  auto      key = String::from_utf8("X-Ä").unwrap();
+  h.insert("X-Other", "first");
+  h.insert(key, String::from_utf8("A").unwrap());
+  h.insert("x-ä", "different");
+  h.insert("x-Ä", "B");
+
+  EXPECT_EQ(key, "X-Ä");
+  EXPECT_EQ(h.get(key).unwrap(), "A");
+  EXPECT_FALSE(h.contains("x-"));
+  EXPECT_FALSE(h.contains("X-Ä-"));
+  EXPECT_FALSE(h.contains(String::from_utf8("x-Ä\0", 5).unwrap()));
+  auto values = h.get_all(String::from_utf8("X-Ä").unwrap());
+  ASSERT_EQ(values.size(), 2u);
+  auto it = values.begin();
+  EXPECT_EQ(*it, "A");
+  EXPECT_EQ(*++it, "B");
+  EXPECT_TRUE(++it == values.end());
+  EXPECT_EQ(h.erase(h.keys()[1]), 2u);
+  EXPECT_EQ(h.get("X-ä").unwrap(), "different");
+  EXPECT_EQ(h.get("X-Other").unwrap(), "first");
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  erase
  * ─────────────────────────────────────────────────────────────────── */
@@ -230,3 +255,7 @@ TEST(HeaderMapMove, MoveConstructor) {
   EXPECT_EQ(h2.size(), 1u);
   EXPECT_EQ(h2.get("content-type").unwrap(), "text/plain");
 }
+
+} // namespace
+} // namespace http
+} // namespace xpp

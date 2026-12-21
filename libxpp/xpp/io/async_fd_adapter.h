@@ -13,11 +13,11 @@
 #include <atomic>
 #include <cerrno>
 #include <exception>
-#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
+#include <xpp/handle.h>
 #include <xpp/promise.h>
 
 #include <x/base/socket.h>
@@ -36,10 +36,16 @@ template <class T, class Error> Promise<T> fd_failure(const Error &error) {
 // across moves of the public wrapper, and pending operations keep the
 // registration alive while observing close before any retry.
 struct AsyncFdState final : xpp::_::LoopTask {
-  using SocketOwner = std::unique_ptr<void, void (*)(void *)>;
+  struct SocketCloser {
+    void (*close)(void *);
 
-  AsyncFdState(int descriptor, bool own, xSocket existing = nullptr,
-               SocketOwner owner = SocketOwner(nullptr, nullptr))
+    void deallocate(void *resource, Layout) const noexcept {
+      close(resource);
+    }
+  };
+  using SocketOwner = OwnedHandle<SocketCloser>;
+
+  AsyncFdState(int descriptor, bool own, xSocket existing = nullptr, SocketOwner owner = {})
       : fd(descriptor), owns_fd(own), socket(existing), socket_owner(std::move(owner)) {
     cancel       = [](LoopTask *task) { static_cast<AsyncFdState *>(task)->close(true); };
     auto current = xEventLoopCurrent();

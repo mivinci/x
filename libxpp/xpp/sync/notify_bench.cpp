@@ -7,11 +7,9 @@
  */
 
 #include <benchmark/benchmark.h>
-
-#include <vector>
-
 #include <xpp/promise.h>
 #include <xpp/sync/notify.h>
+#include <xpp/vec.h>
 
 // ── notify_one → notified (wake: 1 waiter) ──────────────────────────
 
@@ -52,9 +50,9 @@ static void BM_Notify_NotifyWaiters(benchmark::State &state) {
   static constexpr int kN = 8;
   for (auto _ : state) {
     xpp::sync::Notify n;
-    std::vector<xpp::Promise<void>> waiters;
-    waiters.reserve(kN);
-    for (int i = 0; i < kN; ++i) waiters.push_back(n.notified());
+    xpp::Vec<xpp::Promise<void>> waiters(kN);
+    for (int i = 0; i < kN; ++i)
+      waiters.push(n.notified());
     n.notify_waiters();
     for (auto &p : waiters) p.await();
   }

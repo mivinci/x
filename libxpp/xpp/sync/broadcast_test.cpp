@@ -13,7 +13,10 @@
 #include <xpp/spawn.h>
 #include <xpp/sync/broadcast.h>
 
-using namespace xpp::sync::broadcast;
+using xpp::sync::broadcast::channel;
+using xpp::sync::broadcast::RecvError;
+using xpp::sync::broadcast::SendError;
+using xpp::sync::broadcast::TryRecvError;
 
 // ── B-1: multiple receivers see all values ──────────────────────────
 

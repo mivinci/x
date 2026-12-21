@@ -8,7 +8,36 @@
 #include <gtest/gtest.h>
 #include <xpp/net/addr.h>
 
-using namespace xpp::net;
+using xpp::net::IpAddr;
+using xpp::net::Ipv4Addr;
+using xpp::net::Ipv6Addr;
+using xpp::net::SocketAddr;
+using xpp::net::SocketAddrV4;
+using xpp::net::SocketAddrV6;
+
+TEST(AddrTest, ParsesTheEntireStringAndRejectsIncompletePorts) {
+  auto v4 = xpp::String::from_utf8("255.255.255.255").unwrap();
+  auto v6 = xpp::String::from_utf8("2001:db8::1").unwrap();
+  EXPECT_TRUE(Ipv4Addr::parse(v4).is_ok());
+  EXPECT_TRUE(Ipv6Addr::parse(v6).is_ok());
+  EXPECT_TRUE(IpAddr::parse(v6).is_ok());
+  EXPECT_TRUE(Ipv4Addr::parse("255.255.255.2550").is_err());
+  EXPECT_TRUE(Ipv6Addr::parse(nullptr).is_err());
+  EXPECT_TRUE(SocketAddr::parse(nullptr).is_err());
+  auto socket = xpp::String::from_utf8("[::1]:65535").unwrap();
+  EXPECT_EQ(SocketAddrV6::parse(socket).unwrap().port(), 65535);
+  EXPECT_EQ(SocketAddr::parse(socket).unwrap().port(), 65535);
+  auto local = xpp::String::from_utf8("127.0.0.1:0").unwrap();
+  EXPECT_EQ(SocketAddrV4::parse(local).unwrap().port(), 0);
+  for (auto text : {"127.0.0.1: 1", "[::1]:+2", "[::1]:", "127.0.0.1:65536"})
+    EXPECT_TRUE(SocketAddr::parse(text).is_err());
+  EXPECT_EQ(SocketAddr::parse("127.0.0.1:00080").unwrap().port(), 80);
+  EXPECT_TRUE(SocketAddr::parse("127.0.0.1:000080").is_err());
+  const char port[] = "[::1]:4\0x";
+  EXPECT_TRUE(SocketAddr::parse(xpp::String::from_utf8(port, sizeof(port) - 1).unwrap()).is_err());
+  const char ip[] = "127.0.0.1\0x";
+  EXPECT_TRUE(IpAddr::parse(xpp::Span<const char>(ip, sizeof(ip) - 1)).is_err());
+}
 
 /* ── Ipv4Addr ──────────────────────────────────────────────────────── */
 
@@ -83,6 +112,15 @@ TEST(AddrTest, Ipv6ParseFull) {
   auto r = Ipv6Addr::parse("2001:db8::1");
   ASSERT_TRUE(r.is_ok());
   EXPECT_EQ(r.unwrap().to_string(), "2001:db8::1");
+}
+
+TEST(AddrTest, FormatsAddressesIntoStackStorage) {
+  xpp::net::_::IpText v4;
+  EXPECT_STREQ(xpp::net::_::format_ip(v4, IpAddr::from(Ipv4Addr::from(192, 0, 2, 1))), "192.0.2.1");
+  xpp::net::_::IpText v6;
+  EXPECT_STREQ(
+    xpp::net::_::format_ip(v6, IpAddr::from(Ipv6Addr::from(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+    "2001:db8::1");
 }
 
 TEST(AddrTest, Ipv6ParseInvalid) {

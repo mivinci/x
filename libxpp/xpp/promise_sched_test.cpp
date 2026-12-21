@@ -13,16 +13,17 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
-#include <memory>
 #include <stdexcept>
 #include <thread>
-#include <vector>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/event.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/spawn.h>
 #include <xpp/timer.h>
+#include <xpp/vec.h>
 
 #if XPP_FIBER
 #include <xpp/fiber.h>
@@ -30,8 +31,7 @@
 
 #include <x/base/event.h>
 
-using namespace xpp;
-
+namespace xpp {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -49,8 +49,6 @@ void drain(EventLoop &loop, int iterations = 20) {
   for (int i = 0; i < iterations; ++i)
     xEventLoopRun(loop.handle(), X_RUN_NOWAIT);
 }
-
-} // namespace
 
 TEST(PromiseSchedTest, DispatchRejectsWaitAcrossReboundScopes) {
   EventLoop loop;
@@ -391,16 +389,16 @@ TEST(PromiseSchedTest, FiberChainOfWakes) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  const int                                                  N = 16;
-  std::vector<std::pair<Promise<int>, PromiseResolver<int>>> links;
+  const int                                          N = 16;
+  Vec<std::pair<Promise<int>, PromiseResolver<int>>> links(N + 1);
   for (int i = 0; i <= N; ++i)
-    links.push_back(async<int>());
+    links.push(async<int>());
 
-  std::vector<Promise<void>> fibers;
+  Vec<Promise<void>> fibers(N);
   for (int i = 0; i < N; ++i) {
     Promise<int>         *in  = &links[i].first;
     PromiseResolver<int> *out = &links[i + 1].second;
-    fibers.push_back(fiber([in, out] { out->resolve(in->await() + 1); }));
+    fibers.push(fiber([in, out] { out->resolve(in->await() + 1); }));
   }
 
   links[0].second.resolve(0);
@@ -478,20 +476,22 @@ TEST(PromiseSchedTest, NestedFiberWakeReturnsToResumer) {
 /* Once a spawned chain completes, its driver state (and the closure it
  * captured) must be released — no SpawnState↔waker reference cycle. */
 TEST(PromiseSchedTest, SpawnReleasesCapturesAfterCompletion) {
-  std::weak_ptr<int> watch;
+  ArcWeak<int> watch;
   {
     EventLoop loop;
     WaitScope scope(loop);
 
-    std::shared_ptr<int> token = std::make_shared<int>(1);
-    watch                      = token;
-    Promise<void> h            = spawn([token] { return after(5); });
-    token.reset();
+    Promise<void> h;
+    {
+      auto token = Arc<int>::make(1);
+      watch      = Arc<int>::downgrade(token);
+      h          = spawn([token] { return after(5); });
+    }
     h.await();
     drain(loop);
-    EXPECT_TRUE(watch.expired()) << "spawned chain still alive after completion";
+    EXPECT_TRUE(watch.is_expired()) << "spawned chain still alive after completion";
   }
-  EXPECT_TRUE(watch.expired());
+  EXPECT_TRUE(watch.is_expired());
 }
 
 /* Destroying a work() promise after its work completed must not cancel
@@ -556,8 +556,7 @@ TEST(PromiseSchedTest, ReferencesAndMoveOnlyValuesSurviveAll) {
   auto pending = async<int &>();
   pending.second.resolve(value);
   auto results =
-    all(resolve<int &>(value), std::move(pending.first), resolve(std::unique_ptr<int>(new int(2))))
-      .await();
+    all(resolve<int &>(value), std::move(pending.first), resolve(Own<int>(new int(2)))).await();
   EXPECT_EQ(&std::get<0>(results), &value);
   EXPECT_EQ(&std::get<1>(results), &value);
   std::get<0>(results) += *std::get<2>(results);
@@ -578,3 +577,6 @@ TEST(PromiseSchedTest, ExplicitUnitValueIsAContinuationArgument) {
   EXPECT_EQ(resolve(Void{}).then([](Void) { return 42; }).await(), 42);
   resolve(Void{}).discard().await();
 }
+
+} // namespace
+} // namespace xpp

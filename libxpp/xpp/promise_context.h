@@ -23,10 +23,10 @@
 #define XPP_PROMISE_CONTEXT_H
 
 #include <cstddef>
-#include <mutex>
 #include <stdexcept>
 
 #include <xpp/event.h>
+#include <xpp/loom/internal.h>
 #include <xpp/panic.h>
 #include <xpp/promise_waker.h>
 
@@ -48,7 +48,7 @@ struct BlockingAwaitError : std::logic_error {
 namespace _ {
 
 template <class Node> class LoopBoundNode;
-template <class T, size_t N> class RacePromiseNode;
+class RacePoll;
 
 // The main stack and each xpp fiber can drive one promise at a time.
 // Keep the flag on the stack's owner so parking one fiber never prevents
@@ -166,8 +166,9 @@ public:
 private:
   template <class T> friend class Promise;
   template <class T> friend class PromiseAwaiter;
+  template <class T> friend class JoinSet;
   template <class Node> friend class _::LoopBoundNode;
-  template <class T, size_t N> friend class _::RacePromiseNode;
+  friend class _::RacePoll;
   void park_waiter() const;
 
   // Only a blocking await checks this flag. A task can yield to a caller
@@ -219,7 +220,7 @@ inline void PromiseContext::park_waiter() const {
     }
     s->notification.exchange(State::Idle, std::memory_order_acq_rel);
   } else {
-    std::unique_lock<std::mutex> lock(s->waiter->mutex);
+    loom::_::Lock lock(s->waiter->mutex);
     while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified)
       s->waiter->changed.wait(lock);
   }

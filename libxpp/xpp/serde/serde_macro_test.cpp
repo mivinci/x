@@ -71,8 +71,9 @@ XPP_SERDE(Twenty, (f1), (f2), (f3), (f4), (f5), (f6), (f7), (f8), (f9), (f10), (
 
 namespace {
 
-using namespace xpp;
-using namespace xpp::serde;
+namespace json  = xpp::serde::json;
+namespace serde = xpp::serde;
+using xpp::String;
 
 String S(const char *s) {
   return String::from_utf8(s).unwrap();

@@ -6,9 +6,10 @@
  * transfer_test.cpp - Poll-driven I/O in both C++11 and C++20.
  */
 
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <string>
+#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -21,26 +22,63 @@
 #include <xpp/io/sink.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
+#include <xpp/vec.h>
 
+namespace xpp {
 namespace {
 
-using namespace xpp;
+testing::AssertionResult same_bytes(const void *actual, size_t actual_len, const void *expected,
+                                    size_t expected_len) {
+  if (actual_len != expected_len)
+    return testing::AssertionFailure()
+           << "actual length " << actual_len << ", expected length " << expected_len;
+  if (actual_len && std::memcmp(actual, expected, actual_len) != 0)
+    return testing::AssertionFailure() << "binary contents differ";
+  return testing::AssertionSuccess();
+}
+
+testing::AssertionResult same_bytes(const Vec<uint8_t> &actual, const void *expected,
+                                    size_t expected_len) {
+  return same_bytes(actual.data(), actual.len(), expected, expected_len);
+}
 
 struct ShortWriter {
   explicit ShortWriter(size_t limit) : limit(limit) {}
   Promise<ssize_t> write(const void *data, size_t len) {
     ++calls;
     if (calls == fail_on) return resolve(static_cast<ssize_t>(failure));
-    size_t n = len < limit ? len : limit;
-    bytes.append(static_cast<const char *>(data), n);
+    size_t n   = len < limit ? len : limit;
+    auto  *src = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; ++i)
+      bytes.push(src[i]);
     return resolve(static_cast<ssize_t>(n));
   }
 
-  size_t      limit;
-  std::string bytes;
-  int         calls   = 0;
-  int         fail_on = 0;
-  int         failure = 0;
+  size_t       limit;
+  Vec<uint8_t> bytes;
+  int          calls   = 0;
+  int          fail_on = 0;
+  int          failure = 0;
+};
+
+struct TightShortReader {
+  TightShortReader(const uint8_t *data, size_t len) : data(data), len(len) {}
+
+  Promise<ssize_t> read(void *dst, size_t want) {
+    ++calls;
+    size_t remaining = len - position;
+    if (!remaining) return resolve<ssize_t>(0);
+    size_t take = want < remaining ? want : remaining;
+    if (take > 1) take = 1;
+    std::memcpy(dst, data + position, take);
+    position += take;
+    return resolve(static_cast<ssize_t>(take));
+  }
+
+  const uint8_t *data;
+  size_t         len;
+  size_t         position = 0;
+  size_t         calls    = 0;
 };
 
 #if XPP_HAS_COROUTINES
@@ -54,6 +92,150 @@ static_assert(!io::AsyncWriter<SyncIo>);
 static_assert(!io::AsyncReader<SyncIo>);
 #endif
 
+TEST(IoTransferTest, ExactTransfersStopAtFrameBoundary) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      pipe     = io::simplex(2);
+  char      bytes[4] = {};
+  auto      read     = io::read_exact(pipe.first, bytes, 3).then([&](io::Result<void> result) {
+    EXPECT_TRUE(result.is_ok());
+    EXPECT_TRUE(same_bytes(bytes, 3, "abc", 3));
+    EXPECT_EQ(bytes[3], 0);
+    return io::read_exact(pipe.first, bytes + 3, 1);
+  });
+  auto      write    = io::write_all(pipe.second, "abcd", 4);
+  auto      results  = all(std::move(read), std::move(write)).await();
+  EXPECT_TRUE(std::get<0>(results).is_ok());
+  EXPECT_TRUE(std::get<1>(results).is_ok());
+  EXPECT_TRUE(same_bytes(bytes, 4, "abcd", 4));
+}
+
+TEST(IoTransferTest, ExactReadDistinguishesTruncationAndEmptyEof) {
+  auto pipe = io::simplex(2);
+  ASSERT_EQ(pipe.second.write("ab", 2).await(), 2);
+  pipe.second.close();
+  char bytes[3] = {};
+  for (auto expected : {io::ErrorKind::UnexpectedEof, io::ErrorKind::EndOfStream}) {
+    auto result = io::read_exact(pipe.first, bytes, 3).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err().kind(), expected);
+  }
+  EXPECT_TRUE(same_bytes(bytes, 3, "ab\0", 3));
+}
+
+TEST(IoTransferTest, ExactTransfersAreLazyAndRejectInvalidCounts) {
+  struct Reader {
+    Promise<ssize_t> read(void *, size_t) {
+      ++calls;
+      return resolve(count);
+    }
+    int     calls = 0;
+    ssize_t count = -1;
+  } reader;
+  ShortWriter writer(1);
+  EXPECT_TRUE(io::read_exact(reader, nullptr, 0).await().is_ok());
+  EXPECT_TRUE(io::write_all(writer, nullptr, 0).await().is_ok());
+  EXPECT_EQ(io::read_exact(reader, nullptr, 1).await().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput);
+  EXPECT_EQ(io::write_all(writer, nullptr, 1).await().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput);
+  char byte;
+  auto read  = io::read_exact(reader, &byte, 1);
+  auto write = io::write_all(writer, "xy", 2);
+  EXPECT_EQ(reader.calls, 0);
+  EXPECT_EQ(writer.calls, 0);
+  EXPECT_EQ(read.await().unwrap_err().kind(), io::ErrorKind::Other);
+  reader.count = 2;
+  EXPECT_THROW(io::read_exact(reader, &byte, 1).await(), std::logic_error);
+  writer.fail_on = 2;
+  EXPECT_EQ(write.await().unwrap_err().kind(), io::ErrorKind::WriteZero);
+  EXPECT_TRUE(same_bytes(writer.bytes, "x", 1));
+  writer.fail_on = 3;
+  writer.failure = -1;
+  EXPECT_EQ(io::write_all(writer, "x", 1).await().unwrap_err().kind(), io::ErrorKind::Other);
+  writer.fail_on = 4;
+  writer.failure = 2;
+  EXPECT_THROW(io::write_all(writer, "x", 1).await(), std::logic_error);
+}
+
+TEST(IoTransferTest, CancellingExactTransfersReleasesSlotsAndKeepsProgress) {
+  auto pipe     = io::simplex(1);
+  char bytes[2] = {};
+  EXPECT_FALSE(timeout(0, io::write_all(pipe.second, "xy", 2)).await());
+  EXPECT_FALSE(timeout(0, io::read_exact(pipe.first, bytes, 2)).await());
+  EXPECT_EQ(bytes[0], 'x');
+  EXPECT_EQ(bytes[1], 0);
+  ASSERT_TRUE(io::write_all(pipe.second, "z", 1).await().is_ok());
+  ASSERT_TRUE(io::read_exact(pipe.first, bytes + 1, 1).await().is_ok());
+  EXPECT_TRUE(same_bytes(bytes, 2, "xz", 2));
+}
+
+TEST(IoTransferTest, OneByteWritesYieldAndResumeWithoutRecursion) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  ShortWriter  writer(1);
+  Vec<uint8_t> payload;
+  payload.resize(32769, static_cast<uint8_t>('y'));
+  auto task  = spawn(io::write_all(writer, payload.data(), payload.len()));
+  auto other = spawn([&] {
+    EXPECT_GT(writer.calls, 0);
+    EXPECT_LT(writer.bytes.len(), payload.len());
+  });
+  ASSERT_TRUE(task.await().is_ok());
+  other.await();
+  EXPECT_TRUE(same_bytes(writer.bytes, payload.data(), payload.len()));
+}
+
+TEST(IoTransferTest, ExactReadYieldsAfterTightShortReadsAndResumes) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  Vec<uint8_t> payload;
+  payload.resize(100, static_cast<uint8_t>(0));
+  for (size_t i = 0; i < payload.len(); ++i)
+    payload[i] = static_cast<uint8_t>(i + 1);
+  TightShortReader reader(payload.data(), payload.len());
+  Vec<uint8_t>     destination;
+  destination.resize(payload.len(), static_cast<uint8_t>(0));
+
+  size_t observed_calls = 0;
+  auto   read           = spawn(io::read_exact(reader, destination.data(), destination.len()));
+  auto   other          = spawn([&] {
+    observed_calls = reader.calls;
+    EXPECT_EQ(observed_calls, 64u);
+    EXPECT_EQ(reader.position, 64u);
+    EXPECT_TRUE(same_bytes(destination.data(), 64u, payload.data(), 64u));
+    EXPECT_EQ(destination[64], 0u);
+  });
+  auto   result         = read.await();
+  other.await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(observed_calls, 64u);
+  EXPECT_EQ(reader.calls, payload.len());
+  EXPECT_TRUE(same_bytes(destination, payload.data(), payload.len()));
+}
+
+#if XPP_HAS_COROUTINES
+TEST(IoTransferTest, ExactTransfersSuspendInsideCoroutine) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      pipe     = io::simplex(1);
+  auto      sender   = spawn([&]() -> Promise<void> {
+    auto result = co_await io::write_all(pipe.second, "abc", 3);
+    EXPECT_TRUE(result.is_ok());
+    pipe.second.close();
+  });
+  auto      receiver = spawn([&]() -> Promise<void> {
+    char bytes[3];
+    auto result = co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
+    EXPECT_TRUE(result.is_ok());
+    EXPECT_TRUE(same_bytes(bytes, 3, "abc", 3));
+    auto eof = co_await io::read_exact(pipe.first, bytes, 1);
+    EXPECT_EQ(eof.unwrap_err().kind(), io::ErrorKind::EndOfStream);
+  });
+  all(std::move(sender), std::move(receiver)).await();
+}
+#endif
+
 TEST(IoTransferTest, CopyRetriesShortWritesWithBoundedStack) {
   EventLoop            loop;
   WaitScope            scope(loop);
@@ -61,7 +243,9 @@ TEST(IoTransferTest, CopyRetriesShortWritesWithBoundedStack) {
   ShortWriter          writer(1);
   auto                 task = spawn([&] { return io::copy(reader, writer); });
   task.await();
-  EXPECT_EQ(writer.bytes, std::string(32769, 'a'));
+  Vec<uint8_t> expected;
+  expected.resize(32769, static_cast<uint8_t>('a'));
+  EXPECT_TRUE(same_bytes(writer.bytes, expected.data(), expected.len()));
 }
 
 TEST(IoTransferTest, CopyReportsFailedReadsAndWrites) {
@@ -87,10 +271,10 @@ TEST(IoTransferTest, RetryFlushKeepsOnlyTheUnwrittenSuffix) {
     writer.inner().failure = error;
     EXPECT_EQ(writer.write("abcdef", 6).await(), 6);
     EXPECT_THROW(writer.flush().await(), std::runtime_error);
-    EXPECT_EQ(writer.inner().bytes, "ab");
+    EXPECT_TRUE(same_bytes(writer.inner().bytes, "ab", 2));
     writer.flush().await();
     writer.flush().await();
-    EXPECT_EQ(writer.inner().bytes, "abcdef");
+    EXPECT_TRUE(same_bytes(writer.inner().bytes, "abcdef", 6));
   }
 }
 
@@ -109,8 +293,7 @@ TEST(IoTransferTest, ReturningBufferedOperationsFromSpawnWorksWithEitherFiberSet
   });
   auto                             bytes    = consumer.await();
   producer.await();
-  ASSERT_EQ(bytes.len(), 6u);
-  EXPECT_EQ(std::memcmp(bytes.data(), "abcdef", 6), 0);
+  EXPECT_TRUE(same_bytes(bytes, "abcdef", 6));
 }
 
 TEST(IoTransferTest, PendingFlushCanBeCancelledAndRetried) {
@@ -169,7 +352,7 @@ TEST(IoTransferTest, PendingTakeReadSurvivesMoveAndDestruction) {
   }
   ASSERT_EQ(pipe.second.write("abcd", 4).await(), 4);
   EXPECT_EQ(pending.await(), 2);
-  EXPECT_EQ(std::string(bytes, 2), "ab");
+  EXPECT_TRUE(same_bytes(bytes, 2, "ab", 2));
 }
 
 TEST(IoTransferTest, CancelledTakeReadReleasesSlotAndPreservesLimit) {
@@ -202,3 +385,4 @@ TEST(IoTransferTest, AlwaysReadyCopyYieldsToOtherTasksAndAbort) {
 }
 
 } // namespace
+} // namespace xpp

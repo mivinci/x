@@ -5,7 +5,10 @@
 #include <xpp/string.h>
 #include <gtest/gtest.h>
 
-using namespace xpp;
+using xpp::Span;
+using xpp::String;
+using xpp::Utf8Error;
+using xpp::Vec;
 
 /* ───────────────────────────────────────────────────────────────────
  *  Construction

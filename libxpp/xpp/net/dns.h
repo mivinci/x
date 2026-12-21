@@ -14,16 +14,15 @@
 #ifndef XPP_NET_DNS_H
 #define XPP_NET_DNS_H
 
-#include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/handle.h>
 #include <xpp/io/error.h>
+#include <xpp/loom/mutex.h>
 #include <xpp/net/addr.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
@@ -54,18 +53,12 @@ inline io::Result<HostPort> parse_host_port(const char *addr) {
   if (!colon || colon == addr || !colon[1]) {
     return io::Result<HostPort>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput));
   }
-  std::string host(addr, static_cast<size_t>(colon - addr));
-  const char *port_str = colon + 1;
-  for (const char *digit = port_str; *digit; ++digit) {
-    if (*digit < '0' || *digit > '9')
-      return io::Result<HostPort>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput));
-  }
-  long port = std::strtol(port_str, nullptr, 10);
-  if (port > 65535) {
+  auto port = _::parse_port(colon + 1, std::strlen(colon + 1), true);
+  if (port.is_err()) {
     return io::Result<HostPort>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput));
   }
-  return io::Result<HostPort>(xpp::ok,
-                              std::make_pair(std::move(host), static_cast<uint16_t>(port)));
+  return io::Result<HostPort>(
+    xpp::ok, HostPort(std::string(addr, static_cast<size_t>(colon - addr)), port.unwrap()));
 }
 
 /**
@@ -81,12 +74,17 @@ Promise<Vec<SocketAddr>> lookup_host(const char *hostname);
 namespace _ {
 
 class LookupHostAdapter {
+  struct FreeResult {
+    void deallocate(void *ptr, Layout) const noexcept {
+      xDnsResultFree(static_cast<xDnsResult *>(ptr));
+    }
+  };
+
   struct Request {
     explicit Request(PromiseResolver<Vec<SocketAddr>> r) : resolver(std::move(r)) {}
 
     PromiseResolver<Vec<SocketAddr>> resolver;
-    std::mutex                       mutex;
-    xDnsQuery                        query = nullptr;
+    loom::Mutex<xDnsQuery>           query{nullptr};
     Option<Arc<Request>>             pending;
   };
 
@@ -94,16 +92,19 @@ public:
   LookupHostAdapter(PromiseResolver<Vec<SocketAddr>> r, const char *hostname)
       : m_request(Arc<Request>::make(std::move(r))) {
     m_request->pending = m_request;
-    m_request->query =
+    auto query =
       xDnsResolveManaged(hostname, nullptr, nullptr, on_resolve, on_cancel, m_request.get());
-    if (!m_request->query) on_cancel(m_request.get());
+    if (query)
+      *m_request->query.lock() = query;
+    else
+      on_cancel(m_request.get());
   }
 
   ~LookupHostAdapter() {
     // A different loop cannot cancel this request. In that case the
     // original loop still owns pending and the resolver is weak.
-    std::lock_guard<std::mutex> lock(m_request->mutex);
-    if (m_request->query) xDnsCancel(m_request->query);
+    auto query = m_request->query.lock();
+    if (*query) xDnsCancel(*query);
   }
 
   LookupHostAdapter(const LookupHostAdapter &)            = delete;
@@ -115,13 +116,10 @@ private:
   }
 
   static void on_resolve(xDnsResult *result, void *arg) {
+    OwnedHandle<FreeResult> owned(result);
     auto request = static_cast<Request *>(arg)->pending.take();
-    {
-      // Retire the borrowed handle before the C dispatcher frees it.
-      std::lock_guard<std::mutex> lock(request->mutex);
-      request->query = nullptr;
-    }
-    std::unique_ptr<xDnsResult, decltype(&xDnsResultFree)> owned(result, xDnsResultFree);
+    // Retire the borrowed handle before the C dispatcher frees it.
+    *request->query.lock() = nullptr;
     if (!request->resolver.is_pending()) return;
     try {
       Vec<SocketAddr> addrs;

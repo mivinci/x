@@ -3,14 +3,16 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * fiber_test.cpp — Tests for xpp::xpp::fiber() stackful coroutine integration.
+ * fiber_test.cpp — Tests for xpp::fiber() stackful coroutine integration.
  */
 
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
 #include <xpp/fiber.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
 
 namespace {
@@ -35,6 +37,22 @@ TEST(FiberTest, ImmediateReturnVoid) {
   auto p      = xpp::fiber([&called]() { called = true; });
   std::move(p).await();
   EXPECT_TRUE(called);
+}
+
+TEST(FiberTest, OverAlignedCallbackSurvivesSuspension) {
+  struct alignas(128) Job {
+    xpp::Own<int> value;
+
+    std::uintptr_t operator()() & {
+      xpp::after(1).await();
+      EXPECT_EQ(*value, 42);
+      return reinterpret_cast<std::uintptr_t>(this);
+    }
+  };
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           task = xpp::fiber(Job{xpp::Own<int>(new int(42))});
+  EXPECT_EQ(task.await() % alignof(Job), 0u);
 }
 
 TEST(FiberTest, DefaultStackSize) {
@@ -189,7 +207,7 @@ TEST(FiberTest, MoveOnlyType) {
   xpp::WaitScope scope(loop);
 
   auto p = xpp::fiber([]() {
-    auto a = xpp::resolve(std::unique_ptr<int>(new int(42))).await();
+    auto a = xpp::resolve(xpp::Own<int>(new int(42))).await();
     return *a;
   });
   EXPECT_EQ(std::move(p).await(), 42);

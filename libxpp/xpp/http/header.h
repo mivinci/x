@@ -22,6 +22,7 @@
 #define XPP_HTTP_HEADER_H
 
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include <xpp/option.h>
@@ -62,6 +63,26 @@ inline String basic_auth_value(String user, String password) {
   return header_value;
 }
 
+// libx copies C strings during submission. Keep common header fields on
+// the stack and reuse the overflow storage across large response fields.
+class HeaderBuffer {
+public:
+  char *space(size_t len) {
+    if (len <= sizeof(local)) return local;
+    overflow.resize(len, '\0');
+    return overflow.data();
+  }
+
+  static char *copy(char *dest, const String &text) {
+    if (!text.empty()) std::memcpy(dest, text.as_bytes().data(), text.len());
+    return dest + text.len();
+  }
+
+private:
+  char      local[512];
+  Vec<char> overflow;
+};
+
 } // namespace _
 
 /**
@@ -100,7 +121,7 @@ public:
     h.m_keys.reserve(entries.len());
     h.m_values.reserve(entries.len());
     for (size_t i = 0; i < entries.len(); ++i) {
-      h.insert_key_lowered(lowercase_ascii(entries[i].first), std::move(entries[i].second));
+      h.insert(std::move(entries[i].first), std::move(entries[i].second));
     }
     return h;
   }
@@ -114,15 +135,17 @@ public:
    * Key is lowercased internally; @p value is stored verbatim.
    */
   void insert(String key, String value) {
-    m_keys.push(lowercase_ascii(key));
+    auto bytes = std::move(key).into_bytes();
+    for (auto &byte : bytes)
+      byte = lower_ascii(byte);
+    m_keys.push(String::from_utf8_unchecked(std::move(bytes)));
     m_values.push(std::move(value));
   }
 
   /// @copydoc insert(String, String)
   void insert(const char *key, const char *value) {
     XPP_ASSERT(key != nullptr && value != nullptr, "HeaderMap::insert(nullptr)");
-    m_keys.push(lowercase_ascii(String::from_utf8(key).unwrap()));
-    m_values.push(String::from_utf8(value).unwrap());
+    insert(String::from_utf8(key).unwrap(), String::from_utf8(value).unwrap());
   }
 
   /* ── Lookup ─────────────────────────────────────────────────────── */
@@ -130,36 +153,28 @@ public:
   /**
    * @brief Case-insensitive get. Returns the first matching value.
    *
-   * Returns None if the key is absent. The query key is lowercased
-   * internally before comparison; original key bytes are not modified.
+   * Returns None if the key is absent. ASCII bytes are compared without
+   * allocation; non-ASCII bytes must match exactly.
    */
   Option<const String &> get(const String &key) const {
-    String lower = lowercase_ascii(key);
-    for (size_t i = 0; i < m_keys.len(); ++i) {
-      if (m_keys[i] == lower) return Option<const String &>(m_values[i]);
-    }
-    return none;
+    return m_values.get(find(key));
   }
 
   /// @copydoc get(const String&)
   Option<const String &> get(const char *key) const {
-    return get(String::from_utf8(key).unwrap_or(String()));
+    return m_values.get(find(key));
   }
 
   /**
    * @brief Case-insensitive membership test.
    */
   bool contains(const String &key) const {
-    String lower = lowercase_ascii(key);
-    for (size_t i = 0; i < m_keys.len(); ++i) {
-      if (m_keys[i] == lower) return true;
-    }
-    return false;
+    return find(key) != size();
   }
 
   /// @copydoc contains(const String&)
   bool contains(const char *key) const {
-    return contains(String::from_utf8(key).unwrap_or(String()));
+    return find(key) != size();
   }
 
   /* ── Multi-value access (Set-Cookie, etc.) ──────────────────────── */
@@ -174,10 +189,8 @@ public:
   public:
     class const_iterator {
     public:
-      const_iterator(const HeaderMap *map, String key, size_t idx)
-          : m_map(map), m_key(std::move(key)), m_idx(idx) {
-        advance_to_match();
-      }
+      const_iterator(const HeaderMap *map, const String &key, size_t idx)
+          : const_iterator(map, map->find(key), idx) {}
 
       const String &operator*() const {
         return m_map->m_values[m_idx];
@@ -200,43 +213,49 @@ public:
       }
 
     private:
+      friend class Values;
+      const_iterator(const HeaderMap *map, size_t first, size_t idx)
+          : m_map(map), m_first(first), m_idx(idx < first ? first : idx) {
+        advance_to_match();
+      }
+
       void advance_to_match() {
-        while (m_idx < m_map->m_keys.len() && m_map->m_keys[m_idx] != m_key) {
+        while (m_idx < m_map->m_keys.len() && m_map->m_keys[m_idx] != m_map->m_keys[m_first]) {
           ++m_idx;
         }
       }
 
       const HeaderMap *m_map;
-      String           m_key;
+      size_t           m_first;
       size_t           m_idx;
     };
 
     const_iterator begin() const {
-      return const_iterator(m_map, m_key, 0);
+      return const_iterator(m_map, m_first, m_first);
     }
     const_iterator end() const {
-      return const_iterator(m_map, m_key, m_map->m_keys.len());
+      return const_iterator(m_map, m_first, m_map->size());
     }
 
     /// Number of matching values.
     size_t size() const {
       size_t n = 0;
-      for (size_t i = 0; i < m_map->m_keys.len(); ++i) {
-        if (m_map->m_keys[i] == m_key) ++n;
+      for (size_t i = m_first; i < m_map->size(); ++i) {
+        if (m_map->m_keys[i] == m_map->m_keys[m_first]) ++n;
       }
       return n;
     }
 
     bool empty() const {
-      return size() == 0;
+      return m_first == m_map->size();
     }
 
   private:
     friend class HeaderMap;
-    Values(const HeaderMap *map, String key) : m_map(map), m_key(std::move(key)) {}
+    Values(const HeaderMap *map, size_t first) : m_map(map), m_first(first) {}
 
     const HeaderMap *m_map;
-    String           m_key;
+    size_t           m_first;
   };
 
   /**
@@ -246,12 +265,12 @@ public:
    * The returned view is invalidated by any mutation to this HeaderMap.
    */
   Values get_all(const String &key) const {
-    return Values(this, lowercase_ascii(key));
+    return Values(this, find(key));
   }
 
   /// @copydoc get_all(const String&)
   Values get_all(const char *key) const {
-    return get_all(String::from_utf8(key).unwrap_or(String()));
+    return Values(this, find(key));
   }
 
   /* ── Removal ────────────────────────────────────────────────────── */
@@ -264,24 +283,12 @@ public:
    * entries erased.
    */
   size_t erase(const String &key) {
-    String lower  = lowercase_ascii(key);
-    size_t erased = 0;
-    size_t i      = 0;
-    while (i < m_keys.len()) {
-      if (m_keys[i] == lower) {
-        m_keys.swap_remove(i);
-        m_values.swap_remove(i);
-        ++erased;
-      } else {
-        ++i;
-      }
-    }
-    return erased;
+    return erase_matches(find(key));
   }
 
   /// @copydoc erase(const String&)
   size_t erase(const char *key) {
-    return erase(String::from_utf8(key).unwrap_or(String()));
+    return erase_matches(find(key));
   }
 
   /* ── State ─────────────────────────────────────────────────────── */
@@ -350,23 +357,45 @@ private:
   Vec<String> m_keys;
   Vec<String> m_values;
 
-  /// Lowercase an ASCII string. Non-ASCII bytes are preserved.
-  static String lowercase_ascii(const String &s) {
-    auto         bytes = s.as_bytes();
-    Vec<uint8_t> out;
-    out.reserve(bytes.size());
-    for (size_t i = 0; i < bytes.size(); ++i) {
-      uint8_t b = bytes.data()[i];
-      if (b >= 'A' && b <= 'Z') b = static_cast<uint8_t>(b - 'A' + 'a');
-      out.push(b);
-    }
-    return String::from_utf8_unchecked(std::move(out));
+  static uint8_t lower_ascii(uint8_t byte) {
+    return byte >= 'A' && byte <= 'Z' ? static_cast<uint8_t>(byte + 'a' - 'A') : byte;
   }
 
-  /// Insert assuming key is already lowercased.
-  void insert_key_lowered(String key_lower, String value) {
-    m_keys.push(std::move(key_lower));
-    m_values.push(std::move(value));
+  size_t find(const String &key) const {
+    return find(key.as_bytes().data(), key.len());
+  }
+
+  size_t find(const char *key) const {
+    XPP_ASSERT(key, "null header name");
+    return find(reinterpret_cast<const uint8_t *>(key), std::strlen(key));
+  }
+
+  // Store the index of the first match so a Values view need not own or
+  // borrow the query. The map already contains the normalized name.
+  size_t find(const uint8_t *key, size_t len) const {
+    for (size_t i = 0; i < size(); ++i) {
+      if (m_keys[i].len() != len) continue;
+      const auto *stored = m_keys[i].as_bytes().data();
+      size_t      j      = 0;
+      while (j < len && stored[j] == lower_ascii(key[j]))
+        ++j;
+      if (j == len) return i;
+    }
+    return size();
+  }
+
+  size_t erase_matches(size_t first) {
+    if (first == size()) return 0;
+    const size_t before = size();
+    // A caller may have passed a reference to a key in this map. Keep
+    // the first matching entry intact until the remaining matches are gone.
+    for (size_t i = size(); i > first; --i) {
+      if (m_keys[i - 1] == m_keys[first]) {
+        m_keys.swap_remove(i - 1);
+        m_values.swap_remove(i - 1);
+      }
+    }
+    return before - size();
   }
 };
 

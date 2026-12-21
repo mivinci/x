@@ -10,6 +10,9 @@
  */
 
 #include <cstddef>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/enum.h>
@@ -126,6 +129,36 @@ TEST(PanicDeathTest, EnumGetWrongType) {
 TEST(PanicTest, EnumGetCorrectType) {
   xpp::Enum<int, double> v(42);
   EXPECT_EQ(v.get<int>(), 42);
+}
+
+TEST(EnumTest, FailedReplacementLeavesNoActiveAlternativeAndAllowsReassignment) {
+  struct Payload {
+    explicit Payload(int &live) : live(live) {
+      ++live;
+    }
+    Payload(Payload &&other) : live(other.live) {
+      throw std::runtime_error("move");
+    }
+    ~Payload() {
+      --live;
+    }
+    int &live;
+  };
+  using Value = xpp::Enum<int, Payload>;
+  static_assert(!std::is_constructible<Value, double>::value, "only declared alternatives fit");
+  int live = 0;
+  {
+    Value source(xpp::InPlaceIndex<1>{}, live);
+    Value target(42);
+    EXPECT_THROW(target = std::move(source), std::runtime_error);
+    EXPECT_FALSE(target.is<int>());
+    EXPECT_FALSE(target.is<Payload>());
+    EXPECT_FALSE(target.is<double>());
+    target = Value(7);
+    EXPECT_EQ(target.get<int>(), 7);
+    EXPECT_EQ(live, 1);
+  }
+  EXPECT_EQ(live, 0);
 }
 
 TEST(PanicDeathTest, EnumGetWrongIndex) {

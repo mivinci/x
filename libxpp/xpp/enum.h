@@ -12,6 +12,7 @@
 #define XPP_ENUM_H
 
 #include <cstddef>
+#include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -104,7 +105,8 @@ template <class Storage> struct MoveConstructVisitor {
 /**
  * @brief Type-safe tagged union holding exactly one of Types...
  *
- * Always holds a value (no empty/default state). C++11-compatible.
+ * No default state. If replacing the value throws during construction,
+ * index() returns sizeof...(Types) until the next successful assignment.
  *
  * Usage:
  *   Enum<int, float> a(42);       // holds int
@@ -119,8 +121,9 @@ template <class... Types> class Enum {
 
 public:
   /** Construct from a value of one of the Types. */
-  template <class T, class = typename std::enable_if<
-                       !std::is_same<typename std::decay<T>::type, Enum>::value>::type>
+  template <class T,
+            class = typename std::enable_if<
+              (_::TypeIndex<0, typename std::decay<T>::type, Types...>::k_value < k_count)>::type>
   Enum(T &&val) : m_index(index_of<typename std::decay<T>::type>()) {
     using D = typename std::decay<T>::type;
     new (&m_storage) D(std::forward<T>(val));
@@ -137,7 +140,7 @@ public:
    * @param  args  Forwarded to the selected type's constructor.
    *
    * Usage:
-   *   Enum<int, std::string> a(InPlaceIndex<1>{}, "hi");
+   *   Enum<int, double> a(InPlaceIndex<1>{}, 3.5);
    */
   template <size_t N, class... Args> Enum(InPlaceIndex<N>, Args &&...args) : m_index(N) {
     static_assert(N < k_count, "InPlaceIndex out of range");
@@ -149,7 +152,7 @@ public:
     copy_from(o);
   }
 
-  Enum(Enum &&o) noexcept : m_index(o.m_index) {
+  Enum(Enum &&o) noexcept(std::is_nothrow_move_constructible<Tuple>::value) : m_index(o.m_index) {
     move_from(std::move(o));
   }
 
@@ -159,28 +162,26 @@ public:
 
   Enum &operator=(const Enum &o) {
     if (this != &o) {
-      // Copy-and-swap: copy first so that if copy_from throws,
-      // *this is left unchanged (strong exception-safety guarantee).
+      // Copy before replacing the active alternative.
       Enum tmp(o);
-      destroy();
-      m_index = tmp.m_index;
-      move_from(std::move(tmp));
+      *this = std::move(tmp);
     }
     return *this;
   }
 
-  Enum &operator=(Enum &&o) noexcept {
+  Enum &operator=(Enum &&o) noexcept(std::is_nothrow_move_constructible<Tuple>::value) {
     if (this != &o) {
       destroy();
-      m_index = o.m_index;
+      // Preserve destroy()'s empty index until construction succeeds.
       move_from(std::move(o));
+      m_index = o.m_index;
     }
     return *this;
   }
 
   /** True if this currently holds type T. */
   template <class T> bool is() const noexcept {
-    return m_index == index_of<T>();
+    return index_of<T>() < k_count && m_index == index_of<T>();
   }
 
   /** True if this currently holds the N-th alternative. */
@@ -287,7 +288,7 @@ public:
     return std::move(*reinterpret_cast<T *>(&m_storage));
   }
 
-  /** Zero-based index of the currently held type. */
+  /** Zero-based alternative index, or sizeof...(Types) after a failed replacement. */
   size_t index() const noexcept {
     return m_index;
   }

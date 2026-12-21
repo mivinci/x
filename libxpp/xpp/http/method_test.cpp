@@ -5,8 +5,9 @@
 #include <gtest/gtest.h>
 #include <xpp/http/method.h>
 
-using namespace xpp;
-using namespace xpp::http;
+namespace xpp {
+namespace http {
+namespace {
 
 /* ───────────────────────────────────────────────────────────────────
  *  to_string
@@ -56,3 +57,15 @@ TEST(MethodFromString, NonAsciiReturnsNone) {
   // Non-ASCII byte sequences are rejected.
   EXPECT_TRUE(Method::from_string(String::from_utf8("gét").unwrap()).is_none());
 }
+
+TEST(MethodFromString, ParsesTheWholeSuppliedToken) {
+  EXPECT_EQ(Method::from_string("pATch").unwrap(), Method::Patch);
+  EXPECT_EQ(Method::from_string("GET /", 3).unwrap(), Method::Get);
+  EXPECT_FALSE(Method::from_string(nullptr));
+  EXPECT_FALSE(Method::from_string("GET /"));
+  EXPECT_FALSE(Method::from_string(String::from_utf8("GET\0X", 5).unwrap()));
+}
+
+} // namespace
+} // namespace http
+} // namespace xpp

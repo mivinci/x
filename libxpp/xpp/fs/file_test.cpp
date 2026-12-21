@@ -13,12 +13,12 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
-#include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/promise.h>
 #include <xpp/promise_combinators.h>
+#include <xpp/vec.h>
 
 /* ── Test fixture: create temp file ────────────────────────────────── */
 
@@ -77,9 +77,9 @@ TEST_F(FsFileTest, RemoteDropCanRaceCompletion) {
   write_file("abc");
   xpp::EventLoop                           loop;
   xpp::WaitScope                           scope(loop);
-  std::vector<xpp::Promise<xpp::fs::File>> pending;
+  xpp::Vec<xpp::Promise<xpp::fs::File>>    pending;
   for (int i = 0; i < 64; ++i)
-    pending.push_back(xpp::fs::File::open(std::string(m_path).c_str()));
+    pending.push(xpp::fs::File::open(std::string(m_path).c_str()));
   std::thread drop([&] { pending.clear(); });
   loop.run();
   drop.join();
@@ -149,6 +149,8 @@ TEST_F(FsFileTest, VoidOperationsReportWorkerFailure) {
   EXPECT_THROW(xpp::fs::remove_dir(m_path.c_str()).await(), std::runtime_error);
   EXPECT_THROW(xpp::fs::remove_file(invalid.c_str()).await(), std::runtime_error);
   EXPECT_THROW(xpp::fs::rename(m_path.c_str(), invalid.c_str()).await(), std::runtime_error);
+  EXPECT_THROW(xpp::fs::rename(m_path.c_str(), nullptr).await(), std::runtime_error);
+  EXPECT_THROW(xpp::fs::rename(nullptr, m_path.c_str()).await(), std::runtime_error);
   EXPECT_TRUE(xpp::fs::exists(m_path.c_str()).await());
 }
 
@@ -401,7 +403,8 @@ TEST_F(FsFileTest, RenameFile) {
   xpp::WaitScope scope(loop);
 
   std::string new_path = m_path + "_renamed";
-  xpp::fs::rename(m_path.c_str(), new_path.c_str()).await();
+  auto        pending = xpp::fs::rename(std::string(m_path).c_str(), std::string(new_path).c_str());
+  pending.await();
 
   // Old path should not exist
   struct stat st;

@@ -56,6 +56,9 @@ enum class ErrorKind : uint8_t {
   BrokenPipe,        ///< EPIPE — write to a closed pipe/socket.
   TimedOut,          ///< ETIMEDOUT — operation timed out.
   Other,             ///< Other syscall error (check raw_os_error()).
+  EndOfStream,       ///< EOF before the first byte of a nonempty read_exact.
+  UnexpectedEof,     ///< EOF after a partial read_exact.
+  WriteZero,         ///< A nonempty write made no progress.
 };
 
 /** @brief Human-readable name of an ErrorKind. */
@@ -81,6 +84,12 @@ inline const char *error_kind_message(ErrorKind k) noexcept {
     return "operation timed out";
   case ErrorKind::Other:
     return "other error";
+  case ErrorKind::EndOfStream:
+    return "end of stream";
+  case ErrorKind::UnexpectedEof:
+    return "unexpected end of stream";
+  case ErrorKind::WriteZero:
+    return "write made no progress";
   default:
     return "unknown error";
   }

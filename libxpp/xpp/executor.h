@@ -11,14 +11,17 @@
 #include <atomic>
 #include <cstddef>
 #include <future>
-#include <mutex>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
+#include <xpp/loom/mutex.h>
+#include <xpp/result.h>
 #include <xpp/spawn.h>
+#include <xpp/vec.h>
 
 namespace xpp {
 
@@ -37,8 +40,7 @@ public:
 
   /// Cooperative cancellation. An in-progress poll may finish first.
   void abort() const {
-    auto *state = m_waker.state();
-    if (state && !state->aborted.exchange(true, std::memory_order_acq_rel)) m_waker.wake();
+    m_waker.abort_task();
   }
 
 private:
@@ -79,22 +81,33 @@ private:
   explicit Executor(_::LoopRef loop) : m_loop(std::move(loop)) {}
   _::LoopRef m_loop;
   friend class Runtime;
+  template <class T> friend class JoinSet;
 };
 
 /// A fixed set of independent loop threads. A task stays on its selected
 /// executor for its entire lifetime, including every wake and destruction.
 class Runtime {
+  using Startup = Result<Executor, const char *>;
+
 public:
   explicit Runtime(size_t threads) {
     if (!threads) throw std::invalid_argument("Runtime requires at least one thread");
-    m_workers.reserve(threads);
-    m_executors.reserve(threads);
+    const size_t max = std::numeric_limits<size_t>::max();
+    if (threads > max / sizeof(std::thread) || threads > max / sizeof(Executor))
+      throw std::length_error("Runtime thread count exceeds storage capacity");
+    // Once a thread starts, recording it and its executor must not allocate.
+    // Track each thread before waiting so shutdown() also joins a failed start.
     try {
+      auto workers = m_workers.lock();
+      if (workers->try_reserve(threads).is_err() || m_executors.try_reserve(threads).is_err())
+        throw std::bad_alloc();
       for (size_t i = 0; i < threads; ++i) {
-        std::promise<Executor> startup;
-        auto                   ready = startup.get_future();
-        m_workers.emplace_back(&Runtime::worker, std::move(startup));
-        m_executors.push_back(ready.get());
+        std::promise<Startup> startup;
+        auto                  ready = startup.get_future();
+        workers->push_unchecked(std::thread(&Runtime::worker, std::move(startup)));
+        auto result = ready.get();
+        if (result.is_err()) throw std::runtime_error(result.unwrap_err());
+        m_executors.push_unchecked(std::move(result).unwrap());
       }
     } catch (...) {
       shutdown();
@@ -109,7 +122,8 @@ public:
     shutdown();
     // A task can own the last reference to its runtime. No worker accesses
     // this object after startup, so it is safe to finish shutdown on exit.
-    for (auto &thread : m_workers) {
+    auto workers = m_workers.lock();
+    for (auto &thread : *workers) {
       if (thread.joinable()) thread.detach();
     }
   }
@@ -117,7 +131,7 @@ public:
   /// Choose a loop round-robin. Keep a copy to pin related tasks together.
   Executor executor() const {
     const size_t index = m_next.fetch_add(1, std::memory_order_relaxed);
-    return m_executors[index % m_executors.size()];
+    return m_executors[index % m_executors.len()];
   }
 
   template <class Func>
@@ -138,22 +152,22 @@ public:
     for (const auto &executor : m_executors) {
       if (executor.m_loop->is_owner()) return;
     }
-    std::lock_guard<std::mutex> lock(m_join_mutex);
-    for (auto &thread : m_workers) {
+    auto workers = m_workers.lock();
+    for (auto &thread : *workers) {
       if (thread.joinable()) thread.join();
     }
   }
 
 private:
-  static void worker(std::promise<Executor> startup) {
+  static void worker(std::promise<Startup> startup) {
     EventLoop loop;
     if (!loop) {
-      startup.set_exception(std::make_exception_ptr(std::runtime_error("event loop setup failed")));
+      startup.set_value(err("event loop setup failed"));
       return;
     }
     WaitScope scope(loop);
     try {
-      startup.set_value(Executor::current());
+      startup.set_value(ok(Executor::current()));
     } catch (...) {
       startup.set_exception(std::current_exception());
       return;
@@ -165,10 +179,9 @@ private:
       xEventLoopRun(loop.handle(), X_RUN_WAIT);
   }
 
-  std::vector<std::thread>    m_workers;
-  std::vector<Executor>       m_executors;
-  mutable std::atomic<size_t> m_next{0};
-  std::mutex                  m_join_mutex;
+  loom::Mutex<Vec<std::thread>> m_workers;
+  Vec<Executor>                 m_executors;
+  mutable std::atomic<size_t>   m_next{0};
 };
 
 } // namespace xpp

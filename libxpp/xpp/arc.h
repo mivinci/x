@@ -78,7 +78,7 @@
  *   //  BAD — strong cycle, never freed (and across threads no less)
  *   struct Subscriber { … };
  *   struct Publisher {
- *     std::vector<Arc<Subscriber>>  subs;          // strong → subs
+ *     Vec<Arc<Subscriber>>          subs;          // strong → subs
  *   };
  *   // Each Subscriber happens to also hold an Arc<Publisher> for
  *   // posting back; now publisher and subscriber pin each other
@@ -92,31 +92,26 @@
  *   class Publisher {
  *   public:
  *     void subscribe(const Arc<Subscriber> &s) {
- *       std::lock_guard<std::mutex> lk(m_lock);
- *       m_subs.push_back(Arc<Subscriber>::downgrade(s));
+ *       m_subs.lock()->push(Arc<Subscriber>::downgrade(s));
  *     }
  *
  *     void publish(const Event &e) {
- *       std::lock_guard<std::mutex> lk(m_lock);
- *       // Walk the weak list; upgrade returns None for any
- *       // Subscriber whose last Arc has already dropped. Drop those
- *       // entries lazily during this same walk.
- *       auto write = m_subs.begin();
- *       for (auto read = m_subs.begin(); read != m_subs.end(); ++read) {
- *         Option<Arc<Subscriber>> live = read->upgrade();
- *         if (live.is_some()) {
- *           Arc<Subscriber> s = std::move(live).unwrap();
- *           s->on_event(e);                          // safe; we hold a strong
- *           *write++ = std::move(*read);
- *         }
- *         // else: subscriber already dropped, skip and don't copy.
+ *       Vec<Arc<Subscriber>> live;
+ *       {
+ *         auto subs = m_subs.lock();
+ *         subs->retain([&live](const ArcWeak<Subscriber> &weak) {
+ *           auto s = weak.upgrade();
+ *           if (!s) return false;
+ *           live.push(std::move(s).unwrap());
+ *           return true;
+ *         });
  *       }
- *       m_subs.erase(write, m_subs.end());
+ *       // Callbacks may subscribe again, so invoke them outside the lock.
+ *       for (auto &s : live) s->on_event(e);
  *     }
  *
  *   private:
- *     std::mutex                          m_lock;
- *     std::vector<ArcWeak<Subscriber>>    m_subs;
+ *     loom::Mutex<Vec<ArcWeak<Subscriber>>> m_subs;
  *   };
  *
  *   // Producer thread:
@@ -155,6 +150,7 @@
 
 #include <xpp/allocator.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/panic.h>
 
 namespace xpp {
@@ -175,9 +171,8 @@ namespace _ {
  * Layout (non-EBO): { strong, weak, value, alloc }
  * Layout (EBO):     inherits Allocator, then { strong, weak, value }
  *
- * In both cases strong is at offset 0, weak at offset 8, value at
- * offset 16 — so covariant reinterpret_casts between ArcInner<T, A>
- * and ArcInner<U, A> (for T/U related by inheritance) are valid.
+ * The compiler may insert padding before value for extended alignment.
+ * Covariant handles require compatible control block and value layouts.
  */
 template <class T, class Allocator,
           bool UseEbo = std::is_empty<Allocator>::value && !is_final<Allocator>::value>
@@ -232,11 +227,7 @@ inline void arc_dec_weak_and_maybe_dealloc(ArcInner<T, Allocator> *inner) noexce
    * model fences through RMW chains — the canonical shared_ptr false
    * positive; both gcc and clang Linux runtimes flag it. */
   if (inner->weak.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    // Move alloc out before deallocating the memory that contains it.
-    // For empty Allocs (the common case) this is a no-op.
-    Allocator a      = std::move(inner->alloc_ref());
-    Layout    layout = Layout::of<ArcInner<T, Allocator>>();
-    a.deallocate(inner, layout);
+    SharedBlock<ArcInner<T, Allocator>, Allocator>::deallocate(inner);
   }
 }
 
@@ -456,19 +447,8 @@ public:
    * about which argument is the allocator.
    */
   template <class AllocArg, class... Args> static Arc make_in(AllocArg &&alloc, Args &&...args) {
-    Layout layout = Layout::of<_::ArcInner<T, Allocator>>();
-    auto   r      = alloc.allocate(layout);
-    XPP_ASSERT(r.is_ok(), "Arc::make_in: allocation failed");
-    void *mem = r.unwrap().data();
-    try {
-      auto *inner = ::new (mem)
-        _::ArcInner<T, Allocator>(std::forward<AllocArg>(alloc), std::forward<Args>(args)...);
-      return Arc(inner);
-    } catch (...) {
-      // Placement new unwinds constructed members, but the block is still ours.
-      alloc.deallocate(mem, layout);
-      throw;
-    }
+    using Block = _::SharedBlock<_::ArcInner<T, Allocator>, Allocator>;
+    return Arc(Block::make(std::forward<AllocArg>(alloc), std::forward<Args>(args)...));
   }
 };
 

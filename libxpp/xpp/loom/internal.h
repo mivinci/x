@@ -31,7 +31,7 @@ namespace _ {
 
 using Mutex                        = std::mutex;
 template <typename T> using Atomic = std::atomic<T>;
-using Lock                         = std::unique_lock<std::mutex>;
+using Lock                         = std::unique_lock<Mutex>;
 
 } // namespace _
 } // namespace loom

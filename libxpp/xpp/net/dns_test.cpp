@@ -6,7 +6,6 @@
  * dns_test.cpp — Tests for xpp::net::lookup_host.
  */
 
-#include <string>
 #include <thread>
 #include <utility>
 
@@ -57,6 +56,10 @@ TEST(DnsResolveTest, DropOnAnotherLoopBeforeDispatch) {
 TEST(DnsResolveTest, RequiresHostAndDecimalPort) {
   for (auto *addr : {":80", "localhost:", "localhost: 2", "localhost:+1", "host:65536"})
     EXPECT_TRUE(xpp::net::parse_host_port(addr).is_err());
+  EXPECT_EQ(xpp::net::parse_host_port("host:00080").unwrap().second, 80);
+  EXPECT_EQ(xpp::net::parse_host_port("host:00000080").unwrap().second, 80);
+  EXPECT_EQ(xpp::net::parse_host_port("host:00000").unwrap().second, 0);
+  EXPECT_TRUE(xpp::net::parse_host_port("host:0000065536").is_err());
   EXPECT_EQ(xpp::net::parse_host_port("host:65535").unwrap().second, 65535);
   EXPECT_EQ(xpp::net::parse_host_port("host:0").unwrap().second, 0);
 }
@@ -74,7 +77,8 @@ TEST(DnsResolveTest, ResolveInvalidReturnsEmpty) {
   xpp::WaitScope scope(loop);
 
   // Keep the resolver error deterministic even with a wildcard DNS service.
-  const auto name  = std::string(64, 'x') + ".invalid";
-  auto       addrs = lookup_host(name.c_str()).await();
+  constexpr char name[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.invalid";
+  auto           addrs  = lookup_host(name).await();
   EXPECT_TRUE(addrs.empty());
 }

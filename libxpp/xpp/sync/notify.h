@@ -21,11 +21,14 @@
 #ifndef XPP_SYNC_NOTIFY_H
 #define XPP_SYNC_NOTIFY_H
 
-#include <vector>
+#include <cstddef>
+#include <new>
+#include <utility>
 
 #include <xpp/loom/internal.h>
 #include <xpp/loom/mutex.h>
 #include <xpp/promise.h>
+#include <xpp/vec.h>
 
 #include <x/base/list.h>
 
@@ -67,13 +70,21 @@ public:
   }
 
   void wake_all() {
-    std::vector<PromiseWaker> wakes;
+    Vec<PromiseWaker> wakes;
     {
       loom::_::Lock guard(m_mutex);
+      // Allocate before unlinking anything so a failed allocation leaves
+      // every listener registered. Cancellation can free it after unlock.
+      size_t count = 0;
+      xList *item;
+      xListForEach(item, &m_list) {
+        ++count;
+      }
+      if (wakes.try_reserve(count).is_err()) throw std::bad_alloc();
       while (!xListEmpty(&m_list)) {
         auto *listener = static_cast<Listener *>(m_list.next);
         xListDel(listener);
-        wakes.push_back(std::move(listener->waker.take()).unwrap());
+        wakes.push_unchecked(listener->waker.take().unwrap());
       }
     }
     for (auto &waker : wakes)
@@ -132,7 +143,7 @@ public:
     if (try_consume()) return xpp::resolve();
     discard_cancelled(*g);
     auto pending = xpp::async<void>();
-    g->push_back(std::move(pending.second));
+    if (g->try_push(std::move(pending.second)).is_err()) throw std::bad_alloc();
     return std::move(pending.first);
   }
 
@@ -159,8 +170,7 @@ public:
         m_pending.fetch_add(1, std::memory_order_release);
         return;
       }
-      r = std::move(g->back());
-      g->pop_back();
+      r = g->pop().unwrap();
     } // lock released
     r.resolve();
   }
@@ -173,7 +183,7 @@ public:
    * notified() call resolves immediately.
    */
   void notify_waiters() {
-    std::vector<xpp::PromiseResolver<void>> waiters;
+    Vec<PromiseResolver<void>> waiters;
     {
       auto g = m_waiters.lock();
       discard_cancelled(*g);
@@ -182,7 +192,7 @@ public:
         // waiter registration must be ordered by the same mutex.
         m_pending.fetch_add(1, std::memory_order_release);
       } else {
-        waiters.swap(*g);
+        waiters = std::move(*g);
       }
     }
     for (auto &w : waiters) {
@@ -191,9 +201,9 @@ public:
   }
 
 private:
-  static void discard_cancelled(std::vector<PromiseResolver<void>> &waiters) {
-    while (!waiters.empty() && !waiters.back().is_pending())
-      waiters.pop_back();
+  static void discard_cancelled(Vec<PromiseResolver<void>> &waiters) {
+    while (!waiters.empty() && !waiters.last().unwrap().is_pending())
+      waiters.truncate(waiters.len() - 1);
   }
 
   // Another thread may also consume without the mutex. Claim exactly one
@@ -210,8 +220,8 @@ private:
 
   // TODO: replace with a lock-free linked list, and fold m_pending into
   // a single AtomicUsize with state bits, matching tokio's pattern.
-  xpp::loom::Mutex<std::vector<xpp::PromiseResolver<void>>> m_waiters;
-  xpp::loom::_::Atomic<size_t>                              m_pending{0};
+  loom::Mutex<Vec<PromiseResolver<void>>> m_waiters;
+  loom::_::Atomic<size_t>                 m_pending{0};
 };
 
 } // namespace sync

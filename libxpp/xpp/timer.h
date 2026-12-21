@@ -23,15 +23,33 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/arc.h>
 #include <xpp/event.h>
+#include <xpp/own.h>
+#include <xpp/promise_allocator.h>
+#include <xpp/result.h>
 
 #include <x/base/event.h>
 
 namespace xpp {
+
+namespace _ {
+
+// A successful submission hands the argument to fire/cancel. On failure
+// return ownership to the caller so it can settle a pending resolver.
+template <class T>
+Result<xTimer, Own<T>> start_managed_timer(xTimerFunc fire, Own<T> arg, xTimerFunc cancel,
+                                           uint64_t timeout_ms, uint64_t repeat_ms) {
+  auto id = xTimerStartManaged(fire, arg.get(), cancel, timeout_ms, repeat_ms);
+  if (!id) return err(std::move(arg));
+  arg.release();
+  return ok(id);
+}
+
+} // namespace _
 
 /**
  * @brief Callback-style timer with pause/resume.
@@ -95,7 +113,7 @@ public:
   /// @param cb          Callback invoked on each fire.
   template <class F>
   Timer(uint64_t timeout_ms, uint64_t repeat_ms, F &&cb)
-      : m_state(make_state(timeout_ms, repeat_ms, std::forward<F>(cb))) {
+      : m_state(Arc<State>::make(timeout_ms, repeat_ms, std::forward<F>(cb))) {
     start();
   }
 
@@ -135,12 +153,12 @@ public:
   /// `timeout_ms` away.
   bool start() {
     if (!m_state || is_active()) return false;
-    std::unique_ptr<Registration> reg(new Registration{m_state, nullptr});
-    reg->id =
-      xTimerStartManaged(&fire, reg.get(), &cancel, m_state->timeout_ms, m_state->repeat_ms);
-    if (!reg->id) return false;
+    auto *reg    = new Registration{m_state, nullptr};
+    auto  result = _::start_managed_timer(&fire, Own<Registration>(reg), &cancel,
+                                          m_state->timeout_ms, m_state->repeat_ms);
+    if (result.is_err()) return false;
+    reg->id = result.unwrap();
     m_state->handle.store(reg->id);
-    reg.release();
     return true;
   }
 
@@ -160,47 +178,48 @@ public:
   }
 
 private:
+  struct Callback {
+    virtual void invoke() = 0;
+    virtual ~Callback()   = default;
+  };
+
+  template <class F> struct CallbackImpl final : Callback {
+    explicit CallbackImpl(F &&fn) : f(std::forward<F>(fn)) {}
+    void invoke() override {
+      f();
+    }
+    typename std::decay<F>::type f;
+  };
+
+  // Arc embeds a concrete State. The node allocator preserves the callback's
+  // original allocation and alignment even for over-aligned captures in C++11.
   struct State {
-    uint64_t            timeout_ms;
-    uint64_t            repeat_ms;
-    std::atomic<xTimer> handle{nullptr};
-    virtual void        invoke() = 0;
-    virtual ~State()             = default;
+    template <class F>
+    State(uint64_t timeout, uint64_t repeat, F &&cb)
+        : timeout_ms(timeout), repeat_ms(repeat),
+          callback(_::promise::allocate<CallbackImpl<F>>(nullptr, std::forward<F>(cb))) {}
+
+    uint64_t                               timeout_ms;
+    uint64_t                               repeat_ms;
+    std::atomic<xTimer>                    handle{nullptr};
+    Own<Callback, _::PromiseNodeAllocator> callback;
   };
 
   // Each arming owns a separate reference. A deferred stop can outlive
   // the Timer and must never clear a subsequently restarted timer.
   struct Registration {
-    std::shared_ptr<State> state;
-    xTimer                 id;
+    Arc<State> state;
+    xTimer     id;
   };
 
-  template <class F> struct StateImpl : State {
-    F f;
-    template <class Fn>
-    StateImpl(uint64_t timeout_ms, uint64_t repeat_ms, Fn &&fn) : f(std::forward<Fn>(fn)) {
-      this->timeout_ms = timeout_ms;
-      this->repeat_ms  = repeat_ms;
-    }
-    void invoke() override {
-      f();
-    }
-  };
-
-  std::shared_ptr<State> m_state;
-
-  template <class F>
-  static std::shared_ptr<State> make_state(uint64_t timeout_ms, uint64_t repeat_ms, F &&cb) {
-    using DecayedF = typename std::decay<F>::type;
-    return std::make_shared<StateImpl<DecayedF>>(timeout_ms, repeat_ms, std::forward<F>(cb));
-  }
+  Arc<State> m_state;
 
   static void fire(void *arg) {
     auto *reg   = static_cast<Registration *>(arg);
     auto  state = reg->state;
     auto  id    = reg->id;
     if (state->repeat_ms == 0) {
-      delete reg;
+      Own<Registration> completed(reg);
       if (!state->handle.compare_exchange_strong(id, nullptr)) return;
     } else if (state->handle.load() != id) {
       xTimerStop(id);
@@ -208,7 +227,7 @@ private:
     }
     // Keep the callable alive if it destroys or restarts its Timer.
     try {
-      state->invoke();
+      state->callback->invoke();
     } catch (...) {
       if (state->repeat_ms && state->handle.compare_exchange_strong(id, nullptr)) xTimerStop(id);
       _::LoopDispatch::callback_failed();
@@ -216,7 +235,7 @@ private:
   }
 
   static void cancel(void *arg) {
-    std::unique_ptr<Registration> reg(static_cast<Registration *>(arg));
+    Own<Registration> reg(static_cast<Registration *>(arg));
     reg->state->handle.compare_exchange_strong(reg->id, nullptr);
   }
 };

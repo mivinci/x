@@ -11,10 +11,13 @@
 #ifndef XPP_FS_FILE_ADAPTER_H
 #define XPP_FS_FILE_ADAPTER_H
 
+#include <exception>
 #include <stdexcept>
-#include <string>
+#include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/promise.h>
+#include <xpp/vec.h>
 
 #include <x/fs/fs.h>
 
@@ -42,8 +45,8 @@ protected:
     }
 
     PromiseResolver<T>   resolver;
-    std::string          path_storage;
-    std::string          new_path;
+    Vec<char>            path_storage;
+    Vec<char>            new_path;
     Option<Arc<Request>> pending;
   };
 
@@ -61,12 +64,17 @@ protected:
   }
 
   void submit(xFsFunc complete) {
-    if (m_req->path) {
-      m_req->path_storage = m_req->path;
-      m_req->path         = m_req->path_storage.c_str();
-    }
+    // Workers borrow both NUL-terminated paths until completion or cancellation.
+    // A filesystem path may contain bytes that are not UTF-8.
+    m_req->path_storage = xpp::_::copy_c_string(m_req->path);
+    m_req->path         = m_req->path_storage.data();
     m_req->cb      = complete;
     m_req->pending = m_req;
+    if (m_req->op == xFsOpRename && (!m_req->path || !m_req->buf)) {
+      m_req->result = xErrno_InvalidArg;
+      complete(m_req.get());
+      return;
+    }
     auto cancel    = [](xFsReq *req) {
       take(req)->resolver.reject(std::make_exception_ptr(TaskCancelled()));
     };
@@ -147,10 +155,17 @@ protected:
   void submit_void() {
     submit([](xFsReq *req) {
       auto state = take(req);
-      if (req->result == xErrno_Ok)
+      if (req->result == xErrno_Ok) {
         state->resolver.resolve();
-      else
+        return;
+      }
+      // Keep the Promise<void> error contract even if formatting the
+      // exception fails inside this C callback.
+      try {
         state->resolver.reject(std::make_exception_ptr(std::runtime_error(xstrerror(req->result))));
+      } catch (...) {
+        state->resolver.reject(std::current_exception());
+      }
     });
   }
 };
@@ -190,9 +205,9 @@ public:
       : FsVoidAdapter(std::move(r)) {
     m_req->op       = xFsOpRename;
     m_req->path     = old_path;
-    m_req->new_path = new_path;
-    m_req->buf      = const_cast<char *>(m_req->new_path.c_str());
-    m_req->offset   = static_cast<off_t>(m_req->new_path.size());
+    m_req->new_path = xpp::_::copy_c_string(new_path);
+    m_req->buf      = m_req->new_path.data();
+    if (new_path) m_req->offset = static_cast<off_t>(m_req->new_path.len() - 1);
     submit_void();
   }
 };

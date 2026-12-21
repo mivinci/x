@@ -8,10 +8,11 @@
 
 #include <atomic>
 #include <chrono>
-#include <memory>
+#include <cstdint>
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <xpp/own.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>
@@ -76,11 +77,44 @@ TEST(TimerTest, CallbackCanDestroyItsOwnTimer) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   for (int repeat : {0, 1}) {
-    std::unique_ptr<xpp::Timer> timer(new xpp::Timer(0, repeat, [&] { timer.reset(); }));
+    xpp::Own<xpp::Timer> timer(new xpp::Timer(0, repeat, [&] { timer.reset(); }));
     loop.run();
     EXPECT_FALSE(timer);
     EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
   }
+}
+
+TEST(TimerTest, OverAlignedMoveOnlyCallbackSurvivesSelfDestruction) {
+  struct Tracker {
+    xpp::Own<xpp::Timer> timer;
+    int                  calls     = 0;
+    int                  destroyed = 0;
+  };
+  struct alignas(64) Callback {
+    explicit Callback(Tracker &tracker) : owner(&tracker) {}
+    Callback(Callback &&other) noexcept : owner(other.owner) {
+      other.owner = nullptr;
+    }
+    ~Callback() {
+      if (owner) ++owner->destroyed;
+    }
+    void operator()() & {
+      EXPECT_EQ(reinterpret_cast<std::uintptr_t>(this) % alignof(Callback), 0u);
+      auto &tracker = *owner;
+      if (++tracker.calls == 3) tracker.timer.reset();
+      EXPECT_EQ(tracker.destroyed, 0);
+    }
+    Tracker *owner;
+  };
+
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  Tracker        tracker;
+  tracker.timer.reset(new xpp::Timer(0, 1, Callback(tracker)));
+  loop.run();
+  EXPECT_FALSE(tracker.timer);
+  EXPECT_EQ(tracker.calls, 3);
+  EXPECT_EQ(tracker.destroyed, 1);
 }
 
 TEST(TimerTest, DeferredStopCannotClearRestartedTimer) {

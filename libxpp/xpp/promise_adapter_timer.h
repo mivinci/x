@@ -15,11 +15,14 @@
 #ifndef XPP_PROMISE_ADAPTER_TIMER_H
 #define XPP_PROMISE_ADAPTER_TIMER_H
 
+#include <cstdint>
 #include <exception>
-#include <memory>
 #include <stdexcept>
+#include <utility>
 
+#include <xpp/own.h>
 #include <xpp/promise_adapter.h>
+#include <xpp/timer.h>
 
 #include <x/base/event.h>
 
@@ -30,12 +33,13 @@ namespace xpp {
 class TimerAdapter {
 public:
   TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms) {
-    std::unique_ptr<Resolver> pending(new Resolver(std::move(resolver)));
-    m_handle = xTimerStartManaged(&fire, pending.get(), &cancel, ms, 0);
-    if (m_handle)
-      pending.release();
+    Own<Resolver> pending(new Resolver(std::move(resolver)));
+    auto          result = _::start_managed_timer(&fire, std::move(pending), &cancel, ms, 0);
+    if (result.is_ok())
+      m_handle = result.unwrap();
     else
-      pending->reject(std::make_exception_ptr(std::runtime_error("xTimerStart failed")));
+      result.unwrap_err()->reject(
+        std::make_exception_ptr(std::runtime_error("xTimerStart failed")));
   }
 
   ~TimerAdapter() {
@@ -50,15 +54,15 @@ public:
 private:
   using Resolver = PromiseResolver<void>;
   static void fire(void *arg) {
-    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    Own<Resolver> resolver(static_cast<Resolver *>(arg));
     resolver->resolve();
   }
   static void cancel(void *arg) {
-    std::unique_ptr<Resolver> resolver(static_cast<Resolver *>(arg));
+    Own<Resolver> resolver(static_cast<Resolver *>(arg));
     if (resolver->is_pending()) resolver->reject(std::make_exception_ptr(TaskCancelled()));
   }
 
-  xTimer m_handle;
+  xTimer m_handle = nullptr;
 };
 
 } // namespace xpp

@@ -6,15 +6,12 @@
  * udp_test.cpp — Tests for xpp::net::UdpSocket.
  */
 
+#include <cstdio>
 #include <cstring>
-#include <memory>
-#include <string>
 #include <utility>
-#include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/net/addr.h>
-#include <xpp/net/test_helpers.h>
 #include <xpp/net/udp.h>
 #include <xpp/promise.h>
 
@@ -33,10 +30,7 @@ TEST(UdpSocketTest, BindAndIsOpen) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  uint16_t port = get_free_port();
-  ASSERT_GT(port, 0);
-
-  auto sock_r = UdpSocket::bind(("127.0.0.1:" + std::to_string(port)).c_str()).await();
+  auto sock_r = UdpSocket::bind("127.0.0.1:0").await();
   ASSERT_TRUE(sock_r.is_ok());
   UdpSocket sock = std::move(sock_r).unwrap();
   EXPECT_TRUE(sock.is_open());
@@ -54,7 +48,9 @@ TEST(UdpSocketTest, BindHostnamePreservesPort) {
   ASSERT_GT(expected_port, 0);
   probe.close();
 
-  auto sock_r = UdpSocket::bind(("localhost:" + std::to_string(expected_port)).c_str()).await();
+  char address[32];
+  std::snprintf(address, sizeof(address), "localhost:%u", static_cast<unsigned>(expected_port));
+  auto sock_r = UdpSocket::bind(address).await();
   ASSERT_TRUE(sock_r.is_ok());
   UdpSocket sock = std::move(sock_r).unwrap();
   ASSERT_TRUE(sock.is_open());
@@ -68,10 +64,7 @@ TEST(UdpSocketTest, LoopbackSendRecv) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  uint16_t server_port = get_free_port();
-  ASSERT_GT(server_port, 0);
-
-  auto server_r = UdpSocket::bind(("127.0.0.1:" + std::to_string(server_port)).c_str()).await();
+  auto server_r = UdpSocket::bind("127.0.0.1:0").await();
   ASSERT_TRUE(server_r.is_ok());
   UdpSocket server = std::move(server_r).unwrap();
   ASSERT_TRUE(server.is_open());
@@ -86,10 +79,10 @@ TEST(UdpSocketTest, LoopbackSendRecv) {
   ASSERT_TRUE(server_addr.is_some());
   ASSERT_TRUE(client_addr.is_some());
 
-  auto server_buf = std::make_shared<std::vector<char>>(64);
+  char server_buf[64];
 
   // Server: recv_from
-  auto recv_p = server.recv_from(server_buf->data(), server_buf->size());
+  auto recv_p = server.recv_from(server_buf, sizeof(server_buf));
 
   // Client: send_to server
   const char *msg    = "udp-hello";
@@ -98,18 +91,15 @@ TEST(UdpSocketTest, LoopbackSendRecv) {
   auto recv_result = recv_p.await();
   send_p.await();
 
-  EXPECT_EQ(recv_result.first, 9);
-  EXPECT_EQ(std::string(server_buf->data(), static_cast<size_t>(recv_result.first)), "udp-hello");
+  ASSERT_EQ(recv_result.first, 9);
+  EXPECT_EQ(std::memcmp(server_buf, "udp-hello", 9), 0);
 }
 
 TEST(UdpSocketTest, RecvFromReturnsPeerAddr) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  uint16_t server_port = get_free_port();
-  ASSERT_GT(server_port, 0);
-
-  auto server_r = UdpSocket::bind(("127.0.0.1:" + std::to_string(server_port)).c_str()).await();
+  auto server_r = UdpSocket::bind("127.0.0.1:0").await();
   ASSERT_TRUE(server_r.is_ok());
   UdpSocket server = std::move(server_r).unwrap();
   ASSERT_TRUE(server.is_open());
@@ -122,15 +112,15 @@ TEST(UdpSocketTest, RecvFromReturnsPeerAddr) {
   auto server_addr = server.local_addr().unwrap();
   auto client_addr = client.local_addr().unwrap();
 
-  auto server_buf = std::make_shared<std::vector<char>>(64);
+  char server_buf[64];
 
-  auto recv_p = server.recv_from(server_buf->data(), server_buf->size());
+  auto recv_p = server.recv_from(server_buf, sizeof(server_buf));
   auto send_p = client.send_to("ping", 4, server_addr);
 
   auto recv_result = recv_p.await();
   send_p.await();
 
-  EXPECT_EQ(recv_result.first, 4);
+  ASSERT_EQ(recv_result.first, 4);
   EXPECT_EQ(recv_result.second, client_addr);
 }
 
@@ -140,10 +130,7 @@ TEST(UdpSocketTest, ConnectAndRecvSend) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  uint16_t server_port = get_free_port();
-  ASSERT_GT(server_port, 0);
-
-  auto server_r = UdpSocket::bind(("127.0.0.1:" + std::to_string(server_port)).c_str()).await();
+  auto server_r = UdpSocket::bind("127.0.0.1:0").await();
   ASSERT_TRUE(server_r.is_ok());
   UdpSocket server = std::move(server_r).unwrap();
   ASSERT_TRUE(server.is_open());
@@ -159,14 +146,14 @@ TEST(UdpSocketTest, ConnectAndRecvSend) {
   // Send from client (connected) to server
   auto send_p = client.send("hello", 5);
 
-  auto server_buf = std::make_shared<std::vector<char>>(64);
-  auto recv_p     = server.recv_from(server_buf->data(), server_buf->size());
+  char server_buf[64];
+  auto recv_p = server.recv_from(server_buf, sizeof(server_buf));
 
   auto recv_result = recv_p.await();
   send_p.await();
 
-  EXPECT_EQ(recv_result.first, 5);
-  EXPECT_EQ(std::string(server_buf->data(), static_cast<size_t>(recv_result.first)), "hello");
+  ASSERT_EQ(recv_result.first, 5);
+  EXPECT_EQ(std::memcmp(server_buf, "hello", 5), 0);
 }
 
 TEST(UdpSocketTest, MovePreservesConnectedPeer) {
@@ -191,10 +178,11 @@ TEST(UdpSocketTest, MovePreservesConnectedPeer) {
 
   auto send_p = moved.send("moved", 5);
   char buf[32];
-  auto recv_p = server.recv_from(buf, sizeof(buf));
-  recv_p.await();
+  auto recv_p      = server.recv_from(buf, sizeof(buf));
+  auto recv_result = recv_p.await();
   send_p.await();
-  EXPECT_EQ(std::string(buf, 5), "moved");
+  ASSERT_EQ(recv_result.first, 5);
+  EXPECT_EQ(std::memcmp(buf, "moved", 5), 0);
 }
 
 TEST(UdpSocketTest, PendingReadSurvivesMove) {
@@ -218,8 +206,8 @@ TEST(UdpSocketTest, PendingReadSurvivesMove) {
   ASSERT_EQ(send_result, 5);
 
   auto result = pending.await();
-  EXPECT_EQ(result.first, 5);
-  EXPECT_EQ(std::string(buf, 5), "alive");
+  ASSERT_EQ(result.first, 5);
+  EXPECT_EQ(std::memcmp(buf, "alive", 5), 0);
 }
 
 TEST(UdpSocketTest, PendingReadSettlesOnClose) {
@@ -255,8 +243,9 @@ TEST(UdpSocketTest, PendingPeekSurvivesMoveAndLeavesTheDatagramQueued) {
   ASSERT_EQ(peeked.first, 1);
   EXPECT_EQ(peeked.second, peer.local_addr().unwrap());
   EXPECT_EQ(byte, 'a');
-  byte = 0;
-  EXPECT_EQ(moved.recv_from(&byte, 1).await().first, 1);
+  byte             = 0;
+  auto recv_result = moved.recv_from(&byte, 1).await();
+  ASSERT_EQ(recv_result.first, 1);
   EXPECT_EQ(byte, 'a');
 }
 
@@ -271,7 +260,7 @@ TEST(UdpSocketTest, ReplacingSocketCannotRedirectItsPendingRead) {
   ASSERT_EQ(socket.try_send_to("x", 1, socket.local_addr().unwrap()), 1);
   EXPECT_EQ(pending.await(), -1);
   EXPECT_EQ(byte, 0);
-  EXPECT_EQ(socket.recv(&byte, 1).await(), 1);
+  ASSERT_EQ(socket.recv(&byte, 1).await(), 1);
   EXPECT_EQ(byte, 'x');
 }
 

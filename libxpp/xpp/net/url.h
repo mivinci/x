@@ -5,7 +5,7 @@
  *
  * url.h - xpp::net::Url: RAII wrapper around xUrl.
  *
- * Url::parse() returns Result<Url, xErrno>. The destructor calls
+ * Url::parse() returns Result<Url, UrlParseError>. The destructor calls
  * xUrlFree. Accessors return std::string / uint16_t.
  *
  * C++11-compatible. Header-only.
@@ -19,7 +19,9 @@
 #include <string>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/result.h>
+#include <xpp/string.h>
 
 #include <x/base/error.h>
 #include <x/net/url.h>
@@ -71,20 +73,25 @@ public:
     if (raw == nullptr || *raw == '\0') {
       return Result<Url, UrlParseError>(xpp::err, UrlParseError::Empty);
     }
-    Url    u;
-    xErrno err = xUrlParse(raw, &u.m_url);
-    if (err != xErrno_Ok) {
+    Url u;
+    if (xUrlParse(raw, &u.m_url) != xErrno_Ok)
       return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
-    }
     return Result<Url, UrlParseError>(xpp::ok, std::move(u));
   }
 
   /** @brief Parse a URL from a std::string. */
   static Result<Url, UrlParseError> parse(const std::string &raw) {
-    if (raw.empty()) {
-      return Result<Url, UrlParseError>(xpp::err, UrlParseError::Empty);
-    }
+    if (raw.find('\0') != std::string::npos)
+      return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
     return parse(raw.c_str());
+  }
+
+  /** @brief Parse a URL from an xpp::String. */
+  static Result<Url, UrlParseError> parse(const String &raw) {
+    if (raw.empty()) return Result<Url, UrlParseError>(xpp::err, UrlParseError::Empty);
+    if (std::memchr(raw.as_bytes().data(), '\0', raw.len()))
+      return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
+    return parse(xpp::_::copy_c_string(raw).data());
   }
 
   Url() = default;

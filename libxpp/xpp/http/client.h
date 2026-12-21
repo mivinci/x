@@ -8,7 +8,7 @@
  * Wraps libx/x/http/client.h's `xHttpClient` C API. `Client::send(Request)`
  * returns `Promise<http::Result<Response>>` — the push-based C callbacks
  * (`on_response` / `on_data` / `on_done`) are bridged to the pull-based
- * `Body` via an `xpp::sync::mpsc::channel<Bytes>(256)` (SendAdapter).
+ * `Body` via a single buffered chunk or a bounded channel (SendAdapter).
  *
  * Mirrors reqwest::Client / hyper::Client. C++11-compatible. Header-only.
  */
@@ -19,9 +19,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/http/body.h>
 #include <xpp/http/error.h>
 #include <xpp/http/header.h>
@@ -29,6 +29,7 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
+#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
@@ -75,6 +76,7 @@ struct ClientImpl : xpp::_::LoopTask {
 
   xEventLoop  loop;
   xHttpClient handle = nullptr;
+  bool        error_for_status = true;
 };
 
 /// Accept a Body directly, or wrap convertible types via Body::from.
@@ -116,13 +118,14 @@ public:
    * Returns a `Promise` that resolves on the first body chunk or on
    * completion for a bodyless response. `Ok(Response)` holds a streamed
    * `Body`, or `Err(http::Error)` for transport failures before headers
-   * (connect/DNS/timeout) and 4xx/5xx statuses. The `Body` is backed by
-   * an mpsc channel with backpressure — read it via `Response::bytes()` /
+   * (connect/DNS/timeout) and, by default, 4xx/5xx statuses. A stream
+   * opens a bounded queue on demand. Read it via `Response::bytes()` /
    * `text()` / `body().read()`. If the transfer fails mid-body, the body
    * read reports the error (instead of a truncated EOF).
    *
    * Channel request bodies stream until the final sender closes. Dropping
-   * the pending send cancels the upload on the client's event loop.
+   * the pending send or an unfinished response body cancels the transfer
+   * on the client's event loop.
    */
   Promise<http::Result<Response>> send(Request req);
 
@@ -179,9 +182,10 @@ public:
 private:
   template <class Url>
   Promise<http::Result<Response>> simple(Method::Value m, Url &&url, Body body) {
-    auto req =
-      Request::builder().method(m).url(std::forward<Url>(url)).body(std::move(body)).unwrap();
-    return send(std::move(req));
+    auto req = Request::builder().method(m).url(std::forward<Url>(url)).body(std::move(body));
+    if (req.is_err())
+      return xpp::resolve(http::Result<Response>(xpp::err, std::move(req).unwrap_err()));
+    return send(std::move(req).unwrap());
   }
 
   friend class ClientBuilder;
@@ -241,6 +245,12 @@ public:
 
   /* ── Redirects ────────────────────────────────────────────────── */
 
+  /// Disable to receive 4xx/5xx responses with their headers and streaming bodies.
+  ClientBuilder &error_for_status(bool enabled) {
+    m_error_for_status = enabled;
+    return *this;
+  }
+
   /** @brief Set the redirect policy. 0 = never follow, non-zero = follow. */
   ClientBuilder &redirect(int policy) {
     m_follow_location = (policy != 0) ? 1 : 0;
@@ -257,31 +267,31 @@ public:
 
   /** @brief Default `User-Agent` header for all requests. */
   ClientBuilder &user_agent(String ua) {
-    m_user_agent = std::move(ua);
+    m_user_agent = ua.empty() ? Vec<char>() : xpp::_::copy_c_string(ua);
     return *this;
   }
   ClientBuilder &user_agent(const char *ua) {
-    if (ua) m_user_agent = String::from_utf8(ua).unwrap();
+    if (ua) m_user_agent = *ua ? xpp::_::copy_c_string(ua) : Vec<char>();
     return *this;
   }
 
   /** @brief Proxy URL (e.g. "http://host:port", "socks5://host:port"). */
   ClientBuilder &proxy(String url) {
-    m_proxy = std::move(url);
+    m_proxy = url.empty() ? Vec<char>() : xpp::_::copy_c_string(url);
     return *this;
   }
   ClientBuilder &proxy(const char *url) {
-    if (url) m_proxy = String::from_utf8(url).unwrap();
+    if (url) m_proxy = *url ? xpp::_::copy_c_string(url) : Vec<char>();
     return *this;
   }
 
   /** @brief Comma-separated host patterns that bypass the proxy. */
   ClientBuilder &no_proxy(String hosts) {
-    m_no_proxy = std::move(hosts);
+    m_no_proxy = hosts.empty() ? Vec<char>() : xpp::_::copy_c_string(hosts);
     return *this;
   }
   ClientBuilder &no_proxy(const char *hosts) {
-    if (hosts) m_no_proxy = String::from_utf8(hosts).unwrap();
+    if (hosts) m_no_proxy = *hosts ? xpp::_::copy_c_string(hosts) : Vec<char>();
     return *this;
   }
 
@@ -289,12 +299,12 @@ public:
 
   /** @brief Add a default header applied to every request. */
   ClientBuilder &header(String key, String value) {
+    if (_::has_nul(key) || _::has_nul(value)) m_invalid_header = true;
     m_default_headers.insert(std::move(key), std::move(value));
     return *this;
   }
   ClientBuilder &header(const char *key, const char *value) {
-    XPP_ASSERT(key != nullptr && value != nullptr, "ClientBuilder::header(nullptr)");
-    m_default_headers.insert(String::from_utf8(key).unwrap(), String::from_utf8(value).unwrap());
+    if (!_::insert_text_header(m_default_headers, key, value)) m_invalid_header = true;
     return *this;
   }
 
@@ -302,8 +312,7 @@ public:
   ClientBuilder &bearer_auth(String token) {
     String v = String::from_utf8("Bearer ").unwrap();
     v.push_str(token);
-    m_default_headers.insert(String::from_utf8("Authorization").unwrap(), std::move(v));
-    return *this;
+    return header(String::from_utf8("Authorization").unwrap(), std::move(v));
   }
 
   /** @brief Set `Authorization: Basic <base64(user:pass)>` default header. */
@@ -327,7 +336,7 @@ public:
 
   /** @brief CA cert file path for TLS verification. */
   ClientBuilder &tls(String ca_path) {
-    m_tls_ca = std::move(ca_path);
+    m_tls_ca = ca_path.empty() ? Vec<char>() : xpp::_::copy_c_string(ca_path);
     return *this;
   }
 
@@ -354,6 +363,9 @@ public:
    * OOM, or curl_multi_init failure).
    */
   http::Result<Client> build() {
+    if (m_invalid_header)
+      return err(
+        Error(Error::Kind::Protocol, String::from_utf8("invalid default header").unwrap()));
     xHttpClientConf conf = {};
 
     conf.follow_location    = m_follow_location;
@@ -362,37 +374,22 @@ public:
     conf.connect_timeout_ms = m_connect_timeout_ms;
     conf.read_timeout_ms    = m_read_timeout_ms;
 
-    // Convert xpp::String → std::string for C API (null-terminated).
-    auto to_std = [](const String &s) -> std::string {
-      auto b = s.as_bytes();
-      return std::string(reinterpret_cast<const char *>(b.data()), b.size());
-    };
-    std::string ua_std, px_std, np_std;
-    if (!m_user_agent.empty()) ua_std = to_std(m_user_agent);
-    if (!m_proxy.empty()) px_std = to_std(m_proxy);
-    if (!m_no_proxy.empty()) np_std = to_std(m_no_proxy);
-    conf.user_agent = ua_std.empty() ? nullptr : ua_std.c_str();
-    conf.proxy      = px_std.empty() ? nullptr : px_std.c_str();
-    conf.no_proxy   = np_std.empty() ? nullptr : np_std.c_str();
-
+    conf.user_agent   = m_user_agent.data();
+    conf.proxy        = m_proxy.data();
+    conf.no_proxy     = m_no_proxy.data();
     conf.http_version = m_http_version;
 
     // TLS
     xTlsConf    tls_conf = {};
-    xTlsConf   *tls_ptr  = nullptr;
-    std::string ca_std;
     if (m_tls_skip_verify || !m_tls_ca.empty()) {
       tls_conf.skip_verify = m_tls_skip_verify;
-      if (!m_tls_ca.empty()) {
-        ca_std      = to_std(m_tls_ca);
-        tls_conf.ca = ca_std.c_str();
-      }
-      tls_ptr = &tls_conf;
+      tls_conf.ca          = m_tls_ca.data();
+      conf.tls             = &tls_conf;
     }
-    conf.tls = tls_ptr;
 
     HeaderMap          defaults = m_default_headers;
     Own<_::ClientImpl> c(new _::ClientImpl(conf));
+    c->error_for_status = m_error_for_status;
     if (!c->handle) {
       return http::Result<Client>(
         xpp::err,
@@ -406,11 +403,13 @@ private:
   long         m_connect_timeout_ms = 0;
   long         m_read_timeout_ms    = 0;
   int          m_follow_location    = 1;
+  bool         m_error_for_status   = true;
   long         m_max_redirects      = 10;
-  String       m_user_agent;
-  String       m_proxy;
-  String       m_no_proxy;
-  String       m_tls_ca;
+  bool         m_invalid_header     = false;
+  Vec<char>    m_user_agent;
+  Vec<char>    m_proxy;
+  Vec<char>    m_no_proxy;
+  Vec<char>    m_tls_ca;
   int          m_tls_skip_verify = 0;
   xHttpVersion m_http_version    = xHttpVersion_Default;
   HeaderMap    m_default_headers;
@@ -424,19 +423,11 @@ inline ClientBuilder Client::builder() {
 
 namespace _ {
 
-// The response promise can be dropped on another thread. Only share
-// the wake and cancellation state with it so that the input, including
-// any user callbacks, is always released on the client's loop.
-struct UploadSignal {
-  std::atomic<bool>  cancelled{false};
-  AtomicPromiseWaker waiter;
-};
-
 // One owner-loop task fills an upload buffer. The curl callback only
 // copies ready bytes, and can ask for more without blocking the loop.
 struct ClientUpload {
-  ClientUpload(xHttpClient client, void *arg, Body input)
-      : client(client), arg(arg), input(std::move(input)) {}
+  ClientUpload(xHttpClient client, void *arg, Body input, Arc<BodyProducer> producer)
+      : client(client), arg(arg), input(std::move(input)), producer(std::move(producer)) {}
 
   size_t read(char *dst, size_t capacity) {
     if (failed) return X_HTTP_READ_ABORT;
@@ -449,7 +440,7 @@ struct ClientUpload {
     const auto n         = available < capacity ? available : capacity;
     std::memcpy(dst, buffer.data + buffer.pos, n);
     buffer.pos += n;
-    if (buffer.pos == buffer.end && !eof) signal->waiter.wake();
+    if (buffer.pos == buffer.end && !eof) waiter.wake();
     return n;
   }
 
@@ -473,12 +464,13 @@ struct ClientUpload {
   xHttpClient       client;
   void             *arg;
   Body              input;
+  Arc<BodyProducer>  producer;
   io::_::Buffer     buffer;
   io::_::PendingIo  pending;
   bool              paused = false;
   bool              eof    = false;
   bool              failed = false;
-  Arc<UploadSignal> signal = Arc<UploadSignal>::make();
+  AtomicPromiseWaker waiter;
 };
 
 struct UploadDriver final : xpp::_::PromiseNode<void> {
@@ -489,11 +481,10 @@ struct UploadDriver final : xpp::_::PromiseNode<void> {
     auto  active = upload.upgrade();
     auto *state  = active.as_deref();
     if (!state || !state->client) return Void{};
-    state->signal->waiter.register_by_ref(cx.waker());
-    if (state->signal->cancelled.load(std::memory_order_acquire)) {
-      xHttpClientCancel(state->client, state->arg);
+    // A queued first poll may be ahead of the cancellation callback.
+    if (state->producer->state.load(std::memory_order_acquire) != BodyProducer::Active)
       return Void{};
-    }
+    state->waiter.register_by_ref(cx.waker());
     try {
       state->fill(cx);
     } catch (...) {
@@ -511,42 +502,72 @@ struct UploadDriver final : xpp::_::PromiseNode<void> {
   ArcWeak<ClientUpload> upload;
 };
 
-// Keep the usual loop-bound response promise. Until it is consumed,
-// cancellation must also release an upload waiting on an idle producer.
-struct UploadResult final : xpp::_::PromiseNode<Result<Response>> {
-  UploadResult(Arc<UploadSignal> signal, Promise<Result<Response>> result)
-      : signal(std::move(signal)), result(xpp::_::_extract_node(std::move(result))) {}
-
-  ~UploadResult() {
-    if (!result) return;
-    result.reset();
-    signal->cancelled.store(true, std::memory_order_release);
-    signal->waiter.wake();
-  }
+struct SendResult final : xpp::_::PromiseNode<Result<Response>> {
+  SendResult(Arc<BodyProducer> producer, Promise<Result<Response>> result)
+      : consumer(BodyConsumer(std::move(producer))),
+        result(xpp::_::_extract_node(std::move(result))) {}
 
   Option<Result<Response>> poll(const PromiseContext &cx) override {
     auto response = result->poll(cx);
-    if (response) result.reset();
+    if (!response) return none;
+    if (response.unwrap().is_ok()) {
+      auto         &producer = *consumer.unwrap().producer;
+      auto         &body     = response.unwrap().unwrap().body();
+      loom::_::Lock guard(producer.mutex);
+      body = producer.input.take_body();
+      if (!producer.input.finished) body.m_consumer = std::move(consumer);
+    }
+    consumer = none;
+    result.reset();
     return response;
   }
 
-  Arc<UploadSignal>                        signal;
+  Option<BodyConsumer>                     consumer;
   xpp::_::OwnPromiseNode<Result<Response>> result;
 };
 
 /**
  * @brief Per-request state held by `Client::send`.
  *
- * `on_response` resolves the promise with a channel-backed body.
- * `on_data` feeds the channel. `on_done` records any transfer failure
+ * `on_response` publishes the response metadata. SendResult attaches the
+ * incoming body on consumption. `on_done` records any transfer failure
  * before releasing the sender and any pending resume callback.
  *
- * Lifetime: `new`-allocated in `Client::send`, `delete`-ed in `on_done`.
+ * Ownership transfers from Client::send to on_done after submission.
  */
 struct SendAdapter {
-  explicit SendAdapter(xHttpClient c) : client(c), xfer_error(Arc<Option<Error>>::make()) {}
+  SendAdapter(xHttpClient client, const xpp::_::LoopRef &owner)
+      : client(client), producer(Arc<BodyProducer>::make(owner, &SendAdapter::cancel, this)) {}
+
+  Promise<Result<Response>> response() {
+    auto pr  = xpp::_::manual_promise<Result<Response>>(&producer->owner);
+    resolver = std::move(pr.second);
+    return io::_::operation<Result<Response>, SendResult>(producer, std::move(pr.first));
+  }
+
+  xpp::Result<Void, sync::mpsc::TrySendError<Bytes>> push(Bytes chunk) {
+    auto &input = producer->input;
+    // Once the owner has seen the queue, only it can touch the sender.
+    // The reader takes the other half and uses the channel's own synchronization.
+    if (streaming) return input.tx.unwrap().try_send(std::move(chunk));
+    loom::_::Lock guard(producer->mutex);
+    auto          sent = input.push(std::move(chunk));
+    streaming          = input.tx.is_some();
+    return sent;
+  }
+
+  ~SendAdapter() {
+    producer->state.store(BodyProducer::Done, std::memory_order_release);
+    loom::_::Lock guard(producer->mutex);
+    producer->input.finish();
+  }
+
+  static void cancel(void *arg) {
+    xHttpClientCancel(static_cast<SendAdapter *>(arg)->client, arg);
+  }
 
   xHttpClient               client;
+  Arc<BodyProducer>         producer;
   Option<Arc<ClientUpload>> upload;
   // Only a paused transfer needs a resume token. The owner loop retires
   // it on replay or completion, including when the client is destroyed.
@@ -555,27 +576,15 @@ struct SendAdapter {
     void       *arg;
   };
   Option<Arc<PausedRequest>> paused;
-  // Option<> wrappers allow default-construction; the actual values
-  // are moved in by Client::send() before the request is submitted.
-  Option<sync::mpsc::Sender<Bytes>>               tx;
   Option<PromiseResolver<http::Result<Response>>> resolver;
-  Body                                            body; // channel-backed response body
-  // Transfer-error flag (shared via Arc): on_done writes it if the body transfer
-  // fails after the send promise already resolved (headers arrived). The
-  // Response's Body reads it and reports a read error instead of EOF.
-  Arc<Option<Error>> xfer_error;
+  bool                                            error_for_status = true;
   bool               discard_body = false; // error response — drop body data
+  bool               streaming    = false;
   // Request body pulled by libcurl's read callback (on_read).
   Bytes  req_body;         // moved in by Client::send() when non-empty
   size_t req_body_off = 0; // read cursor — on_read advances it
-  // Populated by on_response:
-  StatusCode::Value status = StatusCode::Ok;
-  HeaderMap         headers;
-  Option<String>    final_url;
-  bool              headers_done = false;
+  bool   headers_done = false;
 };
-
-namespace _ {
 
 /// Portable memmem: find @p needle in [hay, hay+hlen). Returns a pointer
 /// into @p hay, or NULL. (memmem is not standard C — glibc needs
@@ -591,12 +600,9 @@ inline const char *find_bytes(const char *hay, size_t hlen, const char *needle, 
   return nullptr;
 }
 
-} // namespace _
-
-// Parse raw response headers (NUL-terminated, "\r\n"-separated) into a HeaderMap.
-inline HeaderMap parse_raw_headers(const char *raw, size_t len) {
-  HeaderMap map;
-  if (!raw || len == 0) return map;
+// Skip intermediate responses and write directly into the final response.
+inline bool parse_raw_headers(ResponseBuilder &builder, const char *raw, size_t len) {
+  if (!raw || len == 0) return true;
 
   const char *end = raw + len;
 
@@ -610,7 +616,7 @@ inline HeaderMap parse_raw_headers(const char *raw, size_t len) {
   const char *prev_sep = nullptr;
   const char *last_sep = nullptr;
   while (true) {
-    const char *next = _::find_bytes(p, end - p, "\r\n\r\n", 4);
+    const char *next = find_bytes(p, end - p, "\r\n\r\n", 4);
     if (!next) break;
     prev_sep = last_sep;
     last_sep = next;
@@ -619,45 +625,17 @@ inline HeaderMap parse_raw_headers(const char *raw, size_t len) {
   const char *block_start = prev_sep ? prev_sep + 4 : raw;
   const char *block_end   = last_sep ? last_sep : end;
 
-  // Skip the status line (e.g. "HTTP/1.1 200 OK\r\n")
-  const char *eol = _::find_bytes(block_start, block_end - block_start, "\r\n", 2);
-  if (eol) {
-    p = eol + 2;
-  } else {
-    p = block_start;
-  }
-
-  while (p < block_end) {
-    const char *line_end = _::find_bytes(p, block_end - p, "\r\n", 2);
-    if (!line_end) line_end = block_end;
-    if (line_end == p) break; // empty line — end of headers
-
-    const char *colon = _::find_bytes(p, line_end - p, ":", 1);
-    if (colon) {
-      const char *val_start = colon + 1;
-      while (val_start < line_end && (*val_start == ' ' || *val_start == '\t'))
-        val_start++;
-      size_t key_len = colon - p;
-      size_t val_len = line_end - val_start;
-      String key     = String::from_utf8(p, key_len).unwrap();
-      String value   = String::from_utf8(val_start, val_len).unwrap();
-      map.insert(std::move(key), std::move(value));
-    }
-
-    if (line_end == block_end) break;
-    p = line_end + 2;
-  }
-  return map;
+  // A response containing only the status line has no header fields.
+  const char *eol = find_bytes(block_start, block_end - block_start, "\r\n", 2);
+  if (!eol) return true;
+  return parse_header_lines(builder, eol + 2, static_cast<size_t>(block_end - (eol + 2)));
 }
 
 // Build an http::Error from a curl code + status.
 inline Error error_from_curl(int curl_code, long status_code, const char *curl_error) {
   String msg;
-  if (curl_error && *curl_error) {
-    msg = String::from_utf8(curl_error).unwrap();
-  } else {
-    msg = String::from_utf8("request failed").unwrap();
-  }
+  if (curl_error && *curl_error) msg = String::from_utf8(curl_error).unwrap_or(String());
+  if (msg.empty()) msg.push_str("request failed");
 
   // curl succeeded but status is 4xx/5xx → Protocol error with status.
   if (curl_code == 0 && (status_code >= 400 && status_code < 600)) {
@@ -684,9 +662,8 @@ inline Error error_from_curl(int curl_code, long status_code, const char *curl_e
     return Error(Error::Kind::Tls, std::move(msg));
   case 5:
     return Error(Error::Kind::Connect, std::move(msg));
-  case 23: // CURLE_WRITE_ERROR — the response consumer aborted
-    return Error(Error::Kind::Body,
-                 String::from_utf8("response body buffer overflowed (consumer too slow)").unwrap());
+  case 23: // CURLE_WRITE_ERROR
+    return Error(Error::Kind::Body, String::from_utf8("response body delivery failed").unwrap());
   default:
     return Error(Error::Kind::Io, std::move(msg));
   }
@@ -704,45 +681,40 @@ inline size_t on_read_cb(char *buf, size_t bufsize, void *arg) {
   return n;
 }
 
+inline Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status) {
+  if (error_for_status && ctx.status_code >= 400 && ctx.status_code < 600)
+    return err(error_from_curl(0, ctx.status_code, ctx.curl_error));
+
+  auto builder = Response::builder();
+  builder.status(static_cast<StatusCode::Value>(ctx.status_code));
+  if (ctx.url) {
+    auto url = String::from_utf8(ctx.url);
+    if (url.is_err())
+      return err(
+        Error(Error::Kind::InvalidUrl, String::from_utf8("invalid effective URL").unwrap()));
+    builder.url(std::move(url).unwrap());
+  }
+  if (!parse_raw_headers(builder, ctx.headers, ctx.headers_len))
+    return err(Error(Error::Kind::Protocol, String::from_utf8("invalid response header").unwrap()));
+  return ok(builder.body());
+}
+
 inline int on_response_cb(xHttpCtx *ctx, void *arg) {
   auto *adapter = static_cast<SendAdapter *>(arg);
   if (adapter->headers_done) return 0;
   adapter->headers_done = true;
-  adapter->status       = static_cast<StatusCode::Value>(static_cast<uint16_t>(ctx->status_code));
-  adapter->headers      = parse_raw_headers(ctx->headers, ctx->headers_len);
-  if (ctx->url) {
-    adapter->final_url = xpp::some(String::from_utf8(ctx->url).unwrap());
-  }
 
-  // Transfer already failed (e.g. timeout before any header arrived) —
-  // libx invokes on_response as a courtesy on the completion path with
-  // status_code == 0. Leave resolution to on_done, which carries the error.
+  // libx also calls this on a failed transfer with no headers. on_done
+  // owns that error and has access to any upload failure.
   if (ctx->curl_code != 0) return 0;
-
-  // The first data callback publishes the headers before sending the
-  // chunk. A bodyless response reaches this point during completion.
-  if (ctx->status_code >= 400 && ctx->status_code < 600) {
-    // Error status — resolve Err immediately; the body is discarded.
-    adapter->discard_body = true;
-    auto err              = error_from_curl(0, ctx->status_code, ctx->curl_error);
-    adapter->resolver.unwrap().resolve(http::Result<Response>(xpp::err, std::move(err)));
-  } else {
-    Body            body = std::move(adapter->body);
-    ResponseBuilder rb   = Response::builder();
-    rb.status(adapter->status);
-    if (adapter->final_url.is_some()) rb.url(adapter->final_url.unwrap());
-    for (auto it = adapter->headers.begin(); it != adapter->headers.end(); ++it) {
-      auto kv = *it;
-      rb.header(kv.first, kv.second);
-    }
-    Response resp = rb.body(std::move(body));
-    adapter->resolver.unwrap().resolve(http::Result<Response>(xpp::ok, std::move(resp)));
-  }
-  adapter->resolver = none; // consumed — on_done must not resolve again
+  auto response         = make_response(*ctx, adapter->error_for_status);
+  adapter->discard_body = response.is_err();
+  adapter->resolver.unwrap().resolve(std::move(response));
+  adapter->resolver = none;
   return 0;
 }
 
-inline int on_data_cb(const char *data, size_t len, void *arg) {
+inline int on_data_cb(const char *data, size_t len, void *arg) try {
   auto *adapter = static_cast<SendAdapter *>(arg);
   if (adapter->discard_body) return 0;
   if (adapter->paused) {
@@ -751,8 +723,7 @@ inline int on_data_cb(const char *data, size_t len, void *arg) {
     adapter->paused = none;
     return 0;
   }
-  auto &tx = adapter->tx.unwrap();
-  auto  r  = tx.try_send(Bytes::copy(data, len));
+  auto r = adapter->push(Bytes::copy(data, len));
   if (r.is_ok()) return 0;
   auto &failure = r.unwrap_err();
   if (failure.kind == sync::mpsc::TrySendError<Bytes>::Closed) return -1;
@@ -760,6 +731,7 @@ inline int on_data_cb(const char *data, size_t len, void *arg) {
   // Wait for capacity on the client's loop. Dropping the reader also
   // wakes send(), so an abandoned response cannot strand a paused request.
   // Retain a sender for a final chunk even if on_done runs before this task.
+  auto &tx        = adapter->producer->input.tx.unwrap();
   using Paused    = SendAdapter::PausedRequest;
   auto pending    = Arc<Paused>::make(Paused{adapter->client, adapter});
   auto token      = Arc<Paused>::downgrade(pending);
@@ -769,14 +741,18 @@ inline int on_data_cb(const char *data, size_t len, void *arg) {
     if (auto *request = active.as_deref()) xHttpClientResume(request->client, request->arg);
   }));
   return 1;
+} catch (...) {
+  // Channel creation or scheduling can throw. Ask libx to finish this
+  // request with a write error instead of unwinding through libcurl.
+  return -1;
 }
 
 inline void on_done_cb(xHttpCtx *ctx, void *arg) {
-  auto *adapter = static_cast<SendAdapter *>(arg);
+  Own<SendAdapter> adapter(static_cast<SendAdapter *>(arg));
   auto *upload  = adapter->upload.as_deref();
   if (upload) {
     upload->client = nullptr;
-    upload->signal->waiter.wake();
+    upload->waiter.wake();
   }
   auto failure = [&] {
     if (upload && upload->failed)
@@ -797,11 +773,10 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
     // Headers arrived (promise resolved Ok) but the body transfer failed
     // midway (e.g. connection reset). Surface the error to the body
     // consumer instead of a silent truncated EOF.
-    *adapter->xfer_error = xpp::some(failure());
+    *adapter->producer->input.error = xpp::some(failure());
   }
 
-  // The last sender closes the channel after publishing the error.
-  delete adapter;
+  // Releasing the last sender closes the channel after publishing the error.
 }
 
 } // namespace _
@@ -839,32 +814,11 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
     }
   }
 
-  // Leave room for several chunks per socket event. A full channel
-  // pauses this download until a reader frees a slot.
-  auto channel_pair = sync::mpsc::channel<Bytes>(256);
-  auto tx           = std::move(channel_pair.first);
-  auto rx           = std::move(channel_pair.second);
-
-  // 2. Create the async result holder (Promise + Resolver).
-  auto loop = xEventLoopCurrent();
-  auto pr =
-    xpp::_::manual_promise<http::Result<Response>>(loop ? &xpp::_::LoopState::get(loop) : nullptr);
-  auto promise  = std::move(pr.first);
-  auto resolver = std::move(pr.second);
-
-  // 3. Retain ownership until submission succeeds.
-  Own<_::SendAdapter> adapter(new _::SendAdapter(m_client->handle));
-  adapter->tx       = xpp::some(std::move(tx));
-  adapter->resolver = xpp::some(std::move(resolver));
-
-  adapter->body = Body::from_channel(std::move(rx), {}, adapter->xfer_error);
-
-  // 4. Build xHttpRequestConf from the Request.
-  //    Keep url_std + header_std_strings alive for the duration of
-  //    xHttpClientDo. libx copies url + headers internally before
-  //    returning, so the local stack variables are safe.
-  auto        url_bytes = req.url().as_bytes();
-  std::string url_std(reinterpret_cast<const char *>(url_bytes.data()), url_bytes.size());
+  // Retain ownership until submission succeeds.
+  const auto         &loop = xpp::_::LoopState::get(m_client->loop);
+  Own<_::SendAdapter> adapter(new _::SendAdapter(m_client->handle, loop));
+  auto                promise = adapter->response();
+  adapter->error_for_status   = m_client->error_for_status;
 
   xHttpMethod method = xHttpMethod_GET;
   switch (req.method()) {
@@ -896,32 +850,45 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
     break; // rejected above
   }
 
-  // Build "Key: Value" array for headers.
-  Vec<std::string>  header_std_strings;
-  Vec<const char *> header_ptrs;
-  const HeaderMap  &req_headers = req.headers();
-  header_std_strings.reserve(req_headers.size() + m_default_headers.size());
-  auto append_header = [&](const String &key, const String &value) {
-    auto        k = key.as_bytes();
-    auto        v = value.as_bytes();
-    std::string h(reinterpret_cast<const char *>(k.data()), k.size());
-    h += ": ";
-    h += std::string(reinterpret_cast<const char *>(v.data()), v.size());
-    header_std_strings.push(std::move(h));
-  };
-  for (auto kv : m_default_headers) {
-    if (!req_headers.contains(kv.first)) append_header(kv.first, kv.second);
+  // xHttpClientDo copies both the URL and the header strings during
+  // submission. Size the entire buffer before taking pointers into it.
+  const auto      &headers   = req.headers();
+  size_t           size      = req.url().len() + 1;
+  const HeaderMap *sources[] = {&m_default_headers, &headers};
+  for (const auto *map : sources) {
+    for (auto kv : *map) {
+      size += kv.first.len() + kv.second.len() + 3; // ": " and NUL
+    }
   }
-  for (auto kv : req_headers)
-    append_header(kv.first, kv.second);
-  for (const auto &header : header_std_strings)
-    header_ptrs.push(header.c_str());
-  header_ptrs.push(nullptr);
+  _::HeaderBuffer text;
+  char           *url  = text.space(size);
+  char           *next = _::HeaderBuffer::copy(url, req.url());
+  *next++              = '\0';
+
+  Vec<const char *> fields;
+  const size_t      count = m_default_headers.size() + headers.size();
+  if (count) {
+    fields.reserve(count + 1);
+    auto append = [&](const String &key, const String &value) {
+      fields.push(next);
+      next    = _::HeaderBuffer::copy(next, key);
+      *next++ = ':';
+      *next++ = ' ';
+      next    = _::HeaderBuffer::copy(next, value);
+      *next++ = '\0';
+    };
+    for (auto kv : m_default_headers) {
+      if (!headers.contains(kv.first)) append(kv.first, kv.second);
+    }
+    for (auto kv : headers)
+      append(kv.first, kv.second);
+    fields.push(nullptr);
+  }
 
   xHttpRequestConf conf = {};
   conf.method           = method;
-  conf.url              = url_std.c_str();
-  conf.headers          = header_ptrs.data();
+  conf.url              = url;
+  conf.headers          = fields.data();
   conf.on_response      = _::on_response_cb;
   conf.on_data          = _::on_data_cb;
   conf.on_done          = _::on_done_cb;
@@ -930,11 +897,10 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   // The adapter owns the source. Neither the driver nor the send promise
   // keeps a completed transfer alive.
   if (req_body.is_channel()) {
-    auto upload = Arc<_::ClientUpload>::make(m_client->handle, adapter.get(), std::move(req_body));
+    auto upload = Arc<_::ClientUpload>::make(m_client->handle, adapter.get(), std::move(req_body),
+                                             adapter->producer);
     adapter->upload = upload;
     conf.on_read    = _::on_read_cb;
-    promise =
-      io::_::operation<http::Result<Response>, _::UploadResult>(upload->signal, std::move(promise));
     xpp::spawn(io::_::operation<void, _::UploadDriver>(upload));
   } else if (!req_body.is_empty()) {
     adapter->req_body   = req_body.into_once_bytes();
@@ -942,7 +908,6 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
     conf.content_length = adapter->req_body.size();
   }
 
-  // 5. Submit the request.
   xErrno rc = xHttpClientDo(m_client->handle, &conf, adapter.get());
 
   if (rc != xErrno_Ok) {
