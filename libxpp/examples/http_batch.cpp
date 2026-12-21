@@ -12,8 +12,6 @@
 #include <utility>
 
 #include <xpp/http/client.h>
-#include <xpp/io/sink.h>
-#include <xpp/io/utils.h>
 #include <xpp/promise_combinators.h>
 #include <xpp/sync/semaphore.h>
 
@@ -33,22 +31,6 @@ struct Outcome {
   }
 };
 
-// Own both endpoints for exactly one attempt. A timeout releases the
-// unfinished body before its permit is returned to another request.
-struct Drain {
-  xpp::http::Response response;
-  xpp::io::Sink       sink;
-
-  xpp::Promise<Outcome> operator()() {
-    const int status = response.status_code();
-    return xpp::io::copy_counted<16384>(response.body(), sink)
-      .then([status](xpp::io::Result<uint64_t> n) {
-        if (!n) return Outcome{0, 0, n.unwrap_err().kind() == xpp::io::ErrorKind::TimedOut};
-        return Outcome{status, *n, false};
-      });
-  }
-};
-
 struct Fetch {
   xpp::http::Client    &client;
   xpp::sync::Semaphore &slots;
@@ -64,7 +46,13 @@ struct Fetch {
         if (!reply) return xpp::resolve(Outcome::failure(reply.unwrap_err()));
         if (auto size = reply->body().remaining_size())
           return xpp::resolve(Outcome{reply->status_code(), size.unwrap(), false});
-        return xpp::lazy(Drain{std::move(reply).unwrap(), xpp::io::sink()});
+        Outcome initial{reply->status_code(), 0, false};
+        return reply->into_body().into_stream().fold(
+          initial, [](Outcome total, xpp::http::Result<xpp::Bytes> chunk) -> Outcome {
+            if (!chunk) return Outcome::failure(chunk.unwrap_err());
+            total.bytes += chunk->size();
+            return total;
+          });
       });
       return xpp::timeout(500, std::move(request));
     });

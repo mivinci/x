@@ -23,6 +23,7 @@
 #define XPP_PROMISE_CONTEXT_H
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 #include <xpp/event.h>
@@ -49,6 +50,7 @@ namespace _ {
 
 template <class Node> class LoopBoundNode;
 class RacePoll;
+class StreamBudget;
 
 // The main stack and each xpp fiber can drive one promise at a time.
 // Keep the flag on the stack's owner so parking one fiber never prevents
@@ -178,6 +180,7 @@ private:
   template <class T> friend class JoinSet;
   template <class Node> friend class _::LoopBoundNode;
   friend class _::RacePoll;
+  friend class _::StreamBudget;
   void park_waiter() const;
 
   // Only a blocking await checks this flag. A task can yield to a caller
@@ -186,6 +189,10 @@ private:
   mutable bool m_undriven     = false;
   mutable bool m_loop_pending = false;
   mutable bool m_reschedule   = false;
+
+  // A coroutine can pull many items in one poll. A scheduled task gets
+  // a fresh context per turn, while a blocking await reuses this one.
+  mutable uint64_t m_stream_turn = 0;
 
   // An immediately ready poll never asks for a waker.
   mutable PromiseWaker m_waker;
@@ -196,8 +203,9 @@ private:
  * ═══════════════════════════════════════════════════════════════════════ */
 
 inline void PromiseContext::park_waiter() const {
-  using State = _::WakeState;
-  auto *s     = waker().state();
+  m_stream_turn = 0;
+  using State   = _::WakeState;
+  auto *s       = waker().state();
 #if XPP_FIBER
   if (s->fiber) {
     XPP_ASSERT(xFiberCurrent() == s->fiber, "park() on a fiber waker from another context");

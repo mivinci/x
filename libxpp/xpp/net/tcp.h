@@ -36,12 +36,19 @@
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/stream/core.h>
 
 #include <x/base/error.h>
 #include <x/base/event.h>
 #include <x/net/tcp.h>
 
 namespace xpp {
+namespace io {
+namespace _ {
+struct LengthDelimited;
+} // namespace _
+} // namespace io
+
 namespace net {
 
 /* ── TcpStream ───────────────────────────────────────────────────────── */
@@ -234,11 +241,16 @@ public:
 
 private:
   friend class TcpListener;
+  friend struct io::_::LengthDelimited;
 
   io::AsyncFd m_async{-1};
 
+  io::_::AsyncFdState *state() const {
+    return m_async.m_state ? m_async.m_state.get() : nullptr;
+  }
+
   xTcpConn connection() const {
-    return is_open() ? m_async.m_state->resource() : nullptr;
+    return is_open() ? state()->resource() : nullptr;
   }
 
   static Promise<io::Result<TcpStream>> connect_host(const char *host, uint16_t port,
@@ -371,6 +383,7 @@ public:
 
 private:
   using Accepted = std::pair<TcpStream, SocketAddr>;
+  friend Stream<io::Result<Accepted>> incoming(TcpListener &&listener);
 
   struct AcceptAdapter;
 
@@ -461,6 +474,61 @@ private:
     }
   }
 };
+
+/**
+ * @brief Consume an idle listener and accept one connection per pull.
+ *
+ * Construct and drive the stream on the listener's loop. An accept error
+ * is delivered once, followed by EOF. Dropping a pending next() pauses
+ * acceptance or preserves the connection already delivered by the callback.
+ */
+inline Stream<io::Result<std::pair<TcpStream, SocketAddr>>> incoming(TcpListener &&listener) {
+  using Item = io::Result<TcpListener::Accepted>;
+  if (listener.is_open()) {
+    if (listener.m_impl->loop != xEventLoopCurrent())
+      throw std::logic_error("incoming requires the listener's event loop");
+    if (listener.m_impl->pending)
+      throw std::logic_error("finish the pending accept before calling incoming");
+  }
+
+  struct Incoming final : xpp::_::StreamSource<Item> {
+    explicit Incoming(TcpListener &&input) : listener(std::move(input)) {
+      if (listener.is_open()) owner = xpp::_::LoopState::get(listener.m_impl->loop);
+    }
+
+    xpp::_::StreamStep<Item> poll_next(const PromiseContext &cx,
+                                       xpp::_::StreamBudget &budget) override {
+      if (finished) return Option<Item>(none);
+      if (auto *loop = owner.as_deref()) {
+        if (loop->stopping()) throw TaskCancelled();
+        if (!cx.require_loop(listener.m_impl->loop)) return none;
+      }
+      if (!budget.allow(cx)) return none;
+      if (!pending) pending = xpp::_::_extract_node(listener.accept());
+      auto result = pending->poll(cx);
+      if (!result) return none;
+      pending.reset();
+      budget.consumed();
+      if (result.unwrap().is_err()) {
+        listener = TcpListener();
+        finished = true;
+      }
+      return xpp::_::StreamStep<Item>(std::move(result));
+    }
+
+    void detach() noexcept override {
+      // on_accept disarms before publishing. Once disarmed, the promise
+      // owns a connection that cannot be put back in the kernel backlog.
+      if (listener.is_open() && listener.m_impl->pending) pending.reset();
+    }
+
+    TcpListener                  listener;
+    Option<xpp::_::LoopRef>      owner;
+    xpp::_::OwnPromiseNode<Item> pending;
+    bool                         finished = false;
+  };
+  return xpp::_::make_stream<Item, Incoming>(std::move(listener));
+}
 
 inline Promise<io::Result<TcpStream>> TcpStream::connect_host(const char *host, uint16_t port,
                                                               Option<const TlsContext &> tls) {

@@ -17,6 +17,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/join_set.h>
+#include <xpp/net/tcp.h>
 #include <xpp/promise_combinators.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/vec.h>
@@ -96,22 +97,22 @@ int main(int argc, char **argv) {
   if (listener.is_err()) return example::fail(listener.unwrap_err().message());
 
   xpp::JoinSet<void> sessions;
-  int                status    = 0;
-  auto               accepting = xpp::repeat_while([&] {
-    if (sessions.size() >= 64)
-      return sessions.join_next().then([](xpp::Option<xpp::Void>) { return true; });
-    return listener.unwrap().accept().then(
-      [&](xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>> peer) {
+  int                status = 0;
+  // Stopping admission drops the listener. Sessions with a complete
+  // header still get their own shutdown grace period below.
+  auto accepting =
+    xpp::net::incoming(std::move(listener).unwrap())
+      .for_each([&](xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>> peer)
+                  -> xpp::Promise<void> {
         if (!peer) {
           status = example::fail(peer.unwrap_err().message());
-          return false;
+          return xpp::resolve();
         }
         sessions.spawn(Session(std::move(peer->first), stop.signal));
-        return true;
+        if (sessions.size() < 64) return xpp::resolve();
+        return sessions.join_next().then([](xpp::Option<xpp::Void>) {});
       });
-  });
   xpp::race(stop.signal.cancelled(), std::move(accepting)).await();
-  listener.unwrap() = {};
   if (status) return status;
   auto remaining = xpp::repeat_while([&] {
     return sessions.join_next().then([](xpp::Option<xpp::Void> next) { return next.is_some(); });

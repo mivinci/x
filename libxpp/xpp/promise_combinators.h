@@ -149,8 +149,15 @@ public:
   }
 
   template <class T> Option<typename PromiseNode<T>::ValueType> poll(OwnPromiseNode<T> &child) {
+    return poll_branch([&](const PromiseContext &cx) { return child->poll(cx); });
+  }
+
+  // A reusable stream source participates in the same loop checks as a
+  // one-shot promise, including a pending pull alongside active children.
+  template <class F>
+  auto poll_branch(F &&poll_one) -> decltype(poll_one(std::declval<const PromiseContext &>())) {
     m_cx.m_undriven = false;
-    auto result     = child->poll(m_cx);
+    auto result     = poll_one(m_cx);
     // A completed input cannot wake a traversal that still has work.
     if (!result) m_all_undriven = m_all_undriven && m_cx.m_undriven;
     return result;

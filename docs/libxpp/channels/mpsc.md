@@ -14,6 +14,11 @@ Bounded and unbounded variants available:
 | Bounded | `channel<T>(cap)` | Lock-free ring buffer (pre-allocated slots; `cap > 0`) |
 | Unbounded | `channel<T>()` | Lock-free linked list (heap-allocated per send) |
 
+Move either receiver into `xpp::stream::from_receiver(std::move(rx))` from
+`<xpp/stream.h>` to get a [`Stream<T>`](../stream.md). It drains admitted
+messages before EOF. Cancelling a pending pull releases the waiter. A message
+that woke it remains in the queue until a poll takes it.
+
 ## Bounded channel — `.await()`
 
 ```cpp

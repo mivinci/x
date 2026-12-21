@@ -59,11 +59,26 @@ xpp::Promise<xpp::http::Result<size_t>> count_bytes(xpp::http::Body body) {
 }
 ```
 
+## Reading chunks
+
+`std::move(body).into_stream()` returns a
+[`Stream<http::Result<Bytes>>`](../stream.md). Finish any borrowed `read()`
+before moving the body. The stream delivers the unread suffix of a partially
+read chunk first, then each nonempty chunk in order. Transport chunk boundaries
+can split a text character or an application message.
+
+Dequeuing a channel chunk signals the producer exactly once, including for an
+empty chunk. Reading the remaining slice of an earlier chunk consumes no extra
+channel slot. After the buffered bytes, `next_result()` delivers the original
+`http::Error` once on transfer failure, then reports `Ok(None)`.
+Cancelling one pending pull preserves the body for a later pull. Releasing
+the stream and its last request releases the consumer's hold on the transfer.
+
 ## Observers
 
 `is_empty()` reports the empty storage state. A channel may be open with no queued chunks or already closed, so read it to observe EOF. `is_channel()` identifies a channel-backed body. `into_once_bytes()` extracts an in-memory buffer and leaves that body empty. Calling it on a channel returns an empty buffer and leaves the channel available for reading.
 
-`remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to drain a receiver or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and streams the rest through `io::copy_counted`.
+`remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to drain a receiver or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and folds the remaining streams into byte counts.
 
 ## Streaming request bodies
 
