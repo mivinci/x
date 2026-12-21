@@ -139,7 +139,7 @@ typedef void (*xTcpConnectFunc)(xTcpConn conn, xErrno err, void *arg);
 typedef void (*xTcpConnectCancelFunc)(void *arg);
 ```
 
-On success: `conn` is valid, `err` is `xErrno_Ok`. On failure: `conn` is `NULL`, `err` indicates the error.
+On success, `conn` is valid and `err` is `xErrno_Ok`. On failure, `conn` is `NULL` and `err` indicates the error. For `xErrno_SysError`, capture `errno` at callback entry. It holds the last TCP connection error, including an asynchronous `SO_ERROR`, or zero when the connector has no specific OS error.
 
 ### Managed Connect Lifecycle
 

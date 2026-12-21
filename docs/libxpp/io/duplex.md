@@ -2,142 +2,168 @@
 
 ## Introduction
 
-`xpp::io::duplex(size)` creates a pair of connected `DuplexStream`s backed by two internal ring buffers. Each half satisfies both `AsyncReader` and `AsyncWriter` — writing to one side makes data readable on the other. Like tokio's `DuplexStream` or Go's `net.Pipe`.
+`xpp::io::duplex(size)` creates two connected, move-only `DuplexStream`
+objects. Each is both an `AsyncReader` and an `AsyncWriter`. A write to one
+stream supplies the other stream's next read. Use the pair to test a protocol
+in memory without opening sockets.
 
-The pair owns an `Arc`-shared pair of ring buffers, retained by pending operations as well, so neither endpoint needs to outlive the other. `size` is the capacity of each direction's ring buffer and must be positive; `duplex(0)` throws `std::invalid_argument`. Each `write()` accepts at most the free space in the destination buffer and resolves to the number accepted. Each direction's receive buffer has one waiter slot for reads and one for writes; a second pending waiter in the same slot throws `std::logic_error`. Buffers passed to `read()`/`write()` are borrowed and must remain valid until completion or cancellation.
+Each direction has its own `size`-byte ring buffer. `duplex(0)` throws
+`std::invalid_argument`. For a one-way pipe, see [simplex](simplex.md).
 
-Call `close()` explicitly to close this side's write direction and wake waiters. Later non-empty writes resolve to `-1`. The peer drains buffered bytes before seeing `0` for EOF. A zero-length operation on a valid stream resolves to `0`. A moved-from stream returns `-1`.
-
-Direct `read()` and `write()` operations retain the shared buffers across moves or destruction of an endpoint. The [transfer helpers](utils.md) `read_all()` and `copy()` borrow the streams for repeated calls. Keep those streams alive and unmoved until the transfer completes or is cancelled.
-
-Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`. In a task or continuation, return the promise or chain it with `.then()`. In a C++20 coroutine, use `co_await`. See [Waiting for a promise](../promise/await.md).
-
-## Example — `.await()`
-
-```cpp
-#include <xpp/io/duplex.h>
-
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto pair = xpp::io::duplex(4096);
-xpp::io::DuplexStream &a = pair.first;
-xpp::io::DuplexStream &b = pair.second;
-
-// a → b
-a.write("ping", 4).await();
-char buf[8];
-b.read(buf, 8).await();  // buf = "ping"
+```text
+client.write() ──▶ server's receive buffer ──▶ server.read()
+client.read()  ◀── client's receive buffer ◀── server.write()
 ```
 
-## Example — `co_await` (C++20)
+## Send a request and read the reply — `.await()`
+
+The client closes its write direction after sending `"ping"`. The server
+reads the request, observes EOF and can still send `"pong"` back.
 
 ```cpp
-auto pair = xpp::io::duplex(4096);
-auto &a = pair.first;
-auto &b = pair.second;
-co_await a.write("ping", 4);
-char buf[8];
-co_await b.read(buf, 8);  // buf = "ping"
+#include <cstring>
+
+#include <xpp/io/duplex.h>
+#include <xpp/io/utils.h>
+
+int main() {
+  auto  pair   = xpp::io::duplex(4);
+  auto &client = pair.first;
+  auto &server = pair.second;
+
+  auto sent = client.write("ping", 4).await();
+  if (sent.is_err() || *sent != 4) return 1;
+  if (client.flush().await().is_err()) return 2;
+  client.close();
+
+  char buf[4];
+  auto request = server.read(buf, sizeof(buf)).await();
+  if (request.is_err() || *request != 4 || std::memcmp(buf, "ping", 4) != 0) return 3;
+  auto eof = server.read(buf, sizeof(buf)).await();
+  if (eof.is_err() || *eof != 0) return 4;
+
+  if (xpp::io::write_all(server, "pong", 4).await().is_err()) return 5;
+  server.close();
+  if (xpp::io::read_exact(client, buf, sizeof(buf)).await().is_err()) return 6;
+  return std::memcmp(buf, "pong", 4) == 0 ? 0 : 7;
+}
 ```
 
 ## How it works
 
-```text
-duplex(4096)
-├── side[0]: A's receive buffer (B writes here, A reads)
-├── side[1]: B's receive buffer (A writes here, B reads)
-├── DuplexStream(idx=0) → reads from side[0], writes to side[1]
-└── DuplexStream(idx=1) → reads from side[1], writes to side[0]
+The transfers above finish on their first poll. When a transfer needs to
+wait, drive the pair on one event loop. A nonempty read on an empty open
+direction waits for the peer to write or close. A nonempty write to a full
+buffer waits for the peer to read or for the writer to close. A successful
+transfer returns `Ok(n)` and wakes the opposite waiter. A read takes at most
+the available bytes. A write accepts at most the free space. Use
+[`read_exact` and `write_all`](utils.md) to retry short transfers.
 
-write(buf, len):
-  if opposite buffer is closed → return -1
-  if free space == 0 → suspend
-  otherwise copy min(len, free space) → wake opposite reader; resolve count
-read(buf, len):
-  if buffered count == 0 → suspend, or return 0 when closed
-  otherwise copy min(len, buffered count) → wake writer; resolve count
-close():
-  set this side's write target closed → wake opposite reader/writer;
-  later non-empty writes on this side return -1; opposite reads drain then return 0
+Each ring has a slot for one pending read and one pending write. A wake
+schedules a new poll. The slot stays occupied until the operation completes
+or is dropped. Polling another transfer that needs the same slot throws
+`std::logic_error`. The two rings can make progress independently.
+
+### Close and errors
+
+- `close()` closes only the caller's write direction and wakes both waiters
+  on that ring. Calling it again is harmless. Destroying a stream alone
+  leaves the direction open, so a peer waiting for EOF can stay pending.
+- A pending write wakes and reports `ErrorKind::BrokenPipe` on its next
+  poll. Until then, a competing write can still hit the occupied slot.
+  Later nonempty writes with valid buffers also report `BrokenPipe`. The
+  peer can drain the buffer. A nonempty read then returns `Ok(0)` for EOF.
+- On a valid stream a zero-length request returns `Ok(0)`, even after close.
+  A null buffer with positive length gives `ErrorKind::InvalidInput` before
+  the operation checks the ring.
+- Reads and writes on a moved-from stream report `ErrorKind::BrokenPipe`,
+  even for a zero-length request. Calling `close()` on that stream has no
+  effect. `flush()` always succeeds immediately. The peer can read bytes
+  as soon as a write succeeds.
+
+### Ownership and borrowing
+
+Both streams and their direct read and write promises retain the two buffers
+through `xpp::Arc`. An outstanding operation survives moving or destroying its
+stream. Keep the caller's byte buffer valid until completion or cancellation.
+A read needs a writable destination and a write needs an unchanged source.
+
+`read_exact`, `write_all`, `read_all` and `copy` borrow their endpoints across
+calls. Keep them alive and unmoved until the transfer finishes or is dropped.
+Use [`.await()`](../promise/await.md) from a synchronous entry point or an
+independent `xpp::fiber`. Return or chain a promise in a task or continuation.
+
+## Exchange two messages — `co_await` (C++20)
+
+Each message is larger than the buffer. Poll the reads and writes together
+so both sides can free space. `xpp::all` returns a tuple with a separate
+`io::Result<void>` for each transfer.
+
+```cpp
+#include <cstring>
+
+#include <xpp/event.h>
+#include <xpp/io/duplex.h>
+#include <xpp/io/utils.h>
+#include <xpp/promise_combinators.h>
+
+xpp::Promise<xpp::io::Result<void>> exchange(char (&request)[4], char (&reply)[4]) {
+  auto [client, server] = xpp::io::duplex(2);
+
+  auto [sent, received, answered, reply_read] = co_await xpp::all(
+    xpp::io::write_all(client, "ping", 4), xpp::io::read_exact(server, request, 4),
+    xpp::io::write_all(server, "pong", 4), xpp::io::read_exact(client, reply, 4));
+  if (sent.is_err()) co_return sent;
+  if (received.is_err()) co_return received;
+  if (answered.is_err()) co_return answered;
+  co_return reply_read;
+}
+
+int main() {
+  xpp::EventLoop loop;
+  if (!loop) return 1;
+  xpp::WaitScope scope(loop);
+
+  char request[4], reply[4];
+  if (exchange(request, reply).await().is_err()) return 2;
+  if (std::memcmp(request, "ping", 4) != 0) return 3;
+  return std::memcmp(reply, "pong", 4) == 0 ? 0 : 4;
+}
 ```
 
-Writing suspends when the destination buffer is full; reading suspends when the source buffer is empty. Waiters are registered in the shared ring-buffer slots, not with a `PromiseResolver`; the loop polling the promise drives progress, and a wake schedules a repoll.
+## Collect a buffered stream — `.await()`
+
+[`BufReader`](buf_reader.md) takes ownership of the receiving stream.
+`read_all` borrows the buffered reader and collects bytes up to EOF.
+Check the result before accessing the `xpp::Vec<uint8_t>`.
+
+```cpp
+#include <cstring>
+#include <utility>
+
+#include <xpp/io/buf_reader.h>
+#include <xpp/io/duplex.h>
+#include <xpp/io/utils.h>
+
+int main() {
+  auto pair = xpp::io::duplex(16);
+  if (xpp::io::write_all(pair.second, "hello world", 11).await().is_err()) return 1;
+  pair.second.close();
+
+  xpp::io::BufReader<xpp::io::DuplexStream> reader(std::move(pair.first));
+
+  auto bytes = xpp::io::read_all(reader).await();
+  if (bytes.is_err() || bytes->len() != 11) return 2;
+  return std::memcmp(bytes->data(), "hello world", 11) == 0 ? 0 : 3;
+}
+```
 
 ## API Reference
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `duplex(size)` | `pair<DuplexStream, DuplexStream>` | Create connected pair with positive `size`-byte capacity per direction |
-| `DuplexStream::read(buf, len)` | `Promise<ssize_t>` | Read from this side. Suspends when empty, returns 0 on EOF |
-| `DuplexStream::write(buf, len)` | `Promise<ssize_t>` | Write to the other side. Suspends when full, returns accepted count |
-| `DuplexStream::flush()` | `Promise<void>` | No-op (data flows directly to buffer) |
-| `DuplexStream::close()` | `void` | Close write direction. Other side sees EOF on read |
-
-## Usage Examples
-
-### Bidirectional echo — `.await()`
-
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto pair = xpp::io::duplex(256);
-xpp::io::DuplexStream &client = pair.first;
-xpp::io::DuplexStream &server = pair.second;
-
-client.write("ping", 4).await();
-char buf[8];
-server.read(buf, 8).await();        // server reads "ping"
-server.write("pong", 4).await();    // server responds
-client.read(buf, 8).await();        // client reads "pong"
-```
-
-### Bidirectional echo — `co_await` (C++20)
-
-```cpp
-auto pair = xpp::io::duplex(256);
-auto &client = pair.first;
-auto &server = pair.second;
-co_await client.write("ping", 4);
-char buf[8];
-co_await server.read(buf, 8);       // server reads "ping"
-co_await server.write("pong", 4);   // server responds
-co_await client.read(buf, 8);       // client reads "pong"
-```
-
-### Test I/O utilities without TCP — `.await()`
-
-```cpp
-auto pair = xpp::io::duplex(4096);
-xpp::io::DuplexStream &a = pair.first;
-xpp::io::DuplexStream &b = pair.second;
-
-// Producer
-b.write("hello world", 11).await();
-b.close();
-
-// Consumer with BufReader
-xpp::io::BufReader<xpp::io::DuplexStream> buf(std::move(a));
-auto data = xpp::io::read_all(buf).await();
-// data == "hello world" (xpp::Vec<uint8_t>, length 11)
-```
-
-### Test I/O utilities without TCP — `co_await` (C++20)
-
-```cpp
-auto stream_pair = xpp::io::duplex(4096);
-auto first = std::move(stream_pair.first);
-auto second = std::move(stream_pair.second);
-
-auto wp = [&]() -> xpp::Promise<void> {
-    co_await second.write("hello world", 11);
-    second.close();
-};
-auto rp = [&]() -> xpp::Promise<void> {
-    xpp::io::BufReader<xpp::io::DuplexStream> buf(std::move(first));
-    auto data = co_await xpp::io::read_all(buf);
-    (void)data;
-};
-co_await xpp::all(rp(), wp());
-```
+| `duplex(size)` | `std::pair<DuplexStream, DuplexStream>` | Create connected streams with `size` bytes of capacity per direction. |
+| `DuplexStream::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes from the peer. |
+| `DuplexStream::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes to the peer. |
+| `DuplexStream::flush()` | `Promise<io::Result<void>>` | Succeed immediately, even if the peer has yet to read. |
+| `DuplexStream::close()` | `void` | Close the write direction and keep the read direction open. |

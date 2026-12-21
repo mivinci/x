@@ -31,6 +31,7 @@
 #include <xpp/promise_adapter_timer.h>
 #include <xpp/promise_adapter_work.h>
 #include <xpp/promise_node.h>
+#include <xpp/promise_result.h>
 #include <xpp/void.h>
 
 namespace xpp {
@@ -114,6 +115,21 @@ public:
             class = void>
   auto then(Func &&func) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type>;
 
+  /// On Ok, return a Result<U, E> or Promise<Result<U, E>>. Forward Err unchanged.
+  template <class Func, class R = T> _::ResultPromise<_::AndThen<R, Func>> and_then(Func &&func) {
+    return result_continuation<_::AndThen<R, Func>>(std::forward<Func>(func));
+  }
+
+  /// Map Ok synchronously, passing no argument for void and allowing a void return.
+  template <class Func, class R = T> _::ResultPromise<_::MapOk<R, Func>> map_ok(Func &&func) {
+    return result_continuation<_::MapOk<R, Func>>(std::forward<Func>(func));
+  }
+
+  /// Map Err synchronously, preserving the success type.
+  template <class Func, class R = T> _::ResultPromise<_::MapErr<R, Func>> map_err(Func &&func) {
+    return result_continuation<_::MapErr<R, Func>>(std::forward<Func>(func));
+  }
+
   /// Discard the value, returning a completion-only Promise<void>.
   Promise<void> discard() {
     return then(_::DiscardValue());
@@ -178,6 +194,8 @@ public:
   }
 
 private:
+  template <class Op, class Func> _::ResultPromise<Op> result_continuation(Func &&func);
+
   _::OwnPromiseNode<T> m_node;
 
   template <class U> friend _::OwnPromiseNode<U> _::_extract_node(Promise<U> &&, const char *);
@@ -185,10 +203,10 @@ private:
 
 namespace _ {
 
-template <class Out, class T, class Func>
+template <class Out, class T, class Func, class Stored = typename std::decay<Func>::type>
 Promise<typename ReducePromise<Out>::Type> make_continuation(OwnPromiseNode<T> dep, Func &&func) {
   using Result    = typename ReducePromise<Out>::Type;
-  using Transform = TransformPromiseNode<Out, T, typename std::decay<Func>::type>;
+  using Transform = TransformPromiseNode<Out, T, Stored>;
   using Node      = typename ReducePromise<Out>::template Node<Transform>;
   void *pred      = dep.get();
   return Promise<Result>(
@@ -196,6 +214,15 @@ Promise<typename ReducePromise<Out>::Type> make_continuation(OwnPromiseNode<T> d
 }
 
 } // namespace _
+
+template <class T>
+template <class Op, class Func>
+_::ResultPromise<Op> Promise<T>::result_continuation(Func &&func) {
+  // Construct the adapter in the node, after consuming the source, just like then().
+  using Stored = _::ResultContinuation<Op, typename std::decay<Func>::type>;
+  return _::make_continuation<typename Op::Output, T, Func, Stored>(
+    _::_extract_node(std::move(*this)), std::forward<Func>(func));
+}
 
 /* ── Promise<T>::then implementations ──────────────────────────── */
 
@@ -277,15 +304,10 @@ template <class T> Promise<T> resolve(T v) {
  * The void counterpart of resolve(v) — no value to move, no template
  * deduction needed. Returns an already fulfilled promise.
  *
- * For chaining after flush(), close(), or any async operation whose
- * only job is to signal completion.
- *
  * @code
- *   Promise<void> flush() override {
- *     if (m_pos == 0) return xpp::resolve();  // nothing to flush
- *     return m_writer.write(m_buf, m_pos).then([...](ssize_t) {
- *       return xpp::resolve();
- *     });
+ *   xpp::Promise<void> wait_if_busy(bool busy) {
+ *     if (!busy) return xpp::resolve();
+ *     return xpp::after(1);
  *   }
  * @endcode
  */

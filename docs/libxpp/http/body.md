@@ -32,31 +32,32 @@ auto bytes = once.bytes().await();
 auto text = stream.text().await();
 ```
 
-For incremental processing, `read(buf, len)` borrows both the body and the destination. Keep them alive and in place through completion or cancellation. The first poll starts the read. Dropping an unpolled read leaves both untouched. A positive count reports bytes read, zero indicates EOF for a nonempty buffer, and a negative count reports a transfer error.
+For incremental processing, `read(buf, len)` returns `xpp::Promise<xpp::io::Result<size_t>>`. It borrows both the body and the destination. Keep them alive and in place through completion or cancellation. The first poll starts the read. Dropping an unpolled read leaves both untouched.
+
+`Ok(n)` reports the number of bytes read. `Ok(0)` means EOF for a nonempty buffer. A zero-length request succeeds immediately. A null buffer with a positive length returns `InvalidInput`. After buffered chunks drain, an interrupted transfer produces `io::ErrorKind::Other`. Use `bytes()` or `text()` when you need the original HTTP error.
 
 A C++20 coroutine can keep the body and its read buffer in the coroutine frame.
 
 ```cpp
-xpp::Promise<ssize_t> count_bytes(http::Body body) {
+using Count = xpp::io::Result<size_t>;
+
+xpp::Promise<Count> count_bytes(http::Body body) {
     char buffer[4096];
-    ssize_t total = 0;
+    size_t total = 0;
     for (;;) {
         auto n = co_await body.read(buffer, sizeof(buffer));
-        if (n < 0) co_return -1;
-        if (n == 0) co_return total;
-        total += n;
+        if (!n) co_return n;
+        if (*n == 0) co_return Count(xpp::ok, total);
+        total += *n;
     }
 }
 ```
 
-For C++11, pass an owned body to `bytes()` and use `.then()` to process the result. This version accumulates the body in memory. Use [`io::copy`](../io/utils.md) with a long-lived writer to stream large bodies.
+For C++11, pass an owned body to `bytes()` and use `map_ok` to count the bytes on success. This version accumulates the body in memory and propagates HTTP errors. Use [`io::copy`](../io/utils.md) with a long-lived writer to stream large bodies.
 
 ```cpp
-xpp::Promise<ssize_t> count_bytes(http::Body body) {
-    return body.bytes().then([](http::Result<xpp::Bytes> result) -> ssize_t {
-        if (result.is_err()) return -1;
-        return static_cast<ssize_t>(result.unwrap().size());
-    });
+xpp::Promise<http::Result<size_t>> count_bytes(http::Body body) {
+    return body.bytes().map_ok([](xpp::Bytes bytes) { return bytes.size(); });
 }
 ```
 

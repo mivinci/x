@@ -6,9 +6,8 @@
  * buf_reader.h - xpp::io::BufReader<R>: buffered async reader.
  *
  * Wraps any AsyncReader (TcpStream, fs::File, etc.) with an 8KB
- * internal buffer. Small reads copy from the buffer with zero I/O
- * and no additional system calls; large reads (>= 8KB) bypass the buffer
- * entirely and go directly to the inner reader.
+ * internal buffer. Reads drain buffered bytes first. With an empty buffer,
+ * a request of at least 8 KiB goes directly to the inner reader.
  *
  * Primary use case: byte-at-a-time parsing over TCP (HTTP headers,
  * framed protocols) where calling read() directly on TcpStream
@@ -46,13 +45,12 @@ namespace io {
  * is empty, it refills from the inner reader. Large reads (>= 8KB)
  * skip the buffer entirely after draining any pending data.
  *
- * @tparam R Duck-typed: R::read(void*, size_t) must return a then-able
- *           resolving to ssize_t.
+ * @tparam R An asynchronous reader. Read failures propagate through io::Result.
  *
  * Usage:
  * @code
  *   auto conn = co_await TcpStream::connect("host:port");
- *   BufReader<TcpStream> buf(std::move(conn));
+ *   BufReader<TcpStream> buf(std::move(conn).unwrap());
  *
  *   // Byte-at-a-time parsing using the buffer
  *   char c; co_await buf.read(&c, 1);   // fills buffer from TCP
@@ -82,8 +80,9 @@ public:
    *   2. len >= 8KB → bypass buffer, read directly from inner.
    *   3. Buffer empty → refill from inner reader, then copy.
    */
-  Promise<ssize_t> read(void *buf, size_t len) {
-    return _::operation<ssize_t, Read>(m_inner, buf, len);
+  Promise<Result<size_t>> read(void *buf, size_t len) {
+    if (!m_inner) return xpp::resolve(Result<size_t>(err, Error::from_errno(EBADF)));
+    return _::operation<Result<size_t>, Read>(m_inner, buf, len);
   }
 
   /** @brief Access the inner reader (non-const). */
@@ -103,21 +102,21 @@ private:
   struct Inner {
     explicit Inner(R &&reader) : reader(std::move(reader)) {}
 
-    Option<ssize_t> transfer(const PromiseContext &cx, _::PendingIo &pending, void *dst,
-                             size_t len) {
-      if (!len) return 0;
+    Option<Result<size_t>> transfer(const PromiseContext &cx, _::PendingIo &pending, void *dst,
+                                    size_t len) {
+      if (!len) return Result<size_t>(ok, 0);
       if (buffer.pos == buffer.end) {
         if (len >= _::kBufSize) return pending.read(cx, reader, dst, len);
         auto n = pending.read(cx, reader, buffer.data, sizeof(buffer.data));
-        if (!n || n.unwrap() <= 0) return n;
+        if (!n || !n.unwrap() || !*n.unwrap()) return n;
         buffer.pos = 0;
-        buffer.end = static_cast<size_t>(n.unwrap());
+        buffer.end = *n.unwrap();
       }
       size_t available = buffer.end - buffer.pos;
       size_t count     = len < available ? len : available;
       std::memcpy(dst, buffer.data + buffer.pos, count);
       buffer.pos += count;
-      return static_cast<ssize_t>(count);
+      return Result<size_t>(ok, count);
     }
 
     R         reader;

@@ -28,7 +28,9 @@ A failed submission schedules neither callback. `xErrno_InvalidArg` covers a nul
 | `xFsOpUnlink`, `xFsOpRmdir` | `path` | `retval` |
 | `xFsOpRename` | `path` for the original name, `buf` for the new null-terminated path | `retval` |
 
-`xFile` is an opaque handle. Transfers use explicit byte offsets. A single read or write can transfer fewer bytes than requested. The two `xFsStat` time fields hold milliseconds since the Unix epoch. Use `arg` for callback context and leave `_work` and `_private` to the library.
+`xFile` is an opaque handle. On POSIX use `xFsFileFromFd(fd)` and `xFsFileFd(file)` to convert descriptors, including descriptor zero. A null handle maps to `-1`. These conversions borrow the descriptor. A failed system call records the worker's POSIX `errno` in `os_error`. Each execution clears this field first. Other backends set it to zero.
+
+Transfers use explicit byte offsets. A single read or write can transfer fewer bytes than requested. The two `xFsStat` time fields hold milliseconds since the Unix epoch. Use `arg` for callback context and leave `_work` and `_private` to the library.
 
 ## Asynchronous open and close
 

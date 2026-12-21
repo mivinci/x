@@ -182,6 +182,8 @@ XDEF_STRUCT(xTcpConnectConf) {
  *
  * On success, `conn` is a valid xTcpConn and `err` is xErrno_Ok.
  * On failure, `conn` is NULL and `err` indicates the error.
+ * For xErrno_SysError, errno at callback entry holds the last TCP
+ * connect error, or zero if no OS connection error is available.
  *
  * @param conn  The established connection, or NULL on failure.
  * @param err   xErrno_Ok on success, or an error code.
@@ -264,7 +266,8 @@ typedef void (*xTcpListenerFunc)(xTcpListener listener, xTcpConn conn, const str
  * @param conf      Listener configuration, or NULL for defaults.
  * @param callback  Accept callback (must not be NULL).
  * @param arg       User argument forwarded to callback.
- * @return          A listener handle, or NULL on failure.
+ * @return          A listener handle, or NULL on failure. On failure
+ *                  errno holds the OS error when available, otherwise zero.
  */
 XCAPI(xTcpListener) xTcpListenerCreate(const char *host, uint16_t port,
                                        const xTcpListenerConf *conf, xTcpListenerFunc callback,

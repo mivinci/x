@@ -99,7 +99,70 @@ int main() {
 }
 ```
 
-A thrown exception skips later callbacks and reaches the consumer. See [Error handling](error.md).
+## Chain operations on one branch of a result
+
+Use these methods on a `Promise<Result<T, E>>` when a step only needs one branch. Each method consumes the promise immediately. Polling the chain runs the callback once the input is ready and the branch matches. The other branch passes through by move.
+
+| Method | Callback | Returned promise |
+| --- | --- | --- |
+| `and_then(fn)` | On `Ok`, return `Result<U, E>` or `Promise<Result<U, E>>` | `Promise<Result<U, E>>` |
+| `map_ok(fn)` | On `Ok`, transform `T` to `U` synchronously | `Promise<Result<U, E>>` |
+| `map_err(fn)` | On `Err`, transform `E` to `F` synchronously | `Promise<Result<T, F>>` |
+
+`and_then` polls a returned promise to completion. Both forms require the same error type `E`. Use `map_err` to convert errors before chaining an operation that expects a different type.
+
+```cpp
+#include <cassert>
+#include <xpp/promise.h>
+#include <xpp/result.h>
+
+enum class OrderError { Empty };
+using Quantity = xpp::Result<int, OrderError>;
+
+xpp::Promise<xpp::Result<long long, int>> price_in_cents(int count) {
+    return xpp::resolve(Quantity(xpp::ok, count))
+        .and_then([](int n) -> Quantity {
+            if (n <= 0) return xpp::err(OrderError::Empty);
+            return xpp::ok(n);
+        })
+        .map_ok([](int n) { return 250LL * n; })
+        .map_err([](OrderError) { return 400; });
+}
+
+int main() {
+    auto price = price_in_cents(4).await();
+    auto error = price_in_cents(0).await();
+    assert(price.unwrap() == 1000);
+    assert(error.unwrap_err() == 400);
+}
+```
+
+For `Result<void, E>`, both `and_then` and `map_ok` call `fn()` on success. A `map_ok` callback returning `void` produces `Result<void, E>`, keeping the error available to later steps.
+
+```cpp
+#include <cassert>
+#include <xpp/promise.h>
+#include <xpp/result.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    using Done = xpp::Result<void, int>;
+    int observed = 0;
+    auto chain = xpp::resolve(Done(xpp::ok))
+        .and_then([] {
+            return xpp::after(1).then([] { return xpp::Result<int, int>(xpp::ok, 42); });
+        })
+        .map_ok([&](int value) { observed = value; });
+    assert(observed == 0);
+    Done result = chain.await();
+    assert(result.is_ok() && observed == 42);
+}
+```
+
+As with `then`, the chain stores the callback and invokes it as an lvalue. Pass a move-only callback with `std::move` or as a temporary. The callback stays alive while the child is pending. Dropping the chain releases the child before the callback.
+
+An empty source throws `std::logic_error` immediately. An empty child returned by `and_then` throws when the chain reaches that callback. Exceptions such as `xpp::TaskCancelled` reach the consumer directly and skip later callbacks, including `map_err`. See [Error handling](error.md).
 
 ## Allocation
 

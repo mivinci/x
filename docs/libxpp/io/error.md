@@ -1,128 +1,94 @@
-# I/O Error
+# I/O errors
 
-## Introduction
+`xpp::io::Result<T>` is an alias for `xpp::Result<T, xpp::io::Error>`. A fallible asynchronous read returns `Promise<io::Result<size_t>>`. Check the result before using the count. When the destination has room, `Ok(0)` indicates EOF. A failed read returns `Err(error)`, including when an earlier read succeeded.
 
-`xpp::io::Error` is a structured I/O error type, packed into 4 bytes. It mirrors Rust's `std::io::Error` — a categorical `ErrorKind` plus an optional OS errno or libx `xErrno`.
+Use `kind()` to decide what to do. Use `message()` for diagnostics and the raw accessors to inspect the original code. The error travels with the result, so it survives suspension and thread changes. A task cancelled by its runtime raises [`TaskCancelled`](../promise/error.md).
+
+## Handle a missing path
+
+This C++11 program prints the size of a file, treats a missing path as an expected outcome and reports other failures. An empty file prints a size of zero.
 
 ```cpp
+#include <cstdio>
+
+#include <xpp/event.h>
+#include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 
-xpp::io::Error err = xpp::io::Error::from_errno(EADDRINUSE);
-if (err.kind() == xpp::io::ErrorKind::AddrInUse) {
-    // handle address-in-use
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    auto metadata = xpp::fs::stat(argv[1]).await();
+    if (metadata) {
+        std::printf("%lld\n", static_cast<long long>(metadata->size));
+        return 0;
+    }
+    auto error = metadata.unwrap_err();
+    if (error.kind() == xpp::io::ErrorKind::NotFound) {
+        std::puts("missing");
+        return 0;
+    }
+    std::fprintf(stderr, "%s\n", error.message());
+    return 1;
 }
-printf("%s\n", err.message());  // "Address already in use"
 ```
 
-## API Reference
+## ErrorKind
 
-### ErrorKind
-
-| Variant | Meaning |
-| --------- | --------- |
-| `InvalidInput` | Malformed input (bad address string, NULL arg) |
-| `HostNotFound` | DNS resolution returned no results |
-| `AddrInUse` | EADDRINUSE |
-| `AddrNotAvailable` | EADDRNOTAVAIL |
-| `PermissionDenied` | EACCES |
-| `ConnectionRefused` | ECONNREFUSED |
-| `ConnectionReset` | ECONNRESET |
-| `BrokenPipe` | EPIPE |
-| `TimedOut` | ETIMEDOUT |
-| `Other` | Other system errors, including a negative byte count from a reader or writer |
+| Variant | Meaning or typical source |
+| --- | --- |
+| `InvalidInput` | Malformed address, null buffer with a positive length, or `EINVAL` |
+| `InvalidData` | Failed decoding, such as invalid UTF-8 in `File::read_to_string()` |
+| `NotFound` | Missing path, `ENOENT` or `xErrno_NotFound` |
+| `AlreadyExists` | A path already exists, `EEXIST` |
+| `BadDescriptor` | Invalid or closed descriptor, `EBADF` |
+| `IsDirectory` | A file operation received a directory, `EISDIR` |
+| `NotDirectory` | A path component must be a directory, `ENOTDIR` |
+| `PermissionDenied` | `EACCES` or `EPERM` |
+| `OutOfMemory` | `ENOMEM` or `xErrno_NoMemory` |
+| `HostNotFound` | A DNS lookup failed or found no results |
+| `AddrInUse` | `EADDRINUSE` or `xErrno_AlreadyExists` |
+| `AddrNotAvailable` | `EADDRNOTAVAIL` |
+| `ConnectionRefused` | `ECONNREFUSED` |
+| `ConnectionReset` | `ECONNRESET` |
+| `BrokenPipe` | `EPIPE` |
+| `TimedOut` | `ETIMEDOUT` or `xErrno_Timeout` |
 | `EndOfStream` | EOF before the first byte of a nonempty `read_exact` |
-| `UnexpectedEof` | EOF after receiving part of the requested range |
-| `WriteZero` | A writer returned zero with bytes still left to send |
+| `UnexpectedEof` | EOF after a partial `read_exact` |
+| `WriteZero` | A nonempty write made no progress during a transfer |
+| `Other` | An uncategorized error or a negative count from a legacy endpoint |
 
-For a length-prefixed protocol, `EndOfStream` at the start of a header can mean a clean shutdown. Once a header announces a nonempty payload, either EOF result indicates an incomplete frame. See [exact transfers](utils.md#exact-transfers).
+In a length-prefixed protocol, `EndOfStream` at the start of a header can mean a clean shutdown. Once a header announces a nonempty payload, either EOF result indicates an incomplete frame. See [exact transfers](utils.md#exact-transfers).
 
-### Error
+## Error sources
 
-| Method | Returns | Description |
-| -------- | --------- | ------------- |
-| `kind()` | `ErrorKind` | Categorical kind |
-| `raw_os_error()` | `int` | OS errno, or 0 if not from a syscall |
-| `raw_xerrno()` | `xErrno` | libx error code, or `xErrno_Ok` if not from libx |
-| `message()` | `const char*` | Human-readable (strerror or kind description) |
-| `from_errno(e)` | `Error` | Construct from OS errno |
-| `from_kind(k)` | `Error` | Construct from ErrorKind |
-| `from_xerrno(e)` | `Error` | Construct from libx xErrno |
+An `Error` stores one 32-bit code. `kind()` derives the category from it. `message()` uses the system message for an OS error and the category description otherwise. An unrecognized OS or libx error keeps its raw code.
 
-### io::Result\<T\>
+| Constructor | `raw_os_error()` | `raw_xerrno()` |
+| --- | --- | --- |
+| `Error::from_errno(e)` with a positive OS error | `e` | `xErrno_Ok` |
+| `Error::from_xerrno(e)` with a libx error | `0` | `e` |
+| `Error::from_kind(k)` | `0` | `xErrno_Ok` |
 
-```cpp
-template <class T> using Result = xpp::Result<T, Error>;
-```
-
-Convenience alias — mirrors Rust's `std::io::Result<T>`.
-
-## Encoding
-
-`sizeof(io::Error) == 4` (one `int32_t`). Three sources are distinguishable via bit patterns:
-
-| `m_code` range | Source | Accessor |
-| ---------------- | -------- | ---------- |
-| `0x00000001 .. 0x3FFFFFFF` | OS errno | `raw_os_error()` |
-| `0x40000000 .. 0x7FFFFFFF` | libx xErrno (bit 30 set) | `raw_xerrno()` |
-| `0x80000000 .. 0xFFFFFFFF` | Custom ErrorKind (negative) | `kind()` |
-| `0x00000000` | Niche (Ok sentinel) | — |
-
-Bit 30 (`0x40000000`) is the xErrno flag. Errno and xErrno values are both small (< 256). Bit 31 (sign) separates custom kinds.
-
-## Usage Examples
-
-### From errno
+`from_errno` accepts positive codes below `0x40000000`. A zero, a negative return value such as `-1`, or a code outside that range produces `Other` with no raw error. `from_xerrno(xErrno_Ok)` also produces `Other`. Represent success with `Ok`. When adapting a system call, save `errno` immediately on failure.
 
 ```cpp
-xpp::io::Error err = xpp::io::Error::from_errno(ECONNREFUSED);
-err.kind();          // ErrorKind::ConnectionRefused
-err.raw_os_error();  // ECONNREFUSED (61 on macOS)
-err.message();       // "Connection refused"
-```
+#include <cassert>
+#include <cerrno>
 
-### From xErrno
+#include <xpp/io/error.h>
 
-```cpp
-xErrno libx_err = xErrno_DnsNotFound;
-xpp::io::Error err = xpp::io::Error::from_xerrno(libx_err);
-err.kind();          // ErrorKind::HostNotFound
-err.raw_xerrno();    // xErrno_DnsNotFound
-err.raw_os_error();  // 0 (not from a syscall)
-```
-
-### From ErrorKind
-
-```cpp
-xpp::io::Error err = xpp::io::Error::from_kind(xpp::io::ErrorKind::InvalidInput);
-err.kind();          // ErrorKind::InvalidInput
-err.raw_os_error();  // 0
-err.raw_xerrno();    // xErrno_Ok
-```
-
-### With io::Result — `.await()`
-
-```cpp
-auto r = xpp::net::UdpSocket::bind("127.0.0.1:9090").await();
-if (r.is_err()) {
-    auto e = r.unwrap_err();
-    if (e.kind() == xpp::io::ErrorKind::AddrInUse) {
-        // port already taken
-    }
-}
-```
-
-### With io::Result — `co_await` (C++20)
-
-```cpp
-xpp::Promise<void> bind_or_retry(const char *addr) {
-    auto r = co_await xpp::net::UdpSocket::bind(addr);
-    if (r.is_err()) {
-        auto e = r.unwrap_err();
-        if (e.kind() == xpp::io::ErrorKind::AddrInUse) {
-            co_await xpp::after(1000);
-        }
-        co_return;
-    }
-    auto sock = std::move(r).unwrap();
+int main() {
+    using xpp::io::Error;
+    using xpp::io::ErrorKind;
+    auto system = Error::from_errno(ECONNREFUSED);
+    assert(system.kind() == ErrorKind::ConnectionRefused);
+    assert(system.raw_os_error() == ECONNREFUSED);
+    auto dns = Error::from_xerrno(xErrno_DnsNotFound);
+    assert(dns.kind() == ErrorKind::HostNotFound);
+    assert(dns.raw_xerrno() == xErrno_DnsNotFound);
+    auto data = Error::from_kind(ErrorKind::InvalidData);
+    assert(data.raw_os_error() == 0 && data.raw_xerrno() == xErrno_Ok);
 }
 ```

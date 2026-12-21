@@ -70,16 +70,27 @@ From the repository root, select the C++ standard in a separate build directory.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_framed_echo xpp_http_batch xpp_stream_proxy
+cmake --build build11 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_stream_proxy
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_framed_echo xpp_http_batch xpp_stream_proxy
+cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_stream_proxy
 ```
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback, print their address and stop on SIGINT or SIGTERM. Omit the listen port to let the OS choose it.
 
 - `xpp_framed_echo [port]` reads a four-byte big-endian length and echoes the prefix and payload. Each connection reuses one buffer and accepts frames up to 1 MiB. See [exact transfers](io/utils.md).
+- `xpp_file_transfer host:port file [file ...]` opens up to two files at a time and verifies every echoed frame against the input. Each file gets five seconds starting when it acquires a [permit](promise/tasks.md). The first failure or timeout signals [cancellation](channels/cancellation_token.md) to queued and active siblings. The program collects all reports and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
 - `xpp_http_batch URL [URL ...]` runs at most two GET attempts at once. Each 500 ms deadline covers the request and body read. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print in completion order. See [task groups and permits](promise/tasks.md).
+
+Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy<65536>`](io/utils.md#reading-through-eof) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
+
+```sh
+build11/libxpp/xpp_framed_echo 9090
+```
+
+```sh
+build20/libxpp/xpp_file_transfer 127.0.0.1:9090 CMakeLists.txt libxpp/examples/file_transfer.cpp
+```
 
 With a local HTTP server on port 8000, run the proxy in one terminal and the client in another.
 
@@ -102,7 +113,7 @@ build20/libxpp/xpp_http_batch http://127.0.0.1:8080/ http://127.0.0.1:8080/
 
 - [EventLoop & WaitScope](event.md) — RAII wrappers for the libx event loop
 - [Promise](promise/) — Composable deferred values
-  - [Chaining](promise/then.md) — `.then()` with a value or another promise in C++11
+  - [Chaining](promise/then.md) — `then` for any value and `and_then`, `map_ok` and `map_err` for a promised `Result`
   - [C++20 Coroutines](promise/coroutine.md) — `co_await` and `co_return` with the same promises
   - [Waiting](promise/await.md) — `.await()` at synchronous entry points and in fibers
   - [Executors and tasks](promise/executor.md) — `Executor`, `Runtime`, joining and cancellation
@@ -113,6 +124,7 @@ build20/libxpp/xpp_http_batch http://127.0.0.1:8080/ http://127.0.0.1:8080/
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model
+- [Synchronization](channels/) — [asynchronous mutexes and read/write locks](channels/locks.md), [cancellation](channels/cancellation_token.md) and [bounded channel reservations](channels/mpsc.md#reserve-capacity-before-building-a-message)
 - [Allocator](allocator.md) — Allocator protocol, GlobalAllocator, custom allocators
 - [Arena](arena.md) — Bump allocator for short-lived objects (`Arena<N>`)
 - [Smart Pointers](smart-pointers/) — `Own`, `Box`, `Rc`/`Weak`, `Arc`/`ArcWeak`, `NonNull`

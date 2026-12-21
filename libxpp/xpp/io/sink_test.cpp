@@ -20,8 +20,20 @@ TEST(SinkTest, WriteReturnsLen) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   xpp::io::Sink  s;
-  ssize_t        n = s.write("hello", 5).await();
-  EXPECT_EQ(n, 5);
+  auto           result = s.write("hello", 5).await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, 5u);
+  ASSERT_TRUE(s.flush().await().is_ok());
+}
+
+TEST(SinkTest, RejectsNullBufferOnlyWhenNonempty) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           s = xpp::io::sink();
+  ASSERT_TRUE(s.write(nullptr, 0).await().is_ok());
+  auto result = s.write(nullptr, 1).await();
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
 }
 
 xpp::Promise<void> do_copy_to_sink() {
@@ -33,14 +45,20 @@ xpp::Promise<void> do_copy_to_sink() {
   auto client = xpp::net::TcpStream::connect(("127.0.0.1:" + std::to_string(port)).c_str());
 
   auto [sp, cr] = co_await xpp::all(std::move(server), std::move(client));
-  TcpStream cc  = std::move(cr).unwrap();
+  EXPECT_TRUE(sp.is_ok());
+  EXPECT_TRUE(cr.is_ok());
+  if (!sp.is_ok() || !cr.is_ok()) co_return;
+  auto      accepted = std::move(sp).unwrap();
+  TcpStream cc       = std::move(cr).unwrap();
 
-  co_await cc.write("hello", 5);
+  auto wrote = co_await cc.write("hello", 5);
+  EXPECT_TRUE(wrote.is_ok());
   cc.close();
 
-  TcpStream sc = std::move(sp.first);
-  auto      s  = xpp::io::sink();
-  co_await xpp::io::copy(sc, s);
+  TcpStream sc     = std::move(accepted.first);
+  auto      s      = xpp::io::sink();
+  auto      copied = co_await xpp::io::copy(sc, s);
+  EXPECT_TRUE(copied.is_ok());
   co_return;
 }
 

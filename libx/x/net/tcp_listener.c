@@ -242,7 +242,10 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
 xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListenerConf *conf,
                                 xTcpListenerFunc callback, void *arg) {
   xEventLoop loop = xEventLoopCurrent();
-  if (!loop || !callback) return NULL;
+  if (!loop || !callback) {
+    errno = EINVAL;
+    return NULL;
+  }
 
   /* Ignore SIGPIPE */
   signal(SIGPIPE, SIG_IGN);
@@ -250,7 +253,9 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   /* Create listening socket */
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
-    xLog(false, "xnet: socket() failed: %s", strerror(errno));
+    int saved = errno;
+    xLog(false, "xnet: socket() failed: %s", strerror(saved));
+    errno = saved;
     return NULL;
   }
 
@@ -275,6 +280,7 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
       xLog(false, "xnet: invalid bind address: %s", host);
       close(fd);
+      errno = EINVAL;
       return NULL;
     }
   } else {
@@ -282,15 +288,19 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   }
 
   if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    xLog(false, "xnet: bind() failed: %s", strerror(errno));
+    int saved = errno;
+    xLog(false, "xnet: bind() failed: %s", strerror(saved));
     close(fd);
+    errno = saved;
     return NULL;
   }
 
   int backlog = (conf && conf->backlog > 0) ? conf->backlog : XTCP_DEFAULT_BACKLOG;
   if (listen(fd, backlog) < 0) {
-    xLog(false, "xnet: listen() failed: %s", strerror(errno));
+    int saved = errno;
+    xLog(false, "xnet: listen() failed: %s", strerror(saved));
     close(fd);
+    errno = saved;
     return NULL;
   }
 
@@ -298,6 +308,7 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   xTcpListener_ *l = (xTcpListener_ *)calloc(1, sizeof(xTcpListener_));
   if (!l) {
     close(fd);
+    errno = ENOMEM;
     return NULL;
   }
 
@@ -309,10 +320,13 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   l->user_arg  = arg;
 
   /* Register with event loop */
+  errno          = 0;
   l->listen_sock = xSocketCreateFromFd(fd, xEvent_Read, listener_on_event, l);
   if (!l->listen_sock) {
+    int saved = errno;
     close(fd);
     free(l);
+    errno = saved;
     return NULL;
   }
 

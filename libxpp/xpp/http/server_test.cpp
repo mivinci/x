@@ -414,7 +414,7 @@ TEST(ServerTest, InterruptedUploadFinishesTheBodyWithAnError) {
     auto        address = net::SocketAddrV4::from(net::Ipv4Addr::localhost(), server.port());
     auto        stream  = net::TcpStream::connect(net::SocketAddr::from(address)).await().unwrap();
     const char  request[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nab";
-    ASSERT_EQ(stream.write(request, sizeof(request) - 1).await(), sizeof(request) - 1);
+    ASSERT_EQ(stream.write(request, sizeof(request) - 1).await().unwrap(), sizeof(request) - 1);
     started.first.await();
   }
   auto error = timeout(2000, std::move(failed.first)).await();

@@ -31,6 +31,8 @@ int main() {
 
 `Result::unwrap()` requires a success and `unwrap_err()` requires an error. Check the variant first. A `Result` containing an error is still a ready value, so `.then()` receives it.
 
+Use [`.and_then()`](then.md) when the next fallible step depends on a success. The callback may return a result or a promise of a result with the same error type. Use `.map_ok()` to transform a success or `.map_err()` to convert an error into a different domain. All three propagate a rejected promise without invoking the callback.
+
 ## Handle task exceptions
 
 ```cpp
@@ -120,4 +122,4 @@ int main() {
 }
 ```
 
-Check the return type of each I/O API. Some use `io::Error`, while [filesystem operations](../fs.md) expose an open flag, a byte count or a metadata sentinel.
+[File](../fs.md) and [network](../net/) operations use [`io::Result<T>`](../io/error.md). For example, a missing file is an `Err` value. A pending filesystem request cancelled by loop teardown raises `TaskCancelled`. A [cancellation token](../channels/cancellation_token.md) lets an application signal other operations explicitly.

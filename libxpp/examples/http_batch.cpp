@@ -67,14 +67,15 @@ struct Fetch {
   }
 #else
   xpp::Promise<Outcome> get() {
-    return client.get(url).then([](xpp::http::Result<xpp::http::Response> reply) {
-      if (reply.is_err()) return xpp::resolve(Outcome::failure(reply.unwrap_err()));
-      auto status = reply.unwrap().status_code();
-      return reply.unwrap().bytes().then([status](xpp::http::Result<xpp::Bytes> bytes) {
-        if (bytes.is_err()) return Outcome::failure(bytes.unwrap_err());
-        return Outcome{status, bytes.unwrap().size(), false};
+    return client.get(url)
+      .and_then([](xpp::http::Response reply) {
+        auto status = reply.status_code();
+        return reply.bytes().map_ok(
+          [status](xpp::Bytes bytes) { return Outcome{status, bytes.size(), false}; });
+      })
+      .then([](xpp::http::Result<Outcome> result) {
+        return std::move(result).unwrap_or_else(Outcome::failure);
       });
-    });
   }
 
   xpp::Promise<Report> operator()(int n = 1) {

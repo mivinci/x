@@ -12,12 +12,9 @@
 
 #include <sys/types.h>
 
-#if __cplusplus >= 202002L
-#include <concepts>
-#endif
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -29,26 +26,41 @@
 namespace xpp {
 namespace io {
 
-#if XPP_HAS_COROUTINES
-/**
- * @brief Concept: R has read(void*, size_t) returning Promise<ssize_t>.
- *
- * Satisfied by TcpStream, fs::File (cursor mode), and user-defined
- * types matching the signature. Used as a template constraint to
- * produce clear compile-time errors when the type is wrong.
- */
-template <class R>
-concept AsyncReader = requires(R &r, void *buf, size_t len) {
-  { r.read(buf, len) } -> std::same_as<Promise<ssize_t>>;
-};
+namespace _ {
 
-/**
- * @brief Concept: W has write(const void*, size_t) returning Promise<ssize_t>.
- */
+// Legacy custom endpoints only supply a signed count. The callback may run
+// on a different thread, so errno cannot be recovered from a negative value.
+inline Promise<Result<size_t>> transfer_result(Promise<ssize_t> pending) {
+  return pending.then([](ssize_t n) -> Result<size_t> {
+    if (n < 0) return err(Error(ErrorKind::Other));
+    return ok(static_cast<size_t>(n));
+  });
+}
+
+inline Promise<Result<size_t>> transfer_result(Promise<Result<size_t>> pending) {
+  return pending;
+}
+
+inline Promise<Result<void>> flush_result(Promise<void> pending) {
+  return pending.then([] { return Result<void>(ok); });
+}
+
+inline Promise<Result<void>> flush_result(Promise<Result<void>> pending) {
+  return pending;
+}
+
+} // namespace _
+
+#if XPP_HAS_COROUTINES
+/// A native reader returns Promise<Result<size_t>>. Accept signed legacy counts too.
+template <class R>
+concept AsyncReader =
+  requires(R &r, void *buf, size_t len) { _::transfer_result(r.read(buf, len)); };
+
+/// A native writer returns Promise<Result<size_t>>.
 template <class W>
-concept AsyncWriter = requires(W &w, const void *buf, size_t len) {
-  { w.write(buf, len) } -> std::same_as<Promise<ssize_t>>;
-};
+concept AsyncWriter =
+  requires(W &w, const void *buf, size_t len) { _::transfer_result(w.write(buf, len)); };
 
 /** @brief Concept: T satisfies both AsyncReader and AsyncWriter. */
 template <class T>
@@ -70,20 +82,20 @@ template <class T, class Node, class... Args> Promise<T> operation(Args &&...arg
 class PendingIo {
 public:
   template <class R>
-  Option<ssize_t> read(const PromiseContext &cx, R &reader, void *dst, size_t len) {
+  Option<Result<size_t>> read(const PromiseContext &cx, R &reader, void *dst, size_t len) {
     if (yield_if_busy(cx)) return none;
     if (!m_node)
-      m_node =
-        xpp::_::_extract_node(reader.read(dst, len), "I/O operation returned an empty promise");
+      m_node = xpp::_::_extract_node(transfer_result(reader.read(dst, len)),
+                                     "I/O operation returned an empty promise");
     return poll(cx, len);
   }
 
   template <class W>
-  Option<ssize_t> write(const PromiseContext &cx, W &writer, const void *src, size_t len) {
+  Option<Result<size_t>> write(const PromiseContext &cx, W &writer, const void *src, size_t len) {
     if (yield_if_busy(cx)) return none;
     if (!m_node)
-      m_node =
-        xpp::_::_extract_node(writer.write(src, len), "I/O operation returned an empty promise");
+      m_node = xpp::_::_extract_node(transfer_result(writer.write(src, len)),
+                                     "I/O operation returned an empty promise");
     return poll(cx, len);
   }
 
@@ -95,9 +107,10 @@ public:
     while (pos < len) {
       auto n = write(cx, writer, src + pos, len - pos);
       if (!n) return none;
-      if (n.unwrap() == 0) return Result<void>(err, Error(ErrorKind::WriteZero));
-      if (n.unwrap() < 0) return Result<void>(err, Error(ErrorKind::Other));
-      pos += static_cast<size_t>(n.unwrap());
+      auto &count = n.unwrap();
+      if (!count) return Result<void>(err, count.unwrap_err());
+      if (!*count) return Result<void>(err, Error(ErrorKind::WriteZero));
+      pos += *count;
     }
     return Result<void>(ok);
   }
@@ -112,12 +125,12 @@ private:
     return true;
   }
 
-  Option<ssize_t> poll(const PromiseContext &cx, size_t len) {
+  Option<Result<size_t>> poll(const PromiseContext &cx, size_t len) {
     auto n = m_node->poll(cx);
     if (n) {
       ++m_completed;
       m_node.reset();
-      if (n.unwrap() > 0 && static_cast<size_t>(n.unwrap()) > len)
+      if (n.unwrap() && *n.unwrap() > len)
         throw std::logic_error("I/O operation exceeded the requested byte count");
     } else {
       m_completed = 0;
@@ -125,23 +138,24 @@ private:
     return n;
   }
 
-  xpp::_::OwnPromiseNode<ssize_t> m_node;
+  xpp::_::OwnPromiseNode<Result<size_t>> m_node;
   unsigned                        m_completed = 0;
 };
 
-struct Buffer {
-  uint8_t data[kBufSize];
+template <size_t Capacity> struct TransferBuffer {
+  uint8_t data[Capacity];
   size_t  pos = 0;
   size_t  end = 0;
 
-  template <class W> bool flush(const PromiseContext &cx, PendingIo &pending, W &writer) {
+  template <class W>
+  Option<Result<void>> flush(const PromiseContext &cx, PendingIo &pending, W &writer) {
     auto result = pending.write_all(cx, writer, data, end, pos);
-    if (!result) return false;
-    if (result.unwrap().is_err()) throw std::runtime_error(result.unwrap().unwrap_err().message());
-    pos = end = 0;
-    return true;
+    if (result && result.unwrap().is_ok()) pos = end = 0;
+    return result;
   }
 };
+
+using Buffer = TransferBuffer<kBufSize>;
 
 template <class R> struct ReadExact final : xpp::_::PromiseNode<Result<void>> {
   ReadExact(R &reader, void *dst, size_t len)
@@ -151,10 +165,11 @@ template <class R> struct ReadExact final : xpp::_::PromiseNode<Result<void>> {
     while (pos < len) {
       auto n = pending.read(cx, reader, dst + pos, len - pos);
       if (!n) return none;
-      if (n.unwrap() == 0)
+      auto &count = n.unwrap();
+      if (!count) return Result<void>(err, count.unwrap_err());
+      if (!*count)
         return Result<void>(err, Error(pos ? ErrorKind::UnexpectedEof : ErrorKind::EndOfStream));
-      if (n.unwrap() < 0) return Result<void>(err, Error(ErrorKind::Other));
-      pos += static_cast<size_t>(n.unwrap());
+      pos += *count;
     }
     return Result<void>(ok);
   }
@@ -183,7 +198,8 @@ template <class W> struct WriteAll final : xpp::_::PromiseNode<Result<void>> {
 
 // Buffered readers and writers share storage with their pending operations.
 // Release the slot before invoking the next continuation, or on cancellation.
-template <class Inner, class Pointer> struct BufferedIo final : xpp::_::PromiseNode<ssize_t> {
+template <class Inner, class Pointer>
+struct BufferedIo final : xpp::_::PromiseNode<Result<size_t>> {
   BufferedIo(const Arc<Inner> &inner, Pointer data, size_t len)
       : inner(inner), data(data), len(len) {}
 
@@ -191,9 +207,10 @@ template <class Inner, class Pointer> struct BufferedIo final : xpp::_::PromiseN
     if (inner->active == this) inner->active = nullptr;
   }
 
-  Option<ssize_t> poll(const PromiseContext &cx) override {
+  Option<Result<size_t>> poll(const PromiseContext &cx) override {
     if (inner->active && inner->active != this)
       throw std::logic_error("another buffered I/O operation is pending");
+    if (len && !data) return Result<size_t>(err, Error(ErrorKind::InvalidInput));
     inner->active = this;
     auto n        = inner->transfer(cx, pending, data, len);
     if (n) inner->active = nullptr;
@@ -206,16 +223,25 @@ template <class Inner, class Pointer> struct BufferedIo final : xpp::_::PromiseN
   PendingIo  pending;
 };
 
-template <class R> struct ReadAll final : xpp::_::PromiseNode<Vec<uint8_t>> {
+template <class R> struct ReadAll final : xpp::_::PromiseNode<Result<Vec<uint8_t>>> {
   explicit ReadAll(R &reader) : reader(reader) {}
 
-  Option<Vec<uint8_t>> poll(const PromiseContext &cx) override {
+  Option<Result<Vec<uint8_t>>> poll(const PromiseContext &cx) override {
     while (true) {
       auto n = pending.read(cx, reader, data, sizeof(data));
       if (!n) return none;
-      if (n.unwrap() <= 0) return std::move(result);
-      for (ssize_t i = 0; i < n.unwrap(); ++i)
-        result.push(data[i]);
+      auto &count = n.unwrap();
+      if (!count) return Result<Vec<uint8_t>>(err, count.unwrap_err());
+      if (!*count) return Result<Vec<uint8_t>>(ok, std::move(result));
+      const size_t start = result.len();
+      if (*count > result.capacity() - start) {
+        // Reserve geometrically even when a reader only returns one byte.
+        const size_t grow = start > *count ? start : *count;
+        if (result.try_reserve(grow).is_err())
+          return Result<Vec<uint8_t>>(err, Error::from_xerrno(xErrno_NoMemory));
+      }
+      result.resize(start + *count, 0);
+      std::memcpy(result.data() + start, data, *count);
     }
   }
 
@@ -225,28 +251,25 @@ template <class R> struct ReadAll final : xpp::_::PromiseNode<Vec<uint8_t>> {
   PendingIo    pending;
 };
 
-template <class R, class W> struct Copy final : xpp::_::PromiseNode<void> {
+template <class R, class W, size_t Capacity> struct Copy final : xpp::_::PromiseNode<Result<void>> {
   Copy(R &reader, W &writer) : reader(reader), writer(writer) {}
 
-  Option<Void> poll(const PromiseContext &cx) override {
-    while (buffer.flush(cx, pending, writer)) {
+  Option<Result<void>> poll(const PromiseContext &cx) override {
+    while (true) {
+      auto flushed = buffer.flush(cx, pending, writer);
+      if (!flushed || flushed.unwrap().is_err()) return flushed;
       auto n = pending.read(cx, reader, buffer.data, sizeof(buffer.data));
       if (!n) return none;
-      if (n.unwrap() == 0) return Void{};
-      if (n.unwrap() < 0) {
-        char message[64];
-        std::snprintf(message, sizeof(message), "copy read failed (%lld)",
-                      static_cast<long long>(n.unwrap()));
-        throw std::runtime_error(message);
-      }
-      buffer.end = static_cast<size_t>(n.unwrap());
+      auto &count = n.unwrap();
+      if (!count) return Result<void>(err, count.unwrap_err());
+      if (!*count) return Result<void>(ok);
+      buffer.end = *count;
     }
-    return none;
   }
 
   R        &reader;
   W        &writer;
-  Buffer    buffer;
+  TransferBuffer<Capacity> buffer;
   PendingIo pending;
 };
 
@@ -277,23 +300,33 @@ Promise<Result<void>> write_all(W &writer, const void *src, size_t len) {
   return _::operation<Result<void>, _::WriteAll<W>>(writer, src, len);
 }
 
-/// Collect bytes until EOF or a negative read. The reader must outlive the promise.
+/// Collect bytes through EOF. A failed read returns Err even after partial progress.
 template <class R>
 #if XPP_HAS_COROUTINES
   requires AsyncReader<R>
 #endif
-Promise<Vec<uint8_t>> read_all(R &reader) {
-  return _::operation<Vec<uint8_t>, _::ReadAll<R>>(reader);
+Promise<Result<Vec<uint8_t>>> read_all(R &reader) {
+  return _::operation<Result<Vec<uint8_t>>, _::ReadAll<R>>(reader);
 }
 
-/// Copy until EOF, retrying short writes. A negative read or a nonpositive
-/// write throws std::runtime_error. Both endpoints are borrowed until completion.
+/// Copy until EOF, retrying short writes. The promise owns the scratch
+/// buffer and borrows both endpoints. Flush buffered writers separately.
+template <size_t Capacity, class R, class W>
+#if XPP_HAS_COROUTINES
+  requires AsyncReader<R> && AsyncWriter<W>
+#endif
+Promise<Result<void>> copy(R &reader, W &writer) {
+  static_assert(Capacity > 0, "copy requires a nonempty buffer");
+  return _::operation<Result<void>, _::Copy<R, W, Capacity>>(reader, writer);
+}
+
+/// The default 8 KiB buffer also applies to explicit copy<Reader, Writer> calls.
 template <class R, class W>
 #if XPP_HAS_COROUTINES
   requires AsyncReader<R> && AsyncWriter<W>
 #endif
-Promise<void> copy(R &reader, W &writer) {
-  return _::operation<void, _::Copy<R, W>>(reader, writer);
+Promise<Result<void>> copy(R &reader, W &writer) {
+  return copy<_::kBufSize>(reader, writer);
 }
 
 } // namespace io

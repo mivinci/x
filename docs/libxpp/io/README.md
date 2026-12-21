@@ -1,8 +1,21 @@
 # I/O
 
-## Introduction
+The byte-stream APIs in `xpp::io`, [files](../fs.md), [TCP](../net/tcp.md) and [HTTP bodies](../http/body.md) use `xpp::Promise<xpp::io::Result<size_t>>` for a single transfer. Check the [result](error.md) before using the count. A successful transfer can be short. For a nonempty stream read, `Ok(0)` means EOF. A [UDP](../net/udp.md) datagram can be empty.
 
-`xpp::io` provides reactive async I/O for non-blocking file descriptors, plus a structured error type shared across all I/O modules (net, fs, etc.).
+| Goal | API |
+| --- | --- |
+| Read or write a fixed number of bytes | [`read_exact` and `write_all`](utils.md#exact-transfers) |
+| Collect through EOF or stream to a writer | [`read_all` and `copy`](utils.md#reading-through-eof) |
+| Wrap a non-blocking descriptor | [AsyncFd](async_fd.md) |
+| Coalesce small transfers | [BufReader](buf_reader.md) and [BufWriter](buf_writer.md) |
+| Bound a read | [Take](take.md) |
+| Move data between tasks in memory | [Simplex](simplex.md) and [Duplex](duplex.md) |
+| Combine or separate read and write halves | [Join](join.md) and [Split](split.md) |
+| Generate or discard test data | [Empty](empty.md), [Repeat](repeat.md) and [Sink](sink.md) |
+
+## Read from a descriptor
+
+This C++11 example creates a POSIX socket pair and transfers ownership to two `AsyncFd` wrappers. Both wrappers register on the current loop. The first read starts before the write, so it takes the readiness path. Their promises borrow the buffers until completion or cancellation.
 
 ```cpp
 #include <fcntl.h>
@@ -11,67 +24,36 @@
 
 #include <xpp/event.h>
 #include <xpp/io/async_fd.h>
-#include <xpp/io/error.h>
 
 int main() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 1;
-  for (int i = 0; i < 2; ++i) {
-    int flags = fcntl(sv[i], F_GETFL, 0);
-    if (flags < 0 || fcntl(sv[i], F_SETFL, flags | O_NONBLOCK) < 0) {
-      close(sv[0]);
-      close(sv[1]);
-      return 1;
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int sockets[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return 1;
+    for (int fd : sockets) {
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ::close(sockets[0]);
+            ::close(sockets[1]);
+            return 1;
+        }
     }
-  }
-
-  xpp::EventLoop loop;
-  if (!loop) {
-    close(sv[0]);
-    close(sv[1]);
-    return 1;
-  }
-  xpp::WaitScope scope(loop);
-
-  {
-    xpp::io::AsyncFd io(sv[0]); // own == false: caller keeps ownership
-
-    const char message[] = "hello";
-    ssize_t sent = ::write(sv[1], message, sizeof(message) - 1);
-    if (sent != 5) return 1;
-    char buf[64] = {};
-    ssize_t n = xpp::io::read(io, buf, sizeof(buf)).await();
-    if (n != 5 || buf[0] != 'h' || buf[4] != 'o') return 1;
-
-    io.close(); // settles waits; does not close sv[0]
-  }
-  close(sv[0]);
-  close(sv[1]);
-  return 0;
+    xpp::io::AsyncFd reader(sockets[0], true);
+    xpp::io::AsyncFd writer(sockets[1], true);
+    char byte = 0;
+    auto pending = xpp::io::read(reader, &byte, 1);
+    auto sent = xpp::io::write(writer, "x", 1).await();
+    if (!sent || *sent != 1) return 2;
+    auto received = pending.await();
+    return received && *received == 1 && byte == 'x' ? 0 : 3;
 }
 ```
 
-This complete C++11 program uses a POSIX `socketpair(2)` without relying on the
-Linux/BSD-only `SOCK_NONBLOCK` flag. It uses only headers and the existing
-`xbase` library, creates the event loop, puts the descriptor in non-blocking
-mode with `fcntl(2)`, performs one async read, and closes both descriptors.
+## Send buffered data between tasks
 
-The examples on these pages use C++11 syntax unless a section is explicitly
-labeled C++20. Both C++11 and C++20 builds run the I/O operations as
-poll-driven promises. Calling synchronous `.await()` from an ordinary `spawn`
-task, a `.then()` callback, an event callback, or a C++20 coroutine is rejected
-with `xpp::BlockingAwaitError`; return or chain the promise, use `co_await` in
-C++20, or move sequential waits to the top-level stack or an independent
-`xpp::fiber`.
-
-## C++11 in-memory example
-
-This complete program uses only headers and the existing `xbase` library. It
-returns promises from two ordinary `spawn` tasks, chains `.then()`, and waits
-only at top level:
+The producer waits for all bytes to enter the buffer and then flushes it. Its final `then` closes the pipe on either result so the reader can reach EOF even after a write error. Both tasks run on the same event loop.
 
 ```cpp
-#include <cassert>
 #include <cstring>
 #include <utility>
 
@@ -83,45 +65,29 @@ only at top level:
 #include <xpp/spawn.h>
 
 int main() {
-  xpp::EventLoop loop;
-  if (!loop) return 1;
-  xpp::WaitScope scope(loop);
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    const char message[] = "hello, xpp!";
+    const auto length = sizeof(message) - 1;
+    auto pipe = xpp::io::simplex(4);
+    xpp::io::BufReader<xpp::io::SimplexReader> reader(std::move(pipe.first));
+    xpp::io::BufWriter<xpp::io::SimplexWriter> writer(std::move(pipe.second));
 
-  const char message[] = "hello, xpp!";
-  const auto length = sizeof(message) - 1;
-  auto pipe = xpp::io::simplex(256);
-  xpp::io::BufReader<xpp::io::SimplexReader> reader(std::move(pipe.first));
-  xpp::io::BufWriter<xpp::io::SimplexWriter> writer(std::move(pipe.second));
-
-  auto consumer = xpp::spawn([&] { return xpp::io::read_all(reader); });
-  auto producer = xpp::spawn([&] {
-    return writer.write(message, length).then([&](ssize_t n) {
-      assert(n == static_cast<ssize_t>(length));
-      return writer.flush().then([&] { writer.inner().close(); });
+    auto consumer = xpp::spawn([&] { return xpp::io::read_all(reader); });
+    auto producer = xpp::spawn([&] {
+        return xpp::io::write_all(writer, message, length)
+            .and_then([&] { return writer.flush(); })
+            .then([&](xpp::io::Result<void> result) {
+                writer.inner().close();
+                return result;
+            });
     });
-  });
 
-  auto bytes = consumer.await();
-  producer.await();
-  assert(bytes.len() == length);
-  assert(std::memcmp(bytes.data(), message, length) == 0);
-  return 0;
+    auto sent = producer.await();
+    auto bytes = consumer.await();
+    if (!sent || !bytes || bytes->len() != length) return 1;
+    return std::memcmp(bytes->data(), message, length) == 0 ? 0 : 2;
 }
 ```
 
-## Modules
-
-- [AsyncFd](async_fd.md) — Reactive I/O wrapper: register fd once, `readable()`/`writable()` as `Promise<void>`, fast-path `read()`/`write()`.
-- [I/O Error](error.md) — `io::Error`: niche-optimized (4-byte) error type with `ErrorKind`, `raw_os_error()`, `raw_xerrno()`. Mirrors Rust's `std::io::Error`.
-
-- [Utilities](utils.md) — Use `read_exact` and `write_all` for a known byte count, `read_all` to collect a stream, and `copy` to pipe it to a writer. Each operation borrows its endpoints until completion or cancellation.
-- [BufReader](buf_reader.md) — `BufReader<R>`: buffered async reader. Reduces per-call Promise overhead for small reads.
-- [BufWriter](buf_writer.md) — `BufWriter<W>`: buffered async writer. Coalesces small writes and requires an explicit `flush()`.
-- [Take](take.md)
-- [Empty](empty.md)
-- [Sink](sink.md)
-- [Duplex](duplex.md)
-- [Simplex](simplex.md)
-- [Repeat](repeat.md)
-- [Join](join.md)
-- [Split](split.md) — `split()`: shared read and write halves over one stream.
+Both examples use `.await()` at a synchronous entry point. Inside an ordinary task or continuation, return the next promise. In C++20 use `co_await`. A blocking wait inside an event callback, task, continuation or coroutine throws [`BlockingAwaitError`](../promise/await.md).

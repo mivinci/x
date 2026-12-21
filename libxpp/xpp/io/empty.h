@@ -5,17 +5,16 @@
  *
  * empty.h - xpp::io::Empty: always-EOF async reader.
  *
- * Satisfies the AsyncReader concept. read() always returns 0 (EOF).
+ * Satisfies the AsyncReader concept. read() always returns Ok(0) for EOF.
  * Useful for testing, default values, and placeholder readers.
  */
 
 #ifndef XPP_IO_EMPTY_H
 #define XPP_IO_EMPTY_H
 
-#include <sys/types.h>
-
 #include <cstddef>
 
+#include <xpp/io/error.h>
 #include <xpp/promise.h>
 
 namespace xpp {
@@ -23,8 +22,8 @@ namespace io {
 
 /** @brief Always-EOF async reader. Satisfies AsyncReader concept. */
 struct Empty {
-  Promise<ssize_t> read(void *, size_t) {
-    return xpp::resolve(static_cast<ssize_t>(0));
+  Promise<Result<size_t>> read(void *, size_t) {
+    return xpp::resolve(Result<size_t>(ok, 0));
   }
 };
 

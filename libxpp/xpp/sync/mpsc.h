@@ -26,11 +26,10 @@
  * lost-wakeup-free (same structure as tokio's chan.rs). Late/duplicate
  * wakes are harmless: the spawn driver tolerates them.
  *
- * Senders (bounded, buffer full) park in a mutex-guarded FIFO of poll
- * nodes; the push attempt and the FIFO registration happen in one
- * critical section, so a concurrent pop cannot free capacity without
- * waking exactly one sender. The mutex only appears on the cold path
- * (buffer full); the data path stays lock-free.
+ * Bounded send() and reserve() share one intrusive FIFO. The ring's
+ * capacity word gates new arrivals while the FIFO is nonempty. A pop
+ * or a dropped permit hands capacity to the oldest waiter before waking
+ * it. A permit takes a ring position only when it sends.
  */
 
 #ifndef XPP_SYNC_MPSC_H
@@ -45,6 +44,8 @@
 #include <xpp/result.h>
 #include <xpp/sync/list.h>
 #include <xpp/sys/internal.h>
+
+#include <x/base/list.h>
 
 namespace xpp {
 namespace sync {
@@ -73,11 +74,42 @@ enum class TryRecvError {
   Closed, ///< Channel closed and all values consumed.
 };
 
+/// Only try_reserve() reports Full. An asynchronous reserve() waits for space.
+enum class ReserveError {
+  Full,
+  Closed,
+};
+
 // ── Bounded channel ──────────────────────────────────────────────────
+
+template <class T> class Sender;
 
 namespace _ {
 
-template <class T> class SendPromiseNode; // fwd — parks in Chan's writer FIFO
+template <class T> struct Chan;
+template <class T> class ReservePromiseNode;
+
+// The promise owns the node. Only the queue mutex protects its links,
+// waker and grant, including the interval between a wake and the next poll.
+template <class T> struct Writer : xList {
+  explicit Writer(Arc<Chan<T>> channel) : chan(std::move(channel)) {}
+  Writer(const Writer &)            = delete;
+  Writer &operator=(const Writer &) = delete;
+
+  ~Writer() {
+    if (waiting) chan->cancel(*this);
+  }
+
+  bool ready(const PromiseContext &cx) {
+    waiting = !chan->poll_writer(*this, cx);
+    return !waiting;
+  }
+
+  Arc<Chan<T>>         chan;
+  Option<PromiseWaker> waker;
+  bool                 granted = false;
+  bool                 waiting = false; // Poll owner only, including after a wake.
+};
 
 // A move-only receiver can still produce several lazy promises. Exclude
 // competing polls before they touch the single-consumer queue or its waker.
@@ -143,37 +175,30 @@ private:
   Arc<ChanT> m_chan;
 };
 
-/**
- * @brief Shared state of a bounded channel.
- *
- * Waiter protocol — see the file header. m_rx_waker is the receiver
- * wake slot (lock-free, register→re-check→wake). m_tx_head/m_tx_tail
- * form the intrusive FIFO of suspended senders, entirely guarded by
- * m_tx_mtx; the fast paths (successful try_push / try_pop) never take
- * the mutex — it only appears on the backpressure path (buffer full),
- * where the sender is about to suspend anyway.
- */
+/// Shared state of a bounded channel.
 template <class T> struct Chan {
   typedef T ValueType;
 
   list::Tx<T> m_tx;
   list::Rx<T> m_rx;
 
-  /// Parked-receiver wake slot (see AtomicPromiseWaker).
-  sys::_::Atomic<bool>  m_receiving{false};
-  AtomicPromiseWaker    m_rx_waker;
+  sys::_::Atomic<bool> m_receiving{false};
+  AtomicPromiseWaker   m_rx_waker;
 
-  /// Suspended senders (buffer full): intrusive doubly-linked FIFO.
-  /// All guarded by m_tx_mtx.
-  sys::_::Mutex                m_tx_mtx;
-  SendPromiseNode<T>          *m_tx_head = nullptr;
-  SendPromiseNode<T>          *m_tx_tail = nullptr;
-  xpp::sys::_::Atomic<size_t>  m_tx_waiter_count{0};
+  sys::_::Mutex m_tx_mtx;
+  xList         m_writers;
 
-  xpp::sys::_::Atomic<size_t> m_sender_count{1};
-  xpp::sys::_::Atomic<size_t> m_receiver_count{1};
+  // The ring counts both writes and unused permits. Close retires the
+  // latter in one step so they cannot delay the receiver's end of stream.
+  static constexpr size_t Retired = list::_::Core<T>::Closed;
+  sys::_::Atomic<size_t>  m_permits{0};
 
-  Chan(list::Tx<T> tx, list::Rx<T> rx) : m_tx(std::move(tx)), m_rx(std::move(rx)) {}
+  sys::_::Atomic<size_t> m_sender_count{1};
+  sys::_::Atomic<size_t> m_receiver_count{1};
+
+  Chan(list::Tx<T> tx, list::Rx<T> rx) : m_tx(std::move(tx)), m_rx(std::move(rx)) {
+    xListInit(&m_writers);
+  }
 
   bool closed() const {
     return m_tx.closed();
@@ -183,56 +208,132 @@ template <class T> struct Chan {
     return closed() && m_rx.empty();
   }
 
-  bool try_push(T &value, sys::_::Lock *held = nullptr) {
-    try {
-      return m_tx.try_push(value);
-    } catch (...) {
-      // The ring either rolled back the reservation or published an
-      // empty slot ahead of other messages. Both can unblock a waiter.
-      if (held) held->unlock();
-      m_rx_waker.wake();
-      if (m_tx.count() < m_tx.capacity()) wake_one_writer();
-      throw;
-    }
-  }
-
-  Option<T> try_pop() {
-    return m_rx.try_pop([this] { wake_one_writer(); });
-  }
-
-  /// Caller holds m_tx_mtx. Appends to the FIFO tail.
-  void enqueue_writer_locked(SendPromiseNode<T> *w) {
-    w->m_prev = m_tx_tail;
-    w->m_next = nullptr;
-    if (m_tx_tail)
-      m_tx_tail->m_next = w;
-    else
-      m_tx_head = w;
-    m_tx_tail = w;
-    m_tx_waiter_count.fetch_add(1);
-  }
-
-  // A cancelled poll node may be destroyed immediately after unlock.
-  // Transfer the waker under the mutex and only use the owned copy outside.
-  bool wake_one_writer() {
-    if (m_tx_waiter_count.load() == 0) return false;
-    Option<PromiseWaker> wake;
-    {
-      sys::_::Lock  g(m_tx_mtx);
-      auto         *writer = m_tx_head;
-      if (!writer) return false;
-      writer->unregister_locked();
-      wake = writer->m_waker.take();
-    }
-    wake.unwrap().wake();
+  bool try_push(T &value) {
+    if (!m_tx.try_claim()) return false;
+    publish(value);
     return true;
   }
 
-  /// Closing prevents new registrations while existing waiters drain.
+  void publish(T &value) {
+    m_tx.publish(value, [this](bool rewound) {
+      // A tombstone returns capacity later, when the reader skips it.
+      if (rewound) grant_one();
+      m_rx_waker.wake();
+    });
+    m_rx_waker.wake();
+  }
+
+  Option<T> try_pop() {
+    return m_rx.try_pop([this] { grant_one(); });
+  }
+
+  bool try_reserve() {
+    if (!m_tx.try_claim()) return false;
+    if (!(m_permits.fetch_add(1) & Retired)) return true;
+    // Close retired the other permits between our claim and registration.
+    m_permits.fetch_sub(1);
+    return_slot();
+    return false;
+  }
+
+  // Remove the idle permit before checking close. If we win admission,
+  // close leaves this slot counted until the receiver reads the write.
+  bool send_reserved(T &value) {
+    if (m_permits.fetch_sub(1) & Retired) return false;
+    if (closed()) {
+      return_slot();
+      return false;
+    }
+    publish(value);
+    return true;
+  }
+
+  void release_permit() {
+    if (!(m_permits.fetch_sub(1) & Retired)) return_slot();
+  }
+
+  void return_slot() {
+    m_tx.release();
+    if (closed())
+      m_rx_waker.wake();
+    else
+      grant_one();
+  }
+
+  void unlink_locked(Writer<T> &writer) {
+    xListDel(&writer);
+    if (xListEmpty(&m_writers)) m_tx.clear_queued();
+  }
+
+  // Called only after an unsuccessful fast path. Set Queued before the
+  // final capacity check so a racing release either sees us or is visible
+  // here. A spurious poll only refreshes the current waker.
+  bool poll_writer(Writer<T> &writer, const PromiseContext &cx) {
+    sys::_::Lock lock(m_tx_mtx);
+    if (writer.granted) return true;
+    if (closed()) {
+      if (writer.waker) unlink_locked(writer);
+      return true;
+    }
+    const auto &waker = cx.waker();
+    if (xListEmpty(&m_writers)) {
+      m_tx.set_queued();
+      writer.granted = m_tx.try_claim(true);
+      if (writer.granted || closed()) {
+        if (writer.granted) m_permits.fetch_add(1);
+        m_tx.clear_queued();
+        return true;
+      }
+    }
+    if (!writer.waker) xListAddTail(&m_writers, &writer);
+    writer.waker = waker;
+    return false;
+  }
+
+  void cancel(Writer<T> &writer) {
+    sys::_::Lock lock(m_tx_mtx);
+    if (writer.waker) unlink_locked(writer);
+    if (writer.granted) {
+      lock.unlock();
+      release_permit();
+    }
+  }
+
+  void grant_one() {
+    if (!m_tx.queued()) return;
+    sys::_::Lock lock(m_tx_mtx);
+    if (xListEmpty(&m_writers) || !m_tx.try_claim(true)) return;
+    m_permits.fetch_add(1);
+    auto *writer = static_cast<Writer<T> *>(m_writers.next);
+    unlink_locked(*writer);
+    writer->granted = true;
+    auto wake       = writer->waker.take();
+    lock.unlock();
+    wake.unwrap().wake();
+  }
+
   void close() {
     if (!m_tx.close()) return;
-    while (wake_one_writer()) {}
+    // A queued grant registers its permit before clearing Queued. Wait
+    // for that critical section before retiring outstanding permits.
+    if (m_tx.queued()) close_writers();
+    if (m_tx.count()) {
+      const size_t unused = m_permits.fetch_or(Retired);
+      if (unused) m_tx.release(unused);
+    }
     m_rx_waker.wake();
+  }
+
+  void close_writers() {
+    sys::_::Lock lock(m_tx_mtx);
+    while (!xListEmpty(&m_writers)) {
+      auto *writer = static_cast<Writer<T> *>(m_writers.next);
+      unlink_locked(*writer);
+      auto wake = writer->waker.take();
+      lock.unlock();
+      wake.unwrap().wake();
+      lock.lock();
+    }
   }
 };
 
@@ -279,86 +380,85 @@ private:
   bool           m_registered = false;
 };
 
-/**
- * @brief send() node — push, or park in the writer FIFO when full.
- *
- * Fast path (space available): a lock-free try_push, no mutex. Slow
- * path (full): under the channel mutex, re-attempt the push and, if
- * still full, register in the FIFO — one critical section, so a
- * concurrent pop that frees capacity necessarily dequeues and wakes
- * this node.
- */
 template <class T> class SendPromiseNode final : public xpp::_::PromiseNode<void> {
 public:
-  SendPromiseNode(Arc<Chan<T>> chan, T value)
-      : m_chan(std::move(chan)), m_value(std::move(value)) {}
-
-  ~SendPromiseNode() {
-    if (!m_waiting) return;
-    sys::_::Lock g(m_chan->m_tx_mtx);
-    if (m_waker) {
-      unregister_locked();
-    } else if (!m_chan->closed()) {
-      // We received a slot notification but were cancelled before using it.
-      g.unlock();
-      m_chan->wake_one_writer();
-    }
-  }
+  SendPromiseNode(Arc<Chan<T>> chan, T &&value)
+      : m_value(std::move(value)), m_writer(std::move(chan)) {}
 
   Option<Void> poll(const PromiseContext &cx) override {
-    if (m_done) return Option<Void>(Void{});
-
-    /* Fast path — space available: lock-free push, no mutex. */
-    if (!m_waiting && m_chan->try_push(m_value)) {
-      m_done = true;
-      m_chan->m_rx_waker.wake(); // data available — wake a parked receiver
-      return Option<Void>(Void{});
-    }
-
-    sys::_::Lock g(m_chan->m_tx_mtx);
-    // Publish the waiter before the final capacity check. The paired
-    // sequence on pop frees capacity before checking the waiter count.
-    // Sequential consistency prevents both sides from missing each other.
-    if (!m_waker) {
-      m_waker = cx.waker();
-      m_chan->enqueue_writer_locked(this);
-    }
-    m_waiting       = true;
-    const bool sent = m_chan->try_push(m_value, &g);
-    if (!sent && !m_chan->closed()) return none;
-    unregister_locked();
-    m_waker   = none;
-    m_waiting = false;
-    m_done    = true;
-    g.unlock();
-    if (sent) m_chan->m_rx_waker.wake();
-    return Option<Void>(Void{});
+    if (!m_writer.waiting && m_writer.chan->try_push(m_value)) return Void{};
+    if (!m_writer.ready(cx)) return none;
+    if (m_writer.granted) m_writer.chan->send_reserved(m_value);
+    return Void{};
   }
 
 private:
-  friend struct Chan<T>;
+  T         m_value;
+  Writer<T> m_writer; // Cancel the registration before destroying the payload.
+};
 
-  /// Caller holds m_chan->m_tx_mtx. O(1) unlink.
-  void unregister_locked() {
-    if (m_prev)
-      m_prev->m_next = m_next;
-    else
-      m_chan->m_tx_head = m_next;
-    if (m_next)
-      m_next->m_prev = m_prev;
-    else
-      m_chan->m_tx_tail = m_prev;
-    m_prev = m_next = nullptr;
-    m_chan->m_tx_waiter_count.fetch_sub(1);
+} // namespace _
+
+/// Move-only ownership of one bounded channel slot. An unused slot returns
+/// to the oldest waiting writer on destruction or move assignment.
+template <class T> class SendPermit {
+public:
+  SendPermit(SendPermit &&) noexcept = default;
+  SendPermit &operator=(SendPermit &&other) noexcept {
+    if (this != &other) {
+      SendPermit old(std::move(*this));
+      m_chan = std::move(other.m_chan);
+    }
+    return *this;
+  }
+  ~SendPermit() {
+    if (m_chan) m_chan->release_permit();
   }
 
-  Arc<Chan<T>>         m_chan;
-  T                    m_value;
-  Option<PromiseWaker> m_waker;             // guarded by m_chan->m_tx_mtx
-  SendPromiseNode<T>  *m_prev    = nullptr; // FIFO links, guarded by m_chan->m_tx_mtx
-  SendPromiseNode<T>  *m_next    = nullptr;
-  bool                 m_waiting = false; // poll owner only, including after a wake
-  bool                 m_done    = false;
+  /// Consume this permit once. Closed, spent and moved-from permits
+  /// return the unsent value with TrySendError<T>::Closed.
+  Result<Void, TrySendError<T>> send(T &&value) {
+    auto chan = std::move(m_chan);
+    if (!chan || !chan->send_reserved(value))
+      return err(TrySendError<T>{TrySendError<T>::Closed, std::move(value)});
+    return ok(Void{});
+  }
+
+  Result<Void, TrySendError<T>> send(const T &value) {
+    return send(T(value));
+  }
+
+private:
+  friend class Sender<T>;
+  friend class _::ReservePromiseNode<T>;
+  explicit SendPermit(Arc<_::Chan<T>> chan) : m_chan(std::move(chan)) {}
+  Arc<_::Chan<T>> m_chan;
+};
+
+namespace _ {
+
+template <class T>
+class ReservePromiseNode final : public xpp::_::PromiseNode<Result<SendPermit<T>, ReserveError>> {
+  using Reservation = Result<SendPermit<T>, ReserveError>;
+
+public:
+  explicit ReservePromiseNode(Arc<Chan<T>> chan) : m_writer(std::move(chan)) {}
+
+  Option<Reservation> poll(const PromiseContext &cx) override {
+    auto &chan = m_writer.chan;
+    if (m_writer.waiting || !chan->try_reserve()) {
+      if (!m_writer.ready(cx)) return none;
+      if (!m_writer.granted) return Reservation(err, ReserveError::Closed);
+      if (chan->closed()) {
+        chan->release_permit();
+        return Reservation(err, ReserveError::Closed);
+      }
+    }
+    return Reservation(ok, SendPermit<T>(std::move(chan)));
+  }
+
+private:
+  Writer<T> m_writer;
 };
 
 } // namespace _
@@ -368,9 +468,8 @@ template <class T> class Receiver;
 /**
  * @brief Sender for the bounded MPSC channel.
  *
- * Cloneable. Multiple senders can call send() / try_send() concurrently.
- * The data path is lock-free (list::Tx). Pending sends join the writer
- * FIFO when the buffer is full.
+ * Cloneable. Sends and reservations share the lock-free admission path
+ * and the FIFO of writers waiting for capacity.
  *
  * RAII close: when the last Sender drops, the channel auto-closes.
  *
@@ -419,11 +518,17 @@ public:
    */
   Result<Void, TrySendError<T>> try_send(T value);
 
+  /// Lazily acquire one slot, waiting in the same FIFO as send().
+  Promise<Result<SendPermit<T>, ReserveError>> reserve();
+
+  /// Acquire one slot immediately or report Full or Closed.
+  Result<SendPermit<T>, ReserveError> try_reserve();
+
   /**
    * @brief Explicitly close the channel. Idempotent.
    *
-   * Wakes any blocked senders and receivers. The receiver can still
-   * drain buffered values after close.
+   * Wakes blocked senders, reservations and receivers. The receiver can
+   * drain admitted writes. Unused permits lose their capacity.
    */
   void close();
 
@@ -484,6 +589,13 @@ template <class T> Promise<void> Sender<T>::send(T value) {
     xpp::_::promise::allocate<_::SendPromiseNode<T>>(nullptr, m_chan, std::move(value))));
 }
 
+template <class T> Promise<Result<SendPermit<T>, ReserveError>> Sender<T>::reserve() {
+  using Reservation = Result<SendPermit<T>, ReserveError>;
+  if (!m_chan) return xpp::resolve(Reservation(err, ReserveError::Closed));
+  return Promise<Reservation>(xpp::_::OwnPromiseNode<Reservation>(
+    xpp::_::promise::allocate<_::ReservePromiseNode<T>>(nullptr, m_chan)));
+}
+
 template <class T> Promise<Option<T>> Receiver<T>::recv() {
   if (!m_chan) return xpp::resolve(Option<T>(none));
   return Promise<Option<T>>(xpp::_::OwnPromiseNode<Option<T>>(
@@ -498,8 +610,13 @@ template <class T> Result<Void, TrySendError<T>> Sender<T>::try_send(T value) {
     return err(TrySendError<T>{kind, std::move(value)});
   }
 
-  m_chan->m_rx_waker.wake(); // a parked receiver may now make progress
   return ok(Void{});
+}
+
+template <class T> Result<SendPermit<T>, ReserveError> Sender<T>::try_reserve() {
+  if (!m_chan || !m_chan->try_reserve())
+    return err(!m_chan || m_chan->closed() ? ReserveError::Closed : ReserveError::Full);
+  return ok(SendPermit<T>(m_chan));
 }
 
 template <class T> void Sender<T>::close() {

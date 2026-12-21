@@ -13,6 +13,7 @@ TEST(EmptyTest, ReadReturnsZero) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   xpp::io::Empty e;
-  ssize_t        n = e.read(nullptr, 10).await();
-  EXPECT_EQ(n, 0);
+  auto           result = e.read(nullptr, 10).await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, 0u);
 }

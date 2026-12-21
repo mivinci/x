@@ -1,10 +1,10 @@
 # xpp::http
 
-[Client](client.md) sends requests, [http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Both C++11 and C++20 use `xpp::Promise<http::Result<T>>` for fallible asynchronous operations.
+[Client](client.md) sends requests, [http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Requests, responses and whole-body helpers return `xpp::Promise<http::Result<T>>`. A streaming body also implements the [I/O reader](../io/) contract through `read()`.
 
 ## One request, two ways to read it
 
-The C++11 program below starts a local server on a kernel-assigned port, fetches a path parameter and checks the text returned by the handler. The caller submits the GET before passing its promise to `read_text`. The continuation returns a second promise, which `.then()` flattens.
+The C++11 program below starts a local server on a kernel-assigned port, fetches a path parameter and checks the text returned by the handler. The caller submits the GET before passing its promise to `read_text`. [`and_then`](../promise/then.md#chain-operations-on-one-branch-of-a-result) forwards a request error or waits for the text of a successful response.
 
 ```cpp
 #include <cstdio>
@@ -18,11 +18,7 @@ using Reply = xpp::Promise<http::Result<http::Response>>;
 using Text = http::Result<xpp::String>;
 
 xpp::Promise<Text> read_text(Reply request) {
-    return request.then([](http::Result<http::Response> response) -> xpp::Promise<Text> {
-        if (response.is_err())
-            return xpp::resolve(Text(xpp::err, std::move(response).unwrap_err()));
-        return response.unwrap().text();
-    });
+    return request.and_then([](http::Response response) { return response.text(); });
 }
 
 int main() {
@@ -74,7 +70,7 @@ xpp::Promise<Text> read_text(Reply request) {
 | `http::serve(listener, app, shutdown)` | Takes ownership during the call and accepts on first poll | Returns `http::Result<void>` after draining, or a startup error |
 | `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error, or completes when `stop()` is called or the server is destroyed |
 | `client.send(request)` | Submits the request during the call | Publishes a response on the first body chunk, at completion for a bodyless response, or reports an error |
-| `body.read(buf, len)` | Reads on the first poll | Returns a byte count, zero for EOF or a negative count on failure |
+| `body.read(buf, len)` | Reads on the first poll | Returns `io::Result<size_t>` with a byte count, `Ok(0)` at EOF for a nonempty buffer, or a transfer error |
 | `body.bytes()` or `body.text()` | Takes ownership immediately and polls a live stream on demand | Returns the accumulated body or a read or decoding error |
 
 The example starts an independent task and keeps the shutdown resolver. Resolving it stops new connections and gives active requests time to finish. Dropping a spawned task's result detaches the task. For details about direct cancellation and the handle API, see [Server](server.md).

@@ -17,16 +17,12 @@
 #ifndef XPP_IO_JOIN_H
 #define XPP_IO_JOIN_H
 
-#include <sys/types.h>
-
 #include <utility>
 
 #include <xpp/compiler.h>
-#include <xpp/promise.h>
-
-#if XPP_HAS_COROUTINES
+#include <xpp/io/error.h>
 #include <xpp/io/utils.h>
-#endif
+#include <xpp/promise.h>
 
 namespace xpp {
 namespace io {
@@ -58,22 +54,22 @@ public:
    *  @param buf Destination buffer.
    *  @param len Maximum bytes to read.
    *  @return Promise resolving to bytes read. */
-  Promise<ssize_t> read(void *buf, size_t len) {
-    return m_reader.read(buf, len);
+  Promise<Result<size_t>> read(void *buf, size_t len) {
+    return _::transfer_result(m_reader.read(buf, len));
   }
 
   /** @brief Forward a write to the inner writer.
    *  @param buf Source buffer.
    *  @param len Bytes to write.
    *  @return Promise resolving to bytes written. */
-  Promise<ssize_t> write(const void *buf, size_t len) {
-    return m_writer.write(buf, len);
+  Promise<Result<size_t>> write(const void *buf, size_t len) {
+    return _::transfer_result(m_writer.write(buf, len));
   }
 
   /** @brief Forward a flush to the inner writer.
    *  @return Promise that resolves when the flush completes. */
-  Promise<void> flush() {
-    return m_writer.flush();
+  Promise<Result<void>> flush() {
+    return _::flush_result(m_writer.flush());
   }
   /** @brief Forward a close to the inner writer. */
   void close() {

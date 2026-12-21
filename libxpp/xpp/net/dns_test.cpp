@@ -6,27 +6,34 @@
  * dns_test.cpp — Tests for xpp::net::lookup_host.
  */
 
+#include <cstdio>
 #include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/net/dns.h>
+#include <xpp/net/tcp.h>
+#include <xpp/net/udp.h>
 #include <xpp/promise.h>
 
 #include <x/base/event.h>
 
 using xpp::net::lookup_host;
+using Lookup = xpp::io::Result<xpp::Vec<xpp::net::SocketAddr>>;
 
 TEST(DnsResolveTest, InvalidSubmissionSettlesImmediately) {
-  EXPECT_TRUE(lookup_host("localhost").await().empty());
+  ASSERT_EQ(xEventLoopCurrent(), nullptr);
+  auto missing_loop = lookup_host("localhost").await();
+  ASSERT_TRUE(missing_loop.is_err());
+  EXPECT_EQ(missing_loop.unwrap_err().raw_xerrno(), xErrno_InvalidContext);
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  EXPECT_TRUE(lookup_host(nullptr).await().empty());
-  EXPECT_TRUE(lookup_host("").await().empty());
+  EXPECT_EQ(lookup_host(nullptr).await().unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+  EXPECT_EQ(lookup_host("").await().unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
 }
 
-TEST(DnsResolveTest, LoopShutdownSettlesOutstandingLookup) {
-  xpp::Promise<xpp::Vec<xpp::net::SocketAddr>> pending;
+TEST(DnsResolveTest, LoopShutdownCancelsOutstandingLookup) {
+  xpp::Promise<Lookup> pending;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
@@ -34,7 +41,7 @@ TEST(DnsResolveTest, LoopShutdownSettlesOutstandingLookup) {
   }
   xpp::EventLoop other;
   xpp::WaitScope scope(other);
-  EXPECT_TRUE(pending.await().empty());
+  EXPECT_THROW(pending.await(), xpp::TaskCancelled);
 }
 
 TEST(DnsResolveTest, DropOnAnotherLoopBeforeDispatch) {
@@ -42,7 +49,7 @@ TEST(DnsResolveTest, DropOnAnotherLoopBeforeDispatch) {
   xpp::WaitScope scope(loop);
   auto           pending = lookup_host("127.0.0.1");
   std::thread    drop(
-    [](xpp::Promise<xpp::Vec<xpp::net::SocketAddr>> p) {
+    [](xpp::Promise<Lookup> p) {
       xpp::EventLoop other;
       xpp::WaitScope binding(other);
       p = {};
@@ -50,7 +57,9 @@ TEST(DnsResolveTest, DropOnAnotherLoopBeforeDispatch) {
     std::move(pending));
   drop.join();
   loop.run();
-  EXPECT_FALSE(lookup_host("127.0.0.1").await().empty());
+  auto result = lookup_host("127.0.0.1").await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_FALSE(result.unwrap().empty());
 }
 
 TEST(DnsResolveTest, RequiresHostAndDecimalPort) {
@@ -68,17 +77,32 @@ TEST(DnsResolveTest, ResolveLocalhost) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto addrs = lookup_host("localhost").await();
-  EXPECT_FALSE(addrs.empty());
+  auto result = lookup_host("localhost").await();
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_FALSE(result.unwrap().empty());
+  for (const auto &addr : result.unwrap())
+    EXPECT_EQ(addr.port(), 0);
 }
 
-TEST(DnsResolveTest, ResolveInvalidReturnsEmpty) {
+TEST(DnsResolveTest, ResolveInvalidPreservesResolverError) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
   // Keep the resolver error deterministic even with a wildcard DNS service.
   constexpr char name[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
                           "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.invalid";
-  auto           addrs  = lookup_host(name).await();
-  EXPECT_TRUE(addrs.empty());
+  auto           result = lookup_host(name).await();
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().kind(), xpp::io::ErrorKind::HostNotFound);
+  EXPECT_NE(result.unwrap_err().raw_xerrno(), xErrno_Ok);
+  EXPECT_EQ(result.unwrap_err().raw_os_error(), 0);
+
+  char address[sizeof(name) + 2];
+  std::snprintf(address, sizeof(address), "%s:0", name);
+  auto tcp = xpp::net::TcpListener::bind(address).await();
+  auto udp = xpp::net::UdpSocket::bind(address).await();
+  ASSERT_TRUE(tcp.is_err());
+  ASSERT_TRUE(udp.is_err());
+  EXPECT_EQ(tcp.unwrap_err(), result.unwrap_err());
+  EXPECT_EQ(udp.unwrap_err(), result.unwrap_err());
 }

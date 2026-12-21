@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -67,9 +68,7 @@ TEST_F(IoAsyncFdTest, ReadableImmediate) {
   xpp::io::AsyncFd fd(sv[0]);
   write(sv[1], "hello", 5); // make sv[0] readable
 
-  // Should resolve immediately — data already available
-  fd.readable().await();
-  SUCCEED();
+  EXPECT_TRUE(fd.readable().await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, ReadableDeferred) {
@@ -85,9 +84,9 @@ TEST_F(IoAsyncFdTest, ReadableDeferred) {
   });
 
   // readable() should block until data arrives
-  fd.readable().await();
+  auto result = fd.readable().await();
   t.join();
-  SUCCEED();
+  EXPECT_TRUE(result.is_ok());
 }
 
 /* ── read() ────────────────────────────────────────────────────────── */
@@ -99,11 +98,41 @@ TEST_F(IoAsyncFdTest, ReadFastPath) {
   xpp::io::AsyncFd fd(sv[0]);
   write(sv[1], "hello", 5);
 
-  char    buf[64] = {};
-  ssize_t n       = xpp::io::read(fd, buf, sizeof(buf)).await();
-  EXPECT_EQ(n, 5);
-  buf[n] = '\0';
+  char buf[64] = {};
+  auto pending = xpp::io::read(fd, buf, sizeof(buf));
   EXPECT_STREQ(buf, "hello");
+  fd.close();
+  auto result = pending.await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 5u);
+}
+
+TEST_F(IoAsyncFdTest, InvalidBufferFailsBeforeArmingOrConsumingData) {
+  xpp::EventLoop   loop;
+  xpp::WaitScope   scope(loop);
+  xpp::io::AsyncFd fd(sv[0]);
+  auto             invalid = xpp::io::read(fd, nullptr, 1);
+  ASSERT_EQ(::write(sv[1], "a", 1), 1);
+  EXPECT_EQ(invalid.await().unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+  EXPECT_EQ(xpp::io::write(fd, nullptr, 1).await().unwrap_err().kind(),
+            xpp::io::ErrorKind::InvalidInput);
+  char byte = 0;
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap(), 1u);
+  EXPECT_EQ(byte, 'a');
+}
+
+TEST_F(IoAsyncFdTest, EndOfStreamIsSuccessfulAfterRetry) {
+  xpp::EventLoop   loop;
+  xpp::WaitScope   scope(loop);
+  xpp::io::AsyncFd fd(sv[0]);
+  char             byte    = 0;
+  auto             pending = xpp::io::read(fd, &byte, 1);
+  ASSERT_EQ(::shutdown(sv[1], SHUT_WR), 0);
+  errno    = EINTR;
+  auto eof = pending.await();
+  ASSERT_TRUE(eof.is_ok());
+  EXPECT_EQ(eof.unwrap(), 0u);
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap(), 0u);
 }
 
 TEST_F(IoAsyncFdTest, ReadSlowPath) {
@@ -117,12 +146,12 @@ TEST_F(IoAsyncFdTest, ReadSlowPath) {
     write(sv[1], "deferred", 8);
   });
 
-  char    buf[64] = {};
-  ssize_t n       = xpp::io::read(fd, buf, sizeof(buf)).await();
-  EXPECT_EQ(n, 8);
-  buf[n] = '\0';
-  EXPECT_STREQ(buf, "deferred");
+  char buf[64] = {};
+  auto result  = xpp::io::read(fd, buf, sizeof(buf)).await();
   t.join();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 8u);
+  EXPECT_STREQ(buf, "deferred");
 }
 
 /* ── write() ───────────────────────────────────────────────────────── */
@@ -133,14 +162,14 @@ TEST_F(IoAsyncFdTest, WriteFastPath) {
 
   xpp::io::AsyncFd fd(sv[0]);
 
-  ssize_t n = xpp::io::write(fd, "write test", 10).await();
-  EXPECT_EQ(n, 10);
+  auto result = xpp::io::write(fd, "write test", 10).await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 10u);
 
   // Verify on other end
   char    buf[64] = {};
   ssize_t r       = read(sv[1], buf, sizeof(buf));
-  EXPECT_EQ(r, 10);
-  buf[r] = '\0';
+  ASSERT_EQ(r, 10);
   EXPECT_STREQ(buf, "write test");
 }
 
@@ -153,11 +182,9 @@ TEST_F(IoAsyncFdTest, WriteSlowPath) {
   // Fill the send buffer to trigger EAGAIN
   char big[65536];
   memset(big, 'x', sizeof(big));
-  size_t total_sent = 0;
   while (true) {
     ssize_t n = ::send(sv[0], big, sizeof(big), MSG_DONTWAIT);
     if (n < 0) break;
-    total_sent += static_cast<size_t>(n);
   }
 
   // Now write() should hit EAGAIN, wait for writable
@@ -168,9 +195,10 @@ TEST_F(IoAsyncFdTest, WriteSlowPath) {
     while (::recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
   });
 
-  ssize_t n = xpp::io::write(fd, "ok", 2).await();
-  EXPECT_EQ(n, 2);
+  auto result = xpp::io::write(fd, "ok", 2).await();
   t.join();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 2u);
 }
 
 /* ── close() ───────────────────────────────────────────────────────── */
@@ -183,7 +211,7 @@ TEST_F(IoAsyncFdTest, CloseWakesReadable) {
 
   auto waiting = fd.readable();
   fd.close();
-  waiting.await();
+  EXPECT_TRUE(waiting.await().is_ok());
   EXPECT_TRUE(fd.is_closed());
 }
 
@@ -208,7 +236,8 @@ TEST_F(IoAsyncFdTest, ReadRearmsWhenReadinessHasBeenConsumed) {
   xEventLoopRun(loop.handle(), X_RUN_NOWAIT);
   auto result = pending->poll(cx);
   ASSERT_TRUE(result);
-  EXPECT_EQ(result.unwrap(), 1);
+  ASSERT_TRUE(result.unwrap().is_ok());
+  EXPECT_EQ(result.unwrap().unwrap(), 1u);
   EXPECT_EQ(byte, 'b');
 }
 
@@ -223,15 +252,15 @@ TEST_F(IoAsyncFdTest, ReadKeepsItsSlotUntilCompletionOrDrop) {
   ASSERT_THROW(xpp::io::read(fd, &byte, 1).await(), std::logic_error);
   ASSERT_THROW(fd.readable().await(), std::logic_error);
   pending = {};
-  ASSERT_EQ(xpp::io::read(fd, &byte, 1).await(), 1);
+  ASSERT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap(), 1u);
   EXPECT_EQ(byte, 'a');
 }
 
 TEST_F(IoAsyncFdTest, ReadRetriesInItsOwningWaitScope) {
-  xpp::EventLoop        loop;
-  char                  byte = 0;
-  xpp::io::AsyncFd      fd(-1);
-  xpp::Promise<ssize_t> pending;
+  xpp::EventLoop                        loop;
+  char                                  byte = 0;
+  xpp::io::AsyncFd                      fd(-1);
+  xpp::Promise<xpp::io::Result<size_t>> pending;
   {
     xpp::WaitScope scope(loop);
     fd      = xpp::io::AsyncFd(sv[0]);
@@ -240,7 +269,7 @@ TEST_F(IoAsyncFdTest, ReadRetriesInItsOwningWaitScope) {
   EXPECT_THROW(pending.await(), xpp::BlockingAwaitError);
   xpp::WaitScope scope(loop);
   ASSERT_EQ(::write(sv[1], "x", 1), 1);
-  ASSERT_EQ(pending.await(), 1);
+  ASSERT_EQ(pending.await().unwrap(), 1u);
   EXPECT_EQ(byte, 'x');
 }
 
@@ -259,7 +288,7 @@ TEST_F(IoAsyncFdTest, DeliveredReadinessStillRequiresTheOwnerForTheSyscall) {
     EXPECT_EQ(byte, 0);
   }
   ASSERT_TRUE(pending);
-  EXPECT_EQ(pending.await(), 1);
+  EXPECT_EQ(pending.await().unwrap(), 1u);
   EXPECT_EQ(byte, 'x');
 }
 
@@ -283,7 +312,7 @@ TEST_F(IoAsyncFdTest, ForeignTaskCannotDrivePendingDescriptor) {
     EXPECT_THROW(task.await(), std::logic_error);
   }
   ASSERT_EQ(byte, 0);
-  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await(), 1);
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap(), 1u);
   EXPECT_EQ(byte, 'y');
 }
 
@@ -297,8 +326,7 @@ TEST_F(IoAsyncFdTest, SecondReadableRejectsWithoutReplacingFirst) {
 
   EXPECT_THROW(second.await(), std::logic_error);
   ASSERT_EQ(write(sv[1], "data", 4), 4);
-  first.await();
-  SUCCEED();
+  EXPECT_TRUE(first.await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, SecondReadableThenCloseSettlesBothPromises) {
@@ -311,8 +339,7 @@ TEST_F(IoAsyncFdTest, SecondReadableThenCloseSettlesBothPromises) {
 
   EXPECT_THROW(second.await(), std::logic_error);
   fd.close();
-  first.await();
-  SUCCEED();
+  EXPECT_TRUE(first.await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, SecondWritableRejectsWithoutReplacingFirst) {
@@ -324,8 +351,7 @@ TEST_F(IoAsyncFdTest, SecondWritableRejectsWithoutReplacingFirst) {
   auto second = fd.writable();
 
   EXPECT_THROW(second.await(), std::logic_error);
-  first.await();
-  SUCCEED();
+  EXPECT_TRUE(first.await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, ParallelReadAndWriteWaitersAreIndependent) {
@@ -337,9 +363,8 @@ TEST_F(IoAsyncFdTest, ParallelReadAndWriteWaitersAreIndependent) {
   auto write_wait = fd.writable();
 
   ASSERT_EQ(write(sv[1], "parallel", 8), 8);
-  read_wait.await();
-  write_wait.await();
-  SUCCEED();
+  EXPECT_TRUE(read_wait.await().is_ok());
+  EXPECT_TRUE(write_wait.await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, DestroyingFirstWaiterAllowsNewWaiter) {
@@ -354,8 +379,7 @@ TEST_F(IoAsyncFdTest, DestroyingFirstWaiterAllowsNewWaiter) {
 
   auto replacement = fd.readable();
   ASSERT_EQ(write(sv[1], "again", 5), 5);
-  replacement.await();
-  SUCCEED();
+  EXPECT_TRUE(replacement.await().is_ok());
 }
 
 TEST_F(IoAsyncFdTest, CloseSettlesPendingWaitersInBothDirections) {
@@ -368,8 +392,8 @@ TEST_F(IoAsyncFdTest, CloseSettlesPendingWaitersInBothDirections) {
 
   fd.close();
 
-  read_wait.await();
-  write_wait.await();
+  EXPECT_TRUE(read_wait.await().is_ok());
+  EXPECT_TRUE(write_wait.await().is_ok());
   EXPECT_TRUE(fd.is_closed());
 }
 
@@ -393,12 +417,32 @@ TEST_F(IoAsyncFdTest, CloseOwnershipControlsDescriptor) {
   }
 }
 
-TEST_F(IoAsyncFdTest, RegistrationFailureRejectsReadinessWaits) {
+TEST_F(IoAsyncFdTest, RegistrationFailureReturnsInvalidContext) {
   ASSERT_EQ(xEventLoopCurrent(), nullptr);
   xpp::io::AsyncFd fd(sv[0]);
 
-  EXPECT_THROW(fd.readable().await(), std::runtime_error);
-  EXPECT_THROW(fd.writable().await(), std::runtime_error);
+  char byte = 0;
+  EXPECT_EQ(fd.readable().await().unwrap_err().raw_xerrno(), xErrno_InvalidContext);
+  EXPECT_EQ(fd.writable().await().unwrap_err().raw_xerrno(), xErrno_InvalidContext);
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap_err().raw_xerrno(), xErrno_InvalidContext);
+  EXPECT_EQ(xpp::io::write(fd, "x", 1).await().unwrap_err().raw_xerrno(), xErrno_InvalidContext);
+}
+
+TEST_F(IoAsyncFdTest, WrongLoopRejectsBeforeTheImmediateSyscall) {
+  xpp::EventLoop   loop;
+  xpp::WaitScope   scope(loop);
+  xpp::io::AsyncFd fd(sv[0]);
+  char             byte = 0;
+  ASSERT_EQ(::write(sv[1], "x", 1), 1);
+  {
+    xpp::EventLoop other;
+    xpp::WaitScope nested(other);
+    EXPECT_THROW(fd.readable().await(), std::logic_error);
+    EXPECT_THROW(xpp::io::read(fd, &byte, 1).await(), std::logic_error);
+    EXPECT_EQ(byte, 0);
+  }
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap(), 1u);
+  EXPECT_EQ(byte, 'x');
 }
 
 TEST_F(IoAsyncFdTest, MoveWhileWaitingKeepsTheRegistration) {
@@ -408,12 +452,12 @@ TEST_F(IoAsyncFdTest, MoveWhileWaitingKeepsTheRegistration) {
   auto             waiting = original.readable();
   xpp::io::AsyncFd moved(std::move(original));
   ASSERT_EQ(::write(sv[1], "a", 1), 1);
-  waiting.await();
+  EXPECT_TRUE(waiting.await().is_ok());
   char byte;
   ASSERT_EQ(::read(moved.fd(), &byte, 1), 1);
   auto again = moved.readable();
   ASSERT_EQ(::write(sv[1], "b", 1), 1);
-  again.await();
+  EXPECT_TRUE(again.await().is_ok());
   ASSERT_EQ(::read(moved.fd(), &byte, 1), 1);
   EXPECT_EQ(byte, 'b');
 }
@@ -426,14 +470,19 @@ TEST_F(IoAsyncFdTest, ClosedReadDoesNotConsumeDataFromBorrowedDescriptor) {
   auto             pending = xpp::io::read(fd, &byte, 1);
   fd.close();
   ASSERT_EQ(::write(sv[1], "a", 1), 1);
-  EXPECT_EQ(pending.await(), -1);
+  errno = EAGAIN;
+  EXPECT_EQ(pending.await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_EQ(xpp::io::read(fd, &byte, 1).await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_EQ(xpp::io::write(fd, "x", 1).await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_TRUE(fd.readable().await().is_ok());
+  EXPECT_TRUE(fd.writable().await().is_ok());
   EXPECT_EQ(byte, 0);
   EXPECT_EQ(::read(sv[0], &byte, 1), 1);
 }
 
 TEST_F(IoAsyncFdTest, LoopShutdownReleasesOutstandingWaiters) {
-  xpp::io::AsyncFd   fd(-1);
-  xpp::Promise<void> pending;
+  xpp::io::AsyncFd                    fd(-1);
+  xpp::Promise<xpp::io::Result<void>> pending;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
@@ -458,9 +507,10 @@ TEST_F(IoAsyncFdTest, MoveConstruct) {
 
   // b should still work
   write(sv[1], "moved", 5);
-  char    buf[64] = {};
-  ssize_t n       = xpp::io::read(b, buf, sizeof(buf)).await();
-  EXPECT_EQ(n, 5);
+  char buf[64] = {};
+  auto result  = xpp::io::read(b, buf, sizeof(buf)).await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result.unwrap(), 5u);
 }
 
 /* ── Promise destroyed before event ────────────────────────────────── */
@@ -481,6 +531,5 @@ TEST_F(IoAsyncFdTest, PromiseDestroyedBeforeEvent) {
   write(sv[1], "safe", 4);
 
   // Should not crash, readiness is tracked
-  fd.readable().await();
-  SUCCEED();
+  EXPECT_TRUE(fd.readable().await().is_ok());
 }

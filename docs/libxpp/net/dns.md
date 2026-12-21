@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`xpp::net::lookup_host()` wraps libx's asynchronous DNS resolver and returns a `Promise<Vec<SocketAddr>>`. It resolves to an empty `Vec` on lookup errors or when the hostname cannot be submitted.
+`xpp::net::lookup_host()` wraps libx's asynchronous DNS resolver and returns a `Promise<io::Result<Vec<SocketAddr>>>`. A successful lookup contains at least one IPv4 or IPv6 address. Each address has port zero.
 
 Include `<xpp/net/dns.h>` and `<xpp/event.h>`. The promise is C++11-compatible; `co_await` requires C++20. Call `.await()` only from synchronous top-level code on an entered loop or from a separate `xpp::fiber`.
 
@@ -19,8 +19,12 @@ int main() {
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
 
-  auto addrs = xpp::net::lookup_host("127.0.0.1").await();
-  for (const auto &addr : addrs) {
+  auto result = xpp::net::lookup_host("127.0.0.1").await();
+  if (result.is_err()) {
+    std::fprintf(stderr, "%s\n", result.unwrap_err().message());
+    return 2;
+  }
+  for (const auto &addr : result.unwrap()) {
     std::printf("%s\n", addr.to_string().c_str());
   }
   return 0;
@@ -35,41 +39,46 @@ int main() {
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 
-xpp::Promise<void> resolve_print(const char *hostname) {
-  auto addrs = co_await xpp::net::lookup_host(hostname);
-  for (const auto &addr : addrs) {
+xpp::Promise<xpp::io::Result<void>> resolve_print(const char *hostname) {
+  auto result = co_await xpp::net::lookup_host(hostname);
+  if (result.is_err()) co_return xpp::err(result.unwrap_err());
+  for (const auto &addr : result.unwrap()) {
     std::printf("%s\n", addr.to_string().c_str());
   }
+  co_return xpp::ok;
 }
 
 int main() {
   xpp::EventLoop loop;
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
-  resolve_print("127.0.0.1").await();
-  return 0;
+  return resolve_print("127.0.0.1").await().is_ok() ? 0 : 2;
 }
 ```
 
-## API Reference
+## Results and cancellation
 
-| Function | Returns | Description |
-| --- | --- | --- |
-| `lookup_host(const char *hostname)` | `Promise<Vec<SocketAddr>>` | Async DNS resolution |
+| Condition | Outcome |
+| --- | --- |
+| Successful resolution | `Ok(Vec<SocketAddr>)` with at least one address |
+| Null or empty hostname | `Err` with `ErrorKind::InvalidInput` |
+| Missing current event loop | `Err` with `raw_xerrno() == xErrno_InvalidContext` |
+| libx declines submission after validation | `Err` with `raw_xerrno() == xErrno_SysError` |
+| Resolver reports an error | `Err` preserving the libx code in `raw_xerrno()` |
+| Resolver returns no usable IP addresses | `Err` with `ErrorKind::HostNotFound` |
+| Owning loop destroyed during lookup | The promise rejects with `xpp::TaskCancelled` |
 
-The resolved `Vec` is empty on failure (invalid hostname, DNS error, allocation failure, cancellation, or loop shutdown).
-
-## How it works
-
-`lookup_host()` creates a loop-bound promise with `LookupHostAdapter`. The adapter submits `xDnsResolveManaged()` in its constructor and calls `xDnsCancel()` when the promise is dropped on the owning loop while the query is still pending. If submission fails, the promise settles immediately with an empty `Vec`. Otherwise, the loop retains the pending request and cancellation callback until completion, cancellation, or loop destruction, so the returned promise may be dropped independently of the loop. A completion or cancellation resolves the promise with an empty `Vec` if no addresses are available.
+`xErrno_DnsNotFound`, `xErrno_DnsTempFail` and `xErrno_DnsError` map to `ErrorKind::HostNotFound`. Use `raw_xerrno()` to distinguish them. Hostname binds on `TcpListener` and `UdpSocket` propagate the lookup error and apply the requested port to every successful candidate.
 
 ## Usage Examples
 
-`lookup_host()` resolves a host without a service, so each address has port zero. Set the service port before connecting. These examples bind an IPv4 listener to an available local port and use that port on the resolved address. For an address that already includes a port, `TcpStream::connect("host:port")` handles resolution and port assignment.
+Set the service port before connecting. These examples bind an IPv4 listener to an available local port and use that port on the resolved address. For an address that already includes a port, `TcpStream::connect("host:port")` handles resolution and port assignment.
 
 ### Resolve and connect — `.await()` (C++11)
 
 ```cpp
+#include <utility>
+
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 #include <xpp/net/tcp.h>
@@ -82,14 +91,15 @@ int main() {
   auto bound = xpp::net::TcpListener::bind("127.0.0.1:0").await();
   if (bound.is_err()) return 2;
   auto listener = std::move(bound).unwrap();
-  auto addrs = xpp::net::lookup_host("127.0.0.1").await();
-  if (addrs.empty() || !addrs[0].is_ipv4()) return 3;
+  auto result = xpp::net::lookup_host("127.0.0.1").await();
+  if (result.is_err()) return 3;
+  auto &addrs = result.unwrap();
+  if (!addrs[0].is_ipv4()) return 3;
   addrs[0].as_v4().set_port(listener.local_addr().unwrap().port());
   auto incoming = listener.accept();
   auto conn_r = xpp::net::TcpStream::connect(addrs[0]).await();
   if (conn_r.is_err()) return 4;
-  incoming.await();
-  return 0;
+  return incoming.await().is_ok() ? 0 : 5;
 }
 ```
 
@@ -99,30 +109,35 @@ int main() {
 
 ```cpp
 #include <cstdio>
+#include <utility>
 
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 #include <xpp/net/tcp.h>
 
-xpp::Promise<bool> connect_local() {
+xpp::Promise<xpp::io::Result<void>> connect_local() {
   auto bound = co_await xpp::net::TcpListener::bind("127.0.0.1:0");
-  if (bound.is_err()) co_return false;
+  if (bound.is_err()) co_return xpp::err(bound.unwrap_err());
   auto listener = std::move(bound).unwrap();
-  auto addrs = co_await xpp::net::lookup_host("127.0.0.1");
-  if (addrs.empty() || !addrs[0].is_ipv4()) co_return false;
+  auto result = co_await xpp::net::lookup_host("127.0.0.1");
+  if (result.is_err()) co_return xpp::err(result.unwrap_err());
+  auto &addrs = result.unwrap();
+  if (!addrs[0].is_ipv4())
+    co_return xpp::err(xpp::io::Error(xpp::io::ErrorKind::HostNotFound));
   addrs[0].as_v4().set_port(listener.local_addr().unwrap().port());
   auto incoming = listener.accept();
   auto conn_r = co_await xpp::net::TcpStream::connect(addrs[0]);
-  if (conn_r.is_err()) co_return false;
-  co_await std::move(incoming);
-  co_return true;
+  if (conn_r.is_err()) co_return xpp::err(conn_r.unwrap_err());
+  auto accepted = co_await std::move(incoming);
+  if (accepted.is_err()) co_return xpp::err(accepted.unwrap_err());
+  co_return xpp::ok;
 }
 
 int main() {
   xpp::EventLoop loop;
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
-  if (!connect_local().await()) return 2;
+  if (connect_local().await().is_err()) return 2;
   std::printf("connect finished\n");
   return 0;
 }
@@ -132,7 +147,11 @@ Drive the coroutine with `.await()` at synchronous top level inside a `WaitScope
 
 ### Chain a connection after resolution in C++11
 
+`and_then` calls the continuation with the addresses on success. On failure the chain forwards the DNS error to `conn_p`.
+
 ```cpp
+#include <utility>
+
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 #include <xpp/net/tcp.h>
@@ -149,8 +168,8 @@ int main() {
   auto incoming = listener.accept();
   auto conn_p =
       xpp::net::lookup_host("127.0.0.1")
-          .then([port](xpp::Vec<xpp::net::SocketAddr> addrs) {
-            if (addrs.empty() || !addrs[0].is_ipv4()) {
+          .and_then([port](xpp::Vec<xpp::net::SocketAddr> addrs) {
+            if (!addrs[0].is_ipv4()) {
               return xpp::resolve(
                   xpp::io::Result<xpp::net::TcpStream>(
                       xpp::err,
@@ -161,8 +180,7 @@ int main() {
           });
   auto conn_r = conn_p.await();
   if (conn_r.is_err()) return 3;
-  incoming.await();
-  return 0;
+  return incoming.await().is_ok() ? 0 : 5;
 }
 ```
 
@@ -171,36 +189,38 @@ int main() {
 ```cpp
 #include <cstdio>
 #include <tuple>
+#include <utility>
 
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 #include <xpp/promise_combinators.h>
 
-xpp::Promise<void> resolve_pair() {
+xpp::Promise<xpp::io::Result<void>> resolve_pair() {
   auto a = xpp::net::lookup_host("127.0.0.1");
   auto b = xpp::net::lookup_host("::1");
   auto pair = co_await xpp::all(std::move(a), std::move(b));
-  std::printf("127.0.0.1: %zu addrs, ::1: %zu addrs\n",
-              std::get<0>(pair).size(), std::get<1>(pair).size());
+  const auto &[v4, v6] = pair;
+  if (v4.is_err()) co_return xpp::err(v4.unwrap_err());
+  if (v6.is_err()) co_return xpp::err(v6.unwrap_err());
+  std::printf("IPv4 addresses %zu, IPv6 addresses %zu\n",
+              v4.unwrap().size(), v6.unwrap().size());
+  co_return xpp::ok;
 }
 
 int main() {
   xpp::EventLoop loop;
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
-  resolve_pair().await();
-  std::printf("resolution finished\n");
-  return 0;
+  return resolve_pair().await().is_ok() ? 0 : 2;
 }
 ```
 
 Drive the coroutine with `.await()` at synchronous top level inside a `WaitScope`, or from a separate `xpp::fiber`.
 
-`xpp::all()` collects heterogeneous results into a `std::tuple`; use `std::get` (or C++17 structured bindings).
+`xpp::all()` collects each lookup result in a `std::tuple`. Check both results before accessing their vectors.
 
-## Implementation Notes
+## Request lifetime
 
-- **Empty vector on error** — `LookupHostAdapter` consumes `xDnsResult` and resolves with an empty `Vec` unless `result->error == xErrno_Ok`. It never rejects for lookup errors.
-- **Explicit lifetime** — `xDnsResolveManaged()` guarantees one completion or cancellation path. Dropping the `Promise` attempts to cancel the query when its owning loop is current; dropping it from another loop is safe, and the original loop still owns the request until completion, cancellation, or destruction.
-- **Loop binding** — construct `WaitScope` before calling `lookup_host`, and let it leave before destroying the loop. Use `.await()` only at synchronous top level or in a separate `xpp::fiber`, never in an event-loop callback or promise continuation.
-- **No `std::vector`** — `lookup_host()` resolves to `xpp::Vec<xpp::net::SocketAddr>`, not `std::vector`.
+`LookupHostAdapter` submits `xDnsResolveManaged()` immediately. The C resolver copies the hostname. After successful submission, the owning loop retains a reference to the request until completion or cancellation. Both callbacks clear the borrowed query handle before libx releases it.
+
+Dropping a pending promise on its owning loop requests cancellation through `xDnsCancel()`. Dropping it on another loop is safe because the original loop retains the request and the resolver holds a weak reference to the consumer. The completion callback releases the C result even when the consumer has gone away.

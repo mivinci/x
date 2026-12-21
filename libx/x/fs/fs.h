@@ -20,6 +20,31 @@
 /** File handle (returned by xFsOpOpen). */
 XDEF_HANDLE(xFile);
 
+#ifndef _WIN32
+/* Keep the existing representation of positive POSIX descriptors. Reserve
+ * one non-descriptor value for fd 0 so NULL remains an absent handle. */
+XCAPI_INLINE(xFile) xFsFileFromFd(int fd) {
+  if (fd < 0) return NULL;
+  intptr_t value = fd == 0 ? INTPTR_MIN : fd;
+#ifdef __cplusplus
+  return reinterpret_cast<xFile>(value);
+#else
+  return (xFile)value;
+#endif
+}
+
+XCAPI_INLINE(int) xFsFileFd(xFile file) {
+  if (!file) return -1;
+#ifdef __cplusplus
+  intptr_t value = reinterpret_cast<intptr_t>(file);
+  return value == INTPTR_MIN ? 0 : static_cast<int>(value);
+#else
+  intptr_t value = (intptr_t)file;
+  return value == INTPTR_MIN ? 0 : (int)value;
+#endif
+}
+#endif
+
 /** Filesystem operation type. */
 XDEF_ENUM(xFsOp){
   xFsOpOpen,  xFsOpClose, xFsOpRead,   xFsOpWrite,  xFsOpStat,
@@ -53,7 +78,8 @@ struct xFsReq {
   /* Output */
   xErrno  result;
   ssize_t retval;
-  bool    done; /* streaming: true = last chunk */
+  bool    done;     /* streaming: true = last chunk */
+  int     os_error; /* POSIX errno captured by the worker, zero when unavailable */
   xFsStat stat;
   xFile   out_file; /* xFsOpOpen result */
 
@@ -75,7 +101,11 @@ struct xFsReq {
  *   Stat  : path, cb
  *   Mkdir : path, mode, cb
  *   Unlink: path, cb
- *   Rename: path (old), buf/offset (new name), cb
+ *   Rename: path (old), buf (new path), cb
+ *
+ * On POSIX, use xFsFileFromFd and xFsFileFd to convert descriptors.
+ * Check result before using out_file.
+ * On a system error os_error contains the worker's errno on POSIX.
  *
  * Read/write complete once with @p done=true. All callbacks run on
  * the event loop thread. A failed submission schedules no callback.

@@ -5,6 +5,8 @@
  *
  * duplex_test.cpp — Tests for xpp::io::duplex.
  */
+#include <cstring>
+
 #include <gtest/gtest.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/utils.h>
@@ -16,16 +18,21 @@
 xpp::Promise<void> do_write_then_read() {
   auto [a, b] = xpp::io::duplex(256);
 
-  co_await a.write("hello", 5);
+  auto wrote = co_await a.write("hello", 5);
+  EXPECT_TRUE(wrote.is_ok());
   a.close(); // signal EOF on b
 
-  char    buf[16] = {};
-  ssize_t n       = co_await b.read(buf, sizeof(buf));
-  EXPECT_EQ(n, 5);
-  EXPECT_EQ(std::string(buf, 5), "hello");
+  char buf[16] = {};
+  auto read    = co_await b.read(buf, sizeof(buf));
+  EXPECT_TRUE(read.is_ok());
+  if (!read.is_ok()) co_return;
+  EXPECT_EQ(*read, 5u);
+  EXPECT_EQ(std::memcmp(buf, "hello", 5), 0);
 
-  ssize_t n2 = co_await b.read(buf, sizeof(buf));
-  EXPECT_EQ(n2, 0);
+  auto eof = co_await b.read(buf, sizeof(buf));
+  EXPECT_TRUE(eof.is_ok());
+  if (!eof.is_ok()) co_return;
+  EXPECT_EQ(*eof, 0u);
   co_return;
 }
 
@@ -52,13 +59,18 @@ xpp::Promise<void> do_bidirectional() {
 
   auto [v1, v2, v3, v4] =
     co_await xpp::all(std::move(w1), std::move(r1), std::move(w2), std::move(r2));
-  EXPECT_EQ(v1, 4);
-  EXPECT_EQ(v2, 4);
-  EXPECT_EQ(std::string(buf1, 4), "ping");
+  EXPECT_TRUE(v1.is_ok());
+  EXPECT_TRUE(v2.is_ok());
+  EXPECT_TRUE(v3.is_ok());
+  EXPECT_TRUE(v4.is_ok());
+  if (!v1.is_ok() || !v2.is_ok() || !v3.is_ok() || !v4.is_ok()) co_return;
+  EXPECT_EQ(*v1, 4u);
+  EXPECT_EQ(*v2, 4u);
+  EXPECT_EQ(std::memcmp(buf1, "ping", 4), 0);
 
-  EXPECT_EQ(v3, 4);
-  EXPECT_EQ(v4, 4);
-  EXPECT_EQ(std::string(buf2, 4), "pong");
+  EXPECT_EQ(*v3, 4u);
+  EXPECT_EQ(*v4, 4u);
+  EXPECT_EQ(std::memcmp(buf2, "pong", 4), 0);
   co_return;
 }
 
@@ -74,19 +86,26 @@ xpp::Promise<void> do_buffer_full() {
   auto [a, b] = xpp::io::duplex(64);
 
   // Fill b's read buffer completely by writing from a
-  std::string chunk(64, 'A');
-  co_await a.write(chunk.data(), 64);
+  char chunk[64];
+  std::memset(chunk, 'A', sizeof(chunk));
+  auto filled = co_await a.write(chunk, sizeof(chunk));
+  EXPECT_TRUE(filled.is_ok());
+  if (!filled) co_return;
+  EXPECT_EQ(*filled, sizeof(chunk));
 
   // Now write 1 more byte — should block until b reads
   auto wp = a.write("B", 1);
 
   // b reads 1 byte → unblocks a's write
-  char c;
+  char c  = 0;
   auto rp = b.read(&c, 1);
 
   auto [w, r] = co_await xpp::all(std::move(wp), std::move(rp));
-  EXPECT_EQ(w, 1);
-  EXPECT_EQ(r, 1);
+  EXPECT_TRUE(w.is_ok());
+  EXPECT_TRUE(r.is_ok());
+  if (!w.is_ok() || !r.is_ok()) co_return;
+  EXPECT_EQ(*w, 1u);
+  EXPECT_EQ(*r, 1u);
   EXPECT_EQ(c, 'A');
   co_return;
 }
@@ -102,12 +121,17 @@ TEST(DuplexTest, BufferFull) {
 xpp::Promise<void> do_read_all_roundtrip() {
   auto [a, b] = xpp::io::duplex(4096);
 
-  co_await a.write("hello world", 11);
+  auto wrote = co_await a.write("hello world", 11);
+  EXPECT_TRUE(wrote.is_ok());
   a.close();
 
-  auto data = co_await xpp::io::read_all(b);
-  EXPECT_EQ(data.size(), 11u);
-  EXPECT_EQ(std::string(reinterpret_cast<const char *>(data.data()), 11), "hello world");
+  auto result = co_await xpp::io::read_all(b);
+  EXPECT_TRUE(result.is_ok());
+  if (!result.is_ok()) co_return;
+  auto &data = result.unwrap();
+  EXPECT_EQ(data.len(), 11u);
+  if (data.len() != 11) co_return;
+  EXPECT_EQ(std::memcmp(data.data(), "hello world", 11), 0);
   co_return;
 }
 
@@ -115,4 +139,26 @@ TEST(DuplexTest, ReadAllRoundtrip) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   do_read_all_roundtrip().await();
+}
+
+TEST(DuplexTest, RejectsInvalidBuffersAndReportsBrokenPipe) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [a, b] = xpp::io::duplex(32);
+
+  auto invalid_read = a.read(nullptr, 1).await();
+  ASSERT_TRUE(invalid_read.is_err());
+  EXPECT_EQ(invalid_read.unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+
+  auto invalid_write = a.write(nullptr, 1).await();
+  ASSERT_TRUE(invalid_write.is_err());
+  EXPECT_EQ(invalid_write.unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+
+  ASSERT_TRUE(a.flush().await().is_ok());
+  ASSERT_TRUE(b.read(nullptr, 0).await().is_ok());
+
+  a.close();
+  auto closed = a.write("x", 1).await();
+  ASSERT_TRUE(closed.is_err());
+  EXPECT_EQ(closed.unwrap_err().kind(), xpp::io::ErrorKind::BrokenPipe);
 }

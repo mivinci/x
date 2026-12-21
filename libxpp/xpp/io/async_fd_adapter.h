@@ -12,12 +12,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <exception>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
 #include <xpp/handle.h>
+#include <xpp/io/error.h>
 #include <xpp/promise.h>
 
 #include <x/base/socket.h>
@@ -26,9 +28,9 @@ namespace xpp {
 namespace io {
 namespace _ {
 
-template <class T, class Error> Promise<T> fd_failure(const Error &error) {
-  auto pair = xpp::async<T>();
-  pair.second.reject(std::make_exception_ptr(error));
+template <class T> Promise<Result<T>> fd_logic_error(const char *message) {
+  auto pair = xpp::async<Result<T>>();
+  pair.second.reject(std::make_exception_ptr(std::logic_error(message)));
   return std::move(pair.first);
 }
 
@@ -51,23 +53,28 @@ struct AsyncFdState final : xpp::_::LoopTask {
     auto current = xEventLoopCurrent();
     if (fd < 0 || !current) return;
     const auto &scheduler = xpp::_::LoopState::get(current);
-    if (scheduler->stopping()) return;
+    if (scheduler->stopping()) {
+      registration_error = xErrno_Cancelled;
+      return;
+    }
 
     // Register one edge-triggered source with an idle mask of 0. TCP already
     // has an xSocket registered with the backend; registering the same
     // descriptor twice fails on epoll and replaces kqueue filters, so reuse it.
     if (socket) {
-      if (xSocketSetMask(socket, 0) != xErrno_Ok)
-        throw std::runtime_error("socket registration failed");
-      xSocketSetCallback(
+      registration_error = xSocketSetMask(socket, 0);
+      if (registration_error != xErrno_Ok) return;
+      registration_error = xSocketSetCallback(
         socket,
         [](xSocket, xEventMask mask, void *arg) { static_cast<AsyncFdState *>(arg)->notify(mask); },
         this);
+      if (registration_error != xErrno_Ok) return;
     } else {
       source = xEventAdd(
         fd, 0,
         [](int, xEventMask mask, void *arg) { static_cast<AsyncFdState *>(arg)->notify(mask); },
         this);
+      registration_error = source ? xErrno_Ok : xErrno_SysError;
       if (!source) return;
     }
     loop = current;
@@ -75,7 +82,7 @@ struct AsyncFdState final : xpp::_::LoopTask {
   }
 
   struct Slot {
-    PromiseResolver<void> ready;
+    PromiseResolver<Result<void>> ready;
     // A direct read or write owns its slot from notification through retry.
     // The promise can be discarded from another thread, so active is atomic.
     std::atomic<bool> active{false};
@@ -87,9 +94,6 @@ struct AsyncFdState final : xpp::_::LoopTask {
   Slot &slot(xEventMask direction) {
     return direction == xEvent_Read ? reader : writer;
   }
-  bool registered() const {
-    return loop != nullptr;
-  }
 
   bool can_retry(const PromiseContext &cx) const {
     if (thread != std::this_thread::get_id())
@@ -97,34 +101,34 @@ struct AsyncFdState final : xpp::_::LoopTask {
     return fd < 0 || cx.require_loop(loop);
   }
 
-  // Returns an unset Promise when direction is usable, or a Promise rejected
-  // for a failed registration, wrong event loop, or busy direction slot.
-  template <class T> Promise<T> check(xEventMask direction) {
-    if (!loop) return fd_failure<T>(std::runtime_error("descriptor registration failed"));
+  // An unset Promise means that the caller can use this direction.
+  template <class T> Promise<Result<T>> check(xEventMask direction) {
+    if (registration_error != xErrno_Ok)
+      return xpp::resolve(Result<T>(err, Error::from_xerrno(registration_error)));
     if (thread != std::this_thread::get_id() || loop != xEventLoopCurrent())
-      return fd_failure<T>(std::logic_error("AsyncFd requires its owning event loop"));
+      return fd_logic_error<T>("AsyncFd requires its owning event loop");
     if (slot(direction).busy())
-      return fd_failure<T>(std::logic_error("AsyncFd already has a waiter in this direction"));
+      return fd_logic_error<T>("AsyncFd already has a waiter in this direction");
     return {};
   }
 
   // One readiness waiter per direction. A duplicate returns a rejected
   // Promise without replacing the pending resolver.
-  Promise<void> wait(xEventMask direction) {
-    if (fd < 0) return xpp::resolve();
+  Promise<Result<void>> wait(xEventMask direction) {
+    if (fd < 0) return xpp::resolve(Result<void>(ok));
     auto error = check<void>(direction);
     if (error) return error;
     return arm(direction);
   }
 
-  // Store the resolver only after the backend accepts the rearmed mask. A
-  // dropped promise expires its ArcWeak resolver and leaves the slot reusable.
-  Promise<void> arm(xEventMask direction) {
+  // Store the resolver only after the backend accepts the rearmed mask.
+  Promise<Result<void>> arm(xEventMask direction) {
     // A dropped promise expires its weak resolver. Rearm on the next wait,
     // including on poll backends that suspend a delivered interest.
-    auto pair = xpp::_::manual_promise<void>(&xpp::_::LoopState::get(loop));
-    if (!set_mask(interests | direction)) {
-      pair.second.reject(std::make_exception_ptr(std::runtime_error("descriptor rearm failed")));
+    auto pair = xpp::_::manual_promise<Result<void>>(&xpp::_::LoopState::get(loop));
+    auto rc   = set_mask(interests | direction);
+    if (rc != xErrno_Ok) {
+      pair.second.resolve(Result<void>(err, Error::from_xerrno(rc)));
     } else {
       slot(direction).ready = std::move(pair.second);
     }
@@ -154,23 +158,23 @@ struct AsyncFdState final : xpp::_::LoopTask {
       reader.ready.reject(error);
       writer.ready.reject(error);
     } else {
-      reader.ready.resolve();
-      writer.ready.resolve();
+      reader.ready.resolve(Result<void>(ok));
+      writer.ready.resolve(Result<void>(ok));
     }
   }
 
-  int   fd;
-  bool  cancelled = false;
-  void *resource() const {
+  int    fd;
+  xErrno registration_error = xErrno_InvalidContext;
+  bool   cancelled          = false;
+  void  *resource() const {
     return socket_owner.get();
   }
 
 private:
-  bool set_mask(xEventMask mask) {
+  xErrno set_mask(xEventMask mask) {
     auto result = socket ? xSocketSetMask(socket, mask) : xEventMod(source, mask);
-    if (result != xErrno_Ok) return false;
-    interests = mask;
-    return true;
+    if (result == xErrno_Ok) interests = mask;
+    return result;
   }
 
   void notify(xEventMask mask) {
@@ -179,14 +183,15 @@ private:
     // direction before waking its waiter so a retry re-arms explicitly.
     mask &= interests;
     if (!mask) return;
-    if (!set_mask(interests & ~mask)) {
-      auto error = std::make_exception_ptr(std::runtime_error("descriptor update failed"));
-      reader.ready.reject(error);
-      writer.ready.reject(error);
+    auto rc = set_mask(interests & ~mask);
+    if (rc != xErrno_Ok) {
+      auto error = Error::from_xerrno(rc);
+      reader.ready.resolve(Result<void>(err, error));
+      writer.ready.resolve(Result<void>(err, error));
       return;
     }
-    if (mask & xEvent_Read) reader.ready.resolve();
-    if (mask & xEvent_Write) writer.ready.resolve();
+    if (mask & xEvent_Read) reader.ready.resolve(Result<void>(ok));
+    if (mask & xEvent_Write) writer.ready.resolve(Result<void>(ok));
   }
 
   bool                  owns_fd;
@@ -200,21 +205,19 @@ private:
   Slot                  writer;
 };
 
-inline ssize_t fd_count(ssize_t n) {
-  return n;
-}
-
-template <class Addr> ssize_t fd_count(const std::pair<ssize_t, Addr> &result) {
-  return result.first;
+// Capture errno at the syscall, before allocating a promise or arming a wait.
+inline Result<size_t> fd_result(ssize_t n) {
+  if (n < 0) return err(Error::from_errno(errno));
+  return ok(static_cast<size_t>(n));
 }
 
 // Readiness is a hint. A syscall can still return EAGAIN after a notification.
 // The operation keeps its direction slot until completion or drop and holds
 // the shared registration so close() is observed before retrying a borrowed
 // descriptor. A failed retry re-arms while the slot stays owned.
-template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<T> {
-  FdOperation(const Arc<AsyncFdState> &owner, xEventMask direction, Func fn, T failure)
-      : owner(owner), direction(direction), fn(std::move(fn)), failure(std::move(failure)),
+template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<Result<T>> {
+  FdOperation(const Arc<AsyncFdState> &owner, xEventMask direction, Func fn)
+      : owner(owner), direction(direction), fn(std::move(fn)),
         waiting(xpp::_::_extract_node(owner->arm(direction))) {
     owner->slot(direction).active.store(true, std::memory_order_release);
   }
@@ -223,25 +226,30 @@ template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<T>
     release();
   }
 
-  static Option<T> attempt(int fd, Func &fn) {
+  static Option<Result<T>> attempt(int fd, Func &fn) {
     for (;;) {
       auto result = fn(fd);
-      if (fd_count(result) >= 0) return result;
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return none;
-      if (errno != EINTR) return result;
+      if (result.is_ok()) return result;
+      int code = result.unwrap_err().raw_os_error();
+      if (code == EAGAIN || code == EWOULDBLOCK) return none;
+      if (code != EINTR) return result;
     }
   }
 
-  Option<T> poll(const PromiseContext &cx) override {
+  Option<Result<T>> poll(const PromiseContext &cx) override {
     if (!owner->can_retry(cx)) return none;
-    while (waiting->poll(cx)) {
+    while (auto ready = waiting->poll(cx)) {
       // Shutdown can follow a delivered readiness event before this poll.
       // Closing invalidates fd before waking, so no retry touches a reused
       // borrowed descriptor number.
       if (owner->cancelled) throw TaskCancelled();
       if (owner->fd < 0) {
         release();
-        return std::move(failure);
+        return Result<T>(err, Error::from_errno(EBADF));
+      }
+      if (ready.unwrap().is_err()) {
+        release();
+        return Result<T>(err, ready.unwrap().unwrap_err());
       }
       auto result = attempt(owner->fd, fn);
       if (result) {
@@ -253,19 +261,17 @@ template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<T>
     return none;
   }
 
-  // Clear slot ownership before releasing the wait. The destructor also runs
-  // this when a pending promise is dropped.
+  // Drop the wait before making its slot available to another operation.
   void release() {
     if (!waiting) return;
     waiting.reset();
     owner->slot(direction).active.store(false, std::memory_order_release);
   }
 
-  Arc<AsyncFdState>            owner;
-  xEventMask                   direction;
-  Func                         fn;
-  T                            failure;
-  xpp::_::OwnPromiseNode<void> waiting;
+  Arc<AsyncFdState>                    owner;
+  xEventMask                           direction;
+  Func                                 fn;
+  xpp::_::OwnPromiseNode<Result<void>> waiting;
 };
 
 } // namespace _

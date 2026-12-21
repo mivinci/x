@@ -3,114 +3,128 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * io_util_coroutine_test.cpp — Tests for xpp::io::read_all and copy.
+ * utils_test.cpp — Tests for xpp::io::read_all and copy.
  */
+
+#include <unistd.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+
 #include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
-#include <xpp/net/test_helpers.h>
 #include <xpp/promise.h>
 #include <xpp/promise_combinators.h>
+#include <xpp/vec.h>
 
-using xpp::net::TcpListener;
-using xpp::net::TcpStream;
+namespace xpp {
+namespace {
 
-/* ── read_all over TCP ────────────────────────────────────────────── */
+class IoUtilCoroutineTest : public testing::Test {
+protected:
+  EventLoop   loop;
+  WaitScope   scope{loop};
+  std::string path;
 
-xpp::Promise<void> do_read_all_tcp() {
-  uint16_t port = get_free_port();
+  void make_temp_file() {
+    std::string name = testing::TempDir() + "/xpp_io_XXXXXX";
+    int         fd   = ::mkstemp(name.data());
+    ASSERT_GE(fd, 0);
+    path = std::move(name);
+    ASSERT_EQ(::close(fd), 0);
+  }
 
-  auto listener_r =
-    co_await xpp::net::TcpListener::bind(("127.0.0.1:" + std::to_string(port)).c_str());
-  TcpListener listener = std::move(listener_r).unwrap();
+  void TearDown() override {
+    if (!path.empty()) EXPECT_EQ(::unlink(path.c_str()), 0);
+  }
+};
 
-  auto server = listener.accept();
-  auto client = xpp::net::TcpStream::connect(("127.0.0.1:" + std::to_string(port)).c_str());
-
-  auto [server_pair, conn_r] = co_await xpp::all(std::move(server), std::move(client));
-  TcpStream server_conn      = std::move(server_pair.first);
-  TcpStream client_conn      = std::move(conn_r).unwrap();
-
-  co_await server_conn.write("hello", 5);
-  server_conn.close();
-
-  auto data = co_await xpp::io::read_all(client_conn);
-  EXPECT_EQ(data.size(), 5u);
-  EXPECT_EQ(std::string(reinterpret_cast<const char *>(data.data()), 5), "hello");
-  co_return;
+Promise<io::Result<net::TcpStream>> tcp_input() {
+  auto listener = co_await net::TcpListener::bind("127.0.0.1:0");
+  if (!listener) co_return err(listener.unwrap_err());
+  auto addr = listener->local_addr();
+  if (!addr) co_return err(io::Error(io::ErrorKind::AddrNotAvailable));
+  auto [server, client] = co_await all(listener->accept(), net::TcpStream::connect(addr.unwrap()));
+  if (!server) co_return err(server.unwrap_err());
+  if (!client) co_return err(client.unwrap_err());
+  auto sent = co_await io::write_all(server->first, "hello", 5);
+  if (!sent) co_return err(sent.unwrap_err());
+  server->first.close();
+  co_return std::move(client);
 }
 
-TEST(IoUtilCoroutineTest, ReadAllTcp) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  do_read_all_tcp().await();
+Promise<io::Result<Vec<uint8_t>>> read_tcp() {
+  auto input = co_await tcp_input();
+  if (!input) co_return err(input.unwrap_err());
+  co_return co_await io::read_all(*input);
 }
 
-/* ── copy TCP → File ──────────────────────────────────────────────── */
-
-xpp::Promise<void> do_copy_tcp_to_file() {
-  uint16_t port = get_free_port();
-
-  auto listener_r =
-    co_await xpp::net::TcpListener::bind(("127.0.0.1:" + std::to_string(port)).c_str());
-  TcpListener listener = std::move(listener_r).unwrap();
-
-  auto server = listener.accept();
-  auto client = xpp::net::TcpStream::connect(("127.0.0.1:" + std::to_string(port)).c_str());
-
-  auto [server_pair, conn_r] = co_await xpp::all(std::move(server), std::move(client));
-  TcpStream server_conn      = std::move(server_pair.first);
-  TcpStream client_conn      = std::move(conn_r).unwrap();
-
-  co_await server_conn.write("hello", 5);
-  server_conn.close();
-
-  auto tmpfile = "/tmp/xpp_io_copy_test_" + std::to_string(port);
-  auto f       = co_await xpp::fs::File::create(tmpfile.c_str());
-  co_await xpp::io::copy(client_conn, f);
-
-  // Verify
-  f         = co_await xpp::fs::File::open(tmpfile.c_str());
-  auto data = co_await f.read_all();
-  EXPECT_EQ(data.size(), 5u);
-  EXPECT_EQ(std::string(reinterpret_cast<const char *>(data.data()), 5), "hello");
-  ::unlink(tmpfile.c_str());
-  co_return;
+TEST_F(IoUtilCoroutineTest, ReadAllTcp) {
+  auto data = read_tcp().await();
+  ASSERT_TRUE(data.is_ok()) << data.unwrap_err().message();
+  ASSERT_EQ(data->len(), 5u);
+  EXPECT_EQ(std::memcmp(data->data(), "hello", 5), 0);
 }
 
-TEST(IoUtilCoroutineTest, CopyTcpToFile) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  do_copy_tcp_to_file().await();
+Promise<io::Result<Vec<uint8_t>>> copy_tcp_to_file(const char *path) {
+  auto input = co_await tcp_input();
+  if (!input) co_return err(input.unwrap_err());
+  auto output = co_await fs::File::create(path);
+  if (!output) co_return err(output.unwrap_err());
+  auto copied = co_await io::copy(*input, *output);
+  if (!copied) co_return err(copied.unwrap_err());
+  auto closed = co_await output->close();
+  if (!closed) co_return err(closed.unwrap_err());
+
+  auto file = co_await fs::File::open(path);
+  if (!file) co_return err(file.unwrap_err());
+  co_return co_await file->read_all();
 }
 
-/* ── File cursor read ─────────────────────────────────────────────── */
-
-xpp::Promise<void> do_file_cursor_read() {
-  auto f = co_await xpp::fs::File::create("/tmp/xpp_cursor_test.bin");
-  co_await f.write_all("hello", 5);
-
-  f = co_await xpp::fs::File::open("/tmp/xpp_cursor_test.bin");
-
-  char    buf[3];
-  ssize_t n1 = co_await f.read(buf, 3);
-  EXPECT_EQ(n1, 3);
-  EXPECT_EQ(std::string(buf, 3), "hel");
-
-  ssize_t n2 = co_await f.read(buf, 3);
-  EXPECT_EQ(n2, 2);
-  EXPECT_EQ(std::string(buf, 2), "lo");
-
-  ssize_t n3 = co_await f.read(buf, 1);
-  EXPECT_EQ(n3, 0);
-
-  ::unlink("/tmp/xpp_cursor_test.bin");
-  co_return;
+TEST_F(IoUtilCoroutineTest, CopyTcpToFile) {
+  ASSERT_NO_FATAL_FAILURE(make_temp_file());
+  auto data = copy_tcp_to_file(path.c_str()).await();
+  ASSERT_TRUE(data.is_ok()) << data.unwrap_err().message();
+  ASSERT_EQ(data->len(), 5u);
+  EXPECT_EQ(std::memcmp(data->data(), "hello", 5), 0);
 }
 
-TEST(IoUtilCoroutineTest, FileCursorRead) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  do_file_cursor_read().await();
+Promise<io::Result<void>> file_cursor_read(const char *path) {
+  auto output = co_await fs::File::create(path);
+  if (!output) co_return err(output.unwrap_err());
+  auto written = co_await output->write_all("hello", 5);
+  if (!written) co_return written;
+  auto closed = co_await output->close();
+  if (!closed) co_return closed;
+
+  auto file = co_await fs::File::open(path);
+  if (!file) co_return err(file.unwrap_err());
+  char bytes[3] = {};
+  auto first    = co_await file->read(bytes, 3);
+  if (!first) co_return err(first.unwrap_err());
+  EXPECT_EQ(*first, 3u);
+  EXPECT_EQ(std::memcmp(bytes, "hel", 3), 0);
+
+  auto second = co_await file->read(bytes, 3);
+  if (!second) co_return err(second.unwrap_err());
+  EXPECT_EQ(*second, 2u);
+  EXPECT_EQ(std::memcmp(bytes, "lo", 2), 0);
+
+  auto eof = co_await file->read(bytes, 1);
+  if (!eof) co_return err(eof.unwrap_err());
+  EXPECT_EQ(*eof, 0u);
+  co_return co_await file->close();
 }
+
+TEST_F(IoUtilCoroutineTest, FileCursorRead) {
+  ASSERT_NO_FATAL_FAILURE(make_temp_file());
+  auto result = file_cursor_read(path.c_str()).await();
+  ASSERT_TRUE(result.is_ok()) << result.unwrap_err().message();
+}
+
+} // namespace
+} // namespace xpp
