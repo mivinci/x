@@ -1,65 +1,28 @@
-# Channels
+# Channels and synchronization
 
-xpp provides five channel primitives in `xpp::sync`, plus the `Notify` notification primitive:
+Use `xpp::sync` to exchange values, wait for a signal, protect shared state or limit concurrency. All of the headers support C++11 promises. C++20 coroutines can `co_await` the same operations.
 
-| Channel | Pattern | Capacity | Use Case |
-| --------- | --------- | ---------- | ---------- |
-| [oneshot](oneshot.md) | 1→1, single-use | 1 | Deferred result, async callback |
-| [mpsc](mpsc.md) | M→1 | bounded / unbounded | Work queues, task dispatch |
-| [broadcast](broadcast.md) | M→N | bounded | Event fan-out, shutdown signals |
-| [watch](watch.md) | M→N | 1 (latest) | Configuration hot-reload, state observation |
-| [notify](notify.md) | — | — | Wake-up signal, barrier coordination |
+| Primitive | What a task needs |
+| --- | --- |
+| [oneshot](oneshot.md) | A single result from one sender |
+| [mpsc](mpsc.md) | A work queue for multiple producers and one consumer. A bounded sender can reserve space before building a message |
+| [broadcast](broadcast.md) | Each receiver observes the stream of retained messages |
+| [watch](watch.md) | Readers observe the latest value, such as current configuration |
+| [Notify](notify.md) | A wake-up without a payload |
+| [CancellationToken](cancellation_token.md) | A one-shot signal observable by both current and future waiters |
+| [Mutex and RwLock](locks.md) | Exclusive updates or concurrent reads of a shared value |
+| [Semaphore](../promise/tasks.md#limit-concurrency-with-a-semaphore) | A bound on the number of operations in flight |
 
-## Choosing a channel
+## Ownership and threads
 
-```text
-                         One value?
-                        /         \
-                      yes          no
-                      │             │
-                  Single-use?    All consumers
-                 /          \    see all values?
-               yes          no   /          \
-               │            │   yes         no
-           oneshot       watch   │           │
-                              broadcast    mpsc
-```
+`mpsc`, `broadcast` and `watch` senders are copyable. Each receiver is move-only and has one consumer. Both `oneshot` endpoints are move-only. Handles can move between threads. Values sent between threads must support that use, including destruction on the receiving thread.
 
-- **oneshot**: Send a single value once. Think "async return value".
-- **watch**: Keep only the latest value. Think "config that changes over time".
-- **broadcast**: Every consumer sees every value. Think "event stream".
-- **mpsc**: Each value consumed exactly once. Think "work queue".
+`oneshot` and `mpsc` support move-only values. `broadcast` copies retained messages out to each receiver. `watch` copies the initial value into shared storage. Both require a copy-constructible value.
 
-The headers and the `.await()`/`.then()` APIs are C++11-compatible. Stackful
-`xpp::fiber()` requires `XPP_FIBER`, and `co_await` requires C++20. The C++11
-examples below avoid structured bindings so they compile as documented.
+Use [`xpp::sys::Mutex<T>`](locks.md) for a short critical section where blocking the thread is appropriate. For a task that needs to suspend while waiting for access, use `xpp::sync::Mutex<T>` or `xpp::sync::RwLock<T>`.
 
-Value requirements:
+## Closing and cancellation
 
-- `broadcast::channel` and `watch::channel` require a copy-constructible `T`;
-  `watch` copies its initial value into shared storage and `broadcast` copies
-  each retained value out to its receivers.
-- `oneshot` and `mpsc` require move-constructible `T`; no copy is required.
-- `Notify` carries no value.
+Dropping the last sender of an `mpsc`, `broadcast` or `watch` channel closes the value stream and wakes blocked receivers. Bounded `mpsc` also wakes queued senders and retires unused permits. `mpsc` and `broadcast` expose explicit `close()` operations. For `watch`, `is_closed()` reports whether the active receiver count has reached zero.
 
-## Thread safety
-
-All channels support both single-threaded and multi-threaded usage — shared
-state uses `Arc<T>` (atomic refcount); the old `XPP_MT` switch was removed.
-`mpsc`, `broadcast`, and `watch` senders are copyable and may be shared across
-threads. `oneshot` is move-only (the sender can move to another thread), and
-`Notify` can be shared across threads. `mpsc`, `broadcast`, and `watch`
-receivers are single-consumer and move-only.
-
-Multi-threaded test groups exist in each primitive's `*_test.cpp` file.
-
-## RAII close
-
-`mpsc`, `broadcast`, and `watch` close when the last sender handle is dropped
-and wake blocked receivers; bounded `mpsc` also wakes blocked senders. For
-`watch`, this closes the value stream, while `is_closed()` reports only whether
-the active receiver count is zero (see [watch](watch.md)).
-`broadcast` and `mpsc` expose `close()` for explicit shutdown. `oneshot` is
-single-use and has no close operation: dropping its sender leaves a pending
-receive unresolved. `Notify` is not a channel and has no sender or close
-operation.
+Dropping a `oneshot` sender leaves a pending receive unresolved. `Notify` has no close operation. For coordinated shutdown, share a [cancellation token](cancellation_token.md) and explicitly cancel it when the operation should stop.

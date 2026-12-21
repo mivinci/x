@@ -133,13 +133,13 @@ TEST(HttpResponseBodyTest, DiscardingAnUnpolledReadPreservesTheNextByte) {
   char     byte = '-';
   r.body().read(&byte, 1);
   EXPECT_EQ(byte, '-');
-  auto reads = r.body().read(&byte, 1).then([&](ssize_t n) {
+  auto reads = r.body().read(&byte, 1).and_then([&](size_t n) {
     EXPECT_EQ(n, 1);
     EXPECT_EQ(byte, 'x');
     return r.body().read(&byte, 1);
   });
   EXPECT_EQ(byte, '-');
-  EXPECT_EQ(reads.await(), 1);
+  EXPECT_EQ(reads.await().unwrap(), 1u);
   EXPECT_EQ(byte, 'y');
 }
 

@@ -19,20 +19,22 @@
 /* ───────────────────── Worker ───────────────────── */
 
 void fs_execute(xFsReq *r) {
-  int   fd;
-  char *npath = NULL; /* for rename: new path */
+  int fd;
+  r->os_error = 0;
 
   switch (r->op) {
   case xFsOpOpen:
-    r->retval   = open(r->path, r->flags, (mode_t)r->mode);
+    do {
+      r->retval = open(r->path, r->flags, (mode_t)r->mode);
+    } while (r->retval < 0 && errno == EINTR);
     r->result   = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
-    r->out_file = (r->retval >= 0) ? (xFile)(intptr_t)r->retval : NULL;
+    r->out_file = xFsFileFromFd((int)r->retval);
     break;
 
   case xFsOpClose:
     r->done = true;
     if (r->file) {
-      fd        = (int)(intptr_t)r->file;
+      fd        = xFsFileFd(r->file);
       r->retval = close(fd);
     } else {
       r->retval = 0;
@@ -40,41 +42,21 @@ void fs_execute(xFsReq *r) {
     r->result = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
     break;
 
-  case xFsOpRead: {
-    fd = r->file ? (int)(intptr_t)r->file : -1;
-    if (fd < 0) {
-      r->result = xErrno_InvalidArg;
-      r->retval = -1;
-      r->done   = true;
-      break;
-    }
-    size_t chunk = r->len; /* single-chunk read */
-    r->retval    = pread(fd, r->buf, chunk, r->offset);
-    if (r->retval < 0) {
-      r->result = xErrno_SysError;
-      r->done   = true;
-    } else {
-      r->result = xErrno_Ok;
-      r->done   = true; /* v1: one-shot read */
-    }
-    break;
-  }
-
+  case xFsOpRead:
   case xFsOpWrite: {
-    fd = r->file ? (int)(intptr_t)r->file : -1;
+    fd = xFsFileFd(r->file);
     if (fd < 0) {
       r->result = xErrno_InvalidArg;
       r->retval = -1;
       r->done   = true;
       break;
     }
-    r->retval = pwrite(fd, r->buf, r->len, r->offset);
-    if (r->retval < 0) {
-      r->result = xErrno_SysError;
-    } else {
-      r->result = xErrno_Ok;
-    }
-    r->done = true;
+    do {
+      r->retval = r->op == xFsOpRead ? pread(fd, r->buf, r->len, r->offset)
+                                     : pwrite(fd, r->buf, r->len, r->offset);
+    } while (r->retval < 0 && errno == EINTR);
+    r->result = r->retval < 0 ? xErrno_SysError : xErrno_Ok;
+    r->done   = true;
     break;
   }
 
@@ -110,8 +92,7 @@ void fs_execute(xFsReq *r) {
     break;
 
   case xFsOpRename:
-    npath     = (char *)r->buf; /* buf holds new path for rename */
-    r->retval = rename(r->path, npath);
+    r->retval = rename(r->path, r->buf);
     r->result = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
     break;
 
@@ -120,4 +101,5 @@ void fs_execute(xFsReq *r) {
     r->retval = -1;
     break;
   }
+  if (r->result == xErrno_SysError) r->os_error = errno;
 }

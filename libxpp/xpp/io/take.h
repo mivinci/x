@@ -5,7 +5,7 @@
  *
  * take.h - xpp::io::Take<R>: limited async reader.
  *
- * Wraps an AsyncReader with a byte limit. Returns EOF (0) once the
+ * Wraps an AsyncReader with a byte limit. Returns Ok(0) once the
  * limit is reached, regardless of whether the inner reader has more
  * data. Essential for HTTP Content-Length parsing and protocol frame
  * boundaries.
@@ -37,7 +37,7 @@ namespace io {
  *   auto data = co_await io::read_all(body);  // at most content_length bytes
  * @endcode
  *
- * @tparam R A reader with read(void*, size_t) returning Promise<ssize_t>.
+ * @tparam R An asynchronous reader.
  * Only one read may be pending. The destination must outlive the operation.
  */
 template <class R> class Take {
@@ -56,11 +56,12 @@ public:
 
   /**
    * @brief Read at most `len` bytes, capped by remaining limit.
-   *        Returns 0 once the limit is reached (no inner read).
+   *        Returns Ok(0) once the limit is reached (no inner read).
    */
-  Promise<ssize_t> read(void *buf, size_t len) {
-    if (!m_inner || !len || !m_inner->remaining) return xpp::resolve<ssize_t>(0);
-    return _::operation<ssize_t, Read>(m_inner, buf, len);
+  Promise<Result<size_t>> read(void *buf, size_t len) {
+    if (!m_inner) return xpp::resolve(Result<size_t>(err, Error::from_errno(EBADF)));
+    if (!len || !m_inner->remaining) return xpp::resolve(Result<size_t>(ok, 0));
+    return _::operation<Result<size_t>, Read>(m_inner, buf, len);
   }
 
   /** @brief Remaining bytes before EOF. */
@@ -75,12 +76,12 @@ private:
   struct Inner {
     Inner(R &&reader, size_t limit) : m_reader(std::move(reader)), remaining(limit) {}
 
-    Option<ssize_t> transfer(const PromiseContext &cx, _::PendingIo &pending, void *buf,
-                             size_t len) {
-      if (!remaining) return 0;
+    Option<Result<size_t>> transfer(const PromiseContext &cx, _::PendingIo &pending, void *buf,
+                                    size_t len) {
+      if (!remaining) return Result<size_t>(ok, 0);
       size_t limit = len < remaining ? len : remaining;
       auto   n     = pending.read(cx, m_reader, buf, limit);
-      if (n && n.unwrap() > 0) remaining -= static_cast<size_t>(n.unwrap());
+      if (n && n.unwrap()) remaining -= *n.unwrap();
       return n;
     }
 

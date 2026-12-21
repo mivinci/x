@@ -6,6 +6,7 @@
  * udp_test.cpp — Tests for xpp::net::UdpSocket.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -89,9 +90,10 @@ TEST(UdpSocketTest, LoopbackSendRecv) {
   auto        send_p = client.send_to(msg, 9, server_addr.unwrap());
 
   auto recv_result = recv_p.await();
-  send_p.await();
+  EXPECT_EQ(send_p.await().unwrap(), 9u);
 
-  ASSERT_EQ(recv_result.first, 9);
+  ASSERT_TRUE(recv_result.is_ok());
+  ASSERT_EQ(recv_result.unwrap().first, 9u);
   EXPECT_EQ(std::memcmp(server_buf, "udp-hello", 9), 0);
 }
 
@@ -118,10 +120,42 @@ TEST(UdpSocketTest, RecvFromReturnsPeerAddr) {
   auto send_p = client.send_to("ping", 4, server_addr);
 
   auto recv_result = recv_p.await();
-  send_p.await();
+  EXPECT_EQ(send_p.await().unwrap(), 4u);
 
-  ASSERT_EQ(recv_result.first, 4);
-  EXPECT_EQ(recv_result.second, client_addr);
+  ASSERT_TRUE(recv_result.is_ok());
+  ASSERT_EQ(recv_result.unwrap().first, 4u);
+  EXPECT_EQ(recv_result.unwrap().second, client_addr);
+}
+
+TEST(UdpSocketTest, EmptyDatagramHasASenderAndPeekLeavesItQueued) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           socket  = UdpSocket::bind("127.0.0.1:0").await().unwrap();
+  auto           addr    = socket.local_addr().unwrap();
+  char           byte    = 'x';
+  auto           pending = socket.peek_from(&byte, 1);
+  ASSERT_EQ(socket.send_to(nullptr, 0, addr).await().unwrap(), 0u);
+  auto peeked = pending.await();
+  ASSERT_TRUE(peeked.is_ok());
+  EXPECT_EQ(peeked.unwrap().first, 0u);
+  EXPECT_EQ(peeked.unwrap().second, addr);
+  auto received = socket.recv_from(&byte, 1).await();
+  ASSERT_TRUE(received.is_ok());
+  EXPECT_EQ(received.unwrap(), peeked.unwrap());
+  EXPECT_EQ(byte, 'x');
+}
+
+TEST(UdpSocketTest, SendCapturesTheSyscallErrorBeforeAwait) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           socket         = UdpSocket::bind("127.0.0.1:0").await().unwrap();
+  char           payload[65536] = {};
+  auto           failed = socket.send_to(payload, sizeof(payload), socket.local_addr().unwrap());
+  errno                 = EINTR;
+  auto result           = failed.await();
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().raw_os_error(), EMSGSIZE);
+  EXPECT_EQ(result.unwrap_err().raw_xerrno(), xErrno_Ok);
 }
 
 /* ── Connected mode ────────────────────────────────────────────────── */
@@ -140,7 +174,7 @@ TEST(UdpSocketTest, ConnectAndRecvSend) {
   UdpSocket client = std::move(client_r).unwrap();
   ASSERT_TRUE(client.is_open());
 
-  client.connect(server.local_addr().unwrap());
+  ASSERT_EQ(client.connect(server.local_addr().unwrap()), xErrno_Ok);
   EXPECT_TRUE(client.peer_addr().is_some());
 
   // Send from client (connected) to server
@@ -150,9 +184,10 @@ TEST(UdpSocketTest, ConnectAndRecvSend) {
   auto recv_p = server.recv_from(server_buf, sizeof(server_buf));
 
   auto recv_result = recv_p.await();
-  send_p.await();
+  EXPECT_EQ(send_p.await().unwrap(), 5u);
 
-  ASSERT_EQ(recv_result.first, 5);
+  ASSERT_TRUE(recv_result.is_ok());
+  ASSERT_EQ(recv_result.unwrap().first, 5u);
   EXPECT_EQ(std::memcmp(server_buf, "hello", 5), 0);
 }
 
@@ -180,8 +215,9 @@ TEST(UdpSocketTest, MovePreservesConnectedPeer) {
   char buf[32];
   auto recv_p      = server.recv_from(buf, sizeof(buf));
   auto recv_result = recv_p.await();
-  send_p.await();
-  ASSERT_EQ(recv_result.first, 5);
+  EXPECT_EQ(send_p.await().unwrap(), 5u);
+  ASSERT_TRUE(recv_result.is_ok());
+  ASSERT_EQ(recv_result.unwrap().first, 5u);
   EXPECT_EQ(std::memcmp(buf, "moved", 5), 0);
 }
 
@@ -203,10 +239,12 @@ TEST(UdpSocketTest, PendingReadSurvivesMove) {
 
   UdpSocket moved(std::move(sock));
   auto      send_result = client.send_to("alive", 5, addr).await();
-  ASSERT_EQ(send_result, 5);
+  ASSERT_TRUE(send_result.is_ok());
+  ASSERT_EQ(send_result.unwrap(), 5u);
 
   auto result = pending.await();
-  ASSERT_EQ(result.first, 5);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_EQ(result.unwrap().first, 5u);
   EXPECT_EQ(std::memcmp(buf, "alive", 5), 0);
 }
 
@@ -225,8 +263,17 @@ TEST(UdpSocketTest, PendingReadSettlesOnClose) {
   moved.close();
 
   auto result = pending.await();
-  EXPECT_EQ(result.first, -1);
-  EXPECT_EQ(result.second, xpp::net::SocketAddr::unspecified());
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().raw_os_error(), EBADF);
+  EXPECT_EQ(moved.peek_from(buf, 1).await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_EQ(moved.send("x", 1).await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_TRUE(moved.readable().await().is_ok());
+  EXPECT_TRUE(moved.writable().await().is_ok());
+  errno        = EAGAIN;
+  auto attempt = moved.try_recv_from(buf, sizeof(buf));
+  EXPECT_EQ(errno, EBADF);
+  EXPECT_EQ(attempt.first, -1);
+  EXPECT_TRUE(attempt.second.is_none());
 }
 
 TEST(UdpSocketTest, PendingPeekSurvivesMoveAndLeavesTheDatagramQueued) {
@@ -238,14 +285,16 @@ TEST(UdpSocketTest, PendingPeekSurvivesMoveAndLeavesTheDatagramQueued) {
   auto           pending = socket.peek_from(&byte, 1);
   UdpSocket      moved(std::move(socket));
   EXPECT_THROW(moved.recv_from(&byte, 1).await(), std::logic_error);
-  ASSERT_EQ(peer.send_to("a", 1, moved.local_addr().unwrap()).await(), 1);
+  ASSERT_EQ(peer.send_to("a", 1, moved.local_addr().unwrap()).await().unwrap(), 1u);
   auto peeked = pending.await();
-  ASSERT_EQ(peeked.first, 1);
-  EXPECT_EQ(peeked.second, peer.local_addr().unwrap());
+  ASSERT_TRUE(peeked.is_ok());
+  ASSERT_EQ(peeked.unwrap().first, 1u);
+  EXPECT_EQ(peeked.unwrap().second, peer.local_addr().unwrap());
   EXPECT_EQ(byte, 'a');
   byte             = 0;
   auto recv_result = moved.recv_from(&byte, 1).await();
-  ASSERT_EQ(recv_result.first, 1);
+  ASSERT_TRUE(recv_result.is_ok());
+  ASSERT_EQ(recv_result.unwrap().first, 1u);
   EXPECT_EQ(byte, 'a');
 }
 
@@ -258,16 +307,16 @@ TEST(UdpSocketTest, ReplacingSocketCannotRedirectItsPendingRead) {
   socket.close();
   socket = UdpSocket::bind("127.0.0.1:0").await().unwrap();
   ASSERT_EQ(socket.try_send_to("x", 1, socket.local_addr().unwrap()), 1);
-  EXPECT_EQ(pending.await(), -1);
+  EXPECT_EQ(pending.await().unwrap_err().raw_os_error(), EBADF);
   EXPECT_EQ(byte, 0);
-  ASSERT_EQ(socket.recv(&byte, 1).await(), 1);
+  ASSERT_EQ(socket.recv(&byte, 1).await().unwrap(), 1u);
   EXPECT_EQ(byte, 'x');
 }
 
 TEST(UdpSocketTest, ShutdownCancelsReadEvenAfterReadinessWasDelivered) {
-  UdpSocket             socket;
-  xpp::Promise<ssize_t> pending;
-  char                  byte = 0;
+  UdpSocket                             socket;
+  xpp::Promise<xpp::io::Result<size_t>> pending;
+  char                                  byte = 0;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
@@ -369,6 +418,5 @@ TEST(UdpSocketTest, ReadableWritable) {
   UdpSocket sock = std::move(sock_r).unwrap();
 
   // Writable should be immediately ready for a fresh socket
-  sock.writable().await();
-  SUCCEED();
+  EXPECT_TRUE(sock.writable().await().is_ok());
 }

@@ -9,9 +9,8 @@
  * ::bind(), and AsyncFd. recv_from/send_to use the fast-path syscall
  * + EAGAIN readiness wait pattern (same as io::read/io::write).
  *
- * recv_from returns Promise<pair<ssize_t, SocketAddr>> — bytes read
- * + peer address. C++11 callers use std::tie; C++17 callers may use
- * structured bindings.
+ * recv_from and peek_from return the byte count and peer address together
+ * on success. A zero-length datagram still has a sender.
  *
  * C++11-compatible. Header-only.
  */
@@ -48,11 +47,11 @@ namespace net {
  * recv_from / send_to use the fast-path syscall + EAGAIN readiness wait
  * pattern. Destructor closes the fd.
  *
- * Buffer lifetime: `buf` pointers passed to recv_from / send_to must
- * remain valid until the returned Promise resolves.
+ * Keep borrowed buffers valid until the transfer completes or the caller
+ * drops the returned promise.
  *
  * Move-only. A pending operation follows the socket across moves. Explicit
- * close or destruction settles outstanding transfers with -1.
+ * close or destruction settles outstanding transfers with EBADF.
  * The moved-from socket is empty (is_open() == false).
  */
 class UdpSocket {
@@ -97,8 +96,9 @@ public:
     }
 
     UdpSocket socket(fd);
-    if (!socket.m_async.m_state->registered())
-      return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(xErrno_SysError)));
+    auto      rc = socket.m_async.m_state->registration_error;
+    if (rc != xErrno_Ok)
+      return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(rc)));
     return xpp::resolve(io::Result<UdpSocket>(xpp::ok, std::move(socket)));
   }
 
@@ -127,25 +127,19 @@ public:
     if (hp_r.is_err()) {
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, hp_r.unwrap_err()));
     }
-    if (!xEventLoopCurrent())
-      return xpp::resolve(
-        io::Result<UdpSocket>(xpp::err, io::Error::from_xerrno(xErrno_InvalidContext)));
-    return _::lookup_host_port(hp_r.unwrap()).then([](Vec<SocketAddr> addrs) {
-      if (addrs.empty()) {
-        return xpp::resolve(
-          io::Result<UdpSocket>(xpp::err, io::Error::from_kind(io::ErrorKind::HostNotFound)));
-      }
+    return _::lookup_host_port(hp_r.unwrap()).and_then([](Vec<SocketAddr> addrs) {
       return bind(addrs[0]);
     });
   }
 
-  Promise<std::pair<ssize_t, SocketAddr>> recv_from(void *buf, size_t len) {
+  Promise<io::Result<std::pair<size_t, SocketAddr>>> recv_from(void *buf, size_t len) {
     return receive_from(buf, len, 0);
   }
 
-  Promise<ssize_t> send_to(const void *buf, size_t len, SocketAddr target) {
-    return m_async.perform(
-      xEvent_Write, [buf, len, target](int fd) { return send_datagram(fd, buf, len, target); });
+  Promise<io::Result<size_t>> send_to(const void *buf, size_t len, SocketAddr target) {
+    return m_async.perform(xEvent_Write, buf, len, [target](int fd, const void *data, size_t size) {
+      return io::_::fd_result(send_datagram(fd, data, size, target));
+    });
   }
 
   /** @brief Close the socket and deregister from the event loop. */
@@ -186,31 +180,31 @@ public:
   }
 
   /** @brief Connected-mode recv. */
-  Promise<ssize_t> recv(void *buf, size_t len) {
-    return m_async.perform(xEvent_Read, [buf, len](int sock) { return ::recv(sock, buf, len, 0); });
+  Promise<io::Result<size_t>> recv(void *buf, size_t len) {
+    return m_async.perform(xEvent_Read, buf, len, [](int sock, void *data, size_t size) {
+      return io::_::fd_result(::recv(sock, data, size, 0));
+    });
   }
 
   /** @brief Connected-mode send. */
-  Promise<ssize_t> send(const void *buf, size_t len) {
-    return m_async.perform(xEvent_Write,
-                           [buf, len](int sock) { return ::send(sock, buf, len, 0); });
+  Promise<io::Result<size_t>> send(const void *buf, size_t len) {
+    return m_async.perform(xEvent_Write, buf, len, [](int sock, const void *data, size_t size) {
+      return io::_::fd_result(::send(sock, data, size, 0));
+    });
   }
 
   /** @brief Sync non-blocking recv. Returns -1/EAGAIN if no data. */
   ssize_t try_recv(void *buf, size_t len) {
-    if (!is_open()) return -1;
     return ::recv(fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking send. Returns -1/EAGAIN if buffer full. */
   ssize_t try_send(const void *buf, size_t len) {
-    if (!is_open()) return -1;
     return ::send(fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking recv_from. Returns -1/EAGAIN if no data. */
   std::pair<ssize_t, Option<SocketAddr>> try_recv_from(void *buf, size_t len) {
-    if (!is_open()) return std::make_pair(static_cast<ssize_t>(-1), none);
     struct sockaddr_storage ss;
     socklen_t               slen = sizeof(ss);
     ssize_t n = ::recvfrom(fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
@@ -221,24 +215,24 @@ public:
 
   /** @brief Sync non-blocking send_to. Returns -1/EAGAIN if buffer full. */
   ssize_t try_send_to(const void *buf, size_t len, SocketAddr target) {
-    if (!is_open()) return -1;
     return send_datagram(fd(), buf, len, target);
   }
 
-  Promise<std::pair<ssize_t, SocketAddr>> peek_from(void *buf, size_t len) {
+  Promise<io::Result<std::pair<size_t, SocketAddr>>> peek_from(void *buf, size_t len) {
     return receive_from(buf, len, MSG_PEEK);
   }
 
   /** @brief Read without consuming (connected mode). */
-  Promise<ssize_t> peek(void *buf, size_t len) {
-    return m_async.perform(xEvent_Read,
-                           [buf, len](int sock) { return ::recv(sock, buf, len, MSG_PEEK); });
+  Promise<io::Result<size_t>> peek(void *buf, size_t len) {
+    return m_async.perform(xEvent_Read, buf, len, [](int sock, void *data, size_t size) {
+      return io::_::fd_result(::recv(sock, data, size, MSG_PEEK));
+    });
   }
 
-  Promise<void> readable() {
+  Promise<io::Result<void>> readable() {
     return m_async.readable();
   }
-  Promise<void> writable() {
+  Promise<io::Result<void>> writable() {
     return m_async.writable();
   }
 
@@ -298,17 +292,20 @@ private:
     return ::sendto(sock, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
   }
 
-  Promise<std::pair<ssize_t, SocketAddr>> receive_from(void *buf, size_t len, int flags) {
-    auto receive = [buf, len, flags](int sock) {
-      struct sockaddr_storage ss;
-      socklen_t               slen    = sizeof(ss);
-      auto                   *sa      = reinterpret_cast<struct sockaddr *>(&ss);
-      ssize_t                 n       = ::recvfrom(sock, buf, len, flags, sa, &slen);
-      auto                    address = n < 0 ? none : SocketAddr::from_sockaddr(sa, slen);
-      return std::make_pair(n, std::move(address).unwrap_or(SocketAddr::unspecified()));
+  Promise<io::Result<std::pair<size_t, SocketAddr>>> receive_from(void *buf, size_t len,
+                                                                  int flags) {
+    using Datagram = std::pair<size_t, SocketAddr>;
+    auto receive   = [flags](int sock, void *data, size_t size) -> io::Result<Datagram> {
+      struct sockaddr_storage ss {};
+      socklen_t               slen = sizeof(ss);
+      auto                   *sa   = reinterpret_cast<struct sockaddr *>(&ss);
+      ssize_t                 n    = ::recvfrom(sock, data, size, flags, sa, &slen);
+      if (n < 0) return err(io::Error::from_errno(errno));
+      auto address = SocketAddr::from_sockaddr(sa, slen);
+      if (!address) return err(io::Error::from_errno(EAFNOSUPPORT));
+      return ok(std::make_pair(static_cast<size_t>(n), std::move(address).unwrap()));
     };
-    return m_async.perform(xEvent_Read, receive,
-                           std::make_pair(static_cast<ssize_t>(-1), SocketAddr::unspecified()));
+    return m_async.perform<Datagram>(xEvent_Read, buf, len, receive);
   }
 };
 

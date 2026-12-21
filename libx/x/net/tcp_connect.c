@@ -60,6 +60,7 @@ XDEF_STRUCT(xTcpConnector_) {
   /* Socket */
   xSocket sock;
   int     fd;
+  int     connect_error;
 
   /* Transport */
   xTransport transport;
@@ -125,9 +126,13 @@ static void connector_destroy(xTcpConnector_ *c) {
 }
 
 static void connector_fail(xTcpConnector_ *c, xErrno err) {
-  xTcpConnectFunc cb  = c->callback;
-  void           *arg = c->user_arg;
+  xTcpConnectFunc cb    = c->callback;
+  void           *arg   = c->user_arg;
+  int             saved = c->connect_error;
   connector_destroy(c);
+  /* Socket teardown can change errno. Only a failed connect or SO_ERROR
+   * query supplies a specific code to the completion callback. */
+  if (err == xErrno_SysError) errno = saved;
   cb(NULL, err, arg);
 }
 
@@ -255,6 +260,7 @@ static void connector_drive_handshake(xTcpConnector_ *c) {
 }
 
 static void connector_connected(xTcpConnector_ *c) {
+  c->connect_error = 0;
   if (c->conf.tls_ctx) {
     c->phase = xTcpConnectPhase_TlsHandshake;
     if (xTransportTlsClientInit(&c->transport, c->conf.tls_ctx, c->host, c->fd) < 0) {
@@ -287,6 +293,7 @@ static void connector_do_tcp_connect(xTcpConnector_ *c) {
       return;
     }
     if (errno == EINPROGRESS) return;
+    c->connect_error = errno;
     xSocketDestroy(c->sock);
     c->sock = NULL;
   }
@@ -303,7 +310,9 @@ static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg) {
 
   int       err = 0;
   socklen_t len = sizeof(err);
-  if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
+  if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
+  if (err != 0) {
+    c->connect_error = err;
     xSocketDestroy(sock);
     c->sock = NULL;
     connector_do_tcp_connect(c);

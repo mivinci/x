@@ -59,6 +59,13 @@ enum class ErrorKind : uint8_t {
   EndOfStream,       ///< EOF before the first byte of a nonempty read_exact.
   UnexpectedEof,     ///< EOF after a partial read_exact.
   WriteZero,         ///< A nonempty write made no progress.
+  NotFound,          ///< Path or file not found.
+  AlreadyExists,     ///< A file already exists at this path.
+  InvalidData,       ///< Bytes cannot be decoded as the requested type.
+  BadDescriptor,     ///< Closed or invalid file descriptor.
+  IsDirectory,       ///< A regular file was required.
+  NotDirectory,      ///< A path component is not a directory.
+  OutOfMemory,       ///< Allocation failed.
 };
 
 /** @brief Human-readable name of an ErrorKind. */
@@ -90,6 +97,20 @@ inline const char *error_kind_message(ErrorKind k) noexcept {
     return "unexpected end of stream";
   case ErrorKind::WriteZero:
     return "write made no progress";
+  case ErrorKind::NotFound:
+    return "not found";
+  case ErrorKind::AlreadyExists:
+    return "already exists";
+  case ErrorKind::InvalidData:
+    return "invalid data";
+  case ErrorKind::BadDescriptor:
+    return "bad file descriptor";
+  case ErrorKind::IsDirectory:
+    return "is a directory";
+  case ErrorKind::NotDirectory:
+    return "not a directory";
+  case ErrorKind::OutOfMemory:
+    return "out of memory";
   default:
     return "unknown error";
   }
@@ -98,10 +119,25 @@ inline const char *error_kind_message(ErrorKind k) noexcept {
 /** @brief Map an errno value to its closest ErrorKind. */
 inline ErrorKind error_kind_from_errno(int e) noexcept {
   switch (e) {
+  case ENOENT:
+    return ErrorKind::NotFound;
+  case EEXIST:
+    return ErrorKind::AlreadyExists;
+  case EINVAL:
+    return ErrorKind::InvalidInput;
+  case EBADF:
+    return ErrorKind::BadDescriptor;
+  case EISDIR:
+    return ErrorKind::IsDirectory;
+  case ENOTDIR:
+    return ErrorKind::NotDirectory;
+  case ENOMEM:
+    return ErrorKind::OutOfMemory;
   case EADDRINUSE:
     return ErrorKind::AddrInUse;
   case EADDRNOTAVAIL:
     return ErrorKind::AddrNotAvailable;
+  case EPERM:
   case EACCES:
     return ErrorKind::PermissionDenied;
   case ECONNREFUSED:
@@ -120,6 +156,10 @@ inline ErrorKind error_kind_from_errno(int e) noexcept {
 /** @brief Map a libx xErrno to its closest ErrorKind. */
 inline ErrorKind error_kind_from_xerrno(xErrno e) noexcept {
   switch (e) {
+  case xErrno_NotFound:
+    return ErrorKind::NotFound;
+  case xErrno_NoMemory:
+    return ErrorKind::OutOfMemory;
   case xErrno_InvalidArg:
   case xErrno_InvalidState:
     return ErrorKind::InvalidInput;
@@ -178,9 +218,9 @@ public:
   /** @brief Construct from an ErrorKind with no OS errno or xErrno. */
   explicit Error(ErrorKind kind) noexcept : m_code(_::encode_kind(kind)) {}
 
-  /** @brief Construct from an ErrorKind and an OS errno. */
+  /** @brief Use the supplied kind when the code is outside the OS errno range. */
   Error(ErrorKind kind, int os_errno) noexcept
-      : m_code(os_errno != 0 ? static_cast<int32_t>(os_errno) : _::encode_kind(kind)) {}
+      : m_code(_::is_errno(os_errno) ? os_errno : _::encode_kind(kind)) {}
 
   /** @brief Categorical kind of the error. */
   ErrorKind kind() const noexcept {
@@ -221,9 +261,9 @@ public:
     return error_kind_message(kind());
   }
 
-  /** @brief Construct an Error from an errno value (kind derived on demand). */
+  /** @brief Preserve a positive OS errno. Missing or invalid codes map to Other. */
   static Error from_errno(int e) noexcept {
-    return Error(e);
+    return Error(ErrorKind::Other, e);
   }
 
   /** @brief Construct an Error from an ErrorKind (no OS errno). */
@@ -233,11 +273,9 @@ public:
 
   /** @brief Construct an Error from a libx xErrno (preserves the xErrno value).
    *
-   *  xErrno_Ok (0) is treated as a no-error sentinel — produces an Error
-   *  indistinguishable from a zero-valued errno (raw_os_error() == 0,
-   *  kind() derived via error_kind_from_errno(0)). */
+   *  A missing code maps to Other, just like from_errno(0). */
   static Error from_xerrno(xErrno e) noexcept {
-    if (e == xErrno_Ok) return Error(0);  // encode as errno 0 (not bit-30 xerrno)
+    if (e == xErrno_Ok) return Error(ErrorKind::Other);
     return Error(Encoded{}, _::encode_xerrno(e));
   }
 
@@ -253,9 +291,6 @@ private:
 
   /** @brief Tag for constructing from a pre-encoded code. */
   struct Encoded {};
-
-  /** @brief Construct from a raw errno value (kind derived on demand). */
-  explicit Error(int errno_value) noexcept : m_code(static_cast<int32_t>(errno_value)) {}
 
   /** @brief Construct from a pre-encoded code (used by from_xerrno). */
   Error(Encoded, int32_t code) noexcept : m_code(code) {}

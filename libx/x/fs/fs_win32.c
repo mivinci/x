@@ -69,6 +69,7 @@ void fs_execute(xFsReq *r) {
   HANDLE h;
   BOOL   ok;
   DWORD  n;
+  r->os_error = 0;
 
   switch (r->op) {
   case xFsOpOpen: {

@@ -80,6 +80,45 @@ co_await tx2.send(10);
 auto v = co_await rx.recv();
 ```
 
+## Reserve capacity before building a message
+
+Use `reserve()` when building the next value is expensive. The first poll
+claims one slot or joins the same FIFO as `send()`. Use `try_reserve()`
+to decide immediately whether to start the work.
+
+```cpp
+auto ch = xpp::sync::mpsc::channel<xpp::Own<int>>(1);
+auto pending = ch.first.reserve();  // lazy
+auto result = pending.await();      // or co_await std::move(pending)
+if (result.is_ok()) {
+  auto permit = std::move(result).unwrap();
+  xpp::Own<int> value(new int(42));  // allocate after acquiring capacity
+  auto sent = permit.send(std::move(value));
+  if (sent.is_err()) {
+    // The channel closed. Recover ownership of the allocation.
+    value = std::move(sent).unwrap_err().value;
+  }
+}
+```
+
+A `SendPermit<T>` owns one slot. You can move it to another thread or
+hold it across a suspension. Dropping it or replacing it by move assignment
+returns its slot. A held permit leaves other slots usable. For example, on
+a channel of capacity two, a producer can hold one permit while another
+producer sends a value that the receiver can read immediately.
+
+The FIFO orders **capacity grants**. When a slot opens, the oldest queued
+writer owns it before being woken. New calls to `try_send()` and
+`try_reserve()` cannot take that slot. Cancelling a queued operation removes
+it from the FIFO. Cancelling after a grant passes the slot to the next
+writer. Messages take their position in the ring when sent, so two permits
+can send in either order.
+
+If a reservation races with `close()`, it can succeed just before close
+revokes the permit. Check the result of `permit.send(value)` to recover
+an unsent value. After `close()` returns, both reservation methods report
+`ReserveError::Closed`, even when the buffer is full.
+
 ## Unbounded channel — `.await()`
 
 ```cpp
@@ -113,7 +152,21 @@ auto v = co_await rx.recv();
 | -------- | --------- | ------------- |
 | `send(T)` | `Promise<void>` | Async send. Suspends when full; resolves after enqueue or if the channel closes. |
 | `try_send(T)` | `Result<Void, TrySendError<T>>` | Sync send. Fails with `Full` or `Closed`, preserving the value in the error. |
+| `reserve()` | `Promise<Result<SendPermit<T>, ReserveError>>` | Wait for a slot. Returns `ReserveError::Closed` if closed while waiting. |
+| `try_reserve()` | `Result<SendPermit<T>, ReserveError>` | Claim a slot immediately or return `ReserveError::Full` or `ReserveError::Closed`. |
 | `close()` | — | Explicitly close. Wakes all waiters; receiver can still drain buffered values. |
+
+### Bounded `SendPermit<T>`
+
+| Method | Returns | Description |
+| -------- | --------- | ------------- |
+| `send(value)` | `Result<Void, TrySendError<T>>` | Consume the permit and enqueue immediately. A closed channel or a spent or moved-from permit returns `TrySendError<T>::Closed` with the unsent value. |
+
+Pass `std::move(value)` for a move-only message. A permit covers capacity,
+so its send can never report `Full`. If moving into the ring throws, the
+exception propagates and the permit is spent. The ring frees the slot
+immediately if it can rewind the write. If a later write already owns the
+next position, the receiver frees the failed slot as it skips over it.
 
 ### Bounded `Receiver<T>`
 
@@ -159,15 +212,22 @@ auto v = co_await rx.recv();
   capacity frees. If the channel closes while `send()` is pending, it resolves
   without enqueuing the value. `try_send()` returns the original value in its
   error.
+- A permit and a pending `reserve()` keep the channel state alive. Dropping
+  the last `Sender` still closes the channel. Close revokes unused permits,
+  including grants whose tasks have yet to resume. The receiver can finish
+  while those permits are still held. A send already admitted to the ring
+  before close finishes publishing or rolling back before end of stream.
 - `T` must be move-constructible. Bounded channels store up to `cap` values;
   unbounded channels allocate one linked-list node per send. No copy is
   required.
 
 ## Thread safety
 
-- Bounded: fast-path send/receive are lock-free CAS on the ring state; the
-  channel mutex only appears on the full-buffer (suspended sender) path.
-- Multiple threads can `try_send` concurrently.
+- Bounded send, reserve and receive use atomic operations on the fast path.
+  The channel mutex protects the FIFO of waiting writers. A producer moves
+  its value into the ring after releasing that mutex.
+- Multiple threads can call `try_send()` and `try_reserve()` concurrently.
+  Transfer a permit by moving it to a single owner.
 - Unbounded: lock-free linked list. Multiple threads can `send` concurrently.
 - Both channel types allow one active receive. Creating a `recv()` promise
   is lazy. Its first poll takes the receive slot until completion or
@@ -212,8 +272,12 @@ int main() {
   auto pending = xpp::sync::mpsc::channel<int>(1);
   auto pending_tx = std::move(pending.first);
   auto pending_rx = std::move(pending.second);
-  auto blocked = pending_tx.send(10);
-  blocked.await();
+  auto slot = pending_tx.reserve().await();
+  assert(slot.is_ok());
+  auto full = pending_tx.try_reserve();
+  assert(full.is_err() && full.unwrap_err() == xpp::sync::mpsc::ReserveError::Full);
+  auto sent = slot.unwrap().send(10);
+  assert(sent.is_ok());
   auto got = pending_rx.recv().await();
   assert(got.is_some() && got.unwrap() == 10);
 

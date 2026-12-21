@@ -35,6 +35,12 @@
 
 namespace xpp {
 namespace sync {
+namespace mpsc {
+namespace _ {
+template <class T> struct Chan;
+}
+} // namespace mpsc
+
 namespace list {
 
 // ── Forward declarations ────────────────────────────────────────────
@@ -56,21 +62,22 @@ namespace _ {
  */
 template <class T> struct Core {
   struct Slot {
-    sys::_::Atomic<bool>  ready{false}; ///< Set by producer when write completes.
-    Option<T>             data;         ///< Empty slots need no default-constructed T.
+    sys::_::Atomic<bool> ready{false}; ///< Set by producer when write completes.
+    Option<T>            data;         ///< Empty slots need no default-constructed T.
   };
 
-  Own<void>               m_storage; ///< Original allocation before alignment.
-  Slot                   *m_buf;     ///< Pre-allocated slot array.
-  size_t                  m_cap;     ///< Maximum number of in-flight values.
-  sys::_::Atomic<size_t>  m_wpos{0}; ///< Next write position (CAS'd by producers).
-  // Closing and reserving a slot must be ordered by a single CAS. An
-  // admitted writer keeps the queue non-empty until its slot is read.
+  Own<void>              m_storage; ///< Original allocation before alignment.
+  Slot                  *m_buf;     ///< Pre-allocated slot array.
+  size_t                 m_cap;     ///< Maximum number of in-flight values.
+  sys::_::Atomic<size_t> m_wpos{0}; ///< Next write position (CAS'd by producers).
+  // A single CAS orders admission against close and the first queued
+  // writer. Both flags make a fresh producer's count >= capacity.
   static constexpr size_t Closed = size_t(1) << (std::numeric_limits<size_t>::digits - 1);
-  sys::_::Atomic<size_t>  m_count{0}; // reserved slots plus the closed bit
+  static constexpr size_t Queued = Closed >> 1;
+  sys::_::Atomic<size_t>  m_count{0};
 
   size_t count() const {
-    return m_count.load(std::memory_order_acquire) & ~Closed;
+    return m_count.load(std::memory_order_acquire) & ~(Closed | Queued);
   }
 
   /** @brief Allocate and default-construct `cap` slots. */
@@ -124,32 +131,8 @@ public:
    * ensures the consumer never observes a partially-written value.
    */
   bool try_push(T &value) {
-    // A failed push must never publish a phantom slot. In particular the
-    // consumer can drain the ring while several producers observe it full.
-    auto  *c     = m_core.get();
-    size_t count = c->m_count.load();
-    do {
-      if (count >= c->m_cap) return false;
-    } while (!c->m_count.compare_exchange_weak(count, count + 1));
-
-    size_t w   = c->m_wpos.fetch_add(1, std::memory_order_acq_rel);
-    size_t idx = w % c->m_cap;
-
-    auto &s = c->m_buf[idx];
-    try {
-      s.data = std::move(value);
-    } catch (...) {
-      // Rewind only while this is still the last reservation. A later
-      // producer may already have published the next slot. In that case
-      // publish an empty slot so the consumer can advance past this one.
-      size_t next = w + 1;
-      if (c->m_wpos.compare_exchange_strong(next, w))
-        c->m_count.fetch_sub(1);
-      else
-        s.ready.store(true, std::memory_order_release);
-      throw;
-    }
-    s.ready.store(true, std::memory_order_release);
+    if (!try_claim()) return false;
+    publish(value, [](bool) {});
     return true;
   }
 
@@ -173,9 +156,59 @@ public:
   }
 
 private:
+  friend struct mpsc::_::Chan<T>;
   template <class U> friend std::pair<Tx<U>, Rx<U>> channel(size_t cap);
   Arc<_::Core<T>>                                   m_core;
   explicit Tx(Arc<_::Core<T>> c) : m_core(std::move(c)) {}
+
+  // Claim capacity without choosing a position. Only the FIFO head may
+  // bypass Queued. A held permit cannot block publication by other writers.
+  bool try_claim(bool front = false) {
+    auto  *c     = m_core.get();
+    size_t mask  = front ? _::Core<T>::Queued : 0;
+    size_t count = c->m_count.load();
+    do {
+      if ((count & ~mask) >= c->m_cap) return false;
+    } while (!c->m_count.compare_exchange_weak(count, count + 1));
+    return true;
+  }
+
+  void set_queued() {
+    m_core->m_count.fetch_or(_::Core<T>::Queued);
+  }
+
+  void clear_queued() {
+    m_core->m_count.fetch_and(~_::Core<T>::Queued);
+  }
+
+  bool queued() const {
+    return (m_core->m_count.load() & _::Core<T>::Queued) != 0;
+  }
+
+  void release(size_t count = 1) {
+    m_core->m_count.fetch_sub(count);
+  }
+
+  template <class OnFailure> void publish(T &value, OnFailure on_failure) {
+    auto  *c = m_core.get();
+    size_t w = c->m_wpos.fetch_add(1, std::memory_order_acq_rel);
+    auto  &s = c->m_buf[w % c->m_cap];
+    try {
+      s.data = std::move(value);
+    } catch (...) {
+      // A later producer may already own the next position. In that case
+      // the reader releases this empty slot when it reaches it.
+      size_t     next    = w + 1;
+      const bool rewound = c->m_wpos.compare_exchange_strong(next, w);
+      if (rewound)
+        release();
+      else
+        s.ready.store(true, std::memory_order_release);
+      on_failure(rewound);
+      throw;
+    }
+    s.ready.store(true, std::memory_order_release);
+  }
 };
 
 // ── Bounded Rx (single-consumer receiver) ───────────────────────────
@@ -258,6 +291,7 @@ private:
  */
 template <class T> std::pair<Tx<T>, Rx<T>> channel(size_t cap) {
   XPP_ASSERT(cap > 0 && cap < _::Core<T>::Closed, "invalid bounded channel capacity");
+  if (cap >= _::Core<T>::Queued) throw std::bad_array_new_length();
   auto core = Arc<_::Core<T>>::make(cap);
   return {Tx<T>(core), Rx<T>(std::move(core))};
 }

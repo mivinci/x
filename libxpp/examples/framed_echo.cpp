@@ -59,12 +59,9 @@ struct Session {
 #else
     return xpp::io::read_exact(stream, &header, sizeof(header)).then([this](Transfer prefix) {
       if (!complete(prefix, true)) return xpp::resolve(false);
-      return read_payload().then([this](Transfer payload) {
-        if (!complete(payload)) return xpp::resolve(false);
-        return xpp::io::write_all(stream, frame.data(), frame.len()).then([](Transfer sent) {
-          return complete(sent);
-        });
-      });
+      return read_payload()
+        .and_then([this] { return xpp::io::write_all(stream, frame.data(), frame.len()); })
+        .then([](Transfer sent) { return complete(sent); });
     });
 #endif
   }
@@ -85,15 +82,19 @@ int main(int argc, char **argv) {
   auto listener = example::listen(argc == 2 ? argv[1] : "0");
   if (listener.is_err()) return example::fail(listener.unwrap_err().message());
 
+  using Peer     = std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>;
+  int  status    = 0;
   auto accepting = xpp::repeat_while([&] {
-    return listener.unwrap().accept().then(
-      [](std::pair<xpp::net::TcpStream, xpp::net::SocketAddr> peer) {
-        if (!peer.first.is_open()) return false;
-        xpp::spawn(xpp::repeat_while(Session(std::move(peer.first))));
-        return true;
-      });
+    return listener.unwrap().accept().then([&](xpp::io::Result<Peer> peer) {
+      if (!peer) {
+        status = example::fail(peer.unwrap_err().message());
+        return false;
+      }
+      xpp::spawn(xpp::repeat_while(Session(std::move(peer->first))));
+      return true;
+    });
   });
   // The race drops the pending accept. Loop teardown cancels remaining sessions.
   xpp::race(stop.wait(), std::move(accepting)).await();
-  return 0;
+  return status;
 }

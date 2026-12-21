@@ -76,7 +76,7 @@ TEST(EvilServerTest, MovesKeepConnectionsAndReleaseThePreviousListener) {
   EXPECT_EQ(target.port(), port);
   auto closed = timeout(2000, old.read(&byte, 1)).await();
   ASSERT_TRUE(closed);
-  EXPECT_LE(closed.unwrap(), 0);
+  EXPECT_TRUE(closed.unwrap().is_err() || *closed.unwrap() == 0);
 
   ASSERT_TRUE(io::write_all(peer, "\r\n", 2).await().is_ok());
   const char expected[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhel";
@@ -84,7 +84,7 @@ TEST(EvilServerTest, MovesKeepConnectionsAndReleaseThePreviousListener) {
   auto       read = timeout(2000, io::read_exact(peer, received, sizeof(received))).await();
   ASSERT_TRUE(read && read.unwrap().is_ok());
   EXPECT_EQ(std::memcmp(received, expected, sizeof(received)), 0);
-  EXPECT_EQ(peer.read(&byte, 1).await(), 0);
+  EXPECT_EQ(peer.read(&byte, 1).await().unwrap(), 0);
 
   auto client = Client::builder().build().unwrap();
   auto next   = client.get(test::url_for(target.port())).await();

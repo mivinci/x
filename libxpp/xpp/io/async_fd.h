@@ -24,6 +24,7 @@
 
 #include <xpp/arc.h>
 #include <xpp/io/async_fd_adapter.h>
+#include <xpp/io/error.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
 
@@ -63,19 +64,18 @@ inline int set_nonblocking(int fd) noexcept {
  * independent. Dropping a pending Promise releases its slot for a later
  * waiter.
  *
- * A failed registration makes waits and operations reject with
- * std::runtime_error (adopted-socket setup failure throws during
- * construction). A new operation on another loop rejects with std::logic_error.
+ * Registration and syscall failures resolve with an io::Error.
+ * A new operation on another loop rejects with std::logic_error.
  * If a pending syscall still requires this loop, a synchronous caller on the
  * same thread can retry the named promise after restoring its WaitScope.
  *
  * Construct, use and destroy this wrapper on its owner loop's thread. close()
- * resolves pending and future waits. With own == true, close() and the
- * destructor call ::close(fd). With own == false (the default), the caller
- * keeps ownership: a borrowed descriptor must stay open until the
- * registration is closed. Moves preserve the registration; a moved-from
- * wrapper is closed (fd() == -1). Destroying the owning loop rejects
- * outstanding waits with xpp::TaskCancelled.
+ * resolves pending and future waits with Ok and transfers with EBADF.
+ * With own == true, close() and the destructor call ::close(fd). With
+ * own == false (the default), the caller must keep the borrowed descriptor
+ * open until the registration is closed. Moves preserve the registration.
+ * A moved-from wrapper is closed (fd() == -1). Destroying the owning loop
+ * rejects outstanding waits and transfers with xpp::TaskCancelled.
  */
 class AsyncFd {
 public:
@@ -115,8 +115,8 @@ public:
    * A second pending read-direction wait or direct read rejects with
    * std::logic_error without replacing the first; writable() is independent.
    */
-  Promise<void> readable() const {
-    return m_state ? m_state->wait(xEvent_Read) : xpp::resolve();
+  Promise<Result<void>> readable() const {
+    return m_state ? m_state->wait(xEvent_Read) : xpp::resolve(Result<void>(ok));
   }
 
   /**
@@ -126,8 +126,8 @@ public:
    * A second pending write-direction wait or direct write rejects with
    * std::logic_error without replacing the first; readable() is independent.
    */
-  Promise<void> writable() const {
-    return m_state ? m_state->wait(xEvent_Write) : xpp::resolve();
+  Promise<Result<void>> writable() const {
+    return m_state ? m_state->wait(xEvent_Write) : xpp::resolve(Result<void>(ok));
   }
 
   /**
@@ -152,8 +152,8 @@ public:
 private:
   friend class net::TcpStream;
   friend class net::UdpSocket;
-  friend Promise<ssize_t> read(AsyncFd &, void *, size_t);
-  friend Promise<ssize_t> write(AsyncFd &, const void *, size_t);
+  friend Promise<Result<size_t>> read(AsyncFd &, void *, size_t);
+  friend Promise<Result<size_t>> write(AsyncFd &, const void *, size_t);
 
   // Reuse the existing backend registration. Its owner releases the
   // transport and then the socket on either close or loop shutdown.
@@ -162,28 +162,36 @@ private:
 
   // A closed wrapper resolves failure without calling fn. A busy slot rejects
   // without replacing the pending waiter or operation in that direction.
-  template <class Func, class T = ssize_t>
-  Promise<T> perform(xEventMask direction, Func fn, T failure = -1) const {
-    using Operation = _::FdOperation<T, Func>;
-    if (is_closed()) return xpp::resolve(std::move(failure));
+  template <class T = size_t, class Pointer, class Func>
+  Promise<Result<T>> perform(xEventMask direction, Pointer buf, size_t len, Func fn) const {
+    if (is_closed()) return xpp::resolve(Result<T>(err, Error::from_errno(EBADF)));
     auto error = m_state->check<T>(direction);
     if (error) return error;
-    auto result = Operation::attempt(fd(), fn);
+    if (!buf && len) return xpp::resolve(Result<T>(err, Error(ErrorKind::InvalidInput)));
+
+    // Keep zero-length transfers on the syscall path for empty datagrams.
+    auto transfer   = [buf, len, fn](int fd) { return fn(fd, buf, len); };
+    using Operation = _::FdOperation<T, decltype(transfer)>;
+    auto result     = Operation::attempt(fd(), transfer);
     if (result) return xpp::resolve(std::move(result).unwrap());
-    return _::operation<T, Operation>(m_state, direction, std::move(fn), std::move(failure));
+    return _::operation<Result<T>, Operation>(m_state, direction, std::move(transfer));
   }
 
   Arc<_::AsyncFdState> m_state;
 };
 
 /// Async read: try ::read immediately; on EAGAIN wait for readability and retry.
-inline Promise<ssize_t> read(AsyncFd &io, void *buf, size_t len) {
-  return io.perform(xEvent_Read, [buf, len](int fd) { return ::read(fd, buf, len); });
+inline Promise<Result<size_t>> read(AsyncFd &io, void *buf, size_t len) {
+  return io.perform(xEvent_Read, buf, len, [](int fd, void *data, size_t size) {
+    return _::fd_result(::read(fd, data, size));
+  });
 }
 
 /// Async write: try ::write immediately; on EAGAIN wait for writability and retry.
-inline Promise<ssize_t> write(AsyncFd &io, const void *buf, size_t len) {
-  return io.perform(xEvent_Write, [buf, len](int fd) { return ::write(fd, buf, len); });
+inline Promise<Result<size_t>> write(AsyncFd &io, const void *buf, size_t len) {
+  return io.perform(xEvent_Write, buf, len, [](int fd, const void *data, size_t size) {
+    return _::fd_result(::write(fd, data, size));
+  });
 }
 
 } // namespace io

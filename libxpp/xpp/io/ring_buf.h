@@ -12,8 +12,6 @@
 #ifndef XPP_IO_RING_BUF_H
 #define XPP_IO_RING_BUF_H
 
-#include <sys/types.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +19,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/io/error.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
 #include <xpp/vec.h>
@@ -63,7 +62,7 @@ struct RingBuf {
 
 // Keep the registration until the scheduled poll has taken the bytes
 // or space. A second operation cannot replace the first one's waker.
-template <class Owner> struct PipeOperation : xpp::_::PromiseNode<ssize_t>, RingBuf::Waiter {
+template <class Owner> struct PipeOperation : xpp::_::PromiseNode<Result<size_t>>, RingBuf::Waiter {
   PipeOperation(const Arc<Owner> &owner, RingBuf &ring, RingBuf::Waiter *&slot)
       : owner(owner), ring(ring), slot(slot) {}
 
@@ -71,7 +70,7 @@ template <class Owner> struct PipeOperation : xpp::_::PromiseNode<ssize_t>, Ring
     if (slot == this) slot = nullptr;
   }
 
-  Option<ssize_t> poll(const PromiseContext &cx) final {
+  Option<Result<size_t>> poll(const PromiseContext &cx) final {
     if (slot && slot != this) throw std::logic_error("pipe already has a waiter in this direction");
     auto result = transfer();
     if (result) {
@@ -84,25 +83,27 @@ template <class Owner> struct PipeOperation : xpp::_::PromiseNode<ssize_t>, Ring
     return result;
   }
 
-  virtual Option<ssize_t> transfer() = 0;
-  Arc<Owner>              owner;
-  RingBuf                &ring;
-  RingBuf::Waiter       *&slot;
+  virtual Option<Result<size_t>> transfer() = 0;
+  Arc<Owner>                     owner;
+  RingBuf                       &ring;
+  RingBuf::Waiter              *&slot;
 };
 
 template <class Owner> struct PipeRead final : PipeOperation<Owner> {
   PipeRead(const Arc<Owner> &owner, RingBuf &ring, void *dst, size_t len)
       : PipeOperation<Owner>(owner, ring, ring.reader), dst(dst), len(len) {}
 
-  Option<ssize_t> transfer() override {
+  Option<Result<size_t>> transfer() override {
     auto &ring = this->ring;
+    if (!len) return Result<size_t>(ok, 0);
+    if (!dst) return Result<size_t>(err, Error(ErrorKind::InvalidInput));
     if (!ring.count) {
-      if (ring.closed) return 0;
+      if (ring.closed) return Result<size_t>(ok, 0);
       return none;
     }
-    size_t n = ring.do_read(dst, len);
+    auto result = Result<size_t>(ok, ring.do_read(dst, len));
     if (ring.writer) ring.writer->wake();
-    return static_cast<ssize_t>(n);
+    return result;
   }
 
   void  *dst;
@@ -113,14 +114,16 @@ template <class Owner> struct PipeWrite final : PipeOperation<Owner> {
   PipeWrite(const Arc<Owner> &owner, RingBuf &ring, const void *src, size_t len)
       : PipeOperation<Owner>(owner, ring, ring.writer), src(src), len(len) {}
 
-  Option<ssize_t> transfer() override {
+  Option<Result<size_t>> transfer() override {
     auto &ring = this->ring;
-    if (ring.closed) return -1;
+    if (!len) return Result<size_t>(ok, 0);
+    if (!src) return Result<size_t>(err, Error(ErrorKind::InvalidInput));
+    if (ring.closed) return Result<size_t>(err, Error(ErrorKind::BrokenPipe));
     size_t available = ring.buf.len() - ring.count;
     if (!available) return none;
-    size_t n = ring.do_write(src, len < available ? len : available);
+    auto result = Result<size_t>(ok, ring.do_write(src, len < available ? len : available));
     if (ring.reader) ring.reader->wake();
-    return static_cast<ssize_t>(n);
+    return result;
   }
 
   const void *src;

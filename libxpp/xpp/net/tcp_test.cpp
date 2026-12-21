@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -33,7 +34,7 @@ using xpp::net::SocketAddrV6;
 using xpp::net::TcpListener;
 using xpp::net::TcpStream;
 
-using Accepted = std::pair<TcpStream, SocketAddr>;
+using Accepted = xpp::io::Result<std::pair<TcpStream, SocketAddr>>;
 
 /* ── TcpStream ──────────────────────────────────────────────────────── */
 
@@ -41,10 +42,26 @@ TEST(TcpConnTest, ConnectFailure) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  // Port 1 on loopback: ECONNREFUSED (no listener, port < 1024 needs root)
-  auto result = TcpStream::connect("127.0.0.1:1").await();
+  // A bound but idle socket can time out on macOS. Close a listener first.
+  auto listener = TcpListener::bind("127.0.0.1:0").await();
+  ASSERT_TRUE(listener.is_ok());
+  auto addr   = listener->local_addr().unwrap();
+  *listener   = TcpListener{};
+  auto result = TcpStream::connect(addr).await();
   ASSERT_TRUE(result.is_err());
-  EXPECT_NE(result.unwrap_err().kind(), xpp::io::ErrorKind::TimedOut);
+  EXPECT_EQ(result.unwrap_err().kind(), xpp::io::ErrorKind::ConnectionRefused);
+  EXPECT_EQ(result.unwrap_err().raw_os_error(), ECONNREFUSED);
+}
+
+TEST(TcpListenerTest, DuplicateBindPreservesOsError) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           first = TcpListener::bind("127.0.0.1:0").await();
+  ASSERT_TRUE(first.is_ok());
+  auto second = TcpListener::bind(first->local_addr().unwrap()).await();
+  ASSERT_TRUE(second.is_err());
+  EXPECT_EQ(second.unwrap_err().kind(), xpp::io::ErrorKind::AddrInUse);
+  EXPECT_EQ(second.unwrap_err().raw_os_error(), EADDRINUSE);
 }
 
 TEST(TcpConnTest, InvalidTlsContextRejectsBeforeOpeningAPlainConnection) {
@@ -78,8 +95,9 @@ TEST(TcpConnTest, ConnectAndSendRecv) {
 
   auto peers =
     xpp::all(listener.accept(), TcpStream::connect(listener.local_addr().unwrap())).await();
+  ASSERT_TRUE(std::get<0>(peers).is_ok());
   ASSERT_TRUE(std::get<1>(peers).is_ok());
-  auto server_conn = std::move(std::get<0>(peers).first);
+  auto server_conn = std::move(std::get<0>(peers).unwrap().first);
   auto client_conn = std::move(std::get<1>(peers)).unwrap();
   ASSERT_TRUE(server_conn.is_open());
   ASSERT_TRUE(client_conn.is_open());
@@ -89,21 +107,25 @@ TEST(TcpConnTest, ConnectAndSendRecv) {
   const char *msg = "hello";
 
   // Client send
-  ssize_t sent = client_conn.write(msg, 5).await();
-  EXPECT_EQ(sent, 5);
+  auto sent = client_conn.write(msg, 5).await();
+  ASSERT_TRUE(sent.is_ok());
+  EXPECT_EQ(sent.unwrap(), 5u);
 
   // Server recv
-  ssize_t recvd = server_conn.read(server_buf, sizeof(server_buf)).await();
-  ASSERT_EQ(recvd, 5);
+  auto recvd = server_conn.read(server_buf, sizeof(server_buf)).await();
+  ASSERT_TRUE(recvd.is_ok());
+  ASSERT_EQ(recvd.unwrap(), 5u);
   EXPECT_EQ(std::memcmp(server_buf, msg, 5), 0);
 
   // Server echo back
-  ssize_t echoed = server_conn.write(server_buf, static_cast<size_t>(recvd)).await();
-  EXPECT_EQ(echoed, 5);
+  auto echoed = server_conn.write(server_buf, recvd.unwrap()).await();
+  ASSERT_TRUE(echoed.is_ok());
+  EXPECT_EQ(echoed.unwrap(), 5u);
 
   // Client recv echo
-  ssize_t echoed_recvd = client_conn.read(client_buf, sizeof(client_buf)).await();
-  ASSERT_EQ(echoed_recvd, 5);
+  auto echoed_recvd = client_conn.read(client_buf, sizeof(client_buf)).await();
+  ASSERT_TRUE(echoed_recvd.is_ok());
+  ASSERT_EQ(echoed_recvd.unwrap(), 5u);
   EXPECT_EQ(std::memcmp(client_buf, msg, 5), 0);
 }
 
@@ -117,35 +139,35 @@ TEST(TcpConnTest, PendingReadUsesTheConnectedSocketRegistration) {
   auto connected = TcpStream::connect(listener.local_addr().unwrap()).await();
   ASSERT_TRUE(connected.is_ok());
   auto client  = std::move(connected).unwrap();
-  auto server  = accepted.await();
+  auto server  = accepted.await().unwrap();
   char byte    = 0;
   auto pending = server.first.read(&byte, 1);
-  EXPECT_EQ(client.write("a", 1).await(), 1);
-  ASSERT_EQ(pending.await(), 1);
+  EXPECT_EQ(client.write("a", 1).await().unwrap(), 1u);
+  ASSERT_EQ(pending.await().unwrap(), 1u);
   EXPECT_EQ(byte, 'a');
   auto reply = client.read(&byte, 1);
-  EXPECT_EQ(server.first.write("b", 1).await(), 1);
-  ASSERT_EQ(reply.await(), 1);
+  EXPECT_EQ(server.first.write("b", 1).await().unwrap(), 1u);
+  ASSERT_EQ(reply.await().unwrap(), 1u);
   EXPECT_EQ(byte, 'b');
 }
 
 TEST(TcpConnTest, MovedConnectionKeepsPendingPeekAndCancelsReadOnLoopShutdown) {
-  TcpStream             server;
-  TcpStream             client;
-  xpp::Promise<ssize_t> pending;
-  char                  byte = 0;
+  TcpStream                             server;
+  TcpStream                             client;
+  xpp::Promise<xpp::io::Result<size_t>> pending;
+  char                                  byte = 0;
   {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     auto           listener = TcpListener::bind("127.0.0.1:0").await().unwrap();
     auto           accepted = listener.accept();
     client                  = TcpStream::connect(listener.local_addr().unwrap()).await().unwrap();
-    auto peer               = accepted.await();
+    auto peer               = accepted.await().unwrap();
     auto peek               = peer.first.peek(&byte, 1);
     server                  = std::move(peer.first);
     EXPECT_FALSE(peer.first.is_open());
     ASSERT_EQ(client.try_write("p", 1), 1);
-    ASSERT_EQ(peek.await(), 1);
+    ASSERT_EQ(peek.await().unwrap(), 1u);
     EXPECT_EQ(byte, 'p');
     ASSERT_EQ(server.try_read(&byte, 1), 1);
     pending = server.read(&byte, 1);
@@ -153,8 +175,30 @@ TEST(TcpConnTest, MovedConnectionKeepsPendingPeekAndCancelsReadOnLoopShutdown) {
   EXPECT_FALSE(server.is_open());
   EXPECT_FALSE(client.is_open());
   EXPECT_THROW(pending.await(), xpp::TaskCancelled);
-  EXPECT_EQ(server.try_read(&byte, 1), -1);
-  EXPECT_EQ(client.write("z", 1).await(), -1);
+  errno      = EAGAIN;
+  auto count = server.try_read(&byte, 1);
+  EXPECT_EQ(errno, EBADF);
+  EXPECT_EQ(count, -1);
+  EXPECT_EQ(client.write("z", 1).await().unwrap_err().raw_os_error(), EBADF);
+}
+
+TEST(TcpConnTest, CloseAfterReadinessFailsTheTransferWithoutRetrying) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           listener = TcpListener::bind("127.0.0.1:0").await().unwrap();
+  auto           incoming = listener.accept();
+  auto           client   = TcpStream::connect(listener.local_addr().unwrap()).await().unwrap();
+  auto           server   = incoming.await().unwrap().first;
+  char           byte     = 0;
+  auto           pending  = server.read(&byte, 1);
+  ASSERT_EQ(client.try_write("x", 1), 1);
+  loop.run(xpp::RunMode::NoWait);
+  server.close();
+  EXPECT_EQ(pending.await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_EQ(byte, 0);
+  EXPECT_EQ(server.peek(&byte, 1).await().unwrap_err().raw_os_error(), EBADF);
+  EXPECT_TRUE(server.readable().await().is_ok());
+  EXPECT_TRUE(server.writable().await().is_ok());
 }
 
 TEST(TcpConnTest, PeerAndLocalAddr) {
@@ -167,7 +211,10 @@ TEST(TcpConnTest, PeerAndLocalAddr) {
   ASSERT_TRUE(listener.is_open());
 
   xpp::Option<SocketAddr> server_peer;
-  auto accept_p = listener.accept().then([&server_peer](Accepted p) { server_peer = p.second; });
+  auto                    accept_p = listener.accept().then([&server_peer](Accepted result) {
+    ASSERT_TRUE(result.is_ok());
+    server_peer = result.unwrap().second;
+  });
 
   TcpStream client;
   auto      connect_p = TcpStream::connect(listener.local_addr().unwrap())
@@ -214,7 +261,7 @@ TEST(TcpConnTest, ConnectsIpv6SocketAddrOverLoopback) {
   int peer = ::accept(fd, nullptr, nullptr);
   ASSERT_GE(peer, 0);
   auto client = std::move(connected).unwrap();
-  ASSERT_EQ(client.write("ipv6", 4).await(), 4);
+  ASSERT_EQ(client.write("ipv6", 4).await().unwrap(), 4u);
   char buf[4] = {};
   ASSERT_EQ(::recv(peer, buf, sizeof(buf), 0), 4);
   EXPECT_EQ(std::memcmp(buf, "ipv6", 4), 0);
@@ -223,6 +270,19 @@ TEST(TcpConnTest, ConnectsIpv6SocketAddrOverLoopback) {
 }
 
 /* ── TcpListener ──────────────────────────────────────────────────── */
+
+TEST(TcpListenerTest, ClosedAcceptReturnsBadDescriptorAndWrongLoopIsALogicError) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto           original = TcpListener::bind("127.0.0.1:0").await().unwrap();
+  TcpListener    listener(std::move(original));
+  auto           closed = original.accept().await();
+  ASSERT_TRUE(closed.is_err());
+  EXPECT_EQ(closed.unwrap_err().raw_os_error(), EBADF);
+  xpp::EventLoop other;
+  xpp::WaitScope nested(other);
+  EXPECT_THROW(listener.accept().await(), std::logic_error);
+}
 
 TEST(TcpListenerTest, BindAndAccept) {
   xpp::EventLoop loop;
@@ -234,7 +294,10 @@ TEST(TcpListenerTest, BindAndAccept) {
   ASSERT_TRUE(listener.is_open());
 
   bool accepted = false;
-  auto accept_p = listener.accept().then([&accepted](Accepted p) { accepted = p.first.is_open(); });
+  auto accept_p = listener.accept().then([&accepted](Accepted result) {
+    ASSERT_TRUE(result.is_ok());
+    accepted = result.unwrap().first.is_open();
+  });
 
   auto connect_p = TcpStream::connect(listener.local_addr().unwrap()).discard();
 
@@ -258,11 +321,11 @@ TEST(TcpListenerTest, BindSocketAddrUsesNumericText) {
   auto accepted  = listener.accept();
   auto connected = TcpStream::connect(listener.local_addr().unwrap()).await();
   ASSERT_TRUE(connected.is_ok());
-  auto peer = accepted.await();
+  auto peer = accepted.await().unwrap();
   ASSERT_TRUE(peer.first.is_open());
-  ASSERT_EQ(connected.unwrap().write("v4-addr", 7).await(), 7);
+  ASSERT_EQ(connected.unwrap().write("v4-addr", 7).await().unwrap(), 7u);
   char buf[7] = {};
-  ASSERT_EQ(peer.first.read(buf, sizeof(buf)).await(), 7);
+  ASSERT_EQ(peer.first.read(buf, sizeof(buf)).await().unwrap(), 7u);
   EXPECT_EQ(std::memcmp(buf, "v4-addr", 7), 0);
 }
 
@@ -287,14 +350,18 @@ TEST(TcpListenerTest, SequentialAccept) {
   int accept_count = 0;
 
   // First accept + connect
-  auto p1 = listener.accept().then([&accept_count](Accepted) { accept_count++; });
+  auto count_accept = [&accept_count](Accepted result) {
+    ASSERT_TRUE(result.is_ok());
+    ++accept_count;
+  };
+  auto p1 = listener.accept().then(count_accept);
   auto c1 = TcpStream::connect(listener.local_addr().unwrap());
   c1.discard().await();
   p1.await();
   ASSERT_EQ(accept_count, 1);
 
   // Second accept + connect
-  auto p2 = listener.accept().then([&accept_count](Accepted) { accept_count++; });
+  auto p2 = listener.accept().then(count_accept);
   auto c2 = TcpStream::connect(listener.local_addr().unwrap());
   c2.discard().await();
   p2.await();
@@ -330,7 +397,7 @@ TEST(TcpListenerTest, MovesKeepTheFirstAcceptAndPreserveTheHostnamePort) {
   EXPECT_THROW(moved.accept().await(), std::logic_error);
   auto client = TcpStream::connect(address).await();
   ASSERT_TRUE(client.is_ok());
-  EXPECT_TRUE(first.await().first.is_open());
+  EXPECT_TRUE(first.await().unwrap().first.is_open());
 }
 
 TEST(TcpListenerTest, ConcurrentAcceptRejectsSecondWithoutReplacingFirst) {
@@ -347,7 +414,8 @@ TEST(TcpListenerTest, ConcurrentAcceptRejectsSecondWithoutReplacingFirst) {
   auto client = TcpStream::connect(listener.local_addr().unwrap()).await();
   ASSERT_TRUE(client.is_ok());
   auto accepted = first.await();
-  EXPECT_TRUE(accepted.first.is_open());
+  ASSERT_TRUE(accepted.is_ok());
+  EXPECT_TRUE(accepted.unwrap().first.is_open());
 }
 
 TEST(TcpListenerTest, DroppedAcceptCanBeReplacedAndDestructionCancelsTheReplacement) {
@@ -362,7 +430,8 @@ TEST(TcpListenerTest, DroppedAcceptCanBeReplacedAndDestructionCancelsTheReplacem
   auto connected = TcpStream::connect(listener.local_addr().unwrap()).await();
   ASSERT_TRUE(connected.is_ok());
   auto accepted = waiting.await();
-  EXPECT_TRUE(accepted.first.is_open());
+  ASSERT_TRUE(accepted.is_ok());
+  EXPECT_TRUE(accepted.unwrap().first.is_open());
 
   auto cancelled = listener.accept();
   listener       = TcpListener();
@@ -378,11 +447,12 @@ TEST(TcpListenerTest, DroppingAcceptLeavesTheNextConnectionInTheBacklog) {
   auto client              = TcpStream::connect(listener.local_addr().unwrap()).await().unwrap();
   loop.run(xpp::RunMode::NoWait);
   auto accepted = xpp::race(listener.accept(), xpp::after(2000).then([] {
-                    return std::make_pair(TcpStream(), SocketAddr::unspecified());
+                    return Accepted(xpp::err, xpp::io::Error(xpp::io::ErrorKind::TimedOut));
                   }))
                     .await();
-  ASSERT_TRUE(accepted.first.is_open());
-  EXPECT_EQ(accepted.second.port(), client.local_addr().unwrap().port());
+  ASSERT_TRUE(accepted.is_ok());
+  ASSERT_TRUE(accepted.unwrap().first.is_open());
+  EXPECT_EQ(accepted.unwrap().second.port(), client.local_addr().unwrap().port());
 }
 
 TEST(TcpConnTest, LoopShutdownCancelsPendingConnectAndAccept) {

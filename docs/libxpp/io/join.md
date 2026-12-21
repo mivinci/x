@@ -2,115 +2,122 @@
 
 ## Introduction
 
-`xpp::io::join(reader, writer)` combines a reader and writer into a single type. In C++20 the template parameters are constrained by `AsyncReader` and `AsyncWriter`; C++11 builds use duck typing. It is useful when you have separate read/write halves or need a single handle that exposes both directions.
+`xpp::io::join(reader, writer)` combines two endpoints into a single
+`Join<R, W>`. Reads go to `reader`. Writes, flushes and closes go to
+`writer`. The two endpoints can belong to the same [simplex](simplex.md)
+pipe or to completely independent streams.
 
-`Join<R, W>` moves the reader and writer into its own members and is move-only. Its forwarding methods do not add lifetime protection beyond what the wrapped types provide, so keep the `Join` object alive and unmoved until every returned promise completes or is destroyed. Buffers passed to read/write are borrowed for the same period. `flush()` and `close()` are forwarded only to the writer; they require the writer type to provide those methods (the C++20 `AsyncWriter` constraint only checks `write`). Use `.await()` from the top-level stack or an independent `xpp::fiber`. Inside an ordinary `spawn` task, `.then()` callback, or event callback, return or chain the promise. Inside a C++20 coroutine, use `co_await`. A synchronous `.await()` in any of those async contexts throws `xpp::BlockingAwaitError`.
+## Combine the ends of a pipe — `.await()`
 
-## Example — `.await()`
+Both ends share one buffer, so the joined stream reads back its own writes.
+The message fits in the pipe. For a larger message, poll the reader and
+writer together to give the writer room to finish.
 
 ```cpp
+#include <cstring>
+#include <utility>
+
 #include <xpp/io/join.h>
 #include <xpp/io/simplex.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
+int main() {
+  auto pipe   = xpp::io::simplex(8);
+  auto stream = xpp::io::join(std::move(pipe.first), std::move(pipe.second));
 
-auto halves = xpp::io::simplex(256);
-auto joined = xpp::io::join(std::move(halves.first), std::move(halves.second));
+  auto written = stream.write("hello", 5).await();
+  if (written.is_err() || *written != 5) return 1;
+  if (stream.flush().await().is_err()) return 2;
+  stream.close();
 
-// Now reads from reader and writes to writer through a single object
-joined.write("hello", 5).await();
-char buf[8];
-ssize_t n = joined.read(buf, 8).await();  // n == 5, buf = "hello"
-```
+  char buf[8];
+  auto read = stream.read(buf, sizeof(buf)).await();
+  if (read.is_err() || *read != 5 || std::memcmp(buf, "hello", 5) != 0) return 3;
 
-## Example — `co_await` (C++20)
-
-```cpp
-auto halves = xpp::io::simplex(256);
-auto joined = xpp::io::join(std::move(halves.first), std::move(halves.second));
-
-co_await joined.write("hello", 5);
-char buf[8];
-ssize_t n = co_await joined.read(buf, 8);  // n == 5, buf = "hello"
+  auto eof = stream.read(buf, sizeof(buf)).await();
+  if (eof.is_err() || *eof != 0) return 4;
+}
 ```
 
 ## How it works
 
-`Join<R, W>` stores the reader and writer by value and is move-only. `read()` delegates to the inner reader; `write()`, `flush()`, and `close()` delegate to the inner writer. The wrapper contains ownership but does not wrap the returned promise, so do not move or destroy `Join` while a returned promise is pending. The reader and writer must be movable and, when used with their respective operations, provide the corresponding methods. C++20 adds concept constraints without changing the interface.
+`Join` owns its reader and writer by value and is move-only. Pass
+`std::move(reader)` and `std::move(writer)` to transfer existing endpoints.
+C++11 checks the operations as they are used. C++20 checks `AsyncReader`
+and `AsyncWriter`. The writer concept requires only `write()`. To call
+`flush()` or `close()`, choose a writer that provides the corresponding
+method.
+
+The inner operations determine when a promise becomes ready, how many bytes
+it transfers and which errors it reports. A short transfer succeeds with
+`Ok(n)`. A nonempty read at EOF succeeds with `Ok(0)`. For example, after
+the close above, a further nonempty write fails with `ErrorKind::BrokenPipe`.
+A writer on an unrelated stream has no effect on the reader's EOF.
+
+`Join` passes native I/O errors through unchanged, including errors from
+`flush()`. If the writer buffers data, await the flush and check for errors
+before closing. `close()` calls the writer's `close()` directly. For older
+custom endpoints, the adapter maps negative counts to `ErrorKind::Other`
+and a completed void flush to `Ok`.
+
+### Lifetimes
+
+Forwarding a call gives the promise only the lifetime guarantees of the inner
+operation. If it borrows its endpoint, keep the `Join` alive and unmoved
+until the promise completes or is dropped. The [transfer helpers](utils.md)
+always borrow the `Join`. Keep read destinations writable and write sources
+readable and unchanged for the duration of the operation.
+
+Use [`.await()`](../promise/await.md) at a synchronous entry point or in an
+independent `xpp::fiber`. Ordinary tasks and continuations can return the
+promise or chain another operation. A blocking wait there throws
+`xpp::BlockingAwaitError`.
+
+## Read from a pipe and write to a sink — `co_await` (C++20)
+
+Here the input comes from a pipe. The [sink](sink.md) discards the outgoing
+acknowledgement. Only the original pipe writer can signal EOF to `read_all`.
+The coroutine propagates I/O errors and returns the collected bytes on success.
+
+```cpp
+#include <cstdint>
+#include <cstring>
+#include <utility>
+
+#include <xpp/io/join.h>
+#include <xpp/io/simplex.h>
+#include <xpp/io/sink.h>
+#include <xpp/io/utils.h>
+#include <xpp/vec.h>
+
+template <xpp::io::AsyncReadWriter Stream>
+xpp::Promise<xpp::io::Result<xpp::Vec<uint8_t>>> receive(Stream &stream) {
+  auto bytes = co_await xpp::io::read_all(stream);
+  if (bytes.is_err()) co_return bytes;
+
+  auto sent = co_await xpp::io::write_all(stream, "ok", 2);
+  if (sent.is_err()) co_return xpp::err(sent.unwrap_err());
+  co_return bytes;
+}
+
+int main() {
+  auto pipe = xpp::io::simplex(8);
+  if (xpp::io::write_all(pipe.second, "payload", 7).await().is_err()) return 1;
+  pipe.second.close();
+
+  auto stream = xpp::io::join(std::move(pipe.first), xpp::io::sink());
+  auto bytes  = receive(stream).await();
+  if (bytes.is_err() || bytes->len() != 7) return 2;
+  if (stream.flush().await().is_err()) return 3;
+  return std::memcmp(bytes->data(), "payload", 7) == 0 ? 0 : 4;
+}
+```
 
 ## API Reference
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `join(reader, writer)` | `Join<R, W>` | Combine reader and writer into one type; C++20 concepts, C++11 duck typing |
-| `Join::read(buf, len)` | `Promise<ssize_t>` | Forward to inner reader |
-| `Join::write(buf, len)` | `Promise<ssize_t>` | Forward to inner writer |
-| `Join::flush()` | `Promise<void>` | Forward to inner writer |
-| `Join::close()` | `void` | Forward to inner writer |
-
-## Usage Examples
-
-### Combine simplex halves — `.await()`
-
-```cpp
-#include <xpp/io/join.h>
-#include <xpp/io/simplex.h>
-
-auto halves = xpp::io::simplex(256);
-auto conn = xpp::io::join(std::move(halves.first), std::move(halves.second));
-
-conn.write("ping", 4).await();
-char buf[8];
-ssize_t n = conn.read(buf, 8).await();  // n == 4, reads "ping"
-```
-
-### Combine simplex halves — `co_await` (C++20)
-
-```cpp
-#include <xpp/io/join.h>
-#include <xpp/io/simplex.h>
-
-auto halves = xpp::io::simplex(256);
-auto conn = xpp::io::join(std::move(halves.first), std::move(halves.second));
-
-co_await conn.write("ping", 4);
-char buf[8];
-ssize_t n = co_await conn.read(buf, 8);
-```
-
-### Feed a reader into a separate writer — `.await()`
-
-```cpp
-#include <xpp/io/join.h>
-#include <xpp/io/simplex.h>
-#include <xpp/io/sink.h>
-#include <xpp/io/utils.h>
-
-auto pipe = xpp::io::simplex(256);
-auto writer = std::move(pipe.second);
-writer.write("payload", 7).await();
-writer.close();
-
-auto conn = xpp::io::join(std::move(pipe.first), xpp::io::sink());
-auto data = xpp::io::read_all(conn).await();
-(void)data;
-```
-
-### Feed a reader into a separate writer — `co_await` (C++20)
-
-```cpp
-#include <xpp/io/join.h>
-#include <xpp/io/simplex.h>
-#include <xpp/io/sink.h>
-#include <xpp/io/utils.h>
-
-auto pipe = xpp::io::simplex(256);
-auto writer = std::move(pipe.second);
-co_await writer.write("payload", 7);
-writer.close();
-
-auto conn = xpp::io::join(std::move(pipe.first), xpp::io::sink());
-auto data = co_await xpp::io::read_all(conn);
-(void)data;
-```
+| `join(reader, writer)` | `Join<R, W>` | Own both endpoints in one move-only object. |
+| `Join::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes from the reader. |
+| `Join::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes to the writer. |
+| `Join::flush()` | `Promise<io::Result<void>>` | Forward a flush to the writer. |
+| `Join::close()` | `void` | Close the writer. |

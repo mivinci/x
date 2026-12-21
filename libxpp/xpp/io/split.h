@@ -14,12 +14,13 @@
 #ifndef XPP_IO_SPLIT_H
 #define XPP_IO_SPLIT_H
 
+#include <cerrno>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/compiler.h>
 #include <xpp/io/utils.h>
-#include <xpp/panic.h>
+#include <xpp/option.h>
 
 namespace xpp {
 namespace io {
@@ -44,13 +45,14 @@ public:
    *  @param buf Destination buffer.
    *  @param len Maximum bytes to read.
    *  @return Promise resolving to bytes read. */
-  Promise<ssize_t> read(void *buf, size_t len) {
-    XPP_ASSERT(m_inner, "ReadHalf::read: null inner (default-constructed or moved-from)");
-    return m_inner->read(buf, len);
+  Promise<Result<size_t>> read(void *buf, size_t len) {
+    auto *reader = m_inner.as_deref();
+    if (!reader) return xpp::resolve(Result<size_t>(err, Error::from_errno(EBADF)));
+    return _::transfer_result(reader->read(buf, len));
   }
 
 private:
-  Arc<T> m_inner;
+  Option<Arc<T>> m_inner;
   explicit ReadHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
   template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };
@@ -67,19 +69,21 @@ public:
    *  @param buf Source buffer.
    *  @param len Bytes to write.
    *  @return Promise resolving to bytes written. */
-  Promise<ssize_t> write(const void *buf, size_t len) {
-    XPP_ASSERT(m_inner, "WriteHalf::write: null inner (default-constructed)");
-    return m_inner->write(buf, len);
+  Promise<Result<size_t>> write(const void *buf, size_t len) {
+    auto *writer = m_inner.as_deref();
+    if (!writer) return xpp::resolve(Result<size_t>(err, Error::from_errno(EBADF)));
+    return _::transfer_result(writer->write(buf, len));
   }
   /** @brief Forward a flush to the shared inner writer.
    *  @return Promise that resolves when the flush completes. */
-  Promise<void> flush() {
-    XPP_ASSERT(m_inner, "WriteHalf::flush: null inner (default-constructed)");
-    return m_inner->flush();
+  Promise<Result<void>> flush() {
+    auto *writer = m_inner.as_deref();
+    if (!writer) return xpp::resolve(Result<void>(err, Error::from_errno(EBADF)));
+    return _::flush_result(writer->flush());
   }
 
 private:
-  Arc<T> m_inner;
+  Option<Arc<T>> m_inner;
   explicit WriteHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
   template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };

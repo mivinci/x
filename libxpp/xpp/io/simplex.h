@@ -17,13 +17,12 @@
 #ifndef XPP_IO_SIMPLEX_H
 #define XPP_IO_SIMPLEX_H
 
-#include <sys/types.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/io/error.h>
 #include <xpp/io/ring_buf.h>
 #include <xpp/promise.h>
 
@@ -43,7 +42,7 @@ class SimplexWriter;
 class SimplexReader {
 public:
   /** @brief Read up to len bytes into buf. Suspends when empty. */
-  Promise<ssize_t> read(void *buf, size_t len);
+  Promise<Result<size_t>> read(void *buf, size_t len);
 
 private:
   friend class SimplexWriter;
@@ -58,11 +57,11 @@ private:
 class SimplexWriter {
 public:
   /** @brief Write up to len bytes from buf. Suspends when full. */
-  Promise<ssize_t> write(const void *buf, size_t len);
+  Promise<Result<size_t>> write(const void *buf, size_t len);
 
   /** @brief No-op — simplex data is always "flushed" on write. */
-  Promise<void> flush() {
-    return xpp::resolve();
+  Promise<Result<void>> flush() {
+    return xpp::resolve(Result<void>(ok));
   }
 
   /** @brief Close the write end, waking blocked readers/writers. */
@@ -79,16 +78,18 @@ inline void SimplexWriter::close() {
   if (m_dup) m_dup->close();
 }
 
-inline Promise<ssize_t> SimplexReader::read(void *buf, size_t len) {
-  if (!m_dup) return xpp::resolve<ssize_t>(-1);
-  if (!len) return xpp::resolve<ssize_t>(0);
-  return _::operation<ssize_t, _::PipeRead<_::RingBuf>>(m_dup, *m_dup, buf, len);
+inline Promise<Result<size_t>> SimplexReader::read(void *buf, size_t len) {
+  if (!m_dup) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::BrokenPipe)));
+  if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+  if (!buf) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::InvalidInput)));
+  return _::operation<Result<size_t>, _::PipeRead<_::RingBuf>>(m_dup, *m_dup, buf, len);
 }
 
-inline Promise<ssize_t> SimplexWriter::write(const void *buf, size_t len) {
-  if (!m_dup) return xpp::resolve<ssize_t>(-1);
-  if (!len) return xpp::resolve<ssize_t>(0);
-  return _::operation<ssize_t, _::PipeWrite<_::RingBuf>>(m_dup, *m_dup, buf, len);
+inline Promise<Result<size_t>> SimplexWriter::write(const void *buf, size_t len) {
+  if (!m_dup) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::BrokenPipe)));
+  if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+  if (!buf) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::InvalidInput)));
+  return _::operation<Result<size_t>, _::PipeWrite<_::RingBuf>>(m_dup, *m_dup, buf, len);
 }
 
 inline std::pair<SimplexReader, SimplexWriter> simplex(size_t size) {

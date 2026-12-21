@@ -42,8 +42,14 @@ namespace _ {
  * so completion can release the function's captures in either order.
  */
 template <class T, class Func> class WorkAdapter {
+  static void reject_submission(PromiseResolver<T> &resolver) {
+    resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
+  }
+
 public:
-  WorkAdapter(PromiseResolver<T> &&r, Func &&fn) : m_handle(Arc<Handle>::make(nullptr)) {
+  WorkAdapter(PromiseResolver<T> &&r, Func &&fn,
+              void (*on_failure)(PromiseResolver<T> &) = reject_submission)
+      : m_handle(Arc<Handle>::make(nullptr)) {
     // Func can require extended alignment even in C++11.
     OwnedCtx ctx(promise::allocate<Ctx>(nullptr, std::move(r), std::move(fn), m_handle));
     {
@@ -54,7 +60,7 @@ public:
         return;
       }
     }
-    ctx->resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
+    on_failure(ctx->resolver);
   }
 
   ~WorkAdapter() {
@@ -83,6 +89,9 @@ private:
 
   static void *run(void *a) {
     auto *ctx = static_cast<Ctx *>(a);
+    // Only the submitting loop can cancel a queued xWork. A remote drop
+    // still retires the consumer before this worker starts the callable.
+    if (!ctx->resolver.is_pending()) return nullptr;
     try {
       invoke_and_resolve(ctx->resolver, ctx->func);
     } catch (...) {

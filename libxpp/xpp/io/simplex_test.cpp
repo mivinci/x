@@ -5,6 +5,8 @@
  *
  * simplex_test.cpp — Tests for xpp::io::simplex.
  */
+#include <cstring>
+
 #include <gtest/gtest.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
@@ -14,16 +16,21 @@
 xpp::Promise<void> do_write_then_read() {
   auto [reader, writer] = xpp::io::simplex(256);
 
-  co_await writer.write("hello", 5);
+  auto wrote = co_await writer.write("hello", 5);
+  EXPECT_TRUE(wrote.is_ok());
   writer.close();
 
-  char    buf[16] = {};
-  ssize_t n       = co_await reader.read(buf, sizeof(buf));
-  EXPECT_EQ(n, 5);
-  EXPECT_EQ(std::string(buf, 5), "hello");
+  char buf[16] = {};
+  auto read    = co_await reader.read(buf, sizeof(buf));
+  EXPECT_TRUE(read.is_ok());
+  if (!read.is_ok()) co_return;
+  EXPECT_EQ(*read, 5u);
+  EXPECT_EQ(std::memcmp(buf, "hello", 5), 0);
 
-  ssize_t n2 = co_await reader.read(buf, sizeof(buf));
-  EXPECT_EQ(n2, 0);
+  auto eof = co_await reader.read(buf, sizeof(buf));
+  EXPECT_TRUE(eof.is_ok());
+  if (!eof.is_ok()) co_return;
+  EXPECT_EQ(*eof, 0u);
   co_return;
 }
 
@@ -36,15 +43,24 @@ TEST(SimplexTest, WriteThenRead) {
 xpp::Promise<void> do_buffer_full() {
   auto [reader, writer] = xpp::io::simplex(64);
 
-  co_await writer.write(std::string(64, 'A').data(), 64);
+  char chunk[64];
+  std::memset(chunk, 'A', sizeof(chunk));
+  auto filled = co_await writer.write(chunk, sizeof(chunk));
+  EXPECT_TRUE(filled.is_ok());
+  if (!filled) co_return;
+  EXPECT_EQ(*filled, sizeof(chunk));
 
   auto wp = writer.write("B", 1);
-  char c;
+  char c  = 0;
   auto rp = reader.read(&c, 1);
 
   auto [w, r] = co_await xpp::all(std::move(wp), std::move(rp));
-  EXPECT_EQ(w, 1);
-  EXPECT_EQ(r, 1);
+  EXPECT_TRUE(w.is_ok());
+  EXPECT_TRUE(r.is_ok());
+  if (!w.is_ok() || !r.is_ok()) co_return;
+  EXPECT_EQ(*w, 1u);
+  EXPECT_EQ(*r, 1u);
+  EXPECT_EQ(c, 'A');
   co_return;
 }
 
@@ -57,12 +73,17 @@ TEST(SimplexTest, BufferFull) {
 xpp::Promise<void> do_read_all_roundtrip() {
   auto [reader, writer] = xpp::io::simplex(4096);
 
-  co_await writer.write("hello world", 11);
+  auto wrote = co_await writer.write("hello world", 11);
+  EXPECT_TRUE(wrote.is_ok());
   writer.close();
 
-  auto data = co_await xpp::io::read_all(reader);
-  EXPECT_EQ(data.size(), 11u);
-  EXPECT_EQ(std::string(reinterpret_cast<const char *>(data.data()), 11), "hello world");
+  auto result = co_await xpp::io::read_all(reader);
+  EXPECT_TRUE(result.is_ok());
+  if (!result.is_ok()) co_return;
+  auto &data = result.unwrap();
+  EXPECT_EQ(data.len(), 11u);
+  if (data.len() != 11) co_return;
+  EXPECT_EQ(std::memcmp(data.data(), "hello world", 11), 0);
   co_return;
 }
 
@@ -70,4 +91,27 @@ TEST(SimplexTest, ReadAllRoundtrip) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   do_read_all_roundtrip().await();
+}
+
+TEST(SimplexTest, RejectsInvalidBuffersAndWritesAfterClose) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto [reader, writer] = xpp::io::simplex(32);
+
+  auto invalid_read = reader.read(nullptr, 1).await();
+  ASSERT_TRUE(invalid_read.is_err());
+  EXPECT_EQ(invalid_read.unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+
+  auto invalid_write = writer.write(nullptr, 1).await();
+  ASSERT_TRUE(invalid_write.is_err());
+  EXPECT_EQ(invalid_write.unwrap_err().kind(), xpp::io::ErrorKind::InvalidInput);
+
+  ASSERT_TRUE(reader.read(nullptr, 0).await().is_ok());
+  ASSERT_TRUE(writer.write(nullptr, 0).await().is_ok());
+  ASSERT_TRUE(writer.flush().await().is_ok());
+
+  writer.close();
+  auto closed = writer.write("x", 1).await();
+  ASSERT_TRUE(closed.is_err());
+  EXPECT_EQ(closed.unwrap_err().kind(), xpp::io::ErrorKind::BrokenPipe);
 }

@@ -5,17 +5,16 @@
  *
  * sink.h - xpp::io::Sink: write-discarding async writer.
  *
- * Satisfies the AsyncWriter concept. write() always returns len
- * (data is discarded). Useful for benchmarks and /dev/null sinks.
+ * Discard written bytes and return Ok(len). A null pointer with a
+ * nonzero length returns InvalidInput.
  */
 
 #ifndef XPP_IO_SINK_H
 #define XPP_IO_SINK_H
 
-#include <sys/types.h>
-
 #include <cstddef>
 
+#include <xpp/io/error.h>
 #include <xpp/promise.h>
 
 namespace xpp {
@@ -23,8 +22,14 @@ namespace io {
 
 /** @brief Write-discarding async writer. Satisfies AsyncWriter concept. */
 struct Sink {
-  Promise<ssize_t> write(const void *, size_t len) {
-    return xpp::resolve(static_cast<ssize_t>(len));
+  Promise<Result<size_t>> write(const void *buf, size_t len) {
+    if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+    if (!buf) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::InvalidInput)));
+    return xpp::resolve(Result<size_t>(ok, len));
+  }
+
+  Promise<Result<void>> flush() {
+    return xpp::resolve(Result<void>(ok));
   }
 };
 

@@ -4,7 +4,7 @@
 
 `xpp::net::UdpSocket` is a move-only, header-only C++11 wrapper around a non-blocking UDP descriptor. libx has no public UDP socket API, so this class uses POSIX `socket(2)`, `bind(2)`, `recvfrom(2)`, `sendto(2)`, and `xpp::io::AsyncFd` directly. All asynchronous methods need a currently entered `xpp::EventLoop`.
 
-`UdpSocket::bind()` returns `Promise<io::Result<UdpSocket>>`. `io::Result<T>` is `xpp::Result<T, xpp::io::Error>`: inspect it with `is_ok()` / `is_err()`, move the socket out with `std::move(result).unwrap()`, or inspect an error with `unwrap_err()` (`kind()`, `raw_os_error()`, `raw_xerrno()`, `message()`). As with `TcpStream`, do not call `unwrap()` on an error unless you intend to abort.
+Every asynchronous method returns `Promise<io::Result<T>>`. Check `is_err()` before accessing the value with `unwrap()`. Move a bound socket out with `std::move(result).unwrap()`. For a failed call, `unwrap_err().raw_os_error()` gives the saved syscall error. Use `raw_xerrno()` to inspect a libx error from registration or hostname resolution.
 
 ## API reference
 
@@ -12,16 +12,16 @@
 | --- | --- | --- |
 | `bind(SocketAddr)` | `Promise<io::Result<UdpSocket>>` | Non-blocking socket, `bind`, and `AsyncFd` registration in one call; IPv4 or IPv6. |
 | `bind(const char*)` | `Promise<io::Result<UdpSocket>>` | Parse an IP literal; otherwise resolve `host:port` asynchronously and bind the first result. The parsed port is preserved for `localhost` and hostname results. |
-| `recv_from(buf, len)` | `Promise<std::pair<ssize_t, SocketAddr>>` | Receive one datagram and its sender address. I/O failure or explicit close returns `(-1, SocketAddr::unspecified())`. Owner-loop shutdown rejects a pending receive with `TaskCancelled`. |
-| `send_to(buf, len, target)` | `Promise<ssize_t>` | Send one datagram to `target`; `-1` on failure/close. |
+| `recv_from(buf, len)` | `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | Receive the byte count and sender address of one datagram. |
+| `send_to(buf, len, target)` | `Promise<io::Result<size_t>>` | Send a datagram to `target` and return the byte count. |
 | `connect(SocketAddr)` | `xErrno` | Call `connect(2)` on the UDP fd and, on success, store the peer for `peer_addr()`. |
-| `recv(buf, len)` / `send(buf, len)` | `Promise<ssize_t>` | Use `recv(2)` / `send(2)` on the socket; they are meaningful only after a successful `connect()`. |
+| `recv(buf, len)` / `send(buf, len)` | `Promise<io::Result<size_t>>` | Receive or send data on a connected socket. |
 | `try_recv(buf, len)` / `try_send(buf, len)` | `ssize_t` | Non-blocking connected-mode operations. |
 | `try_recv_from(buf, len)` | `std::pair<ssize_t, Option<SocketAddr>>` | Non-blocking receive; `(-1, none)` if no datagram or closed. |
 | `try_send_to(buf, len, target)` | `ssize_t` | Non-blocking datagram send. |
-| `peek_from(buf, len)` | `Promise<std::pair<ssize_t, SocketAddr>>` | `recvfrom(..., MSG_PEEK)` without consuming the datagram. |
-| `peek(buf, len)` | `Promise<ssize_t>` | `recv(..., MSG_PEEK)` for connected mode without consuming. |
-| `readable()` / `writable()` | `Promise<void>` | Wait for one readiness event in that direction. |
+| `peek_from(buf, len)` | `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | Return the count and sender while leaving the datagram queued. |
+| `peek(buf, len)` | `Promise<io::Result<size_t>>` | `recv(..., MSG_PEEK)` for connected mode without consuming. |
+| `readable()` / `writable()` | `Promise<io::Result<void>>` | Wait for one readiness event in that direction or explicit close. |
 | `take_error()` | `int` | Read and clear `SO_ERROR`; `-1` when closed. |
 | `broadcast()` / `set_broadcast(bool)` | `io::Result<bool>` | Read or change `SO_BROADCAST`. |
 | `ttl()` / `set_ttl(uint32_t)` | `io::Result<uint32_t>` / `io::Result<bool>` | Read or change `IP_TTL`. |
@@ -30,35 +30,35 @@
 | `close()` | `void` | Clear the peer and release/deregister the socket. |
 | `fd()` / `is_open()` | `int` / `bool` | Non-blocking descriptor and liveness. |
 
-This interface has no `Recv`/`Send` spelling with capital letters; use the lowercase `recv`/`recv_from`/`send`/`send_to` methods listed above. Socket option getters/setters return `io::Result`, while send/receive calls return a byte count or `-1` in `errno`.
+A zero-byte datagram succeeds with `Ok(0)` for `recv` and `peek`. The address variants also return the sender. Synchronous `try_*` methods keep their POSIX signatures. Inspect `errno` immediately after a failed syscall. A closed socket reports `EBADF`.
 
 ## Read, write, and peek behavior
 
-`recv_from`, `recv`, `send_to`, `send`, `peek_from`, and `peek` use the same fast path: try the syscall immediately. `-1` with `EAGAIN` or `EWOULDBLOCK` waits for `xEvent_Read` or `xEvent_Write` through `AsyncFd`, then retries; `EINTR` is retried immediately. The `buf` pointer is borrowed, not copied, and must stay valid until the returned Promise settles.
+A null buffer with nonzero length returns `InvalidInput`. Each valid transfer tries the syscall immediately, including a zero-length send. `EINTR` triggers an immediate retry. `EAGAIN` or `EWOULDBLOCK` arms the corresponding direction through [AsyncFd](../io/async_fd.md) and the operation retries after notification. Keep `buf` valid until completion or until you drop the promise.
 
-`send_to` and `send` provide limited write readiness through `AsyncFd`; read and write directions each allow only one pending waiter or direct operation. A duplicate in the same direction rejects with `std::logic_error` without replacing the first pending request. Dropping a pending Promise frees its slot. The two directions are independent, so one read and one write may be pending simultaneously.
+Read and write each allow one pending waiter or transfer. A duplicate in the same direction or a new operation on another loop rejects with `std::logic_error`. Dropping a pending promise frees its slot. A read and a write can run concurrently.
 
-`connect()` calls `::connect(fd(), ...)` and stores `m_peer = some(addr)` only after the syscall succeeds. If the wrapper is closed, it returns `xErrno_InvalidState` without changing the peer; if the syscall fails (for example because the address family does not match the socket), it returns `xErrno_SysError` and leaves any previously stored peer unchanged. In that failure case, `peer_addr()` can therefore still report the old peer even though the new connection attempt failed. A successful `connect()` replaces the recorded peer; `close()` clears it, while move construction/assignment transfers it to the destination and leaves the source with `none`.
+`connect()` records a new peer only after `::connect` succeeds. A closed socket returns `xErrno_InvalidState`. A syscall failure returns `xErrno_SysError` and preserves the previously recorded peer. Check the return code before relying on `peer_addr()`.
 
-Once `connect()` succeeds, the kernel selects the peer for sends and filters received datagrams to that peer. Use `send()` or `try_send()` on a connected socket. Use `send_to()` or `try_send_to()` on an unconnected socket when supplying a destination. Some systems reject an explicit destination on a connected socket. Check the return of `connect()` before relying on `peer_addr()`.
+Once `connect()` succeeds, the kernel selects the peer for sends and filters received datagrams to that peer. Use `send()` or `try_send()` on a connected socket. Use `send_to()` or `try_send_to()` on an unconnected socket when supplying a destination. Some systems reject an explicit destination on a connected socket.
 
-Events from another socket cannot be redirected by replacing a wrapper: pending operations retain the shared registration, and after readiness the adapter checks the original registration before retrying. Explicit `close()` settles pending `ssize_t` operations with `-1` and `recv_from`-style results with `(-1, unspecified)`; it does not cancel them with `xpp::TaskCancelled`. Destroying the owning event loop closes the socket and rejects pending operations with `xpp::TaskCancelled`. Closure of a live socket while a pending operation exists is therefore distinguishable from loop shutdown.
+Moving a socket preserves pending operations. Replacing it closes the old registration. Pending retries check that original registration before touching the descriptor, even if the OS has reused its number.
+
+Explicit `close()` settles pending and future transfers with `Err` carrying `EBADF`. Readiness waits succeed on close. Destroying the owning event loop cancels outstanding operations with `xpp::TaskCancelled`, including transfers between notification and retry.
 
 ## Complete C++11 example
 
-This standalone program binds two loopback port-0 UDP sockets, exercises `send_to`, `recv_from`, `peek_from` (followed by consuming `recv_from`), `connect` + `send`/`recv`, and the wrapper's recorded `peer_addr`. It does not need a fixed port.
+This program binds two loopback sockets on OS-assigned ports. It reads a datagram, peeks at the next one and then exchanges data with a connected peer.
 
 ```cpp
 #include <cassert>
 #include <cstddef>
 #include <cstring>
 #include <utility>
-#include <xpp/bytes.h>
 
+#include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/net/udp.h>
-#include <xpp/promise.h>
-#include <xpp/result.h>
 
 int main() {
   xpp::EventLoop loop;
@@ -76,48 +76,44 @@ int main() {
   const xpp::net::SocketAddr client_addr = client.local_addr().unwrap();
   assert(server_addr.port() != 0 && client_addr.port() != 0);
 
-  // send_to/recv_from deliver a datagram and its sender address.
   const auto first = xpp::Bytes::from("first");
-  if (client.send_to(first.data(), first.size(), server_addr).await() !=
-      static_cast<ssize_t>(first.size())) return 4;
+  auto sent = client.send_to(first.data(), first.size(), server_addr).await();
+  if (sent.is_err() || sent.unwrap() != first.size()) return 4;
   char buffer[64];
   auto received = server.recv_from(buffer, sizeof(buffer)).await();
-  if (received.first != static_cast<ssize_t>(first.size())) return 5;
+  if (received.is_err() || received.unwrap().first != first.size()) return 5;
   assert(std::memcmp(buffer, first.data(), first.size()) == 0);
-  assert(received.second == client_addr);
+  assert(received.unwrap().second == client_addr);
 
-  // peek_from leaves the datagram queued; a following recv_from consumes it.
+  // peek_from leaves the datagram queued for recv_from.
   const auto second = xpp::Bytes::from("second");
-  if (client.send_to(second.data(), second.size(), server_addr).await() !=
-      static_cast<ssize_t>(second.size())) return 6;
+  sent = client.send_to(second.data(), second.size(), server_addr).await();
+  if (sent.is_err() || sent.unwrap() != second.size()) return 6;
   auto peeked = server.peek_from(buffer, sizeof(buffer)).await();
-  if (peeked.first != static_cast<ssize_t>(second.size())) return 7;
-  assert(peeked.second == client_addr);
+  if (peeked.is_err() || peeked.unwrap().first != second.size()) return 7;
+  assert(peeked.unwrap().second == client_addr);
   assert(std::memcmp(buffer, second.data(), second.size()) == 0);
   received = server.recv_from(buffer, sizeof(buffer)).await();
-  if (received.first != static_cast<ssize_t>(second.size())) return 8;
+  if (received.is_err() || received.unwrap() != peeked.unwrap()) return 8;
   assert(std::memcmp(buffer, second.data(), second.size()) == 0);
 
-  // A successful connect records a peer and enables connected recv/send.
   if (client.connect(server_addr) != xErrno_Ok) return 9;
-  assert(client.peer_addr().is_some());
   assert(client.peer_addr().unwrap() == server_addr);
-  const auto third = xpp::Bytes::from("third");
-  if (client.send(third.data(), third.size()).await() !=
-      static_cast<ssize_t>(third.size())) return 10;
+  sent = client.send("third", 5).await();
+  if (sent.is_err() || sent.unwrap() != 5) return 10;
   received = server.recv_from(buffer, sizeof(buffer)).await();
-  if (received.first != static_cast<ssize_t>(third.size())) return 11;
-  assert(std::memcmp(buffer, third.data(), third.size()) == 0);
+  if (received.is_err() || received.unwrap().first != 5) return 11;
+  assert(std::memcmp(buffer, "third", 5) == 0);
 
-  // Send directly to the connected peer, then reply from the unconnected server.
+  // The synchronous methods use signed counts.
   if (client.try_send("try", 3) != 3) return 12;
-  server.readable().await();
+  if (server.readable().await().is_err()) return 13;
   auto direct = server.try_recv_from(buffer, sizeof(buffer));
-  if (direct.first != 3) return 13;
+  if (direct.first != 3) return 14;
   assert(std::memcmp(buffer, "try", 3) == 0);
-  if (server.try_send_to("loop", 4, client_addr) != 4) return 14;
-  client.readable().await();
-  if (client.try_recv(buffer, sizeof(buffer)) != 4) return 15;
+  if (server.try_send_to("loop", 4, client_addr) != 4) return 15;
+  if (client.readable().await().is_err()) return 16;
+  if (client.try_recv(buffer, sizeof(buffer)) != 4) return 17;
   assert(std::memcmp(buffer, "loop", 4) == 0);
 
   client.close();
@@ -130,23 +126,21 @@ int main() {
 
 ## Coroutine example (C++20)
 
+This coroutine echoes a datagram, including an empty one. The frame owns the buffer through both awaits. Keep the socket alive while the coroutine runs.
+
 ```cpp
 #include <xpp/net/udp.h>
 
-xpp::Promise<void> receive_one(xpp::net::UdpSocket& socket) {
+xpp::Promise<xpp::io::Result<size_t>> echo_one(xpp::net::UdpSocket &socket) {
   char buffer[64];
   auto result = co_await socket.recv_from(buffer, sizeof(buffer));
-  if (result.first > 0) {
-    co_await socket.send_to(buffer, static_cast<std::size_t>(result.first), result.second);
-  }
+  if (result.is_err()) co_return xpp::err(result.unwrap_err());
+  const auto &[count, sender] = result.unwrap();
+  co_return co_await socket.send_to(buffer, count, sender);
 }
 ```
 
-`co_await` on a Promise yields the Promise's value (`std::pair<ssize_t, SocketAddr>` here), not an unwrapped socket/result.
-
 ## Implementation notes
 
-- **POSIX socket creation** — `bind()` creates `SOCK_DGRAM`, sets non-blocking and close-on-exec flags, calls `bind()` with the address family from `SocketAddr`, and registers with `AsyncFd`. Concrete families are IPv4 and IPv6; do not assume `AF_INET` for every `SocketAddr`.
-- **DNS bind** — `bind("host:port")` first attempts `SocketAddr::parse()`. If that fails, `parse_host_port()` splits host and port before `lookup_host_port()`, which resolves the hostname and applies the requested port to every returned address. The first resulting address is bound.
-- **Move, replacement, and close** — the registration lives in shared state; moving a socket leaves the source `is_open() == false`, `peer_addr() == none`, and preserves any pending operation on the destination/original state. Assigning a new `UdpSocket` closes the old registration; it cannot redirect an already-pending read. `close()` resolves pending waits with failure values rather than throwing. Moving or destroying the event loop closes registrations and rejects pending waits with `TaskCancelled`.
-- **Connect success and peer retention** — `connect(SocketAddr)` performs a real `::connect()` and updates `m_peer` only on `xErrno_Ok`. A failed call returns `xErrno_SysError` and does **not** clear a peer recorded by an earlier successful call; check the return code rather than inferring success from `peer_addr().is_some()`.
+- `bind()` creates a nonblocking `SOCK_DGRAM` socket for the IPv4 or IPv6 address, sets close-on-exec and registers it with `AsyncFd`.
+- `bind("host:port")` tries `SocketAddr::parse()` first. For a hostname, `lookup_host_port()` applies the requested port to every candidate. Binding uses the first candidate and propagates resolver errors.

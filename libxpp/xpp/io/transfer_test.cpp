@@ -6,6 +6,9 @@
  * transfer_test.cpp - Poll-driven I/O in both C++11 and C++20.
  */
 
+#include <sys/types.h>
+
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -22,6 +25,7 @@
 #include <xpp/io/sink.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
+#include <xpp/promise_combinators.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -42,8 +46,15 @@ testing::AssertionResult same_bytes(const Vec<uint8_t> &actual, const void *expe
   return same_bytes(actual.data(), actual.len(), expected, expected_len);
 }
 
-struct ShortWriter {
-  explicit ShortWriter(size_t limit) : limit(limit) {}
+testing::AssertionResult transferred(const io::Result<size_t> &result, size_t expected) {
+  if (result.is_err()) return testing::AssertionFailure() << result.unwrap_err().message();
+  if (*result != expected)
+    return testing::AssertionFailure() << "transferred " << *result << ", expected " << expected;
+  return testing::AssertionSuccess();
+}
+
+struct LegacyShortWriter {
+  explicit LegacyShortWriter(size_t limit) : limit(limit) {}
   Promise<ssize_t> write(const void *data, size_t len) {
     ++calls;
     if (calls == fail_on) return resolve(static_cast<ssize_t>(failure));
@@ -64,21 +75,19 @@ struct ShortWriter {
 struct TightShortReader {
   TightShortReader(const uint8_t *data, size_t len) : data(data), len(len) {}
 
-  Promise<ssize_t> read(void *dst, size_t want) {
+  Promise<io::Result<size_t>> read(void *dst, size_t want) {
     ++calls;
-    size_t remaining = len - position;
-    if (!remaining) return resolve<ssize_t>(0);
-    size_t take = want < remaining ? want : remaining;
-    if (take > 1) take = 1;
-    std::memcpy(dst, data + position, take);
-    position += take;
-    return resolve(static_cast<ssize_t>(take));
+    if (!want) return resolve(io::Result<size_t>(ok, 0));
+    if (position == len) return resolve(terminal);
+    *static_cast<uint8_t *>(dst) = data[position++];
+    return resolve(io::Result<size_t>(ok, 1));
   }
 
-  const uint8_t *data;
-  size_t         len;
-  size_t         position = 0;
-  size_t         calls    = 0;
+  const uint8_t     *data;
+  size_t             len;
+  size_t             position = 0;
+  size_t             calls    = 0;
+  io::Result<size_t> terminal{ok, 0};
 };
 
 #if XPP_HAS_COROUTINES
@@ -86,7 +95,9 @@ struct SyncIo {
   ssize_t read(void *, size_t);
   ssize_t write(const void *, size_t);
 };
-static_assert(io::AsyncWriter<ShortWriter>);
+static_assert(io::AsyncWriter<LegacyShortWriter>);
+static_assert(io::AsyncWriter<io::Sink>);
+static_assert(io::AsyncReader<TightShortReader>);
 static_assert(io::AsyncReader<io::Repeat>);
 static_assert(!io::AsyncWriter<SyncIo>);
 static_assert(!io::AsyncReader<SyncIo>);
@@ -112,7 +123,7 @@ TEST(IoTransferTest, ExactTransfersStopAtFrameBoundary) {
 
 TEST(IoTransferTest, ExactReadDistinguishesTruncationAndEmptyEof) {
   auto pipe = io::simplex(2);
-  ASSERT_EQ(pipe.second.write("ab", 2).await(), 2);
+  ASSERT_TRUE(transferred(pipe.second.write("ab", 2).await(), 2));
   pipe.second.close();
   char bytes[3] = {};
   for (auto expected : {io::ErrorKind::UnexpectedEof, io::ErrorKind::EndOfStream}) {
@@ -132,27 +143,35 @@ TEST(IoTransferTest, ExactTransfersAreLazyAndRejectInvalidCounts) {
     int     calls = 0;
     ssize_t count = -1;
   } reader;
-  ShortWriter writer(1);
+  LegacyShortWriter writer(1);
   EXPECT_TRUE(io::read_exact(reader, nullptr, 0).await().is_ok());
   EXPECT_TRUE(io::write_all(writer, nullptr, 0).await().is_ok());
-  EXPECT_EQ(io::read_exact(reader, nullptr, 1).await().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput);
-  EXPECT_EQ(io::write_all(writer, nullptr, 1).await().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput);
+  auto invalid_read  = io::read_exact(reader, nullptr, 1).await();
+  auto invalid_write = io::write_all(writer, nullptr, 1).await();
+  ASSERT_TRUE(invalid_read.is_err());
+  ASSERT_TRUE(invalid_write.is_err());
+  EXPECT_EQ(invalid_read.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+  EXPECT_EQ(invalid_write.unwrap_err().kind(), io::ErrorKind::InvalidInput);
   char byte;
   auto read  = io::read_exact(reader, &byte, 1);
   auto write = io::write_all(writer, "xy", 2);
   EXPECT_EQ(reader.calls, 0);
   EXPECT_EQ(writer.calls, 0);
-  EXPECT_EQ(read.await().unwrap_err().kind(), io::ErrorKind::Other);
+  auto failed_read = read.await();
+  ASSERT_TRUE(failed_read.is_err());
+  EXPECT_EQ(failed_read.unwrap_err(), io::Error(io::ErrorKind::Other));
   reader.count = 2;
   EXPECT_THROW(io::read_exact(reader, &byte, 1).await(), std::logic_error);
   writer.fail_on = 2;
-  EXPECT_EQ(write.await().unwrap_err().kind(), io::ErrorKind::WriteZero);
+  auto stalled   = write.await();
+  ASSERT_TRUE(stalled.is_err());
+  EXPECT_EQ(stalled.unwrap_err().kind(), io::ErrorKind::WriteZero);
   EXPECT_TRUE(same_bytes(writer.bytes, "x", 1));
-  writer.fail_on = 3;
-  writer.failure = -1;
-  EXPECT_EQ(io::write_all(writer, "x", 1).await().unwrap_err().kind(), io::ErrorKind::Other);
+  writer.fail_on    = 3;
+  writer.failure    = -1;
+  auto failed_write = io::write_all(writer, "x", 1).await();
+  ASSERT_TRUE(failed_write.is_err());
+  EXPECT_EQ(failed_write.unwrap_err(), io::Error(io::ErrorKind::Other));
   writer.fail_on = 4;
   writer.failure = 2;
   EXPECT_THROW(io::write_all(writer, "x", 1).await(), std::logic_error);
@@ -171,10 +190,10 @@ TEST(IoTransferTest, CancellingExactTransfersReleasesSlotsAndKeepsProgress) {
 }
 
 TEST(IoTransferTest, OneByteWritesYieldAndResumeWithoutRecursion) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  ShortWriter  writer(1);
-  Vec<uint8_t> payload;
+  EventLoop         loop;
+  WaitScope         scope(loop);
+  LegacyShortWriter writer(1);
+  Vec<uint8_t>      payload;
   payload.resize(32769, static_cast<uint8_t>('y'));
   auto task  = spawn(io::write_all(writer, payload.data(), payload.len()));
   auto other = spawn([&] {
@@ -225,27 +244,62 @@ TEST(IoTransferTest, ExactTransfersSuspendInsideCoroutine) {
     pipe.second.close();
   });
   auto      receiver = spawn([&]() -> Promise<void> {
-    char bytes[3];
-    auto result = co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
+    char bytes[3] = {};
+    auto result   = co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
     EXPECT_TRUE(result.is_ok());
     EXPECT_TRUE(same_bytes(bytes, 3, "abc", 3));
     auto eof = co_await io::read_exact(pipe.first, bytes, 1);
-    EXPECT_EQ(eof.unwrap_err().kind(), io::ErrorKind::EndOfStream);
+    EXPECT_TRUE(eof.is_err() && eof.unwrap_err().kind() == io::ErrorKind::EndOfStream);
   });
   all(std::move(sender), std::move(receiver)).await();
 }
 #endif
 
+TEST(IoTransferTest, CopyAcceptsAnExplicitBufferSizeAndRetriesWithinEachChunk) {
+  io::Take<io::Repeat> reader(io::repeat('a'), 10);
+  LegacyShortWriter    writer(3);
+  auto                 result = io::copy<4>(reader, writer).await();
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(writer.calls, 5); // 3+1, 3+1, 2
+  EXPECT_TRUE(same_bytes(writer.bytes, "aaaaaaaaaa", 10));
+
+  auto empty = io::copy<decltype(reader), LegacyShortWriter>(reader, writer).await();
+  EXPECT_TRUE(empty.is_ok());
+  EXPECT_EQ(writer.calls, 5);
+}
+
 TEST(IoTransferTest, CopyRetriesShortWritesWithBoundedStack) {
   EventLoop            loop;
   WaitScope            scope(loop);
   io::Take<io::Repeat> reader(io::repeat('a'), 32769);
-  ShortWriter          writer(1);
+  LegacyShortWriter    writer(1);
   auto                 task = spawn([&] { return io::copy(reader, writer); });
-  task.await();
+  ASSERT_TRUE(task.await().is_ok());
   Vec<uint8_t> expected;
   expected.resize(32769, static_cast<uint8_t>('a'));
   EXPECT_TRUE(same_bytes(writer.bytes, expected.data(), expected.len()));
+}
+
+TEST(IoTransferTest, LegacySignedCountsSupportShortReadsWritesAndEof) {
+  struct LegacyReader {
+    Promise<ssize_t> read(void *dst, size_t len) {
+      if (!len || position == 3) return resolve<ssize_t>(0);
+      *static_cast<char *>(dst) = "abc"[position++];
+      return resolve<ssize_t>(1);
+    }
+    size_t position = 0;
+  } source;
+  LegacyShortWriter writer(1);
+  ASSERT_TRUE(io::copy(source, writer).await().is_ok());
+  EXPECT_TRUE(same_bytes(writer.bytes, "abc", 3));
+  LegacyReader reader;
+  auto         data = io::read_all(reader).await();
+  ASSERT_TRUE(data.is_ok());
+  EXPECT_TRUE(same_bytes(*data, "abc", 3));
+  LegacyReader exact;
+  char         bytes[3] = {};
+  ASSERT_TRUE(io::read_exact(exact, bytes, sizeof(bytes)).await().is_ok());
+  EXPECT_TRUE(same_bytes(bytes, sizeof(bytes), "abc", 3));
 }
 
 TEST(IoTransferTest, CopyReportsFailedReadsAndWrites) {
@@ -254,26 +308,69 @@ TEST(IoTransferTest, CopyReportsFailedReadsAndWrites) {
       return resolve<ssize_t>(-1);
     }
   } failed;
-  ShortWriter writer(2);
-  EXPECT_THROW(io::copy(failed, writer).await(), std::runtime_error);
+  auto data = io::read_all(failed).await();
+  ASSERT_TRUE(data.is_err());
+  EXPECT_EQ(data.unwrap_err(), io::Error(io::ErrorKind::Other));
+  LegacyShortWriter output(2);
+  auto              read = io::copy(failed, output).await();
+  ASSERT_TRUE(read.is_err());
+  EXPECT_EQ(read.unwrap_err(), io::Error(io::ErrorKind::Other));
+  EXPECT_EQ(output.calls, 0);
   for (int error : {0, -1}) {
     io::Take<io::Repeat> input(io::repeat('x'), 6);
-    writer.fail_on = writer.calls + 2;
+    LegacyShortWriter    writer(2);
+    writer.fail_on = 2;
     writer.failure = error;
-    EXPECT_THROW(io::copy(input, writer).await(), std::runtime_error);
+    auto result    = io::copy(input, writer).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err(),
+              io::Error(error ? io::ErrorKind::Other : io::ErrorKind::WriteZero));
+    EXPECT_TRUE(same_bytes(writer.bytes, "xx", 2));
   }
+}
+
+TEST(IoTransferTest, NativeReadErrorSurvivesPartialProgress) {
+  const uint8_t    prefix[] = {'a', 'b'};
+  const auto       failure  = io::Error::from_errno(ECONNRESET);
+  TightShortReader source(prefix, sizeof(prefix));
+  source.terminal = err(failure);
+
+  auto reader = source;
+  auto data   = io::read_all(reader).await();
+  ASSERT_TRUE(data.is_err());
+  EXPECT_EQ(data.unwrap_err(), failure);
+  EXPECT_EQ(reader.position, sizeof(prefix));
+
+  auto    exact    = source;
+  uint8_t bytes[3] = {};
+  auto    read     = io::read_exact(exact, bytes, sizeof(bytes)).await();
+  ASSERT_TRUE(read.is_err());
+  EXPECT_EQ(read.unwrap_err(), failure);
+  EXPECT_TRUE(same_bytes(bytes, sizeof(bytes), "ab\0", 3));
+
+  auto pipe   = io::simplex(3);
+  auto copied = io::copy(source, pipe.second).await();
+  ASSERT_TRUE(copied.is_err());
+  EXPECT_EQ(copied.unwrap_err(), failure);
+  pipe.second.close();
+  auto written = io::read_all(pipe.first).await();
+  ASSERT_TRUE(written.is_ok());
+  EXPECT_TRUE(same_bytes(*written, prefix, sizeof(prefix)));
 }
 
 TEST(IoTransferTest, RetryFlushKeepsOnlyTheUnwrittenSuffix) {
   for (int error : {0, -1}) {
-    io::BufWriter<ShortWriter> writer(ShortWriter(2));
+    io::BufWriter<LegacyShortWriter> writer(LegacyShortWriter(2));
     writer.inner().fail_on = 2;
     writer.inner().failure = error;
-    EXPECT_EQ(writer.write("abcdef", 6).await(), 6);
-    EXPECT_THROW(writer.flush().await(), std::runtime_error);
+    ASSERT_TRUE(transferred(writer.write("abcdef", 6).await(), 6));
+    auto result = writer.flush().await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err(),
+              io::Error(error ? io::ErrorKind::Other : io::ErrorKind::WriteZero));
     EXPECT_TRUE(same_bytes(writer.inner().bytes, "ab", 2));
-    writer.flush().await();
-    writer.flush().await();
+    ASSERT_TRUE(writer.flush().await().is_ok());
+    ASSERT_TRUE(writer.flush().await().is_ok());
     EXPECT_TRUE(same_bytes(writer.inner().bytes, "abcdef", 6));
   }
 }
@@ -286,26 +383,31 @@ TEST(IoTransferTest, ReturningBufferedOperationsFromSpawnWorksWithEitherFiberSet
   io::BufWriter<io::SimplexWriter> writer(std::move(pipe.second));
   auto                             consumer = spawn([&] { return io::read_all(reader); });
   auto                             producer = spawn([&] {
-    return writer.write("abcdef", 6).then([&](ssize_t n) {
-      EXPECT_EQ(n, 6);
-      return writer.flush().then([&] { writer.inner().close(); });
+    return writer.write("abcdef", 6).then([&](io::Result<size_t> n) {
+      EXPECT_TRUE(transferred(n, 6));
+      return writer.flush().then([&](io::Result<void> result) {
+        EXPECT_TRUE(result.is_ok());
+        writer.inner().close();
+      });
     });
   });
   auto                             bytes    = consumer.await();
   producer.await();
-  EXPECT_TRUE(same_bytes(bytes, "abcdef", 6));
+  ASSERT_TRUE(bytes.is_ok());
+  EXPECT_TRUE(same_bytes(*bytes, "abcdef", 6));
 }
 
 TEST(IoTransferTest, PendingFlushCanBeCancelledAndRetried) {
   auto                             pipe = io::simplex(2);
   io::BufWriter<io::SimplexWriter> writer(std::move(pipe.second));
-  EXPECT_EQ(writer.write("abcd", 4).await(), 4);
-  race(writer.flush(), resolve()).await();
+  ASSERT_TRUE(transferred(writer.write("abcd", 4).await(), 4));
+  ASSERT_FALSE(timeout(0, writer.flush()).await());
   char bytes[4] = {};
-  ASSERT_EQ(pipe.first.read(bytes, 2).await(), 2);
-  writer.flush().await();
-  ASSERT_EQ(pipe.first.read(bytes + 2, 2).await(), 2);
-  EXPECT_EQ(std::memcmp(bytes, "abcd", 4), 0);
+  ASSERT_TRUE(transferred(pipe.first.read(bytes, 2).await(), 2));
+  EXPECT_TRUE(same_bytes(bytes, 2, "ab", 2));
+  ASSERT_TRUE(writer.flush().await().is_ok());
+  ASSERT_TRUE(transferred(pipe.first.read(bytes + 2, 2).await(), 2));
+  EXPECT_TRUE(same_bytes(bytes, 4, "abcd", 4));
 }
 
 TEST(IoTransferTest, ConcurrentReadCannotReplaceFirstWaiter) {
@@ -316,12 +418,14 @@ TEST(IoTransferTest, ConcurrentReadCannotReplaceFirstWaiter) {
   auto      read = spawn(pipe.first.read(&first, 1));
   loop.run(RunMode::NoWait);
   EXPECT_THROW(pipe.first.read(&second, 1).await(), std::logic_error);
-  ASSERT_EQ(pipe.second.write("ab", 2).await(), 1);
-  ASSERT_EQ(read.await(), 1);
+  ASSERT_TRUE(transferred(pipe.second.write("ab", 2).await(), 1));
+  ASSERT_TRUE(transferred(read.await(), 1));
   EXPECT_EQ(first, 'a');
   pipe.second.close();
-  EXPECT_EQ(pipe.second.write("b", 1).await(), -1);
-  EXPECT_EQ(pipe.first.read(&second, 1).await(), 0);
+  auto closed = pipe.second.write("b", 1).await();
+  ASSERT_TRUE(closed.is_err());
+  EXPECT_EQ(closed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+  EXPECT_TRUE(transferred(pipe.first.read(&second, 1).await(), 0));
 }
 
 TEST(IoTransferTest, DroppingAnEmptyReadReleasesItsSlot) {
@@ -329,19 +433,22 @@ TEST(IoTransferTest, DroppingAnEmptyReadReleasesItsSlot) {
   EXPECT_THROW(io::duplex(0), std::invalid_argument);
   auto pipe = io::simplex(1);
   char byte = 0;
-  EXPECT_EQ(pipe.first.read(&byte, 0).await(), 0);
-  EXPECT_EQ(race(pipe.first.read(&byte, 1), resolve<ssize_t>(-2)).await(), -2);
-  ASSERT_EQ(pipe.second.write("x", 1).await(), 1);
-  EXPECT_EQ(pipe.first.read(&byte, 1).await(), 1);
+  EXPECT_TRUE(transferred(pipe.first.read(&byte, 0).await(), 0));
+  auto fallback = resolve(io::Result<size_t>(err, io::Error(io::ErrorKind::TimedOut)));
+  auto result   = race(pipe.first.read(&byte, 1), std::move(fallback)).await();
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+  ASSERT_TRUE(transferred(pipe.second.write("x", 1).await(), 1));
+  EXPECT_TRUE(transferred(pipe.first.read(&byte, 1).await(), 1));
   EXPECT_EQ(byte, 'x');
 }
 
 TEST(IoTransferTest, PendingTakeReadSurvivesMoveAndDestruction) {
-  EventLoop        loop;
-  WaitScope        scope(loop);
-  auto             pipe     = io::simplex(4);
-  char             bytes[4] = {};
-  Promise<ssize_t> pending;
+  EventLoop                   loop;
+  WaitScope                   scope(loop);
+  auto                        pipe     = io::simplex(4);
+  char                        bytes[4] = {};
+  Promise<io::Result<size_t>> pending;
   {
     io::Take<io::SimplexReader> first(std::move(pipe.first), 2);
     pending = spawn(first.read(bytes, sizeof(bytes)));
@@ -350,8 +457,8 @@ TEST(IoTransferTest, PendingTakeReadSurvivesMoveAndDestruction) {
     EXPECT_EQ(second.remaining(), 2u);
     EXPECT_THROW(second.read(bytes, 1).await(), std::logic_error);
   }
-  ASSERT_EQ(pipe.second.write("abcd", 4).await(), 4);
-  EXPECT_EQ(pending.await(), 2);
+  ASSERT_TRUE(transferred(pipe.second.write("abcd", 4).await(), 4));
+  EXPECT_TRUE(transferred(pending.await(), 2));
   EXPECT_TRUE(same_bytes(bytes, 2, "ab", 2));
 }
 
@@ -359,16 +466,17 @@ TEST(IoTransferTest, CancelledTakeReadReleasesSlotAndPreservesLimit) {
   auto                        pipe = io::simplex(4);
   io::Take<io::SimplexReader> reader(std::move(pipe.first), 2);
   char                        bytes[4] = {};
-  EXPECT_EQ(reader.read(bytes, 0).await(), 0);
-  EXPECT_EQ(race(reader.read(bytes, 4), resolve<ssize_t>(-2)).await(), -2);
+  EXPECT_TRUE(transferred(reader.read(bytes, 0).await(), 0));
+  EXPECT_FALSE(timeout(0, reader.read(bytes, 4)).await());
   EXPECT_EQ(reader.remaining(), 2u);
   auto next = reader.read(bytes, 4);
-  ASSERT_EQ(pipe.second.write("abc", 3).await(), 3);
-  EXPECT_EQ(reader.read(bytes, 1).await(), 1);
+  ASSERT_TRUE(transferred(pipe.second.write("abc", 3).await(), 3));
+  EXPECT_TRUE(transferred(reader.read(bytes, 1).await(), 1));
+  EXPECT_EQ(bytes[0], 'a');
   EXPECT_EQ(reader.remaining(), 1u);
-  EXPECT_EQ(next.await(), 1);
+  EXPECT_TRUE(transferred(next.await(), 1));
   EXPECT_EQ(bytes[0], 'b');
-  EXPECT_EQ(reader.read(bytes, 4).await(), 0);
+  EXPECT_TRUE(transferred(reader.read(bytes, 4).await(), 0));
   EXPECT_EQ(reader.remaining(), 0u);
 }
 

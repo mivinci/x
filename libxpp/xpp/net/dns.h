@@ -65,15 +65,17 @@ inline io::Result<HostPort> parse_host_port(const char *addr) {
  * @brief Async DNS resolution.
  *
  * @param hostname Hostname to resolve.
- * @return Promise resolving to a vector of SocketAddr (empty on error).
+ * @return A nonempty list of addresses with port zero, or the lookup error.
  */
-Promise<Vec<SocketAddr>> lookup_host(const char *hostname);
+Promise<io::Result<Vec<SocketAddr>>> lookup_host(const char *hostname);
 
 /* ── Internal adapter ─────────────────────────────────────────────── */
 
 namespace _ {
 
 class LookupHostAdapter {
+  using Lookup = io::Result<Vec<SocketAddr>>;
+
   struct FreeResult {
     void deallocate(void *ptr, Layout) const noexcept {
       xDnsResultFree(static_cast<xDnsResult *>(ptr));
@@ -81,23 +83,24 @@ class LookupHostAdapter {
   };
 
   struct Request {
-    explicit Request(PromiseResolver<Vec<SocketAddr>> r) : resolver(std::move(r)) {}
+    explicit Request(PromiseResolver<Lookup> r) : resolver(std::move(r)) {}
 
-    PromiseResolver<Vec<SocketAddr>> resolver;
-    sys::Mutex<xDnsQuery>            query{nullptr};
-    Option<Arc<Request>>             pending;
+    PromiseResolver<Lookup> resolver;
+    sys::Mutex<xDnsQuery>   query{nullptr};
+    Option<Arc<Request>>    pending;
   };
 
 public:
-  LookupHostAdapter(PromiseResolver<Vec<SocketAddr>> r, const char *hostname)
+  LookupHostAdapter(PromiseResolver<Lookup> r, const char *hostname)
       : m_request(Arc<Request>::make(std::move(r))) {
-    m_request->pending = m_request;
     auto query =
       xDnsResolveManaged(hostname, nullptr, nullptr, on_resolve, on_cancel, m_request.get());
-    if (query)
-      *m_request->query.lock() = query;
-    else
-      on_cancel(m_request.get());
+    if (!query) {
+      m_request->resolver.resolve(Lookup(err, io::Error::from_xerrno(xErrno_SysError)));
+      return;
+    }
+    m_request->pending       = m_request;
+    *m_request->query.lock() = query;
   }
 
   ~LookupHostAdapter() {
@@ -111,26 +114,40 @@ public:
   LookupHostAdapter &operator=(const LookupHostAdapter &) = delete;
 
 private:
+  // The loop invokes exactly one callback. Retire the borrowed handle
+  // before the C dispatcher frees it, even if the consumer was dropped.
+  static Arc<Request> finish(void *arg) {
+    auto request           = static_cast<Request *>(arg)->pending.take();
+    *request->query.lock() = nullptr;
+    return request;
+  }
+
   static void on_cancel(void *arg) {
-    on_resolve(nullptr, arg);
+    auto request = finish(arg);
+    if (request->resolver.is_pending())
+      request->resolver.reject(std::make_exception_ptr(TaskCancelled()));
   }
 
   static void on_resolve(xDnsResult *result, void *arg) {
     OwnedHandle<FreeResult> owned(result);
-    auto request = static_cast<Request *>(arg)->pending.take();
-    // Retire the borrowed handle before the C dispatcher frees it.
-    *request->query.lock() = nullptr;
+    auto                    request = finish(arg);
     if (!request->resolver.is_pending()) return;
+    if (!result || result->error != xErrno_Ok) {
+      auto code = result ? result->error : xErrno_NoMemory;
+      request->resolver.resolve(Lookup(err, io::Error::from_xerrno(code)));
+      return;
+    }
     try {
       Vec<SocketAddr> addrs;
-      if (result && result->error == xErrno_Ok) {
-        for (auto *a = result->addrs; a; a = a->next) {
-          auto sa =
-            SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&a->addr), a->addrlen);
-          if (sa.is_some()) addrs.push(std::move(sa).unwrap());
-        }
+      for (auto *a = result->addrs; a; a = a->next) {
+        auto sa =
+          SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&a->addr), a->addrlen);
+        if (sa.is_some()) addrs.push(std::move(sa).unwrap());
       }
-      request->resolver.resolve(std::move(addrs));
+      if (addrs.empty())
+        request->resolver.resolve(Lookup(err, io::Error(io::ErrorKind::HostNotFound)));
+      else
+        request->resolver.resolve(Lookup(ok, std::move(addrs)));
     } catch (...) {
       request->resolver.reject(std::current_exception());
     }
@@ -143,17 +160,22 @@ private:
 
 /* ── Implementation ───────────────────────────────────────────────── */
 
-inline Promise<Vec<SocketAddr>> lookup_host(const char *hostname) {
-  return xpp::_::adapt_on_loop<Vec<SocketAddr>, _::LookupHostAdapter>(hostname);
+inline Promise<io::Result<Vec<SocketAddr>>> lookup_host(const char *hostname) {
+  using Lookup = io::Result<Vec<SocketAddr>>;
+  if (!hostname || !*hostname)
+    return xpp::resolve(Lookup(err, io::Error(io::ErrorKind::InvalidInput)));
+  if (!xEventLoopCurrent())
+    return xpp::resolve(Lookup(err, io::Error::from_xerrno(xErrno_InvalidContext)));
+  return xpp::_::adapt_on_loop<Lookup, _::LookupHostAdapter>(hostname);
 }
 
 namespace _ {
 
 // getaddrinfo() without a service returns port zero. Pass the caller's
 // port to every candidate, including fallback addresses.
-inline Promise<Vec<SocketAddr>> lookup_host_port(const HostPort &host) {
+inline Promise<io::Result<Vec<SocketAddr>>> lookup_host_port(const HostPort &host) {
   const uint16_t port = host.second;
-  return lookup_host(host.first.c_str()).then([port](Vec<SocketAddr> addrs) {
+  return lookup_host(host.first.c_str()).map_ok([port](Vec<SocketAddr> addrs) {
     for (auto &addr : addrs) {
       if (addr.is_ipv4())
         addr.as_v4().set_port(port);

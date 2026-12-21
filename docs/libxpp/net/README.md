@@ -2,7 +2,9 @@
 
 ## Introduction
 
-`xpp::net` provides Promise-based async TCP, UDP, DNS, URL parsing, and TLS configuration — wrapping libx's C APIs into C++ types.
+`xpp::net` provides asynchronous TCP, UDP and DNS, plus URL parsing and TLS configuration. Each asynchronous operation returns `Promise<io::Result<T>>`. Check `is_err()` after awaiting, then use `unwrap_err()` to inspect the [I/O error](../io/error.md) or `unwrap()` to access a successful value.
+
+Transfers return `size_t` byte counts. A nonempty TCP read that reaches EOF succeeds with zero bytes. A UDP datagram can also carry zero bytes. A null buffer with a nonzero length yields `ErrorKind::InvalidInput` on an open, available socket. Readiness waits yield `io::Result<void>`. The synchronous `try_*` methods use POSIX counts and `errno`.
 
 ## Address input
 
@@ -26,6 +28,7 @@ Register the accept before driving the connection. This example uses the port as
 ```cpp
 #include <cassert>
 #include <utility>
+
 #include <xpp/net/tcp.h>
 
 int main() {
@@ -38,18 +41,26 @@ int main() {
     auto bound = TcpListener::bind("127.0.0.1:0").await();
     if (bound.is_err()) return 2;
     auto listener = std::move(bound).unwrap();
+    auto address = listener.local_addr();
+    if (!address) return 3;
     auto incoming = listener.accept();
-    auto connected = TcpStream::connect(listener.local_addr().unwrap()).await();
-    if (connected.is_err()) return 3;
+    auto connected = TcpStream::connect(address.unwrap()).await();
+    if (connected.is_err()) return 4;
     auto client = std::move(connected).unwrap();
-    auto server = incoming.await().first;
+    auto accepted = incoming.await();
+    if (accepted.is_err()) return 5;
+    auto server = std::move(accepted).unwrap().first;
 
     char byte = 0;
-    if (client.write("x", 1).await() != 1) return 4;
-    if (server.read(&byte, 1).await() != 1) return 5;
-    if (server.write(&byte, 1).await() != 1) return 6;
+    auto sent = client.write("x", 1).await();
+    if (sent.is_err() || sent.unwrap() != 1) return 6;
+    auto received = server.read(&byte, 1).await();
+    if (received.is_err() || received.unwrap() != 1) return 7;
+    auto echoed = server.write(&byte, 1).await();
+    if (echoed.is_err() || echoed.unwrap() != 1) return 8;
     char reply = 0;
-    if (client.read(&reply, 1).await() != 1) return 7;
+    auto read = client.read(&reply, 1).await();
+    if (read.is_err() || read.unwrap() != 1) return 9;
     assert(reply == 'x');
 }
 ```
@@ -68,6 +79,8 @@ Each connection, listener and readiness registration belongs to one loop. A sync
 | DNS | `LookupHostAdapter` submits a managed DNS request. Completion or cancellation releases the request. |
 | TLS | Supply a `TlsContext` to `connect()`. The connector and transport retain the underlying TLS context. |
 
+Explicit close settles pending transfers with `EBADF` and readiness waits with `Ok`. Destroying the owning loop cancels outstanding operations with `xpp::TaskCancelled`. Starting a second wait in the same direction or using an open socket on another loop raises `std::logic_error` when awaited.
+
 ## Modules
 
 - [TCP](tcp.md) — `TcpStream` and `TcpListener`: Promise-based async TCP.
@@ -76,19 +89,17 @@ Each connection, listener and readiness registration belongs to one loop. A sync
 - [URL](url.md) — `Url`: RAII wrapper around `xUrl` with structured errors.
 - [TLS](tls.md) — `TlsConfig` and `TlsContext`: RAII TLS configuration.
 
-`bind` methods return `Promise<io::Result<T>>` — see [I/O Error](../io/error.md) for the error type.
-
 ## Comparison with tokio::net
 
 | Aspect | xpp::net | tokio::net |
 | -------- | ---------- | ------------ |
 | Async model | Poll-based Promise + `.await()` | `async fn` + `.await` |
 | TCP connect | `Promise<io::Result<TcpStream>>` | `Future<Result<TcpStream>>` |
-| Readiness | `AsyncFd` (edge-triggered) | `mio` (edge-triggered) |
-| Fast path | `::read` + EAGAIN → readiness | `read` + EAGAIN → readiness |
+| Readiness | `Promise<io::Result<void>>` via `AsyncFd` | `mio` (edge-triggered) |
+| Fast path | Immediate transfer, then readiness on `EAGAIN` | `read` + EAGAIN → readiness |
 | TLS | `Option<const TlsContext&>` to `connect()` | `TlsConnector::connect()` |
-| DNS | `lookup_host()` → `Promise<Vec<SocketAddr>>` | `lookup_host()` → `Future<impl Iterator>` |
-| UDP | `recv_from` → `Promise<pair<ssize_t, SocketAddr>>` | `recv_from` → `Future<Result<(usize, SocketAddr)>>` |
+| DNS | `lookup_host()` → `Promise<io::Result<Vec<SocketAddr>>>` | `lookup_host()` → `Future<impl Iterator>` |
+| UDP | `recv_from` → `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | `recv_from` → `Future<Result<(usize, SocketAddr)>>` |
 | Bind | Async (`Promise<io::Result<T>>`, DNS for hostnames) | Async (`ToSocketAddrs` may resolve) |
 | Error type | `io::Error` (4 bytes, niche-optimized) | `std::io::Error` (heap-allocated) |
 | Threading | One owner thread per loop | Multi-threaded runtime |

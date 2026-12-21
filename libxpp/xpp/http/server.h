@@ -204,7 +204,7 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
     conn->waiter = none;
     while (!conn->closed) {
       if (!buffered) {
-        Option<ssize_t> n;
+        Option<io::Result<size_t>> n;
         try {
           n = pending.read(cx, body, buffer, sizeof(buffer));
         } catch (...) {
@@ -217,11 +217,12 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
           conn->waiter = cx.waker();
           return none;
         }
-        if (n.unwrap() <= 0) {
-          finish(n.unwrap() < 0);
+        const auto &count = n.unwrap();
+        if (!count || !*count) {
+          finish(count.is_err());
           break;
         }
-        buffered = static_cast<size_t>(n.unwrap());
+        buffered = *count;
       }
       auto rc = xHttpCtxTryWrite(ctx, buffer, buffered, writable, conn.get());
       if (rc == xErrno_Again || rc == xErrno_Busy) {

@@ -5,14 +5,30 @@
  *
  * file_coroutine_test.cpp — C++20 coroutine tests for xpp::fs::File.
  */
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/fs/file.h>
+#include <xpp/io/error.h>
 #include <xpp/promise.h>
+#include <xpp/string.h>
+
+namespace {
+
+using xpp::Promise;
+using xpp::fs::File;
+using xpp::io::ErrorKind;
+using xpp::io::Result;
 
 /* ── Test fixture ──────────────────────────────────────────────────── */
 
@@ -21,28 +37,30 @@ protected:
   std::string m_path;
 
   void SetUp() override {
-    char tmpl[] = "/tmp/xpp_fs_coro_XXXXXX";
-    int  fd     = mkstemp(tmpl);
+    m_path = ::testing::TempDir() + "/xpp_fs_coro_XXXXXX";
+    int fd = mkstemp(m_path.data());
     ASSERT_GE(fd, 0);
     close(fd);
-    m_path = tmpl;
   }
 
   void TearDown() override {
     unlink(m_path.c_str());
   }
 
-  void write_file(const std::string &content) {
+  template <size_t N> void write_file(const char (&content)[N]) {
     std::ofstream f(m_path, std::ios::binary | std::ios::trunc);
-    f << content;
+    f.write(content, N - 1);
+    f.close();
+    EXPECT_TRUE(f.good());
   }
 };
 
 /* ── Coroutine: open + read ────────────────────────────────────────── */
 
-static xpp::Promise<std::string> coro_read_file(const char *path) {
-  auto file = co_await xpp::fs::File::open(path);
-  co_return co_await file.read_to_string();
+Promise<Result<xpp::String>> coro_read_file(const char *path) {
+  auto file = co_await File::open(path);
+  if (!file) co_return xpp::err(file.unwrap_err());
+  co_return co_await file->read_to_string();
 }
 
 TEST_F(FsCoroutineTest, OpenAndRead) {
@@ -51,42 +69,88 @@ TEST_F(FsCoroutineTest, OpenAndRead) {
   xpp::WaitScope scope(loop);
 
   auto content = coro_read_file(m_path.c_str()).await();
-  EXPECT_EQ(content, "coroutine content");
+  ASSERT_TRUE(content.is_ok());
+  EXPECT_EQ(*content, "coroutine content");
+}
+
+TEST_F(FsCoroutineTest, EmptyTextAndMissingFile) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+
+  auto empty = coro_read_file(m_path.c_str()).await();
+  ASSERT_TRUE(empty.is_ok());
+  EXPECT_TRUE(empty->empty());
+
+  ASSERT_EQ(::unlink(m_path.c_str()), 0);
+  auto missing = coro_read_file(m_path.c_str()).await();
+  ASSERT_TRUE(missing.is_err());
+  EXPECT_EQ(missing.unwrap_err().kind(), ErrorKind::NotFound);
+  EXPECT_EQ(missing.unwrap_err().raw_os_error(), ENOENT);
+}
+
+TEST_F(FsCoroutineTest, ReadValidatesUtf8BeyondEmbeddedNul) {
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+
+  const char utf8[] = "a\0\xc3\xa9";
+  write_file(utf8);
+  auto text = coro_read_file(m_path.c_str()).await();
+  ASSERT_TRUE(text.is_ok());
+  ASSERT_EQ(text->len(), sizeof(utf8) - 1);
+  EXPECT_EQ(text->char_len(), 3u);
+  EXPECT_EQ(std::memcmp(text->as_bytes().data(), utf8, sizeof(utf8) - 1), 0);
+
+  write_file("a\0\xc3");
+  auto truncated = coro_read_file(m_path.c_str()).await();
+  ASSERT_TRUE(truncated.is_err());
+  EXPECT_EQ(truncated.unwrap_err().kind(), ErrorKind::InvalidData);
+  EXPECT_EQ(truncated.unwrap_err().raw_os_error(), 0);
 }
 
 /* ── Coroutine: create + write + close ─────────────────────────────── */
 
-static xpp::Promise<void> coro_write_file(const char *path, const std::string &data) {
-  auto file = co_await xpp::fs::File::create(path);
-  co_await file.write(data.data(), data.size(), 0);
-  co_await file.close();
+Promise<Result<void>> coro_write_file(const char *path, xpp::String data) {
+  auto file = co_await File::create(path);
+  if (!file) co_return xpp::err(file.unwrap_err());
+  auto written = co_await file->write(data, 0);
+  if (!written) co_return xpp::err(written.unwrap_err());
+  EXPECT_EQ(*written, data.len());
+  co_return co_await file->close();
 }
 
 TEST_F(FsCoroutineTest, CreateAndWrite) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  coro_write_file(m_path.c_str(), "written via coroutine").await();
+  xpp::String data;
+  data.push_str("written via coroutine");
+  auto written = coro_write_file(m_path.c_str(), std::move(data)).await();
+  ASSERT_TRUE(written.is_ok());
 
-  std::ifstream f(m_path);
-  std::string   content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  EXPECT_EQ(content, "written via coroutine");
+  const char    expected[] = "written via coroutine";
+  std::ifstream input(m_path, std::ios::binary);
+  char          content[sizeof(expected)];
+  input.read(content, sizeof(content));
+  ASSERT_EQ(input.gcount(), sizeof(expected) - 1);
+  EXPECT_EQ(std::memcmp(content, expected, sizeof(expected) - 1), 0);
 }
 
 /* ── Coroutine: multiple awaits (read → transform → write) ─────────── */
 
-static xpp::Promise<void> coro_copy_uppercase(const char *src, const char *dst) {
-  auto file = co_await xpp::fs::File::open(src);
-  auto data = co_await file.read_all();
+Promise<Result<void>> coro_copy_uppercase(const char *src, const char *dst) {
+  auto file = co_await File::open(src);
+  if (!file) co_return xpp::err(file.unwrap_err());
+  auto data = co_await file->read_all();
+  if (!data) co_return xpp::err(data.unwrap_err());
+  for (auto &byte : *data)
+    byte = static_cast<uint8_t>(std::toupper(byte));
 
-  std::string upper;
-  upper.reserve(data.size());
-  for (auto c : data) {
-    upper.push_back(static_cast<char>(toupper(c)));
-  }
-
-  auto out = co_await xpp::fs::File::create(dst);
-  co_await out.write(upper, 0);
+  auto out = co_await File::create(dst);
+  if (!out) co_return xpp::err(out.unwrap_err());
+  auto written = co_await out->write(data->data(), data->len(), 0);
+  if (!written) co_return xpp::err(written.unwrap_err());
+  EXPECT_EQ(*written, data->len());
+  co_return xpp::ok;
 }
 
 TEST_F(FsCoroutineTest, ReadTransformWrite) {
@@ -96,22 +160,39 @@ TEST_F(FsCoroutineTest, ReadTransformWrite) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  coro_copy_uppercase(m_path.c_str(), out_path.c_str()).await();
+  auto copied = coro_copy_uppercase(m_path.c_str(), out_path.c_str()).await();
+  ASSERT_TRUE(copied.is_ok());
 
   auto result = xpp::fs::read(out_path.c_str()).await();
-  ASSERT_EQ(result.size(), 11u);
-  EXPECT_EQ(memcmp(result.data(), "HELLO WORLD", 11), 0);
+  EXPECT_EQ(::unlink(out_path.c_str()), 0);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_EQ(result->len(), 11u);
+  EXPECT_EQ(std::memcmp(result->data(), "HELLO WORLD", 11), 0);
+}
 
-  unlink(out_path.c_str());
+TEST_F(FsCoroutineTest, DirectoryReadFailurePreservesDestination) {
+  write_file("keep");
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  const auto     dir    = ::testing::TempDir();
+  auto           copied = coro_copy_uppercase(dir.c_str(), m_path.c_str()).await();
+  ASSERT_TRUE(copied.is_err());
+  EXPECT_EQ(copied.unwrap_err().kind(), ErrorKind::IsDirectory);
+  EXPECT_EQ(copied.unwrap_err().raw_os_error(), EISDIR);
+  auto content = coro_read_file(m_path.c_str()).await();
+  ASSERT_TRUE(content.is_ok());
+  EXPECT_EQ(*content, "keep");
 }
 
 /* ── Coroutine: stat + exists ──────────────────────────────────────── */
 
-static xpp::Promise<bool> coro_check_and_stat(const char *path, xpp::fs::Stat *out_stat) {
-  bool ex = co_await xpp::fs::exists(path);
-  if (!ex) co_return false;
-  *out_stat = co_await xpp::fs::stat(path);
-  co_return true;
+Promise<Result<bool>> coro_check_and_stat(const char *path, xpp::fs::Stat *out_stat) {
+  auto exists = co_await xpp::fs::exists(path);
+  if (!exists || !*exists) co_return exists;
+  auto st = co_await xpp::fs::stat(path);
+  if (!st) co_return xpp::err(st.unwrap_err());
+  *out_stat = *st;
+  co_return xpp::ok(true);
 }
 
 TEST_F(FsCoroutineTest, StatViaCoroutine) {
@@ -120,18 +201,27 @@ TEST_F(FsCoroutineTest, StatViaCoroutine) {
   xpp::WaitScope scope(loop);
 
   xpp::fs::Stat st{};
-  bool          found = coro_check_and_stat(m_path.c_str(), &st).await();
-  EXPECT_TRUE(found);
+  auto          found = coro_check_and_stat(m_path.c_str(), &st).await();
+  ASSERT_TRUE(found.is_ok());
+  EXPECT_TRUE(*found);
+  EXPECT_EQ(st.size, 7);
+
+  ASSERT_EQ(::unlink(m_path.c_str()), 0);
+  auto missing = coro_check_and_stat(m_path.c_str(), &st).await();
+  ASSERT_TRUE(missing.is_ok());
+  EXPECT_FALSE(*missing);
   EXPECT_EQ(st.size, 7);
 }
 
 /* ── Coroutine: directory operations ───────────────────────────────── */
 
-static xpp::Promise<void> coro_mkdir_rmdir(const char *path) {
-  co_await xpp::fs::create_dir(path);
-  bool ex = co_await xpp::fs::exists(path);
-  if (!ex) co_return; // shouldn't happen, but don't leak
-  co_await xpp::fs::remove_dir(path);
+Promise<Result<void>> coro_mkdir_rmdir(const char *path) {
+  auto created = co_await xpp::fs::create_dir(path);
+  if (!created) co_return created;
+  auto exists = co_await xpp::fs::exists(path);
+  if (!exists) co_return xpp::err(exists.unwrap_err());
+  EXPECT_TRUE(*exists);
+  co_return co_await xpp::fs::remove_dir(path);
 }
 
 TEST_F(FsCoroutineTest, CreateAndRemoveDir) {
@@ -139,8 +229,16 @@ TEST_F(FsCoroutineTest, CreateAndRemoveDir) {
   xpp::WaitScope scope(loop);
 
   std::string dir = m_path + "_coro_dir";
-  coro_mkdir_rmdir(dir.c_str()).await();
+  ASSERT_TRUE(coro_mkdir_rmdir(dir.c_str()).await().is_ok());
 
   struct stat st;
-  EXPECT_NE(::stat(dir.c_str(), &st), 0);
+  ASSERT_NE(::stat(dir.c_str(), &st), 0);
+  EXPECT_EQ(errno, ENOENT);
+
+  auto conflict = coro_mkdir_rmdir(m_path.c_str()).await();
+  ASSERT_TRUE(conflict.is_err());
+  EXPECT_EQ(conflict.unwrap_err().kind(), ErrorKind::AlreadyExists);
+  EXPECT_EQ(conflict.unwrap_err().raw_os_error(), EEXIST);
 }
+
+} // namespace

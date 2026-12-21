@@ -6,6 +6,7 @@
  * error_test.cpp — Tests for xpp::io::Error.
  */
 #include <cerrno>
+#include <climits>
 
 #include <gtest/gtest.h>
 #include <xpp/io/error.h>
@@ -23,6 +24,26 @@ TEST(ErrorTest, FromErrno) {
   EXPECT_EQ(err.kind(), xpp::io::ErrorKind::AddrInUse);
   EXPECT_EQ(err.raw_os_error(), EADDRINUSE);
   EXPECT_EQ(err.raw_xerrno(), xErrno_Ok);
+}
+
+TEST(ErrorTest, MissingErrorCodeUsesOther) {
+  auto unknown = xpp::io::Error::from_errno(0);
+  EXPECT_EQ(unknown.kind(), xpp::io::ErrorKind::Other);
+  EXPECT_EQ(unknown.raw_os_error(), 0);
+  EXPECT_EQ(unknown, xpp::io::Error::from_xerrno(xErrno_Ok));
+}
+
+TEST(ErrorTest, InvalidErrnoCannotBecomeAnotherErrorSource) {
+  using xpp::io::Error;
+  using xpp::io::ErrorKind;
+  for (int code : {-1, INT_MIN, INT_MAX}) {
+    auto error = Error::from_errno(code);
+    EXPECT_EQ(error.kind(), ErrorKind::Other);
+    EXPECT_EQ(error.raw_os_error(), 0);
+    EXPECT_EQ(error.raw_xerrno(), xErrno_Ok);
+    EXPECT_EQ(Error(ErrorKind::BadDescriptor, code).kind(), ErrorKind::BadDescriptor);
+  }
+  EXPECT_EQ(Error::from_errno(EIO).raw_os_error(), EIO);
 }
 
 TEST(ErrorTest, FromErrnoConnectionRefused) {

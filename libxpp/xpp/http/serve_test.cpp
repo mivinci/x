@@ -65,7 +65,7 @@ TEST(ServeTest, InvalidTextHeaderRejectsTheRequestBeforeDispatch) {
   const char raw[]  = "POST / HTTP/1.1\r\nHost: localhost\r\nX-Text: \xff\r\n"
                       "Content-Length: 3\r\nConnection: close\r\n\r\nabc";
   ASSERT_TRUE(io::write_all(client, raw, sizeof(raw) - 1).await().is_ok());
-  const auto bytes    = xpp::timeout(2000, io::read_all(client)).await().unwrap();
+  const auto bytes    = xpp::timeout(2000, io::read_all(client)).await().unwrap().unwrap();
   const char status[] = "HTTP/1.1 400 ";
   ASSERT_GE(bytes.size(), sizeof(status) - 1);
   EXPECT_EQ(std::memcmp(bytes.data(), status, sizeof(status) - 1), 0);
@@ -101,8 +101,7 @@ TEST(ServeTest, FirstPollAcceptsQueuedClientsOnTheOriginalPort) {
     auto text = String::from_utf8("GET /api/users/").unwrap();
     text.push_str(id);
     text.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    ASSERT_EQ(client.write(text.as_bytes().data(), text.len()).await(),
-              static_cast<ssize_t>(text.len()));
+    ASSERT_EQ(client.write(text.as_bytes().data(), text.len()).await().unwrap(), text.len());
   };
   request(first, "a");
   request(second, "b");
@@ -110,8 +109,8 @@ TEST(ServeTest, FirstPollAcceptsQueuedClientsOnTheOriginalPort) {
   EXPECT_EQ(calls, 0);
 
   auto done = xpp::spawn(std::move(running));
-  auto a    = io::read_all(first).await();
-  auto b    = io::read_all(second).await();
+  auto a    = io::read_all(first).await().unwrap();
+  auto b    = io::read_all(second).await().unwrap();
   EXPECT_TRUE(find_bytes(a.as_span(), "\r\n\r\na"));
   EXPECT_TRUE(find_bytes(b.as_span(), "\r\n\r\nb"));
   EXPECT_EQ(calls, 2);
@@ -130,11 +129,11 @@ TEST(ServeTest, EarlyReplyDiscardsUnreadUploadAndKeepsTheNextRequest) {
   auto done   = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
   auto client = TcpStream::connect(addr).await().unwrap();
   const char headers[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n";
-  ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await(), sizeof(headers) - 1);
+  ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await().unwrap(), sizeof(headers) - 1);
   Vec<uint8_t> first;
   while (!find_bytes(first.as_span(), "\r\n\r\n")) {
     char buf[256];
-    auto n = client.read(buf, sizeof(buf)).await();
+    auto n = client.read(buf, sizeof(buf)).await().unwrap();
     ASSERT_GT(n, 0);
     append_bytes(first, reinterpret_cast<const uint8_t *>(buf), static_cast<size_t>(n));
   }
@@ -142,8 +141,8 @@ TEST(ServeTest, EarlyReplyDiscardsUnreadUploadAndKeepsTheNextRequest) {
   ASSERT_TRUE(status);
   EXPECT_EQ(status.unwrap(), 0u);
   const char tail[] = "bodyGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-  ASSERT_EQ(client.write(tail, sizeof(tail) - 1).await(), sizeof(tail) - 1);
-  auto        bytes = io::read_all(client).await();
+  ASSERT_EQ(client.write(tail, sizeof(tail) - 1).await().unwrap(), sizeof(tail) - 1);
+  auto        bytes = io::read_all(client).await().unwrap();
   auto        ok    = find_bytes(bytes.as_span(), "HTTP/1.1 200 ");
   ASSERT_TRUE(ok);
   EXPECT_EQ(ok.unwrap(), 0u);
@@ -168,7 +167,8 @@ TEST(ServeTest, EmptyAndShortRequestsRetainChannelSemantics) {
                  EXPECT_TRUE(reader.is_channel());
                  EXPECT_TRUE(reader.into_once_bytes().empty());
                  return reader.read(&prefix, 1)
-                   .then([&](ssize_t n) {
+                   .then([&](io::Result<size_t> count) {
+                     auto n = count.unwrap();
                      EXPECT_TRUE(n == 0 || (n == 1 && prefix == 'a'));
                      EXPECT_TRUE(reader.is_channel());
                      return reader.bytes();
@@ -227,7 +227,7 @@ TEST(ServeTest, FullUploadQueueResumesAndDrainsDuringShutdown) {
   auto done   = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
   auto client = TcpStream::connect(addr).await().unwrap();
   const char headers[] = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
-  ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await(), sizeof(headers) - 1);
+  ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await().unwrap(), sizeof(headers) - 1);
   started.first.await();
   stop.second.resolve();
   xpp::spawn([] {}).await(); // Process shutdown while the upload is still active.
@@ -237,8 +237,7 @@ TEST(ServeTest, FullUploadQueueResumesAndDrainsDuringShutdown) {
   for (int i = 0; i < 1024; ++i)
     chunks.push_str("1\r\nx\r\n");
   chunks.push_str("1\r\nz\r\n0\r\n\r\n");
-  ASSERT_EQ(client.write(chunks.as_bytes().data(), chunks.len()).await(),
-            static_cast<ssize_t>(chunks.len()));
+  ASSERT_EQ(client.write(chunks.as_bytes().data(), chunks.len()).await().unwrap(), chunks.len());
   loop.run(RunMode::NoWait);
   auto contents = timeout(2000, reader.bytes()).await();
   ASSERT_TRUE(contents);
@@ -252,7 +251,7 @@ TEST(ServeTest, FullUploadQueueResumesAndDrainsDuringShutdown) {
   pending.second.resolve(http::Result<Response>(xpp::ok, Response::ok("accepted")));
   auto reply = timeout(2000, io::read_all(client)).await();
   ASSERT_TRUE(reply);
-  auto bytes  = std::move(reply).unwrap();
+  auto bytes  = std::move(reply).unwrap().unwrap();
   auto status = find_bytes(bytes.as_span(), "HTTP/1.1 200 ");
   ASSERT_TRUE(status);
   EXPECT_EQ(status.unwrap(), 0u);
@@ -286,8 +285,7 @@ TEST(ServeTest, DroppingAFullRequestReaderResumesTheNextRequestOrClosesWithTheSe
     for (int i = 0; i < 512; ++i)
       text.push_str("1\r\na\r\n");
     text.push_str("0\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    ASSERT_EQ(client.write(text.as_bytes().data(), text.len()).await(),
-              static_cast<ssize_t>(text.len()));
+    ASSERT_EQ(client.write(text.as_bytes().data(), text.len()).await().unwrap(), text.len());
     started.first.await();
     loop.run(RunMode::NoWait);
     if (close_server) {
@@ -299,7 +297,7 @@ TEST(ServeTest, DroppingAFullRequestReaderResumesTheNextRequestOrClosesWithTheSe
       reader     = Body();
       auto reply = timeout(2000, io::read_all(client)).await();
       ASSERT_TRUE(reply);
-      auto bytes = std::move(reply).unwrap();
+      auto bytes = std::move(reply).unwrap().unwrap();
       EXPECT_TRUE(find_bytes(bytes.as_span(), "earlyHTTP/1.1 200"));
       EXPECT_TRUE(find_bytes(bytes.as_span(), "\r\n\r\nnext"));
       server.stop();
@@ -345,11 +343,11 @@ TEST(ServeTest, DroppingASendOrBodyClosesAnIdleTransferOnItsOwnerLoop) {
   auto      client   = Client::builder().http1_only().timeout(10000).build().unwrap();
   for (bool headers : {false, true}) {
     auto         response = client.get(target);
-    auto         peer     = std::move(listener.accept().await().first);
+    auto         peer     = std::move(listener.accept().await().unwrap().first);
     char         buf[512];
     Vec<uint8_t> request;
     while (!find_bytes(request.as_span(), "\r\n\r\n")) {
-      auto count = peer.read(buf, sizeof(buf)).await();
+      auto count = peer.read(buf, sizeof(buf)).await().unwrap();
       ASSERT_GT(count, 0);
       append_bytes(request, reinterpret_cast<const uint8_t *>(buf), static_cast<size_t>(count));
     }
@@ -357,7 +355,7 @@ TEST(ServeTest, DroppingASendOrBodyClosesAnIdleTransferOnItsOwnerLoop) {
       const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\na";
       ASSERT_TRUE(io::write_all(peer, reply, sizeof(reply) - 1).await().is_ok());
       auto body = response.await().unwrap().into_body();
-      ASSERT_EQ(body.read(buf, sizeof(buf)).await(), 1);
+      ASSERT_EQ(body.read(buf, sizeof(buf)).await().unwrap(), 1);
       std::thread release([&] { body = Body(); });
       release.join();
     } else {
@@ -365,7 +363,7 @@ TEST(ServeTest, DroppingASendOrBodyClosesAnIdleTransferOnItsOwnerLoop) {
     }
     auto end = timeout(2000, peer.read(buf, sizeof(buf))).await();
     ASSERT_TRUE(end);
-    EXPECT_LE(end.unwrap(), 0);
+    EXPECT_TRUE(end.unwrap().is_err() || *end.unwrap() == 0);
   }
 }
 
@@ -477,7 +475,7 @@ TEST(ServeTest, PausedHttp2DownloadPreservesEveryByteWhileAnotherStreamRuns) {
     size_t offset = 0;
     char   chunk[8192];
     for (;;) {
-      auto n = body.read(chunk, sizeof(chunk)).await();
+      auto n = body.read(chunk, sizeof(chunk)).await().unwrap();
       if (n == 0) break;
       ASSERT_GT(n, 0);
       auto size = static_cast<size_t>(n);
@@ -778,10 +776,10 @@ TEST(ServeTest, ShutdownWaitsForBufferedWritesToASlowClient) {
   int  window    = 65536;
   ASSERT_EQ(setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)), 0);
   const char request[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-  ASSERT_EQ(client.write(request, sizeof(request) - 1).await(), sizeof(request) - 1);
+  ASSERT_EQ(client.write(request, sizeof(request) - 1).await().unwrap(), sizeof(request) - 1);
   draining.first.await();
   EXPECT_FALSE(finished);
-  auto        bytes = io::read_all(client).await();
+  auto        bytes = io::read_all(client).await().unwrap();
   auto        split = find_bytes(bytes.as_span(), "\r\n\r\n");
   ASSERT_TRUE(split);
   ASSERT_EQ(bytes.size(), split.unwrap() + 4 + expected.size());
@@ -876,7 +874,7 @@ TEST(ServeTest, AnInterruptedUploadReportsItsBodyErrorAndReleasesTheHandler) {
   {
     auto       client = TcpStream::connect(addr).await().unwrap();
     const char text[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nab";
-    ASSERT_EQ(client.write(text, sizeof(text) - 1).await(), sizeof(text) - 1);
+    ASSERT_EQ(client.write(text, sizeof(text) - 1).await().unwrap(), sizeof(text) - 1);
     started.first.await();
   }
   auto interrupted_now = timeout(2000, std::move(interrupted.first)).await();
@@ -979,10 +977,10 @@ TEST(ServeTest, CoroutineCanSignalShutdownDuringAnUploadAndFinishItsResponse) {
   });
   auto              client   = TcpStream::connect(loopback(bound.first.await())).await().unwrap();
   const char        start[]  = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nabc";
-  ASSERT_EQ(client.write(start, sizeof(start) - 1).await(), sizeof(start) - 1);
+  ASSERT_EQ(client.write(start, sizeof(start) - 1).await().unwrap(), sizeof(start) - 1);
   draining.first.await();
-  ASSERT_EQ(client.write("def", 3).await(), 3);
-  auto reply = io::read_all(client).await();
+  ASSERT_EQ(client.write("def", 3).await().unwrap(), 3);
+  auto reply = io::read_all(client).await().unwrap();
   EXPECT_TRUE(find_bytes(reply.as_span(), "Connection: close"));
   EXPECT_TRUE(find_bytes(reply.as_span(), "\r\n\r\nabcdef"));
   EXPECT_TRUE(task.await().is_ok());

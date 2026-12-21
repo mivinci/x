@@ -2,131 +2,157 @@
 
 ## Introduction
 
-`xpp::io::simplex(size)` creates a unidirectional in-memory pipe — a `SimplexReader` and `SimplexWriter` sharing a single ring buffer. Simpler than `duplex()` which provides two buffers for bidirectional communication. Like Go's `io.Pipe`.
+`xpp::io::simplex(size)` creates a one-way in-memory pipe. The `SimplexWriter`
+writes into a ring buffer and the `SimplexReader` reads the bytes in order.
+Use [duplex](duplex.md) when both ends need to send data.
 
-The pair owns an `Arc`-shared ring buffer, retained by pending operations as well, so neither endpoint needs to outlive the other. `size` must be positive; `simplex(0)` throws `std::invalid_argument`. The capacity is the maximum buffered byte count; `write()` can accept at most the free capacity and resolves to the number of bytes accepted. A full or empty buffer suspends until the other direction makes progress, and the shared ring buffer allows one pending read and one pending write; a second pending waiter in the same slot throws `std::logic_error`. Buffers passed to `read()`/`write()` are borrowed and must remain valid until completion or cancellation.
+`size` is the maximum number of buffered bytes. `simplex(0)` throws
+`std::invalid_argument`. A successful read or write returns `Ok(n)`, where
+`n` is the number of bytes transferred. Check the [I/O result](error.md)
+before using the count. A write can succeed with a short count even when the
+pipe starts empty.
 
-Call `writer.close()` explicitly to signal EOF and wake waiters. Further non-empty writes resolve to `-1`. Reads drain the buffered bytes before returning `0` for EOF. A zero-length operation on a valid endpoint resolves to `0`. A moved-from endpoint returns `-1`.
+## Write, close and drain — `.await()`
 
-Direct `read()` and `write()` operations retain the ring buffer across moves or destruction of an endpoint. The [transfer helpers](utils.md) `read_all()` and `copy()` borrow the endpoints for repeated calls. Keep those endpoints alive and unmoved until the transfer completes or is cancelled.
-
-Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`. In a task or continuation, return the promise or chain it with `.then()`. In a C++20 coroutine, use `co_await`. See [Waiting for a promise](../promise/await.md).
-
-## Example — `.await()`
+Here the message fits in one write. `close()` signals the end of the stream.
+The reader gets the five buffered bytes before it sees EOF.
 
 ```cpp
+#include <cstring>
+
 #include <xpp/io/simplex.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
+int main() {
+  auto  pipe   = xpp::io::simplex(5);
+  auto &reader = pipe.first;
+  auto &writer = pipe.second;
 
-auto pipe = xpp::io::simplex(4096);
-xpp::io::SimplexReader &reader = pipe.first;
-xpp::io::SimplexWriter &writer = pipe.second;
+  auto written = writer.write("hello", 5).await();
+  if (written.is_err() || *written != 5) return 1;
+  if (writer.flush().await().is_err()) return 2;
+  writer.close();
 
-writer.write("hello", 5).await();
-writer.close();
+  char buf[8];
+  auto read = reader.read(buf, sizeof(buf)).await();
+  if (read.is_err() || *read != 5 || std::memcmp(buf, "hello", 5) != 0) return 3;
 
-char buf[8];
-ssize_t n = reader.read(buf, 8).await();  // n == 5, buf == "hello"
-reader.read(buf, 8).await();   // returns 0 (EOF)
-```
+  auto eof = reader.read(buf, sizeof(buf)).await();
+  if (eof.is_err() || *eof != 0) return 4;
 
-## Example — `co_await` (C++20)
-
-```cpp
-auto pipe = xpp::io::simplex(4096);
-xpp::io::SimplexReader &reader = pipe.first;
-xpp::io::SimplexWriter &writer = pipe.second;
-
-co_await writer.write("hello", 5);
-writer.close();
-
-char buf[8];
-ssize_t n = co_await reader.read(buf, 8);  // n == 5, buf == "hello"
-co_await reader.read(buf, 8);   // returns 0 (EOF)
+  auto closed = writer.write("!", 1).await();
+  if (closed.is_ok() || closed.unwrap_err().kind() != xpp::io::ErrorKind::BrokenPipe) return 5;
+}
 ```
 
 ## How it works
 
 ```text
-simplex(4096)
-├── Arc<RingBuf> (4096 bytes, positive capacity)
-├── SimplexReader → reads from buffer, 0 on drained EOF
-└── SimplexWriter → writes up to free capacity, close() signals EOF
+SimplexWriter ──write──▶ ring buffer ──read──▶ SimplexReader
+                         size bytes
+```
 
-write(buf, len):
-  if free capacity == 0 → suspend (no wait if closed: return -1)
-  otherwise copy min(len, free capacity) → wake reader; resolve count
-read(buf, len):
-  if buffered count == 0 → suspend, or return 0 when closed
-  otherwise copy min(len, buffered count) → wake writer; resolve count
-close():
-  set closed flag → wake both slots; non-empty writes return -1; reads drain then return 0
+The example above finishes each operation on its first poll. When an
+operation needs to wait, drive both ends on the same event loop. A read
+takes up to the available byte count and wakes a waiting writer. A write
+uses up to the free space and wakes a waiting reader. A nonempty read waits
+on an empty open pipe. A nonempty write waits on a full open pipe.
+
+The ring has one slot for a pending read and one for a pending write. A wake
+schedules another poll. The operation keeps its slot until it completes or is
+dropped, including the time between the wake and the next poll. Polling a
+second transfer that needs the same slot throws `std::logic_error`.
+
+Call `writer.close()` explicitly. Dropping the writer alone can leave the
+reader waiting indefinitely. Closing the pipe wakes both slots and is safe
+to repeat. A pending write keeps its slot until it polls again or is dropped.
+Once a nonempty write with a valid buffer reaches the closed ring, it fails
+with `ErrorKind::BrokenPipe`. This includes a write created before `close()`
+and first polled afterwards. Once the pipe drains, a nonempty read returns
+`Ok(0)` for EOF.
+
+On a valid endpoint, a zero-length request succeeds with `Ok(0)` even after
+close. A null buffer with positive length gives `ErrorKind::InvalidInput`.
+A moved-from endpoint reports `ErrorKind::BrokenPipe` for reads or writes,
+including zero-length requests. Calling `close()` on a moved-from writer
+has no effect. `flush()` always succeeds immediately. Bytes become available
+as soon as the write succeeds.
+
+## Ownership and borrowing
+
+The endpoints share the ring through `xpp::Arc`. Copies share the same bytes,
+waiter slots and close state. Direct read and write promises retain the ring
+across a move or destruction of an endpoint. Keep the destination writable and
+the source readable and unchanged until the operation completes or is dropped.
+
+The [transfer helpers](utils.md) borrow the endpoints for repeated calls.
+Keep those endpoints alive and unmoved until completion or cancellation.
+Use [`.await()`](../promise/await.md) at a synchronous entry point or in an
+independent `xpp::fiber`. Return or chain the promise in a task or continuation.
+
+## Collect a message larger than the pipe — `co_await` (C++20)
+
+`write_all` retries short writes. With a four-byte pipe the reader must make
+space before the writer can finish. `xpp::all` polls both operations together.
+The producer closes the pipe even on error so `read_all` can finish.
+
+`read_all` returns `Promise<io::Result<xpp::Vec<uint8_t>>>`. A read failure
+returns `Err` even after some bytes have arrived. A write failure can leave
+the reader with a shorter message, so check both results.
+
+```cpp
+#include <cstring>
+
+#include <xpp/event.h>
+#include <xpp/io/simplex.h>
+#include <xpp/io/utils.h>
+#include <xpp/promise_combinators.h>
+
+xpp::Promise<xpp::io::Result<void>> send_message(xpp::io::SimplexWriter &writer) {
+  auto result = co_await xpp::io::write_all(writer, "hello world", 11);
+  writer.close();
+  co_return result;
+}
+
+int main() {
+  xpp::EventLoop loop;
+  if (!loop) return 1;
+  xpp::WaitScope scope(loop);
+
+  auto [reader, writer] = xpp::io::simplex(4);
+  auto [sent, bytes]    = xpp::all(send_message(writer), xpp::io::read_all(reader)).await();
+  if (sent.is_err() || bytes.is_err()) return 2;
+  if (bytes->len() != 11 || std::memcmp(bytes->data(), "hello world", 11) != 0) return 3;
+}
+```
+
+## Copy to a sink — `.await()`
+
+`copy` drains the pipe into a [sink](sink.md). Its `Promise<io::Result<void>>`
+resolves with `Ok` at EOF or `Err` on a read or write failure.
+
+```cpp
+#include <xpp/io/simplex.h>
+#include <xpp/io/sink.h>
+#include <xpp/io/utils.h>
+
+int main() {
+  auto pipe = xpp::io::simplex(4);
+  auto sent = xpp::io::write_all(pipe.second, "ping", 4).await();
+  if (sent.is_err()) return 1;
+  pipe.second.close();
+
+  auto dst    = xpp::io::sink();
+  auto copied = xpp::io::copy(pipe.first, dst).await();
+  return copied.is_ok() ? 0 : 2;
+}
 ```
 
 ## API Reference
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `simplex(size)` | `pair<SimplexReader, SimplexWriter>` | Create unidirectional pipe with positive `size`-byte capacity |
-| `SimplexReader::read(buf, len)` | `Promise<ssize_t>` | Read up to `len` bytes; suspends when empty, returns 0 on EOF |
-| `SimplexWriter::write(buf, len)` | `Promise<ssize_t>` | Write up to `len` bytes; suspends when full, returns accepted count |
-| `SimplexWriter::flush()` | `Promise<void>` | No-op (writes go directly to the ring buffer) |
-| `SimplexWriter::close()` | `void` | Close the write end and signal EOF after buffered data drains |
-
-## Usage Examples
-
-### Testing read_all — `.await()`
-
-```cpp
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
-auto pipe = xpp::io::simplex(256);
-xpp::io::SimplexReader &reader = pipe.first;
-xpp::io::SimplexWriter &writer = pipe.second;
-writer.write("hello world", 11).await();
-writer.close();
-
-auto data = xpp::io::read_all(reader).await();
-// data.size() == 11, data.len() == 11, data == "hello world"
-```
-
-### Testing read_all — `co_await` (C++20)
-
-```cpp
-auto pipe = xpp::io::simplex(256);
-auto &reader = pipe.first; // C++11 references, not structured bindings
-auto &writer = pipe.second;
-co_await writer.write("hello world", 11);
-writer.close();
-auto data = co_await xpp::io::read_all(reader);
-```
-
-### Testing copy — `.await()`
-
-Include `<xpp/io/sink.h>` and `<xpp/io/utils.h>`. A `Sink` accepts and discards every byte until the reader reaches EOF.
-
-```cpp
-auto pipe = xpp::io::simplex(256);
-xpp::io::SimplexReader &reader = pipe.first;
-xpp::io::SimplexWriter &writer = pipe.second;
-writer.write("ping", 4).await();
-writer.close();
-
-auto dst = xpp::io::sink();
-xpp::io::copy(reader, dst).await();  // reads "ping" and discards
-```
-
-### Testing copy — `co_await` (C++20)
-
-```cpp
-auto pipe = xpp::io::simplex(256);
-auto &reader = pipe.first;
-auto &writer = pipe.second;
-co_await writer.write("ping", 4);
-writer.close();
-auto dst = xpp::io::sink();
-co_await xpp::io::copy(reader, dst);
-```
+| `simplex(size)` | `std::pair<SimplexReader, SimplexWriter>` | Create a pipe with positive capacity. |
+| `SimplexReader::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes. |
+| `SimplexWriter::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes into free space. |
+| `SimplexWriter::flush()` | `Promise<io::Result<void>>` | Succeed immediately, even on a closed or moved-from writer. |
+| `SimplexWriter::close()` | `void` | Signal EOF after the buffered bytes drain. |

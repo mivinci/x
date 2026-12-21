@@ -56,6 +56,8 @@ A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its sou
 
 Dropping a chain releases the nodes and coroutine frames it owns. Independent tasks and fibers can outlive their result promises. Dropping an ordinary join detaches the task. Keep the `JoinHandle` to request cancellation with `abort()`. Pass [move-only callbacks](executor.md#move-only-callbacks) to transfer ownership of data that independent work needs.
 
+With `Promise<Result<T, E>>`, use [`and_then`, `map_ok` and `map_err`](then.md) to propagate expected errors through a chain. In a coroutine, `co_await` gives you the same `Result<T, E>` to inspect.
+
 A [`JoinSet<T>`](tasks.md) collects tasks in completion order and requests cancellation of unfinished tasks on destruction. Share a [`sync::Semaphore`](tasks.md#limit-concurrency-with-a-semaphore) across tasks to bound the number of operations in progress.
 
 Each loop owns its runnable tasks and parked fibers. The owner performs every poll. Cross-thread producers publish results through a resolver and wake that loop. A `Runtime` provides several independent loop threads, with each submitted task pinned to one. See [Executors and tasks](executor.md).
@@ -109,6 +111,9 @@ flowchart TD
 | Member | Description |
 | -------- | ------------- |
 | `auto then(Func&& fn)` | Store a callback by value and flatten a returned `Promise<U>` |
+| `and_then(fn)` | On `Ok`, chain a `Result<U, E>` or `Promise<Result<U, E>>` with the same error type |
+| `map_ok(fn)` | Transform the success value synchronously, preserving errors |
+| `map_err(fn)` | Transform the error synchronously, preserving successes |
 | `Promise<void> discard()` | Drop value, return `Promise<void>` |
 | `ValueType await()` | Consume the promise and return its value (`xpp::Void` for `void`) or rethrow the failure |
 | `operator bool()` | True if non-empty (holds a node) |

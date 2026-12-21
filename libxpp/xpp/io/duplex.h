@@ -20,12 +20,11 @@
 #ifndef XPP_IO_DUPLEX_H
 #define XPP_IO_DUPLEX_H
 
-#include <sys/types.h>
-
 #include <cstddef>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/io/error.h>
 #include <xpp/io/ring_buf.h>
 #include <xpp/promise.h>
 
@@ -64,14 +63,14 @@ public:
   ~DuplexStream() = default;
 
   /** @brief Read data written by the other side. Suspends when empty. */
-  Promise<ssize_t> read(void *buf, size_t len);
+  Promise<Result<size_t>> read(void *buf, size_t len);
 
   /** @brief Write up to len bytes to the other side. Suspends when full. */
-  Promise<ssize_t> write(const void *buf, size_t len);
+  Promise<Result<size_t>> write(const void *buf, size_t len);
 
   /** @brief No-op — duplex data is always "flushed" on write. */
-  Promise<void> flush() {
-    return xpp::resolve();
+  Promise<Result<void>> flush() {
+    return xpp::resolve(Result<void>(ok));
   }
 
   /** @brief Close our write direction. The other side sees EOF on read. */
@@ -99,16 +98,18 @@ inline void DuplexStream::close() {
   if (m_dup) other_buf().close();
 }
 
-inline Promise<ssize_t> DuplexStream::read(void *buf, size_t len) {
-  if (!m_dup) return xpp::resolve<ssize_t>(-1);
-  if (!len) return xpp::resolve<ssize_t>(0);
-  return _::operation<ssize_t, _::PipeRead<_::DuplexBuf>>(m_dup, my_buf(), buf, len);
+inline Promise<Result<size_t>> DuplexStream::read(void *buf, size_t len) {
+  if (!m_dup) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::BrokenPipe)));
+  if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+  if (!buf) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::InvalidInput)));
+  return _::operation<Result<size_t>, _::PipeRead<_::DuplexBuf>>(m_dup, my_buf(), buf, len);
 }
 
-inline Promise<ssize_t> DuplexStream::write(const void *buf, size_t len) {
-  if (!m_dup) return xpp::resolve<ssize_t>(-1);
-  if (!len) return xpp::resolve<ssize_t>(0);
-  return _::operation<ssize_t, _::PipeWrite<_::DuplexBuf>>(m_dup, other_buf(), buf, len);
+inline Promise<Result<size_t>> DuplexStream::write(const void *buf, size_t len) {
+  if (!m_dup) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::BrokenPipe)));
+  if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+  if (!buf) return xpp::resolve(Result<size_t>(err, Error(ErrorKind::InvalidInput)));
+  return _::operation<Result<size_t>, _::PipeWrite<_::DuplexBuf>>(m_dup, other_buf(), buf, len);
 }
 
 inline std::pair<DuplexStream, DuplexStream> duplex(size_t size) {

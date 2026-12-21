@@ -7,9 +7,17 @@ current `xpp` event loop. Construction registers the descriptor once, and the
 registration lives in shared `Arc`-owned state on that loop. Moving the
 wrapper transfers that state unchanged, and pending operations retain it.
 
-`readable()` and `writable()` return `Promise<void>` readiness waits. The free
-functions `read()` and `write()` try the syscall directly first, and wait for
-readiness only when it fails with `EAGAIN`/`EWOULDBLOCK`.
+`readable()` and `writable()` return `Promise<io::Result<void>>`. The free
+functions `read()` and `write()` return `Promise<io::Result<size_t>>`. They try
+the syscall immediately and wait for readiness on `EAGAIN` or `EWOULDBLOCK`.
+Keep each borrowed buffer valid until completion or until you drop the promise.
+A null buffer with a nonzero length returns `ErrorKind::InvalidInput` before
+any I/O. A zero-length transfer still invokes the underlying operation.
+
+Check `is_err()` after awaiting. On failure, `unwrap_err()` gives the
+[error](error.md) captured at the operation. Use `raw_os_error()` for a
+syscall error and `raw_xerrno()` for a libx error. Other work on the same
+thread can change `errno` while a promise is pending.
 
 Read and write are independent directions. Each direction permits one pending
 waiter. A second wait or direct operation in the same direction returns a
@@ -18,9 +26,9 @@ first.
 
 ## Complete C++11 example
 
-This standalone program opens a POSIX `socketpair(2)` without relying on the
-Linux/BSD-only `SOCK_NONBLOCK` flag, puts the descriptor in non-blocking mode
-with `fcntl(2)`, and runs the async read from top-level code:
+This program opens a POSIX `socketpair(2)`, sets nonblocking mode with
+`fcntl(2)` and transfers ownership of both endpoints to `AsyncFd`. It starts a
+read before sending a byte, so the read takes the readiness path.
 
 ```cpp
 #include <fcntl.h>
@@ -53,65 +61,45 @@ int main() {
   }
   xpp::WaitScope scope(loop);
 
-  {
-    xpp::io::AsyncFd io(sv[0]); // own == false: caller keeps ownership
-
-    const char message[] = "hello";
-    ssize_t sent = ::write(sv[1], message, sizeof(message) - 1);
-    if (sent != 5) return 1;
-    char buf[64] = {};
-    ssize_t n = xpp::io::read(io, buf, sizeof(buf)).await();
-    if (n != 5 || buf[0] != 'h' || buf[4] != 'o') return 1;
-
-    io.close(); // settles waits; does not close sv[0]
-  }
-  close(sv[0]);
-  close(sv[1]);
-  return 0;
+  xpp::io::AsyncFd reader(sv[0], true);
+  xpp::io::AsyncFd writer(sv[1], true);
+  char byte = 0;
+  auto pending = xpp::io::read(reader, &byte, 1);
+  auto sent = xpp::io::write(writer, "x", 1).await();
+  if (sent.is_err() || sent.unwrap() != 1) return 2;
+  auto received = pending.await();
+  if (received.is_err() || received.unwrap() != 1) return 3;
+  return byte == 'x' ? 0 : 4;
 }
 ```
 
 ## Example — `co_await` (C++20)
 
+The caller keeps the descriptor and the destination alive while this coroutine
+is suspended. Returning the result directly preserves EOF and syscall errors.
+
 ```cpp
-xpp::Promise<void> read_socket() {
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) co_return;
-  for (int i = 0; i < 2; ++i) {
-    int flags = fcntl(sv[i], F_GETFL, 0);
-    if (flags < 0 || fcntl(sv[i], F_SETFL, flags | O_NONBLOCK) < 0) {
-      close(sv[0]);
-      close(sv[1]);
-      co_return;
-    }
-  }
+#include <xpp/io/async_fd.h>
 
-  xpp::io::AsyncFd io(sv[0], true); // own == true: destructor closes sv[0]
-
-  write(sv[1], "hello", 5);
-  char buf[64] = {};
-  ssize_t n = co_await xpp::io::read(io, buf, sizeof(buf));
-  // n == 5
-
-  close(sv[1]);
-  co_return;
+xpp::Promise<xpp::io::Result<size_t>> read_byte(xpp::io::AsyncFd &io, char &byte) {
+  co_return co_await xpp::io::read(io, &byte, 1);
 }
 ```
 
 ## Key Design Points
 
 1. **Register once** — `AsyncFdState` registers once on
-   the current event loop: `xEventAdd(fd, 0, ...)` for a raw descriptor, or an
-   existing `xSocket` registration for an adopted socket. The initial interest
+   the current event loop. It uses `xEventAdd(fd, 0, ...)` for a raw descriptor
+   and reuses the `xSocket` registration for an adopted socket. The initial interest
    mask is 0. `readable()`/`writable()` and direct operations arm only the
    requested direction with `xEventMod`/`xSocketSetMask`. When the backend
    reports readiness, the waiter resolves and the next wait explicitly re-arms
    the direction.
 
 2. **Direct-operation fast path** — `read()`/`write()` try the syscall
-   immediately. A result `>= 0` (including EOF `0`), or a final error other
-   than `EAGAIN`/`EWOULDBLOCK` (such as `EBADF`), resolves the Promise without
-   a readiness wait. `EINTR` is retried. Only `EAGAIN`/`EWOULDBLOCK` enters
+   immediately. A successful call resolves with `Ok(n)`, including `Ok(0)`
+   for EOF on a nonempty stream read. A final failure resolves with `Err`.
+   `EINTR` is retried immediately. Only `EAGAIN`/`EWOULDBLOCK` enters
    `FdOperation`, which arms readiness, retries the syscall after notification,
    and re-arms when the retry is still `EAGAIN`.
 
@@ -130,32 +118,36 @@ xpp::Promise<void> read_socket() {
    `FdOperation` releases its active flag and wait. Either way a later wait
    in that direction succeeds.
 
-5. **Explicit descriptor ownership** — `own` defaults to `false`: `close()`
-   and the destructor deregister and settle waits, but leave the descriptor
-   open for the caller. With `own == true`, `close()` and the destructor call
+5. **Explicit descriptor ownership** — With the default `own == false`,
+   `close()` and the destructor deregister and settle waits, leaving the
+   descriptor open for the caller. With `own == true`, `close()` and the destructor call
    `::close(fd)`. If construction throws with `own == true`, the constructor
    closes `fd` before propagating the exception. An adopted `xSocket` is
-   released through its socket owner rather than by an independent
-   `::close(fd)`.
+   released by its socket owner.
 
 6. **Owner-loop operation** — construction, waits, retries, and `close()` run
    on the owning event-loop thread. Moves transfer the shared
-   `Arc<AsyncFdState>`. The atomic active flag makes dropping a pending
-   Promise from another thread safe.
+   `Arc<AsyncFdState>`. The atomic active flag lets another thread drop
+   a pending transfer safely.
 
 ## Architecture
 
 ```text
 read(io, buf, len)
-    ├── io closed ───────────────→ resolve(-1)
-    ├── read slot busy ──────────→ reject(std::logic_error)
+    ├── io closed ───────────────→ Err(EBADF)
+    ├── registration failed ─────→ Err(io::Error)
+    ├── busy or wrong loop ──────→ reject(std::logic_error)
+    ├── null buffer, len > 0 ────→ Err(InvalidInput)
     ├── ::read(fd, buf, len)
-    │     ├── n >= 0 or non-EAGAIN → resolve(n)
+    │     ├── n >= 0 ────────────→ Ok(size_t(n))
+    │     ├── EINTR ─────────────→ retry immediately
+    │     ├── other final error ─→ Err(io::Error)
     │     └── EAGAIN/EWOULDBLOCK ─→ FdOperation
     │                                  ├── arm read readiness
+    │                                  ├── readiness error → Err(io::Error)
     │                                  ├── event → retry ::read
     │                                  ├── EAGAIN → arm again
-    │                                  ├── close() → resolve(-1)
+    │                                  ├── close() → Err(EBADF)
     │                                  └── loop shutdown → TaskCancelled
 ```
 
@@ -173,19 +165,19 @@ AsyncFd ──→ Arc<AsyncFdState> ──→ owner event loop
 
 | Method | Returns | Description |
 | -------- | --------- | ------------- |
-| `AsyncFd(fd, own = false)` | | Register `fd` once on the current event loop. A negative `fd` produces an already-closed wrapper. `own == false` (default) keeps descriptor ownership with the caller; `own == true` transfers it. A failed registration leaves waits/operations rejecting with `std::runtime_error`; construction throws `std::runtime_error` if an adopted `xSocket` cannot be configured |
-| `readable()` | `Promise<void>` | Wait for readability. Resolves on the next readiness report, or immediately if already closed. A duplicate pending read-direction wait or direct read rejects with `std::logic_error`; failed registration rejects with `std::runtime_error`; an open registration used on a different event loop rejects with `std::logic_error` |
-| `writable()` | `Promise<void>` | Wait for writability. Resolves on the next readiness report, or immediately if already closed. A duplicate pending write-direction wait or direct write rejects with `std::logic_error`; failed registration rejects with `std::runtime_error`; an open registration used on a different event loop rejects with `std::logic_error` |
-| `close()` | `void` | Settle pending and future waits and release the registration. For a raw descriptor, calls `::close(fd)` only when `own == true`; an adopted `xSocket` is released through its socket owner. Idempotent |
-| `fd()` | `int` | Raw descriptor, or `-1` after `close()`, owner-loop shutdown, or when moved from |
-| `is_closed()` | `bool` | True after `close()`, when moved from, or after owner-loop shutdown |
+| `AsyncFd(fd, own = false)` | | Register a nonblocking descriptor on the current loop. A negative descriptor creates a closed wrapper. |
+| `readable()` | `Promise<io::Result<void>>` | Wait for the next read notification or explicit close. |
+| `writable()` | `Promise<io::Result<void>>` | Wait for the next write notification or explicit close. |
+| `close()` | `void` | Deregister once and settle outstanding work. Closes the raw descriptor if `own` is true. |
+| `fd()` | `int` | Raw descriptor, or `-1` after close, shutdown or move. |
+| `is_closed()` | `bool` | True after close, shutdown or move. |
 
 ### Free Functions
 
 | Function | Returns | Description |
 | -------- | --------- | ------------- |
-| `read(io, buf, len)` | `Promise<ssize_t>` | Try `::read` immediately; on `EAGAIN`/`EWOULDBLOCK` wait for readability and retry. Resolves `-1` if `io` is closed before the attempt or before a retry; a duplicate in-flight read rejects with `std::logic_error`; failed registration rejects with `std::runtime_error`; a different event loop rejects with `std::logic_error` |
-| `write(io, buf, len)` | `Promise<ssize_t>` | Try `::write` immediately; on `EAGAIN`/`EWOULDBLOCK` wait for writability and retry. Same close, duplicate-slot, registration-failure, and loop-binding behavior as `read()` |
+| `read(io, buf, len)` | `Promise<io::Result<size_t>>` | Try `::read` immediately. Wait and retry on `EAGAIN` or `EWOULDBLOCK`. |
+| `write(io, buf, len)` | `Promise<io::Result<size_t>>` | Try `::write` immediately. A short write succeeds with the number of bytes written. |
 
 ## Usage Examples
 
@@ -194,15 +186,21 @@ AsyncFd ──→ Arc<AsyncFdState> ──→ owner event loop
 ```cpp
 xpp::io::AsyncFd io(fd);
 char buf[1024];
-ssize_t n = xpp::io::read(io, buf, sizeof(buf)).await();
+auto result = xpp::io::read(io, buf, sizeof(buf)).await();
+if (result.is_err()) return 1;
+size_t n = result.unwrap();
 ```
 
-### Read with `then()` chain
+### Read with a continuation
+
+`map_ok` transforms the byte count on success and forwards a read error.
 
 ```cpp
-xpp::io::read(io, buf, 1024).then([](ssize_t n) {
-  return n;
-}).await();
+auto eof = xpp::io::read(io, buf, sizeof(buf))
+               .map_ok([](size_t n) { return n == 0; })
+               .await();
+if (eof.is_err()) return 1;
+bool at_end = eof.unwrap();
 ```
 
 ### Parallel read and write waits
@@ -234,9 +232,10 @@ auto fresh = io.readable(); // succeeds and arms a new wait
 ```cpp
 xpp::io::AsyncFd io(fd);
 auto pending = io.readable();
-io.close(); // pending resolves; later readable()/writable() resolve immediately
-// own == false (default): the caller must still ::close(fd)
-// own == true: close() and the destructor already closed fd
+io.close();
+if (pending.await().is_err()) return 1;
+if (io.writable().await().is_err()) return 2;
+// This wrapper borrowed fd. The caller still owns it.
 ```
 
 ## Behavior Details
@@ -256,10 +255,9 @@ operations) can be pending together.
 
 ### Syscall results and re-arming
 
-`read()` and `write()` retry `EINTR` internally. A successful syscall, EOF, or
-another error (for example `EBADF`) is returned directly. On `EAGAIN` or
+`read()` and `write()` retry `EINTR` internally. On `EAGAIN` or
 `EWOULDBLOCK`, the operation arms its direction and waits for a readiness
-notification. Readiness is a hint: the next syscall may still return `EAGAIN`,
+notification. The next syscall may still return `EAGAIN`,
 for example when another nonblocking user consumed a borrowed descriptor's
 data. `FdOperation` re-arms while keeping its direction slot until the
 operation completes or its Promise is dropped.
@@ -276,12 +274,10 @@ next wait.
 `close()` marks the registration closed, removes the event source (or destroys
 an adopted socket), sets `fd` to `-1`, and then settles waiters:
 
-- Pending `readable()`/`writable()` waiters resolve.
-- Pending `read()`/`write()` operations resolve with `-1` without invoking the
-  syscall again.
-- Later `readable()`/`writable()` resolve immediately, and later
-  `read()`/`write()` resolve with `-1`. A read on a closed borrowed descriptor
-  does not consume data from that descriptor.
+- Pending and future `readable()` and `writable()` calls resolve with `Ok`.
+- Pending and future transfers return `Err` with `raw_os_error() == EBADF`.
+  A transfer that completed immediately keeps its original result even when
+  the wrapper closes before the caller awaits it.
 
 `fd` is invalidated before waiters are woken, so a queued retry cannot touch a
 borrowed descriptor number that the caller may have closed or reused. With
@@ -301,19 +297,16 @@ destroyed, its cancel hook calls `close(true)`:
 - An owned descriptor is closed; a borrowed descriptor remains open for the
   caller. Wrapper state is closed, so `fd()` becomes `-1` and
   `is_closed()` becomes true.
-- Because the registration is closed, later `readable()`/`writable()` resolve
-  immediately and later `read()`/`write()` resolve with `-1`.
+- Later readiness waits succeed immediately and later transfers return `EBADF`.
 
 ### Registration failure and event-loop binding
 
-Registration happens once in the constructor. A negative `fd` produces an
-already-closed wrapper: `is_closed()` is true, `readable()`/`writable()` resolve
-immediately, and `read()`/`write()` resolve with `-1` without a syscall. If no
-event loop is bound to the current thread, the loop scheduler is stopping, or
-`xEventAdd` fails, the registration is marked failed: `readable()`,
-`writable()`, `read()`, and `write()` return Promises rejected with
-`std::runtime_error` rather than waiting forever. If an adopted `xSocket`
-cannot be configured, construction throws `std::runtime_error`.
+Registration happens once in the constructor. Creating a wrapper around
+a valid descriptor outside a current loop makes subsequent waits and
+transfers return `Err` with `xErrno_InvalidContext`. A stopping scheduler
+reports `xErrno_Cancelled`. A failed `xEventAdd` reports `xErrno_SysError`.
+Rearming and updating the interest mask propagate the libx error code.
+TCP connect and accept also report errors from adopting an existing socket.
 
 A new wait or direct operation on an open registration performed on an event
 loop other than the owning loop returns a Promise rejected with
@@ -342,7 +335,7 @@ reference, so they observe the closed state before any retry.
 
 ### Promise resolver safety
 
-`PromiseResolver<void>` holds an `ArcWeak<ResolveState>`. If a Promise is
+`PromiseResolver<io::Result<void>>` holds an `ArcWeak<ResolveState>`. If a Promise is
 destroyed before the event fires, `upgrade()` fails and resolving is a no-op.
 `FdOperation`'s destructor releases the direction slot and clears its active
 flag; the operation also holds `Arc<AsyncFdState>` so the registration outlives
@@ -356,6 +349,6 @@ any queued continuation.
 | Readiness tracking | per-direction armed interest mask, cleared on notification | `atomic` + mutex |
 | Wait mechanism | `PromiseResolver` + `FdOperation` retry | `Waker` (custom PromiseNode) |
 | Thread safety | owner-loop single-thread; off-thread promise drop safe | multi-thread |
-| Fast path | try syscall, zero overhead | try syscall, zero overhead |
+| Fast path | immediate syscall | try syscall, zero overhead |
 | fd ownership | optional (`own`, default caller owns) | owned by `AsyncFd<T>` |
 | Duplicate wait | per direction, rejects `std::logic_error` | single waiter per direction |

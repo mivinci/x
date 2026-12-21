@@ -6,13 +6,11 @@
 
 ## Result unwrapping
 
-`TcpStream::connect()` and `TcpListener::bind()` return `Promise<io::Result<T>>`. `io::Result<T>` is `xpp::Result<T, xpp::io::Error>`:
+All asynchronous TCP methods return `Promise<io::Result<T>>`. Awaiting yields `xpp::Result<T, xpp::io::Error>`. Check the result before accessing the stream, peer address or count.
 
-- `is_ok()` / `is_err()` inspect the result; `unwrap()` panics on `Err`, and `unwrap_err()` panics on `Ok`.
-- `unwrap() &&` moves `TcpStream` or `TcpListener` out; a moved-from `Result` must not be reused.
-- `unwrap_err()` returns an `io::Error`; `kind()`, `raw_os_error()`, `raw_xerrno()`, and `message()` are available.
-
-Check an `Err` before calling `unwrap()` in retryable code. Coroutine examples below use `co_await`, which needs C++20.
+- `is_ok()` and `is_err()` work for both byte counts and readiness waits.
+- `std::move(result).unwrap()` moves a successful stream, listener or accepted pair out of the result. Use `is_ok()` directly for `io::Result<void>`.
+- `unwrap_err()` gives access to `kind()`, `raw_os_error()`, `raw_xerrno()` and `message()`. Calling either unwrap method on the wrong branch aborts the program.
 
 ## TcpStream
 
@@ -21,13 +19,13 @@ Check an `Err` before calling `unwrap()` in retryable code. Coroutine examples b
 | Method | Returns | Description |
 | --- | --- | --- |
 | `connect(const char*, tls = none)` | `Promise<io::Result<TcpStream>>` | Parse an IP literal or let the C connector resolve a hostname and try the addresses in order. |
-| `connect(SocketAddr, tls = none)` | `Promise<io::Result<TcpStream>>` | Connect by address without another DNS lookup. IPv4 and IPv6 are supported by libx. |
-| `read(buf, len)` | `Promise<ssize_t>` | Wait on the read direction and call `xTcpConnRecv()`. Returns bytes, `0` on EOF, or `-1` on failure. |
-| `write(buf, len)` | `Promise<ssize_t>` | Wait on the write direction and call `xTcpConnSend()`. May complete with a short count. Use [write_all](../io/utils.md#exact-transfers) to send a full buffer. |
+| `connect(SocketAddr, tls = none)` | `Promise<io::Result<TcpStream>>` | Connect to the numeric address. IPv4 and IPv6 are supported by libx. |
+| `read(buf, len)` | `Promise<io::Result<size_t>>` | Read through `xTcpConnRecv()`. A nonempty read yields `Ok(0)` at EOF. |
+| `write(buf, len)` | `Promise<io::Result<size_t>>` | Write through `xTcpConnSend()`. May complete with a short count. Use [write_all](../io/utils.md#exact-transfers) to send a full buffer. |
 | `try_read(buf, len)` | `ssize_t` | Non-blocking `xTcpConnRecv()`; `-1`/`EAGAIN` when no data is ready. |
 | `try_write(buf, len)` | `ssize_t` | Non-blocking `xTcpConnSend()`; `-1`/`EAGAIN` when the send buffer is full. |
-| `peek(buf, len)` | `Promise<ssize_t>` | Plain TCP only: wait on readability and call `recv(fd, ..., MSG_PEEK)`. TLS transports report `-1` with `EOPNOTSUPP`. |
-| `readable()` / `writable()` | `Promise<void>` | Wait on that direction's `AsyncFd` readiness slot. |
+| `peek(buf, len)` | `Promise<io::Result<size_t>>` | Read plain TCP bytes with `MSG_PEEK`, leaving them queued. TLS returns `Err` with `EOPNOTSUPP`. |
+| `readable()` / `writable()` | `Promise<io::Result<void>>` | Wait for readiness or explicit close. Backend errors carry the libx code. |
 | `take_error()` | `int` | Read and clear `SO_ERROR`; `0` if none, `-1` when closed. |
 | `nodelay()` / `set_nodelay(bool)` | `io::Result<bool>` | Read or change `TCP_NODELAY`. `set_nodelay()` returns `Ok(true)` on success. |
 | `ttl()` / `set_ttl(uint32_t)` | `io::Result<uint32_t>` / `io::Result<bool>` | Read or change `IP_TTL`. |
@@ -36,21 +34,25 @@ Check an `Err` before calling `unwrap()` in retryable code. Coroutine examples b
 | `close()` | `void` | Release the connection and deregister its socket. |
 | `fd()` / `is_open()` | `int` / `bool` | Raw descriptor, or `-1` after close/move; whether this wrapper still owns a connection. |
 
-There are no `TcpStream::recv()` or `TcpStream::send()` methods. Use `read()` / `write()` (or the `try_*` variants).
-
 ### I/O and `AsyncFd` retries
 
-`read()` and `write()` first attempt `xTcpConnRecv()` / `xTcpConnSend()` immediately. A `-1` result with `EAGAIN` or `EWOULDBLOCK` arms the corresponding `AsyncFd` direction; an `EINTR` result is retried immediately. After readiness, the adapter retries the same `xTcpConn` while the original registration is open. If the registration closed before the retry, the operation settles with `-1` and does not touch a potentially reused descriptor number. Closing the owning loop instead rejects a pending operation with `xpp::TaskCancelled` after readiness has been delivered.
+`read()`, `write()` and `peek()` return `InvalidInput` for a null buffer with a nonzero length. For valid buffers, `read()` and `write()` call `xTcpConnRecv()` and `xTcpConnSend()` immediately. They retry `EINTR` in place. On `EAGAIN` or `EWOULDBLOCK`, [AsyncFd](../io/async_fd.md) arms the corresponding direction and retries the same transport after notification. Keep the buffer valid until the operation completes or you drop the promise.
 
-The read and write directions are independent, but each permits only one pending waiter or direct operation. A duplicate in the same direction rejects with `std::logic_error` without replacing the first; another direction can proceed. Dropping a pending operation releases its slot. Reads and writes on the same connection can therefore be in flight together, while two concurrent reads cannot.
+A syscall failure carries its original code in `unwrap_err().raw_os_error()`. Use that saved code after awaiting. The synchronous `try_read` and `try_write` methods return POSIX counts. Check `errno` immediately when they return `-1`. A closed stream sets `errno` to `EBADF`.
 
-Passing a TLS `TlsContext` makes `read()`/`write()` use the transport's decryption/encryption automatically. `peek()` intentionally has no TLS equivalent and returns `-1`/`EOPNOTSUPP`. A pending TLS operation may need either socket direction: libx's TLS transport reports `EAGAIN` for both `SSL_ERROR_WANT_READ` and `SSL_ERROR_WANT_WRITE`, while `TcpStream::write()` waits only on the write direction and `read()` only on the read direction.
+Explicit close settles pending and future transfers with `EBADF` and readiness waits with `Ok`. A completed transfer keeps its result. Destroying the owning loop rejects pending operations with `xpp::TaskCancelled`, including a transfer awaiting its retry after notification.
+
+Each direction permits one pending wait or transfer. A second call in that direction or a call on another loop rejects with `std::logic_error`. Dropping a pending operation releases its slot. A read and a write can run concurrently.
+
+Passing a `TlsContext` enables encryption and decryption through the libx transport. A TLS `peek()` returns `Err` with `raw_os_error() == EOPNOTSUPP`. The TLS transport maps both `SSL_ERROR_WANT_READ` and `SSL_ERROR_WANT_WRITE` to `EAGAIN`. Each operation waits on its own direction, even if TLS needs the other direction to make progress.
 
 ### Connection and lifetime
 
 `TcpStream::connect()` passes the original hostname or the IP from a `SocketAddr` to `xTcpConnectManaged()`. The C connector handles resolution, tries candidate addresses and keeps the original host for TLS verification. Synchronous validation and submission failures resolve the `Promise<io::Result<TcpStream>>` with `Err`. Loop shutdown rejects an outstanding connect with `TaskCancelled`. Dropping the promise releases its consumer. The connector retains its resolver through completion, shutdown or the default 10-second timeout.
 
 `TcpStream` is move-only. The shared registration follows the move, a moved-from stream is closed (`is_open() == false`, `fd() == -1`), and a pending peek/read remains associated with the original socket. Destroying or explicitly closing a stream releases its socket; destroying its owning event loop also closes streams and rejects pending operations. Construct, use, and destroy stream operations on the owner loop's thread.
+
+If the OS reports a connection failure, `raw_os_error()` preserves its code through asynchronous completion. For example, `ECONNREFUSED` maps to `ConnectionRefused`. Binding a second listener to the same address can return `AddrInUse` with `EADDRINUSE`. Inspect `raw_xerrno()` for failures reported directly by libx, including DNS or timeout errors.
 
 ### TLS
 
@@ -60,27 +62,27 @@ The following fragment runs inside a synchronous caller with a bound `WaitScope`
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
 
-xpp::net::TlsContext tls(xpp::net::TlsConfig::client().with_ca(ca_file));
-if (!tls.is_valid()) {
-  return 1;
+int send_byte(const char *address, const char *ca_file) {
+  xpp::net::TlsContext tls(xpp::net::TlsConfig::client().with_ca(ca_file));
+  if (!tls.is_valid()) return 1;
+  auto connected = xpp::net::TcpStream::connect(address, tls).await();
+  if (connected.is_err()) return 2;
+  auto sent = connected.unwrap().write("x", 1).await();
+  return sent.is_ok() && sent.unwrap() == 1 ? 0 : 3;
 }
-auto connect_result = xpp::net::TcpStream::connect(address, tls).await();
-if (connect_result.is_err()) return 2;
-xpp::net::TcpStream conn = std::move(connect_result).unwrap();
-// conn.read() and conn.write() use TLS. conn.peek() returns -1/EOPNOTSUPP.
 ```
 
 The optional `TlsContext` is borrowed for the call to `connect()`. The connector and TLS transport retain the underlying context, so the C++ wrapper can go out of scope after submission. Pass the hostname used by the certificate when connecting by name.
 
 ## TcpListener
 
-`TcpListener` is a move-only **IPv4** listener. `bind(SocketAddr)` rejects IPv6 addresses and requires the current thread to have entered the owner loop. `bind("host:port")` parses an IPv4 literal first; for hostnames it resolves addresses and binds the first IPv4 result.
+`TcpListener` is a move-only **IPv4** listener. `bind(SocketAddr)` returns `InvalidInput` for IPv6 addresses and `xErrno_InvalidContext` if the thread has no current loop. A hostname bind uses the first IPv4 address and propagates lookup errors.
 
 | Method | Returns | Description |
 | --- | --- | --- |
 | `bind(SocketAddr)` | `Promise<io::Result<TcpListener>>` | Bind an IPv4 `SocketAddr`; synchronous implementation wrapped in a Promise. |
 | `bind(const char*)` | `Promise<io::Result<TcpListener>>` | Bind an IPv4 literal or the first IPv4 address of a hostname. |
-| `accept()` | `Promise<std::pair<TcpStream, SocketAddr>>` | One outstanding accept: next accepted stream plus peer address. |
+| `accept()` | `Promise<io::Result<std::pair<TcpStream, SocketAddr>>>` | Receive a stream and peer address. A closed or moved-from listener returns `EBADF`. |
 | `local_addr()` | `Option<SocketAddr>` | Bound local address, or `none` when closed/unavailable. |
 | `is_open()` | `bool` | Whether this wrapper still owns a live listener. |
 | `std::move(listener).into_raw()` | `xTcpListener` | Transfer a paused listener to libx on its owning loop. Returns null on failure. |
@@ -101,7 +103,7 @@ For C interop, `std::move(listener).into_raw()` transfers an idle listener and l
 
 ## Complete C++11 example
 
-This standalone program binds loopback port `0` (the OS chooses a free port), accepts a client from the same event loop, demonstrates `peek`, `try_*`, partial-write handling, result unwrapping, and listener destruction. It does not use TLS.
+This program binds loopback port `0`, accepts a client from the same event loop and demonstrates `peek`, `try_read`, exact transfers and listener destruction.
 
 ```cpp
 #include <cassert>
@@ -126,30 +128,34 @@ int main() {
   const auto port = listener.local_addr().unwrap().port();
   assert(port != 0);
 
-  xpp::Promise<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>> pending_accept =
-      listener.accept();
+  auto pending_accept = listener.accept();
   auto connecting = xpp::net::TcpStream::connect(listener.local_addr().unwrap());
   auto client_result = connecting.await();
   if (client_result.is_err()) return 3;
   xpp::net::TcpStream client = std::move(client_result).unwrap();
   auto accepted = pending_accept.await();
-  xpp::net::TcpStream server = std::move(accepted.first);
+  if (accepted.is_err()) return 4;
+  auto peer = std::move(accepted).unwrap();
+  auto server = std::move(peer.first);
+  assert(peer.second == client.local_addr().unwrap());
 
-  // peek leaves the byte queued; try_read consumes it.
-  if (client.write("q", 1).await() != 1) return 4;
+  // peek leaves the byte queued for try_read.
+  auto sent = client.write("q", 1).await();
+  if (sent.is_err() || sent.unwrap() != 1) return 5;
   char byte = '\0';
-  if (server.peek(&byte, 1).await() != 1 || byte != 'q') return 5;
-  if (server.try_read(&byte, 1) != 1 || byte != 'q') return 6;
+  auto peeked = server.peek(&byte, 1).await();
+  if (peeked.is_err() || peeked.unwrap() != 1 || byte != 'q') return 6;
+  if (server.try_read(&byte, 1) != 1 || byte != 'q') return 7;
 
   const char message[] = "tcp-loopback";
   char received[sizeof(message) - 1];
-  if (xpp::io::write_all(client, message, sizeof(received)).await().is_err()) return 7;
-  if (xpp::io::read_exact(server, received, sizeof(received)).await().is_err()) return 8;
+  if (xpp::io::write_all(client, message, sizeof(received)).await().is_err()) return 8;
+  if (xpp::io::read_exact(server, received, sizeof(received)).await().is_err()) return 9;
   assert(std::memcmp(received, message, sizeof(received)) == 0);
   assert(client.local_addr().unwrap().port() != 0);
   assert(server.peer_addr().unwrap().port() == client.local_addr().unwrap().port());
 
-  // There is no public TcpListener::close(): replace it to destroy the listener.
+  // Release the listener while the streams are still open.
   listener = xpp::net::TcpListener();
   assert(!listener.is_open());
   client.close();
@@ -161,12 +167,15 @@ int main() {
 ## Coroutine examples (C++20)
 
 ```cpp
+#include <utility>
+
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 
-xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpListener& listener) {
+xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpListener &listener) {
   auto accepted = co_await listener.accept();
-  xpp::net::TcpStream server = std::move(accepted.first);
+  if (accepted.is_err()) co_return xpp::err(accepted.unwrap_err());
+  auto server = std::move(accepted).unwrap().first;
   char buffer[64];
   auto input = co_await xpp::io::read_exact(server, buffer, sizeof(buffer));
   if (input.is_err()) co_return input;
@@ -175,10 +184,3 @@ xpp::Promise<xpp::io::Result<void>> echo_one(xpp::net::TcpListener& listener) {
 ```
 
 This coroutine echoes one 64-byte frame. `co_await` yields `io::Result<T>` for each fallible operation. Check the result before accessing its value. A short frame followed by EOF yields `UnexpectedEof`.
-
-## Implementation notes
-
-- **Transport I/O** — `read`/`write` stay on `xTcpConnRecv`/`xTcpConnSend` after readiness, preserving TLS transport semantics. `try_read`/`try_write` expose the same non-blocking calls directly.
-- **Single slot per direction** — `AsyncFd` owns one pending operation per direction and rejects duplicate operations in that direction without replacing the first. A dropped Promise frees its slot.
-- **Error observability** — `connect`/`bind` return `Promise<io::Result<T>>`; I/O methods return `Promise<ssize_t>` and report failures as negative values rather than a `Result`.
-- **Lifetime** — `TcpStream` and `TcpListener` are move-only. Operations retain the shared registration or listener state across moves. Keep borrowed buffers, the listener and the owning event loop alive through pending work.

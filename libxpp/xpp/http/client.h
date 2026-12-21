@@ -452,12 +452,13 @@ struct ClientUpload {
     while (buffer.end < sizeof(buffer.data)) {
       auto n = pending.read(cx, input, buffer.data + buffer.end, sizeof(buffer.data) - buffer.end);
       if (!client || !n) return; // on_drain may have destroyed the client.
-      if (n.unwrap() <= 0) {
-        failed = n.unwrap() < 0;
+      const auto &count = n.unwrap();
+      if (!count || !*count) {
+        failed = count.is_err();
         eof    = !failed;
         return;
       }
-      buffer.end += static_cast<size_t>(n.unwrap());
+      buffer.end += *count;
     }
   }
 

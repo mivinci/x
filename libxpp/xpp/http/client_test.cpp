@@ -118,7 +118,7 @@ TEST(ClientSendTest, CompletedChunkKeepsStreamSemanticsWithoutAQueue) {
     EXPECT_TRUE(body.is_channel());
     EXPECT_TRUE(body.into_once_bytes().empty());
     char first = 0;
-    ASSERT_EQ(body.read(&first, 1).await(), 1);
+    ASSERT_EQ(body.read(&first, 1).await().unwrap(), 1);
     EXPECT_EQ(first, 'a');
     auto tail = body.bytes().await();
     if (truncated) {

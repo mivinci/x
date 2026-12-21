@@ -6,10 +6,9 @@
  * buf_writer.h - xpp::io::BufWriter<W>: buffered async writer.
  *
  * Wraps any AsyncWriter (TcpStream, fs::File, etc.) with an 8KB
- * internal buffer. Small writes fill the buffer; when it's full,
- * the buffer is automatically flushed to the inner writer. Large
- * writes (>= 8KB) first flush any pending data, then write directly
- * to the inner writer.
+ * internal buffer. A small write flushes older data only if it would
+ * overflow the buffer. Writes of at least 8 KiB first flush pending
+ * bytes, then write directly to the inner writer.
  *
  * Primary use case: building small messages (HTTP responses, framing
  * headers) without triggering a syscall on every write(). Multiple
@@ -51,8 +50,7 @@ namespace io {
  * Complete `flush()` before dropping the writer. Use `flush().await()`
  * at a synchronous entry point or `co_await flush()` in a coroutine.
  *
- * @tparam W Duck-typed: W::write(const void*, size_t) must return a
- *           then-able resolving to ssize_t.
+ * @tparam W An asynchronous writer. Write failures propagate through io::Result.
  */
 template <class W> class BufWriter {
 public:
@@ -73,9 +71,10 @@ public:
    *   2. Would overflow → flush first, then buffer.
    *   3. Fits in buffer → memcpy, zero I/O.
    */
-  Promise<ssize_t> write(const void *buf, size_t len) {
-    if (!len) return xpp::resolve<ssize_t>(0);
-    return _::operation<ssize_t, Write>(m_inner, buf, len);
+  Promise<Result<size_t>> write(const void *buf, size_t len) {
+    if (!m_inner) return xpp::resolve(Result<size_t>(err, Error::from_errno(EBADF)));
+    if (!len) return xpp::resolve(Result<size_t>(ok, 0));
+    return _::operation<Result<size_t>, Write>(m_inner, buf, len);
   }
 
   /**
@@ -84,8 +83,9 @@ public:
    * MUST be called explicitly before dropping. The destructor does
    * NOT call flush(). After flush(), the buffer is empty.
    */
-  Promise<void> flush() {
-    return _::operation<ssize_t, Write>(m_inner, nullptr, 0).discard();
+  Promise<Result<void>> flush() {
+    if (!m_inner) return xpp::resolve(Result<void>(err, Error::from_errno(EBADF)));
+    return _::operation<Result<size_t>, Write>(m_inner, nullptr, 0).map_ok([](size_t) {});
   }
 
   /** @brief Access the inner writer (non-const). */
@@ -105,18 +105,20 @@ private:
   struct Inner {
     explicit Inner(W &&writer) : writer(std::move(writer)) {}
 
-    Option<ssize_t> transfer(const PromiseContext &cx, _::PendingIo &pending, const void *src,
-                             size_t len) {
+    Option<Result<size_t>> transfer(const PromiseContext &cx, _::PendingIo &pending,
+                                    const void *src, size_t len) {
       // A zero-length operation here is an explicit flush. A large write
       // bypasses the buffer once older bytes have reached the writer.
       if (!len || len >= _::kBufSize || len > _::kBufSize - buffer.end) {
-        if (!buffer.flush(cx, pending, writer)) return none;
-        if (!len) return 0;
+        auto flushed = buffer.flush(cx, pending, writer);
+        if (!flushed) return none;
+        if (!flushed.unwrap()) return Result<size_t>(err, flushed.unwrap().unwrap_err());
+        if (!len) return Result<size_t>(ok, 0);
         if (len >= _::kBufSize) return pending.write(cx, writer, src, len);
       }
       std::memcpy(buffer.data + buffer.end, src, len);
       buffer.end += len;
-      return static_cast<ssize_t>(len);
+      return Result<size_t>(ok, len);
     }
 
     W         writer;
