@@ -22,11 +22,11 @@
 #include <xpp/arc.h>
 #include <xpp/handle.h>
 #include <xpp/io/error.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/net/addr.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/vec.h>
 
 #include <x/net/dns.h>
@@ -84,7 +84,7 @@ class LookupHostAdapter {
     explicit Request(PromiseResolver<Vec<SocketAddr>> r) : resolver(std::move(r)) {}
 
     PromiseResolver<Vec<SocketAddr>> resolver;
-    loom::Mutex<xDnsQuery>           query{nullptr};
+    sys::Mutex<xDnsQuery>            query{nullptr};
     Option<Arc<Request>>             pending;
   };
 

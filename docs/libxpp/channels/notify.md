@@ -113,10 +113,10 @@ There is no `close()` or sender/receiver lifetime for `Notify`.
 
 ## Internals
 
-Uses `loom::Mutex<Vec<PromiseResolver<void>>>` for the waiter list. An atomic
-pending counter handles the "notify before notified" race; the pending
-increment happens under the same lock as waiter registration, and a waiter
-re-checks the pending count under that lock before parking.
+`xpp::sys::Mutex<Vec<PromiseResolver<void>>>` protects the waiter list.
+An atomic counter records notifications that arrive before a waiter registers.
+The notifier increments it under the same lock that the waiter takes to check
+the count again before parking.
 
 ```text
 notified() → m_pending > 0? → resolve immediately (lock-free fast path)

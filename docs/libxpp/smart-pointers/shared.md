@@ -10,7 +10,24 @@ Choose an owner by considering where the last reference can be dropped. A task r
 | Every owner and observer stays on one thread | [`Rc<T>` and `Weak<T>`](rc.md) |
 | Owners or observers can cross threads | [`Arc<T>` and `ArcWeak<T>`](arc.md) |
 
-The old `Shared` alias and `XPP_MT` switch have been retired. The library uses atomic reference counting for shared promise and channel state. `Arc<T>` keeps the object alive. Concurrent updates to the object itself still need synchronization, such as a mutex or an exchange of messages through a [channel](../channels/).
+The old `Shared` alias and `XPP_MT` switch have been retired. The library uses atomic reference counting for shared promise and channel state. `Arc<T>` keeps the object alive. Concurrent updates to the object itself still need synchronization.
+
+## Sharing mutable state
+
+Use `xpp::Arc<xpp::sys::Mutex<T>>` to share a value across threads. Include
+`<xpp/sys/mutex.h>`. The mutex owns the value, and `lock()` blocks the calling
+thread until it can return a `MutexGuard<T>`. For an immediate attempt,
+`try_lock()` returns `Option<MutexGuard<T>>`. Destroy the guard on the thread
+that acquired it, before calling user code or suspending a task. The
+[publisher example](arc.md#publisher-subscriber-with-arcweak-the-canonical-use)
+shows how to release the lock before invoking subscribers.
+
+For a task that needs to wait for a message or a permit, use a
+[channel](../channels/) or [`xpp::sync::Semaphore`](../promise/tasks.md).
+Their asynchronous waits return promises, so the executor can poll other tasks.
+
+Existing code that includes `<xpp/loom/mutex.h>` can keep using `xpp::loom::Mutex`
+and `xpp::loom::MutexGuard`. The header aliases `xpp::loom` to `xpp::sys`.
 
 ## Captures and cancellation
 

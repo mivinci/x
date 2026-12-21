@@ -21,10 +21,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/own.h>
 #include <xpp/promise_adapter.h>
 #include <xpp/promise_allocator.h>
+#include <xpp/sys/mutex.h>
 
 #include <x/base/event.h>
 
@@ -69,7 +69,7 @@ public:
   WorkAdapter &operator=(WorkAdapter &&)      = delete;
 
 private:
-  using Handle = loom::Mutex<xWork>;
+  using Handle = sys::Mutex<xWork>;
 
   struct Ctx {
     Ctx(PromiseResolver<T> &&r, Func &&fn, const Arc<Handle> &h)

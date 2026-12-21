@@ -111,7 +111,7 @@
  *     }
  *
  *   private:
- *     loom::Mutex<Vec<ArcWeak<Subscriber>>> m_subs;
+ *     sys::Mutex<Vec<ArcWeak<Subscriber>>> m_subs;
  *   };
  *
  *   // Producer thread:

@@ -38,11 +38,11 @@
 #include <xpp/bytes.h>
 #include <xpp/enum.h>
 #include <xpp/http/error.h>
-#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/sys/internal.h>
 #include <xpp/vec.h>
 
 // For io::read_all and io::copy — body.h needs them to implement bytes().
@@ -120,8 +120,8 @@ struct BodyProducer : xpp::_::ReadyTask {
   Option<Arc<BodyProducer>> queued;
   // A different executor may poll the response as soon as headers
   // arrive, including between the on_response and on_data callbacks.
-  loom::_::Mutex mutex;
-  IncomingBody   input;
+  sys::_::Mutex mutex;
+  IncomingBody  input;
 };
 
 struct BodyConsumer {

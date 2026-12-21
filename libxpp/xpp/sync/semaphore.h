@@ -14,8 +14,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <xpp/loom/internal.h>
 #include <xpp/promise.h>
+#include <xpp/sys/internal.h>
 
 #include <x/base/list.h>
 
@@ -38,7 +38,7 @@ class Semaphore {
     void release() {
       Option<PromiseWaker> wake;
       {
-        loom::_::Lock lock(mutex);
+        sys::_::Lock lock(mutex);
         if (xListEmpty(&waiting)) {
           ++available;
           return;
@@ -53,9 +53,9 @@ class Semaphore {
       wake.unwrap().wake();
     }
 
-    loom::_::Mutex mutex;
-    size_t         available;
-    xList          waiting;
+    sys::_::Mutex mutex;
+    size_t        available;
+    xList         waiting;
   };
 
 public:
@@ -84,12 +84,12 @@ public:
   explicit Semaphore(size_t permits) : m_state(Arc<State>::make(permits)) {}
 
   size_t available_permits() const {
-    loom::_::Lock lock(m_state->mutex);
+    sys::_::Lock lock(m_state->mutex);
     return m_state->available;
   }
 
   Option<Permit> try_acquire() const {
-    loom::_::Lock lock(m_state->mutex);
+    sys::_::Lock lock(m_state->mutex);
     if (!m_state->available) return none;
     --m_state->available;
     return Permit(m_state);
@@ -119,7 +119,7 @@ private:
     ~Acquire() {
       if (!state) return; // ownership passed to a Permit
       {
-        loom::_::Lock lock(state->mutex);
+        sys::_::Lock lock(state->mutex);
         if (waker) xListDel(this);
         if (!granted) return;
       }
@@ -128,7 +128,7 @@ private:
     }
 
     Option<Permit> poll(const PromiseContext &cx) override {
-      loom::_::Lock lock(state->mutex);
+      sys::_::Lock lock(state->mutex);
       if (!granted && !state->available) {
         const auto &wake = cx.waker();
         if (!waker) xListAddTail(&state->waiting, this);

@@ -18,9 +18,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <xpp/loom/mutex.h>
 #include <xpp/result.h>
 #include <xpp/spawn.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -179,9 +179,9 @@ private:
       xEventLoopRun(loop.handle(), X_RUN_WAIT);
   }
 
-  loom::Mutex<Vec<std::thread>> m_workers;
-  Vec<Executor>                 m_executors;
-  mutable std::atomic<size_t>   m_next{0};
+  sys::Mutex<Vec<std::thread>> m_workers;
+  Vec<Executor>                m_executors;
+  mutable std::atomic<size_t>  m_next{0};
 };
 
 } // namespace xpp

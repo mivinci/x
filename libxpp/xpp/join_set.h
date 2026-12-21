@@ -16,8 +16,8 @@
 #include <utility>
 
 #include <xpp/executor.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/own.h>
+#include <xpp/sys/mutex.h>
 
 #include <x/base/list.h>
 
@@ -64,7 +64,7 @@ template <class T> class JoinSet {
     Next                *consumer = nullptr;
     Option<PromiseWaker> waiter;
   };
-  using State = loom::Mutex<Entries>;
+  using State = sys::Mutex<Entries>;
 
   // Allocate an entry before submission. Only its producer writes the
   // payload. Publication moves the list node, never the user's value,

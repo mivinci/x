@@ -1,19 +1,19 @@
 /*
- * mutex_test.cpp — Tests for xpp::loom::Mutex<T>.
+ * mutex_test.cpp — Tests for xpp::sys::Mutex<T>.
  */
 #include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/loom/mutex.h>
+#include <xpp/sys/mutex.h>
 
 // ── Basic lock/unlock ────────────────────────────────────────────────
 
 TEST(MutexTest, BasicLock) {
-  xpp::loom::Mutex<int> m(0);
+  xpp::sys::Mutex<int> m(0);
   {
     auto g = m.lock();
-    *g = 42;
+    *g     = 42;
   }
   auto g2 = m.lock();
   EXPECT_EQ(*g2, 42);
@@ -27,11 +27,11 @@ struct Foo {
 };
 
 TEST(MutexTest, StructData) {
-  xpp::loom::Mutex<Foo> m(Foo{1, 2});
+  xpp::sys::Mutex<Foo> m(Foo{1, 2});
   {
     auto g = m.lock();
-    g->x = 42;
-    g->y = 99;
+    g->x   = 42;
+    g->y   = 99;
   }
   auto g = m.lock();
   EXPECT_EQ(g->x, 42);
@@ -41,15 +41,15 @@ TEST(MutexTest, StructData) {
 // ── move-only guard ──────────────────────────────────────────────────
 
 TEST(MutexTest, GuardIsMoveOnly) {
-  xpp::loom::Mutex<int> m(0);
-  auto g = m.lock();
-  *g     = 7;
-  auto g2 = std::move(g); // move to another guard
+  xpp::sys::Mutex<int> m(0);
+  auto                 g = m.lock();
+  *g                     = 7;
+  auto g2                = std::move(g); // move to another guard
   EXPECT_EQ(*g2, 7);
 }
 
 TEST(MutexTest, TryLockTransfersOwnershipToGuard) {
-  xpp::loom::Mutex<int> value(1);
+  xpp::sys::Mutex<int> value(1);
   {
     auto acquired = value.try_lock();
     ASSERT_TRUE(acquired);

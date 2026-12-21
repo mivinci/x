@@ -26,9 +26,9 @@
 #include <stdexcept>
 
 #include <xpp/event.h>
-#include <xpp/loom/internal.h>
 #include <xpp/panic.h>
 #include <xpp/promise_waker.h>
+#include <xpp/sys/internal.h>
 
 #if XPP_FIBER
 #include <x/base/fiber.h>
@@ -220,7 +220,7 @@ inline void PromiseContext::park_waiter() const {
     }
     s->notification.exchange(State::Idle, std::memory_order_acq_rel);
   } else {
-    loom::_::Lock lock(s->waiter->mutex);
+    sys::_::Lock lock(s->waiter->mutex);
     while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified)
       s->waiter->changed.wait(lock);
   }

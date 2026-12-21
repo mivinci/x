@@ -21,10 +21,11 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/notify.h>
+#include <xpp/sys/internal.h>
+#include <xpp/sys/mutex.h>
 
 namespace xpp {
 namespace sync {
@@ -43,16 +44,16 @@ template <class T> struct Value {
 // Dropping an endpoint must not reacquire the value lock. A Ref can be
 // the last owner of the storage while the endpoint counts reach zero.
 template <class T> struct State {
-  xpp::loom::Mutex<Value<T>>     m_value;
-  xpp::loom::_::Atomic<uint64_t> m_sender_count{1};
-  xpp::loom::_::Atomic<uint64_t> m_receiver_count{1};
+  xpp::sys::Mutex<Value<T>>      m_value;
+  xpp::sys::_::Atomic<uint64_t>  m_sender_count{1};
+  xpp::sys::_::Atomic<uint64_t>  m_receiver_count{1};
   xpp::sync::_::WaitList         m_notify;
   explicit State(const T &init) : m_value(init) {}
 };
 
 template <class T> struct ReceiverState {
-  xpp::loom::_::Atomic<uint64_t> m_seen{0};
-  xpp::loom::_::Atomic<bool>     m_active{true};
+  xpp::sys::_::Atomic<uint64_t> m_seen{0};
+  xpp::sys::_::Atomic<bool>     m_active{true};
 };
 
 } // namespace _
@@ -89,12 +90,12 @@ public:
     return &(*m_guard).m_value;
   }
 
-  Ref(Arc<_::State<T>> state, xpp::loom::MutexGuard<_::Value<T>> g)
+  Ref(Arc<_::State<T>> state, xpp::sys::MutexGuard<_::Value<T>> g)
       : m_state(std::move(state)), m_guard(std::move(g)) {}
 
 private:
   Arc<_::State<T>>                   m_state;
-  xpp::loom::MutexGuard<_::Value<T>> m_guard;
+  xpp::sys::MutexGuard<_::Value<T>>  m_guard;
 };
 
 template <class T> class Receiver;

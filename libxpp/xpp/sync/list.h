@@ -28,10 +28,10 @@
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/arena.h>
-#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise_allocator.h>
+#include <xpp/sys/internal.h>
 
 namespace xpp {
 namespace sync {
@@ -56,18 +56,18 @@ namespace _ {
  */
 template <class T> struct Core {
   struct Slot {
-    loom::_::Atomic<bool> ready{false}; ///< Set by producer when write completes.
+    sys::_::Atomic<bool>  ready{false}; ///< Set by producer when write completes.
     Option<T>             data;         ///< Empty slots need no default-constructed T.
   };
 
   Own<void>               m_storage; ///< Original allocation before alignment.
   Slot                   *m_buf;     ///< Pre-allocated slot array.
   size_t                  m_cap;     ///< Maximum number of in-flight values.
-  loom::_::Atomic<size_t> m_wpos{0}; ///< Next write position (CAS'd by producers).
+  sys::_::Atomic<size_t>  m_wpos{0}; ///< Next write position (CAS'd by producers).
   // Closing and reserving a slot must be ordered by a single CAS. An
   // admitted writer keeps the queue non-empty until its slot is read.
   static constexpr size_t Closed = size_t(1) << (std::numeric_limits<size_t>::digits - 1);
-  loom::_::Atomic<size_t> m_count{0}; // reserved slots plus the closed bit
+  sys::_::Atomic<size_t>  m_count{0}; // reserved slots plus the closed bit
 
   size_t count() const {
     return m_count.load(std::memory_order_acquire) & ~Closed;
@@ -278,7 +278,7 @@ template <class T> struct UnboundedCore {
     /* Atomic: producers release-store `next` to publish a node (the
      * consumer acquire-loads it in try_pop) — a plain pointer here is
      * a data race under cross-thread use. */
-    loom::_::Atomic<Node *> next{nullptr}; ///< Next node in the list.
+    sys::_::Atomic<Node *>  next{nullptr}; ///< Next node in the list.
     T                       data;          ///< Stored value.
 
     explicit Node(T &&v) : data(std::move(v)) {}
@@ -287,8 +287,8 @@ template <class T> struct UnboundedCore {
   // Pair the aligned allocation used by JoinSet with its matching deleter.
   using OwnedNode = Own<Node, xpp::_::PromiseNodeAllocator>;
 
-  loom::_::Atomic<Node *> m_head{nullptr}; ///< First node (consumer reads).
-  loom::_::Atomic<Node *> m_tail{nullptr}; ///< Last node (producers append).
+  sys::_::Atomic<Node *> m_head{nullptr}; ///< First node (consumer reads).
+  sys::_::Atomic<Node *> m_tail{nullptr}; ///< Last node (producers append).
 
   ~UnboundedCore() {
     OwnedNode node(m_head.load(std::memory_order_relaxed));

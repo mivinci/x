@@ -29,13 +29,13 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
-#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/spawn.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/sys/internal.h>
 #include <xpp/vec.h>
 
 #include <x/base/error.h>  // xErrno
@@ -511,9 +511,9 @@ struct SendResult final : xpp::_::PromiseNode<Result<Response>> {
     auto response = result->poll(cx);
     if (!response) return none;
     if (response.unwrap().is_ok()) {
-      auto         &producer = *consumer.unwrap().producer;
-      auto         &body     = response.unwrap().unwrap().body();
-      loom::_::Lock guard(producer.mutex);
+      auto        &producer = *consumer.unwrap().producer;
+      auto        &body     = response.unwrap().unwrap().body();
+      sys::_::Lock guard(producer.mutex);
       body = producer.input.take_body();
       if (!producer.input.finished) body.m_consumer = std::move(consumer);
     }
@@ -550,15 +550,15 @@ struct SendAdapter {
     // Once the owner has seen the queue, only it can touch the sender.
     // The reader takes the other half and uses the channel's own synchronization.
     if (streaming) return input.tx.unwrap().try_send(std::move(chunk));
-    loom::_::Lock guard(producer->mutex);
-    auto          sent = input.push(std::move(chunk));
-    streaming          = input.tx.is_some();
+    sys::_::Lock guard(producer->mutex);
+    auto         sent = input.push(std::move(chunk));
+    streaming         = input.tx.is_some();
     return sent;
   }
 
   ~SendAdapter() {
     producer->state.store(BodyProducer::Done, std::memory_order_release);
-    loom::_::Lock guard(producer->mutex);
+    sys::_::Lock guard(producer->mutex);
     producer->input.finish();
   }
 

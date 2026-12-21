@@ -126,7 +126,7 @@ Same niche optimization as `Option<Rc<T>>`: `nullptr` = `None`, `sizeof == sizeo
 
 ## Usage Examples
 
-The examples use `<xpp/arc.h>`, `<xpp/loom/mutex.h>`, `<xpp/string.h>`, `<xpp/vec.h>`,
+The examples use `<xpp/arc.h>`, `<xpp/string.h>`, `<xpp/sys/mutex.h>`, `<xpp/vec.h>`,
 `<cassert>`, `<functional>`, `<thread>` and `<utility>`. Types from `xpp` are
 qualified explicitly with `xpp::`.
 
@@ -151,7 +151,7 @@ struct Subscriber {
 };
 
 class Publisher {
-    xpp::loom::Mutex<xpp::Vec<xpp::ArcWeak<Subscriber>>> m_subs;
+    xpp::sys::Mutex<xpp::Vec<xpp::ArcWeak<Subscriber>>> m_subs;
 
 public:
     void subscribe(const xpp::Arc<Subscriber>& s) {

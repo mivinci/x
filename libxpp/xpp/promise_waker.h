@@ -17,10 +17,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/loom/internal.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/scheduler.h>
+#include <xpp/sys/internal.h>
 
 #if XPP_FIBER
 #include <x/base/fiber.h>
@@ -40,7 +40,7 @@ template <class T, class Output> struct SpawnState;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
-  loom::_::Mutex          mutex;
+  sys::_::Mutex           mutex;
   std::condition_variable changed;
 };
 
@@ -279,7 +279,7 @@ inline void PromiseWaker::wake() const {
       loop->wake();
     }
   } else {
-    loom::_::Lock lock(s->waiter->mutex);
+    sys::_::Lock lock(s->waiter->mutex);
     s->notification.store(_::WakeState::Notified, std::memory_order_release);
     s->waiter->changed.notify_one();
   }

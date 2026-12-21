@@ -149,8 +149,8 @@ valid even after both original handles are dropped.
 
 ## Thread safety
 
-- `loom::Mutex<T>` protects the shared value (exclusive write + exclusive read).
-- `Ref<T>` automatically releases the lock on destruction.
+- An `xpp::sys::Mutex` protects the value and its version. Readers and writers take the same exclusive lock.
+- `Ref<T>` releases the lock on destruction. Drop it on the borrowing thread before suspending a task.
 - Cross-thread wakeup uses the channel's shared `WaitList`; each wake re-polls
   the readiness predicate before parking.
 

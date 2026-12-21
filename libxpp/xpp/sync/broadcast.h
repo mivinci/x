@@ -26,11 +26,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
-#include <xpp/loom/internal.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/notify.h>
+#include <xpp/sys/internal.h>
 
 namespace xpp {
 namespace sync {
@@ -48,12 +47,12 @@ template <class T> struct ReceiverState {
 
     Slot                          *m_buf;
     size_t                         m_cap;
-    xpp::loom::_::Atomic<uint64_t> m_head{0}; ///< oldest retained sequence
-    xpp::loom::_::Atomic<uint64_t> m_tail{0}; ///< next sequence to write
-    xpp::loom::_::Atomic<size_t>   m_sender_count{1};
-    xpp::loom::_::Atomic<size_t>   m_live_receivers{1};
-    xpp::loom::_::Atomic<bool>     m_closed{false};
-    xpp::loom::_::Mutex            m_mutex;
+    xpp::sys::_::Atomic<uint64_t>  m_head{0}; ///< oldest retained sequence
+    xpp::sys::_::Atomic<uint64_t>  m_tail{0}; ///< next sequence to write
+    xpp::sys::_::Atomic<size_t>    m_sender_count{1};
+    xpp::sys::_::Atomic<size_t>    m_live_receivers{1};
+    xpp::sys::_::Atomic<bool>      m_closed{false};
+    xpp::sys::_::Mutex             m_mutex;
     xpp::sync::_::WaitList         m_notify;
 
     explicit Channel(size_t cap) : m_buf(new Slot[cap]), m_cap(cap) {
@@ -61,7 +60,7 @@ template <class T> struct ReceiverState {
     }
 
     ~Channel() {
-      xpp::loom::_::Lock lock(m_mutex);
+      xpp::sys::_::Lock  lock(m_mutex);
       uint64_t           head = m_head.load(std::memory_order_relaxed);
       uint64_t           tail = m_tail.load(std::memory_order_relaxed);
       while (head < tail) {
@@ -173,7 +172,7 @@ private:
     if (m_chan->m_sender_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       bool closed;
       {
-        xpp::loom::_::Lock lock(m_chan->m_mutex);
+        xpp::sys::_::Lock lock(m_chan->m_mutex);
         closed = m_chan->close_locked();
       }
       if (closed) m_chan->m_notify.wake_all();
@@ -218,7 +217,7 @@ private:
       : m_local(std::move(channel), cursor) {}
 
   Arc<State> share() {
-    xpp::loom::_::Lock lock(m_local.m_chan->m_mutex);
+    xpp::sys::_::Lock lock(m_local.m_chan->m_mutex);
     if (!m_shared) m_shared = Arc<State>::make(m_local);
     return Option<Arc<State>>(m_shared).unwrap();
   }
@@ -229,7 +228,7 @@ private:
     ch->m_live_receivers.fetch_sub(1, std::memory_order_acq_rel);
     if (!m_shared) return;
     {
-      xpp::loom::_::Lock lock(ch->m_mutex);
+      xpp::sys::_::Lock lock(ch->m_mutex);
       m_shared.as_deref()->m_active = false;
     }
     ch->m_notify.wake_all();
@@ -248,7 +247,7 @@ template <class T> xpp::Result<size_t, SendError<T>> Sender<T>::try_send(T value
   if (!m_chan) return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
   auto *ch = m_chan.get();
 
-  xpp::loom::_::Lock lock(ch->m_mutex);
+  xpp::sys::_::Lock lock(ch->m_mutex);
 
   if (ch->m_closed.load(std::memory_order_acquire))
     return xpp::err(SendError<T>{SendError<T>::NoReceiver, std::move(value)});
@@ -275,7 +274,7 @@ template <class T> Receiver<T> Sender<T>::subscribe() {
   auto    *ch = m_chan.get();
   uint64_t pos;
   {
-    xpp::loom::_::Lock lock(ch->m_mutex);
+    xpp::sys::_::Lock lock(ch->m_mutex);
     ch->m_live_receivers.fetch_add(1, std::memory_order_relaxed);
     pos = ch->m_tail.load(std::memory_order_relaxed);
   }
@@ -286,7 +285,7 @@ template <class T> void Sender<T>::close() {
   if (!m_chan) return;
   bool closed;
   {
-    xpp::loom::_::Lock lock(m_chan->m_mutex);
+    xpp::sys::_::Lock lock(m_chan->m_mutex);
     closed = m_chan->close_locked();
   }
   if (closed) m_chan->m_notify.wake_all();
@@ -315,7 +314,7 @@ template <class T> xpp::Result<T, TryRecvError> _::ReceiverState<T>::try_recv_lo
 
 template <class T> xpp::Result<T, TryRecvError> Receiver<T>::try_recv() {
   if (!m_local.m_chan) return xpp::err(TryRecvError::Closed);
-  xpp::loom::_::Lock lock(m_local.m_chan->m_mutex);
+  xpp::sys::_::Lock  lock(m_local.m_chan->m_mutex);
   auto              *state = m_shared ? m_shared.as_deref() : &m_local;
   return state->try_recv_locked();
 }
@@ -329,7 +328,7 @@ template <class T> xpp::Promise<xpp::Result<T, RecvError>> Receiver<T>::recv() {
     [state](xpp::sync::_::WaitList::Listener &listener,
             const PromiseContext             &cx) -> Option<RecvResult> {
       auto              *ch = state->m_chan.get();
-      xpp::loom::_::Lock lock(ch->m_mutex);
+      xpp::sys::_::Lock  lock(ch->m_mutex);
       auto               r = state->try_recv_locked();
       if (r.is_ok()) return RecvResult(xpp::ok(std::move(r).unwrap()));
       if (r.unwrap_err() == TryRecvError::Empty) {

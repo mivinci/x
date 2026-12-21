@@ -25,9 +25,9 @@
 #include <new>
 #include <utility>
 
-#include <xpp/loom/internal.h>
-#include <xpp/loom/mutex.h>
 #include <xpp/promise.h>
+#include <xpp/sys/internal.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/vec.h>
 
 #include <x/base/list.h>
@@ -53,7 +53,7 @@ public:
 
     ~Listener() {
       if (!owner) return;
-      loom::_::Lock guard(owner->m_mutex);
+      sys::_::Lock guard(owner->m_mutex);
       if (waker) xListDel(this);
     }
 
@@ -63,7 +63,7 @@ public:
 
   void listen(Listener &listener, const PromiseContext &cx) {
     const auto   &waker = cx.waker();
-    loom::_::Lock guard(m_mutex);
+    sys::_::Lock  guard(m_mutex);
     listener.owner = this;
     if (!listener.waker) xListAddTail(&m_list, &listener);
     listener.waker = waker;
@@ -72,7 +72,7 @@ public:
   void wake_all() {
     Vec<PromiseWaker> wakes;
     {
-      loom::_::Lock guard(m_mutex);
+      sys::_::Lock guard(m_mutex);
       // Allocate before unlinking anything so a failed allocation leaves
       // every listener registered. Cancellation can free it after unlock.
       size_t count = 0;
@@ -92,7 +92,7 @@ public:
   }
 
 private:
-  loom::_::Mutex m_mutex;
+  sys::_::Mutex  m_mutex;
   xList          m_list;
 };
 
@@ -220,8 +220,8 @@ private:
 
   // TODO: replace with a lock-free linked list, and fold m_pending into
   // a single AtomicUsize with state bits, matching tokio's pattern.
-  loom::Mutex<Vec<PromiseResolver<void>>> m_waiters;
-  loom::_::Atomic<size_t>                 m_pending{0};
+  sys::Mutex<Vec<PromiseResolver<void>>> m_waiters;
+  sys::_::Atomic<size_t>                 m_pending{0};
 };
 
 } // namespace sync
