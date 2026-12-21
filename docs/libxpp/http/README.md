@@ -1,6 +1,6 @@
 # xpp::http
 
-[Client](client.md) sends requests, [http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Requests, responses and whole-body helpers return `xpp::Promise<http::Result<T>>`. A streaming body also implements the [I/O reader](../io/) contract through `read()`.
+[Client](client.md) sends requests, [xpp::http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Requests, responses and whole-body helpers return `xpp::Promise<xpp::http::Result<T>>`. A streaming body also implements the [I/O reader](../io/) contract through `read()`.
 
 ## One request, two ways to read it
 
@@ -13,12 +13,9 @@ The C++11 program below starts a local server on a kernel-assigned port, fetches
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
 
-namespace http = xpp::http;
-using Reply = xpp::Promise<http::Result<http::Response>>;
-using Text = http::Result<xpp::String>;
-
-xpp::Promise<Text> read_text(Reply request) {
-    return request.and_then([](http::Response response) { return response.text(); });
+xpp::Promise<xpp::http::Result<xpp::String>> read_text(
+    xpp::Promise<xpp::http::Result<xpp::http::Response>> request) {
+    return request.and_then([](xpp::http::Response response) { return response.text(); });
 }
 
 int main() {
@@ -28,14 +25,14 @@ int main() {
     if (bound.is_err()) return 1;
     auto listener = std::move(bound).unwrap();
     auto port = listener.local_addr().unwrap().port();
-    auto app = http::Router().route("GET /users/:id", [](http::Request, xpp::String id) {
-        return http::Response::ok(std::move(id));
+    auto app = xpp::http::Router().route("GET /users/:id", [](xpp::http::Request, xpp::String id) {
+        return xpp::http::Response::ok(std::move(id));
     });
     auto stop = xpp::async<void>();
-    auto running = xpp::spawn(http::serve(
+    auto running = xpp::spawn(xpp::http::serve(
         std::move(listener), std::move(app), std::move(stop.first)));
 
-    auto client = http::Client::builder().timeout(5000).build();
+    auto client = xpp::http::Client::builder().timeout(5000).build();
     if (client.is_err()) return 1;
     char url[64];
     std::snprintf(url, sizeof(url), "http://127.0.0.1:%u/users/42",
@@ -51,10 +48,11 @@ int main() {
 In C++20, replace just the `read_text` function. The signature, call site and error handling stay the same. The coroutine owns its input and starts on the first poll.
 
 ```cpp
-xpp::Promise<Text> read_text(Reply request) {
+xpp::Promise<xpp::http::Result<xpp::String>> read_text(
+    xpp::Promise<xpp::http::Result<xpp::http::Response>> request) {
     auto response = co_await std::move(request);
     if (response.is_err())
-        co_return Text(xpp::err, std::move(response).unwrap_err());
+        co_return xpp::err(std::move(response).unwrap_err());
     co_return co_await response.unwrap().text();
 }
 ```
@@ -66,8 +64,8 @@ xpp::Promise<Text> read_text(Reply request) {
 | Operation | Starts | Completes |
 | --- | --- | --- |
 | `TcpListener::bind(addr)` | Binds an IPv4 address during the call or resolves a hostname first | Returns `io::Result<TcpListener>` |
-| `http::serve(listener, app)` | Takes ownership during the call and accepts on first poll | Runs until cancellation or returns a startup error |
-| `http::serve(listener, app, shutdown)` | Takes ownership during the call and accepts on first poll | Returns `http::Result<void>` after draining, or a startup error |
+| `xpp::http::serve(listener, app)` | Takes ownership during the call and accepts on first poll | Runs until cancellation or returns a startup error |
+| `xpp::http::serve(listener, app, shutdown)` | Takes ownership during the call and accepts on first poll | Returns `xpp::http::Result<void>` after draining, or a startup error |
 | `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error, or completes when `stop()` is called or the server is destroyed |
 | `client.send(request)` | Submits the request during the call | Publishes a response on the first body chunk, at completion for a bodyless response, or reports an error |
 | `body.read(buf, len)` | Reads on the first poll | Returns `io::Result<size_t>` with a byte count, `Ok(0)` at EOF for a nonempty buffer, or a transfer error |

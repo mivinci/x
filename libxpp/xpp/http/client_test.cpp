@@ -13,6 +13,8 @@
  * server handlers and the client transfer on the same thread.
  */
 
+#include <cstdint>
+
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/executor.h>
@@ -117,9 +119,11 @@ TEST(ClientSendTest, CompletedChunkKeepsStreamSemanticsWithoutAQueue) {
     auto body = response.await().unwrap().into_body();
     EXPECT_TRUE(body.is_channel());
     EXPECT_TRUE(body.into_once_bytes().empty());
+    EXPECT_EQ(body.remaining_size().unwrap_or(SIZE_MAX), truncated ? SIZE_MAX : 3u);
     char first = 0;
     ASSERT_EQ(body.read(&first, 1).await().unwrap(), 1);
     EXPECT_EQ(first, 'a');
+    EXPECT_EQ(body.remaining_size().unwrap_or(SIZE_MAX), truncated ? SIZE_MAX : 2u);
     auto tail = body.bytes().await();
     if (truncated) {
       ASSERT_TRUE(tail.is_err());

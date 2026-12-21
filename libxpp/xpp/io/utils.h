@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -72,6 +73,10 @@ namespace _ {
 
 constexpr size_t kBufSize = 8192;
 
+struct IgnoreProgress {
+  void operator()(uint64_t) const {}
+};
+
 template <class T, class Node, class... Args> Promise<T> operation(Args &&...args) {
   return Promise<T>(xpp::_::OwnPromiseNode<T>(
     xpp::_::promise::allocate<Node>(nullptr, std::forward<Args>(args)...)));
@@ -101,9 +106,9 @@ public:
 
   // The caller owns the offset. A buffered writer keeps it across a
   // cancelled flush, whereas write_all owns it for just one operation.
-  template <class W>
+  template <class W, class Progress = IgnoreProgress>
   Option<Result<void>> write_all(const PromiseContext &cx, W &writer, const uint8_t *src,
-                                 size_t len, size_t &pos) {
+                                 size_t len, size_t &pos, Progress &&written = Progress{}) {
     while (pos < len) {
       auto n = write(cx, writer, src + pos, len - pos);
       if (!n) return none;
@@ -111,6 +116,7 @@ public:
       if (!count) return Result<void>(err, count.unwrap_err());
       if (!*count) return Result<void>(err, Error(ErrorKind::WriteZero));
       pos += *count;
+      written(*count);
     }
     return Result<void>(ok);
   }
@@ -121,7 +127,7 @@ private:
   bool yield_if_busy(const PromiseContext &cx) {
     if (m_completed < 64) return false;
     m_completed = 0;
-    cx.waker().wake();
+    cx.reschedule();
     return true;
   }
 
@@ -139,7 +145,7 @@ private:
   }
 
   xpp::_::OwnPromiseNode<Result<size_t>> m_node;
-  unsigned                        m_completed = 0;
+  unsigned                               m_completed = 0;
 };
 
 template <size_t Capacity> struct TransferBuffer {
@@ -147,9 +153,10 @@ template <size_t Capacity> struct TransferBuffer {
   size_t  pos = 0;
   size_t  end = 0;
 
-  template <class W>
-  Option<Result<void>> flush(const PromiseContext &cx, PendingIo &pending, W &writer) {
-    auto result = pending.write_all(cx, writer, data, end, pos);
+  template <class W, class Progress = IgnoreProgress>
+  Option<Result<void>> flush(const PromiseContext &cx, PendingIo &pending, W &writer,
+                             Progress &&written = Progress{}) {
+    auto result = pending.write_all(cx, writer, data, end, pos, written);
     if (result && result.unwrap().is_ok()) pos = end = 0;
     return result;
   }
@@ -251,26 +258,71 @@ template <class R> struct ReadAll final : xpp::_::PromiseNode<Result<Vec<uint8_t
   PendingIo    pending;
 };
 
-template <class R, class W, size_t Capacity> struct Copy final : xpp::_::PromiseNode<Result<void>> {
-  Copy(R &reader, W &writer) : reader(reader), writer(writer) {}
+struct WholeStream : IgnoreProgress {
+  using Output = Result<void>;
+  size_t request(size_t capacity) const {
+    return capacity;
+  }
+  Output finish() const {
+    return ok;
+  }
+};
 
-  Option<Result<void>> poll(const PromiseContext &cx) override {
+template <class Progress> struct CountedStream {
+  using Output = Result<uint64_t>;
+
+  template <class F>
+  CountedStream(uint64_t limit, F &&fn) : limit(limit), progress(std::forward<F>(fn)) {}
+
+  size_t request(size_t capacity) const {
+    const uint64_t remaining = limit - total;
+    return remaining < capacity ? static_cast<size_t>(remaining) : capacity;
+  }
+
+  void operator()(size_t written) {
+    total += written;
+    progress(total);
+  }
+
+  Output finish() const {
+    return ok(total);
+  }
+
+  uint64_t limit;
+  uint64_t total = 0;
+  Progress progress;
+};
+
+template <class R, class W, size_t Capacity, class Stream = WholeStream>
+struct Copy final : xpp::_::PromiseNode<typename Stream::Output> {
+  using Output = typename Stream::Output;
+  template <class... Args>
+  Copy(R &reader, W &writer, Args &&...args)
+      : reader(reader), writer(writer), stream(std::forward<Args>(args)...) {}
+
+  Option<Output> poll(const PromiseContext &cx) override {
     while (true) {
-      auto flushed = buffer.flush(cx, pending, writer);
-      if (!flushed || flushed.unwrap().is_err()) return flushed;
-      auto n = pending.read(cx, reader, buffer.data, sizeof(buffer.data));
+      auto flushed = buffer.flush(cx, pending, writer, stream);
+      if (!flushed) return none;
+      if (!flushed.unwrap()) return Output(err, flushed.unwrap().unwrap_err());
+      // At the limit probe a single byte. Only a real EOF confirms that
+      // the complete stream fit. Never forward the extra byte.
+      const auto want = stream.request(Capacity);
+      auto       n    = pending.read(cx, reader, buffer.data, want ? want : 1);
       if (!n) return none;
       auto &count = n.unwrap();
-      if (!count) return Result<void>(err, count.unwrap_err());
-      if (!*count) return Result<void>(ok);
+      if (!count) return Output(err, count.unwrap_err());
+      if (!*count) return stream.finish();
+      if (!want) return Output(err, Error(ErrorKind::LimitExceeded));
       buffer.end = *count;
     }
   }
 
-  R        &reader;
-  W        &writer;
+  R                       &reader;
+  W                       &writer;
+  Stream                   stream;
   TransferBuffer<Capacity> buffer;
-  PendingIo pending;
+  PendingIo                pending;
 };
 
 } // namespace _
@@ -327,6 +379,21 @@ template <class R, class W>
 #endif
 Promise<Result<void>> copy(R &reader, W &writer) {
   return copy<_::kBufSize>(reader, writer);
+}
+
+/// Copy through EOF and return the total accepted by the writer. Progress
+/// receives the cumulative count after each successful write. A size limit
+/// permits exactly max_bytes and consumes at most one excess byte on error.
+template <size_t Capacity = _::kBufSize, class R, class W, class Progress = _::IgnoreProgress>
+#if XPP_HAS_COROUTINES
+  requires AsyncReader<R> && AsyncWriter<W>
+#endif
+Promise<Result<uint64_t>> copy_counted(R &reader, W &writer, uint64_t max_bytes = UINT64_MAX,
+                                       Progress &&progress = Progress{}) {
+  static_assert(Capacity > 0, "copy_counted requires a nonempty buffer");
+  using Stream = _::CountedStream<typename std::decay<Progress>::type>;
+  return _::operation<Result<uint64_t>, _::Copy<R, W, Capacity, Stream>>(
+    reader, writer, max_bytes, std::forward<Progress>(progress));
 }
 
 } // namespace io

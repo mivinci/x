@@ -2,7 +2,7 @@
 
 [← Promise](./)
 
-Use `<xpp/promise_combinators.h>` to poll several inputs in one chain. Choose `all` to collect every value, `race` to take the first ready input, `timeout` to limit a wait or `repeat_while` to run steps in sequence. For a changing set of independently scheduled tasks, use [`JoinSet`](tasks.md).
+Use `<xpp/promise_combinators.h>` to poll several inputs in one chain. Choose `all` to collect every value, `race` to take the first ready input, `timeout` to limit a wait or `repeat_while` to run steps in sequence. Use `for_each_concurrent` to process a range with a fixed number of active operations. For a changing set of independently scheduled tasks, use [`JoinSet`](tasks.md).
 
 ## `xpp::all(Promise<Ts>...)`
 
@@ -86,6 +86,51 @@ int main() {
 
 A move-only function object can own the connection and its buffers. Each step can borrow that state across suspension. Dropping the loop destroys the pending step before the callable. Exceptions propagate through the outer promise. An empty step promise raises `std::logic_error`. For fallible I/O, inspect the [transfer result](../io/utils.md#exact-transfers) before deciding whether to continue.
 
+## Bounded traversal
+
+`xpp::for_each_concurrent(items, limit, fn)` calls `fn(item)` in input order, starting on the first poll. The iterator overload takes `(first, last, limit, fn)`. Each active promise runs on the caller's task. A free slot can take the next item even while the first item is still pending. Only active children need storage, up to `limit` entries.
+
+| Step type | Batch result |
+| --- | --- |
+| `Promise<void>` | `Promise<void>` completes after every item |
+| `Promise<Result<void, E>>` | `Promise<Result<void, E>>` returns `Ok` on success or the first observed `Err` |
+
+This C++11 example schedules two delays at a time. Each callback updates its own element and reports an expected failure through `Result`.
+
+```cpp
+#include <cassert>
+#include <xpp/promise_combinators.h>
+#include <xpp/result.h>
+
+enum class Failure { InvalidDelay };
+using Outcome = xpp::Result<void, Failure>;
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    int delays[] = {5, 1, 2, 1};
+    auto batch = xpp::for_each_concurrent(delays, 2, [](int &ms) {
+        if (ms < 0) return xpp::resolve(Outcome(xpp::err, Failure::InvalidDelay));
+        return xpp::after(ms).then([&ms] {
+            ms = 0;
+            return Outcome(xpp::ok);
+        });
+    });
+    assert(delays[0] == 5);
+    auto result = batch.await();
+    if (!result) return 1;
+    for (int ms : delays) assert(ms == 0);
+}
+```
+
+Keep a named range, its iterators and any borrowed elements valid until completion or cancellation. The batch stores the callable by value and accepts a move-only rvalue. A coroutine callback can borrow that callable across suspension. A positive limit is required even for an empty range. Zero raises `std::invalid_argument` and a callback returning an empty promise raises `std::logic_error`.
+
+On `Err`, traversal stops pulling items and releases the other active promises before the downstream continuation runs. Completion order depends on polling. An exception propagates to the consumer. Dropping the batch, including through [`timeout`](timers.md#apply-a-timeout), also drops its children. Already completed writes stay visible and an independently spawned task follows its own [cancellation rules](executor.md#join-detach-and-abort).
+
+A step that submits [thread-pool work](adapter.md) should move or copy its inputs into the worker. A running worker can outlive cancellation of the batch. When waiting synchronously across loops, any runnable child can free a slot or report an error. If only another loop on this thread can make progress, `.await()` raises `BlockingAwaitError`. Re-enter that loop's `WaitScope` and retry the same batch.
+
+To collect a report for every item, handle each result in the step and return `Promise<void>`. The [HTTP batch example](../#build-the-example-applications) uses this pattern to continue after individual failures.
+
 ## How waker sharing works
 
 Each combinator passes the same `PromiseContext` to its children. A wake from any child asks the consumer to poll the parent again. `all` skips completed children. `race` and `timeout` stop polling as soon as they find a winner.
@@ -107,6 +152,7 @@ On an entered loop's main stack, `.await()` drives `X_RUN_WAIT` and checks its n
 | `JoinSet::join_next()` | Releases the wait. The set keeps all unconsumed results and running tasks |
 | `Semaphore::acquire()` | Removes a queued waiter or returns its reserved permit |
 | `Semaphore::with_permit(fn)` | Drops the guarded operation and returns any held permit |
+| `for_each_concurrent` | Drops every active child before destroying the callable |
 | `ImmediatePromiseNode` | No cleanup needed |
 | `TransformPromiseNode` | Destroys dependency chain |
 

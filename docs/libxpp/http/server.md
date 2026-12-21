@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and a `Router`. It returns a single `xpp::Promise<http::Result<void>>` for the service lifetime. Both HTTP/1.1 and cleartext HTTP/2 use the listener's event loop. The snippets use `#include <xpp/http/server.h>`, `#include <utility>` and `namespace http = xpp::http;`.
+`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and a `Router`. It returns a single `xpp::Promise<xpp::http::Result<void>>` for the service lifetime. Both HTTP/1.1 and cleartext HTTP/2 use the listener's event loop. The snippets use `#include <xpp/http/server.h>` and `#include <utility>`.
 
 ## Starting a service
 
@@ -10,24 +10,24 @@ Bind on the loop that will run the server. The C++ listener serves plain TCP ove
 
 For HTTPS, the [C server API](../../libx/http/server.md#lifecycle) can create a TLS listener with `xHttpServerListenTls` or take ownership of an existing TLS listener with `xHttpServerListenOn`.
 
-The following functions serve one route until cancellation. They convert a bind failure from `io::Error` to `http::Error` at the boundary so callers have one result type.
+The following functions serve one route until cancellation. They convert a bind failure from `io::Error` to `xpp::http::Error` at the boundary so callers have one result type.
 
 ### C++11
 
 ```cpp
-xpp::Promise<http::Result<void>> run_server() {
-    using Listener = xpp::net::TcpListener;
-    return Listener::bind("127.0.0.1:8080").then(
-        [](xpp::io::Result<Listener> bound) -> xpp::Promise<http::Result<void>> {
+xpp::Promise<xpp::http::Result<void>> run_server() {
+    return xpp::net::TcpListener::bind("127.0.0.1:8080").then(
+        [](xpp::io::Result<xpp::net::TcpListener> bound)
+            -> xpp::Promise<xpp::http::Result<void>> {
             if (bound.is_err()) {
                 auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
-                return xpp::resolve(http::Result<void>(
-                    xpp::err, http::Error(http::Error::Kind::Io, std::move(msg))));
+                return xpp::resolve(xpp::http::Result<void>(
+                    xpp::err, xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg))));
             }
-            auto app = http::Router().route("GET /health", [](http::Request) {
-                return http::Response::ok("ok");
+            auto app = xpp::http::Router().route("GET /health", [](xpp::http::Request) {
+                return xpp::http::Response::ok("ok");
             });
-            return http::serve(std::move(bound).unwrap(), std::move(app));
+            return xpp::http::serve(std::move(bound).unwrap(), std::move(app));
         });
 }
 ```
@@ -35,17 +35,17 @@ xpp::Promise<http::Result<void>> run_server() {
 ### C++20
 
 ```cpp
-xpp::Promise<http::Result<void>> run_server() {
+xpp::Promise<xpp::http::Result<void>> run_server() {
     auto bound = co_await xpp::net::TcpListener::bind("127.0.0.1:8080");
     if (bound.is_err()) {
         auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
-        co_return http::Result<void>(
-            xpp::err, http::Error(http::Error::Kind::Io, std::move(msg)));
+        co_return xpp::http::Result<void>(
+            xpp::err, xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg)));
     }
-    auto app = http::Router().route("GET /health", [](http::Request) {
-        return http::Response::ok("ok");
+    auto app = xpp::http::Router().route("GET /health", [](xpp::http::Request) {
+        return xpp::http::Response::ok("ok");
     });
-    co_return co_await http::serve(std::move(bound).unwrap(), std::move(app));
+    co_return co_await xpp::http::serve(std::move(bound).unwrap(), std::move(app));
 }
 ```
 
@@ -67,22 +67,22 @@ Dropping the service promise directly closes its listener and connections. This 
 With `#include <xpp/executor.h>`, submit the **factory** to an executor. This runs both versions of `run_server` on the selected loop. The following C++11 example takes an application-owned stop signal, such as the first half of `xpp::async<void>()`. It uses the three-argument overload to drain the service.
 
 ```cpp
-http::Result<void> run_until_stopped(xpp::Promise<void> stop) {
+xpp::http::Result<void> run_until_stopped(xpp::Promise<void> stop) {
     xpp::Runtime runtime(2);
     auto owner = runtime.executor();
-    auto task = owner.spawn([&stop]() -> xpp::Promise<http::Result<void>> {
+    auto task = owner.spawn([&stop]() -> xpp::Promise<xpp::http::Result<void>> {
         return xpp::net::TcpListener::bind("127.0.0.1:8080").then(
             [&stop](xpp::io::Result<xpp::net::TcpListener> bound)
-                -> xpp::Promise<http::Result<void>> {
+                -> xpp::Promise<xpp::http::Result<void>> {
                 if (bound.is_err()) {
                     auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
-                    return xpp::resolve(http::Result<void>(
-                        xpp::err, http::Error(http::Error::Kind::Io, std::move(msg))));
+                    return xpp::resolve(xpp::http::Result<void>(
+                        xpp::err, xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg))));
                 }
-                auto app = http::Router().route("/", [](http::Request) {
-                    return http::Response::ok("ready");
+                auto app = xpp::http::Router().route("/", [](xpp::http::Request) {
+                    return xpp::http::Response::ok("ready");
                 });
-                return http::serve(std::move(bound).unwrap(), std::move(app), std::move(stop));
+                return xpp::http::serve(std::move(bound).unwrap(), std::move(app), std::move(stop));
             });
     });
     return task.join().await();
@@ -98,24 +98,24 @@ Dropping the result of `xpp::spawn` or a `JoinHandle` detaches its task. Keep th
 Use `"METHOD /path"` to match one method or `"/path"` to match any method. Each `:name` segment supplies one `xpp::String` argument after the request. Registration checks the number of arguments. This route returns `"42 / 7"` for `GET /users/42/posts/7`.
 
 ```cpp
-http::Router router;
+xpp::http::Router router;
 router.route("GET /users/:id/posts/:post",
-    [](http::Request, xpp::String id, xpp::String post) {
+    [](xpp::http::Request, xpp::String id, xpp::String post) {
         id.push_str(xpp::String::from_utf8(" / ").unwrap());
         id.push_str(post);
-        return http::Response::ok(std::move(id));
+        return xpp::http::Response::ok(std::move(id));
     });
 ```
 
 ## Handler signatures
 
-Handlers take ownership of a `http::Request` and return one of three types.
+Handlers take ownership of an `xpp::http::Request` and return one of three types.
 
 | Return type | Behavior |
 | --- | --- |
-| `http::Response` | Send a response directly |
-| `http::Result<http::Response>` | Send the response on success or answer 500 on error |
-| `xpp::Promise<http::Result<http::Response>>` | Wait for the handler to finish, then apply the same result handling |
+| `xpp::http::Response` | Send a response directly |
+| `xpp::http::Result<xpp::http::Response>` | Send the response on success or answer 500 on error |
+| `xpp::Promise<xpp::http::Result<xpp::http::Response>>` | Wait for the handler to finish, then apply the same result handling |
 
 ## Request body
 
@@ -124,10 +124,10 @@ Both versions of `echo` below take ownership of the request body and turn succes
 ### C++11 with `.then()`
 
 ```cpp
-xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
-    return req.into_body().bytes().then([](http::Result<xpp::Bytes> body) {
+xpp::Promise<xpp::http::Result<xpp::http::Response>> echo(xpp::http::Request req) {
+    return req.into_body().bytes().then([](xpp::http::Result<xpp::Bytes> body) {
         return std::move(body).map([](xpp::Bytes bytes) {
-            return http::Response::ok(std::move(bytes));
+            return xpp::http::Response::ok(std::move(bytes));
         });
     });
 }
@@ -136,10 +136,10 @@ xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
 ### C++20 with `co_await`
 
 ```cpp
-xpp::Promise<http::Result<http::Response>> echo(http::Request req) {
+xpp::Promise<xpp::http::Result<xpp::http::Response>> echo(xpp::http::Request req) {
     auto body = co_await req.into_body().bytes();
     co_return std::move(body).map([](xpp::Bytes bytes) {
-        return http::Response::ok(std::move(bytes));
+        return xpp::http::Response::ok(std::move(bytes));
     });
 }
 ```
@@ -155,9 +155,9 @@ Dropping the reader after an early reply lets the server discard the remaining u
 Return a response containing a channel-backed body. The [two producer examples](body.md#streaming-response-bodies) define `make_stream()` for C++11 and C++20. Register either with the same route.
 
 ```cpp
-http::Router router;
-router.route("GET /stream", [](http::Request) {
-    return http::Response::ok(make_stream());
+xpp::http::Router router;
+router.route("GET /stream", [](xpp::http::Request) {
+    return xpp::http::Response::ok(make_stream());
 });
 ```
 
@@ -169,17 +169,17 @@ A body error before the first write produces a 500 response. After streaming has
 
 ## Router and middleware
 
-A `http::Router` can dispatch a request directly or move into `http::serve`. Chaining on a temporary returns an owned router. Chaining on a named router updates it in place. `nest` matches a prefix on segment boundaries and matches the remaining segments against the nested routes. `merge` combines routes at the same level.
+An `xpp::http::Router` can dispatch a request directly or move into `xpp::http::serve`. Chaining on a temporary returns an owned router. Chaining on a named router updates it in place. `nest` matches a prefix on segment boundaries and matches the remaining segments against the nested routes. `merge` combines routes at the same level.
 
 ```cpp
-http::Router users;
-users.route("GET /users/:id", [](http::Request, xpp::String id) {
-    return http::Response::ok(std::move(id));
+xpp::http::Router users;
+users.route("GET /users/:id", [](xpp::http::Request, xpp::String id) {
+    return xpp::http::Response::ok(std::move(id));
 });
 
-http::Router app;
+xpp::http::Router app;
 app.nest("/api", std::move(users));
-auto request = http::Request::builder().url("/api/users/42").body().unwrap();
+auto request = xpp::http::Request::builder().url("/api/users/42").body().unwrap();
 auto response = app(std::move(request)).await().unwrap();
 auto text = response.text().await().unwrap();
 ```
@@ -193,13 +193,14 @@ A layer receives a `Router::HandlerFn` and returns another handler of the same t
 These alternative layers count responses with a 200 status. The caller owns `count` and keeps it alive through all requests on the loop. Each layer passes errors through to the caller.
 
 ```cpp
-http::Router::LayerFn count_ok(unsigned &count) {
-    return [&count](http::Router::HandlerFn next) -> http::Router::HandlerFn {
-        return [next, &count](http::Request req) {
-            return next(std::move(req)).then([&count](http::Result<http::Response> result) {
-                if (result.is_ok() && result.unwrap().status_code() == 200) ++count;
-                return result;
-            });
+xpp::http::Router::LayerFn count_ok(unsigned &count) {
+    return [&count](xpp::http::Router::HandlerFn next) -> xpp::http::Router::HandlerFn {
+        return [next, &count](xpp::http::Request req) {
+            return next(std::move(req)).then(
+                [&count](xpp::http::Result<xpp::http::Response> result) {
+                    if (result.is_ok() && result.unwrap().status_code() == 200) ++count;
+                    return result;
+                });
         };
     };
 }
@@ -208,9 +209,10 @@ http::Router::LayerFn count_ok(unsigned &count) {
 The C++20 variant uses `co_await` on the same downstream operation.
 
 ```cpp
-http::Router::LayerFn count_ok(unsigned &count) {
-    return [&count](http::Router::HandlerFn next) -> http::Router::HandlerFn {
-        return [next, &count](http::Request req) -> xpp::Promise<http::Result<http::Response>> {
+xpp::http::Router::LayerFn count_ok(unsigned &count) {
+    return [&count](xpp::http::Router::HandlerFn next) -> xpp::http::Router::HandlerFn {
+        return [next, &count](xpp::http::Request req)
+            -> xpp::Promise<xpp::http::Result<xpp::http::Response>> {
             auto result = co_await next(std::move(req));
             if (result.is_ok() && result.unwrap().status_code() == 200) ++count;
             co_return result;
@@ -229,14 +231,14 @@ The server answers 500 if a handler returns `Err` or if a handler or middleware 
 
 ## Server handle API
 
-Use `http::Server::builder()` for an explicit server handle or a custom idle timeout. Create it under an active `xpp::WaitScope`.
+Use `xpp::http::Server::builder()` for an explicit server handle or a custom idle timeout. Create it under an active `xpp::WaitScope`.
 
 ```cpp
-auto server = http::Server::builder()
-    .route("GET /users/:id", [](http::Request, xpp::String id) {
-        return http::Response::ok(std::move(id));
+auto server = xpp::http::Server::builder()
+    .route("GET /users/:id", [](xpp::http::Request, xpp::String id) {
+        return xpp::http::Response::ok(std::move(id));
     })
-    .route("/health", [](http::Request) { return http::Response::ok("ok"); })
+    .route("/health", [](xpp::http::Request) { return xpp::http::Response::ok("ok"); })
     .idle_timeout(30000)
     .bind("127.0.0.1", 0)
     .build().unwrap();
@@ -247,7 +249,7 @@ uint16_t port = server.port();
 
 `bind` records the address and `build` creates a server bound to the current event loop. The idle timeout is in milliseconds. A value of zero selects the libx default of 60 seconds.
 
-Call `serve()` once on that loop. It binds and listens immediately. Port zero requests a kernel-assigned port, available through `port()` after successful startup. A failed or repeated listen produces an error in the returned `xpp::Promise<http::Result<void>>`. A successful call leaves that promise pending while the loop processes connections.
+Call `serve()` once on that loop. It binds and listens immediately. Port zero requests a kernel-assigned port, available through `port()` after successful startup. A failed or repeated listen produces an error in the returned `xpp::Promise<xpp::http::Result<void>>`. A successful call leaves that promise pending while the loop processes connections.
 
 The `Server` owns the listener and active connections. The `running` promise from this example observes a stop notification. At a synchronous entry point, after the client has finished, complete that notification and check its result.
 

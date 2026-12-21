@@ -47,6 +47,7 @@ int main(int argc, char **argv) {
 | `NotDirectory` | A path component must be a directory, `ENOTDIR` |
 | `PermissionDenied` | `EACCES` or `EPERM` |
 | `OutOfMemory` | `ENOMEM` or `xErrno_NoMemory` |
+| `LimitExceeded` | [`copy_counted`](utils.md#byte-counts-and-limits) observed another byte beyond the permitted total |
 | `HostNotFound` | A DNS lookup failed or found no results |
 | `AddrInUse` | `EADDRINUSE` or `xErrno_AlreadyExists` |
 | `AddrNotAvailable` | `EADDRNOTAVAIL` |

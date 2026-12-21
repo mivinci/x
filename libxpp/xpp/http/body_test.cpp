@@ -10,11 +10,13 @@
  * the TEST body invokes with .await().
  */
 
+#include <cstdint>
 #include <cstring>
 
 #include <gtest/gtest.h>
 #include <xpp/http/body.h>
 #include <xpp/io/sink.h>
+#include <xpp/io/utils.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mpsc.h>
 
@@ -47,6 +49,7 @@ TEST(BodyEmptyTest, IsEmptyAndNotChannel) {
   Body b = Body::empty();
   EXPECT_TRUE(b.is_empty());
   EXPECT_FALSE(b.is_channel());
+  EXPECT_EQ(b.remaining_size().unwrap_or(SIZE_MAX), 0u);
 }
 
 /* ───────────────────────────────────────────────────────────────────
@@ -76,8 +79,10 @@ Promise<void> do_once_slices_when_buffer_smaller() {
   Body b = Body::from(Bytes::from("0123456789abcdef")); // 16 bytes
   char buf[4];
 
+  EXPECT_EQ(b.remaining_size().unwrap_or(SIZE_MAX), 16u);
   size_t n = (co_await b.read(buf, 4)).unwrap();
   EXPECT_EQ(n, 4);
+  EXPECT_EQ(b.remaining_size().unwrap_or(SIZE_MAX), 12u);
   if (n == 4) {
     EXPECT_EQ(std::memcmp(buf, "0123", 4), 0);
   }
@@ -141,8 +146,10 @@ Promise<void> do_channel_single_chunk() {
   auto [tx, rx] = sync::mpsc::channel<Bytes>(4);
   Body b        = Body::from_channel(std::move(rx));
 
+  EXPECT_FALSE(b.remaining_size());
   co_await tx.send(Bytes::from("payload"));
   tx.close();
+  EXPECT_FALSE(b.remaining_size());
 
   char    buf[64];
   size_t  n = (co_await b.read(buf, sizeof(buf))).unwrap();
@@ -152,6 +159,7 @@ Promise<void> do_channel_single_chunk() {
 
   n = (co_await b.read(buf, sizeof(buf))).unwrap();
   EXPECT_EQ(n, 0); // EOF after channel closed
+  EXPECT_EQ(b.remaining_size().unwrap_or(SIZE_MAX), 0u);
   co_return;
 }
 
@@ -408,6 +416,22 @@ TEST(BodyChannelTest, TransferFailureAfterDataIsNotEof) {
       EXPECT_TRUE(body.bytes().await().unwrap_err().is_protocol());
     }
   }
+}
+
+TEST(BodyChannelTest, CountedCopyPreservesTimeoutAfterPartialResponse) {
+  auto channel = sync::mpsc::channel<Bytes>(1);
+  auto error   = Arc<Option<Error>>::make();
+  auto body    = Body::from_channel(std::move(channel.second), {}, error);
+  channel.first.try_send(Bytes::from("abc")).unwrap();
+  *error = some(Error(Error::Kind::Timeout, String::from_utf8("timed out").unwrap()));
+  channel.first.close();
+  auto     sink     = io::sink();
+  uint64_t progress = 0;
+  auto copied = io::copy_counted(body, sink, UINT64_MAX, [&](uint64_t n) { progress = n; }).await();
+  ASSERT_TRUE(copied.is_err());
+  EXPECT_EQ(copied.unwrap_err().kind(), io::ErrorKind::TimedOut);
+  EXPECT_EQ(progress, 3u);
+  EXPECT_TRUE(body.bytes().await().unwrap_err().is_timeout());
 }
 
 } // namespace

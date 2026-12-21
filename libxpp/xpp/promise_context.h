@@ -121,6 +121,15 @@ public:
     return m_waker;
   }
 
+  /// Request another poll after the scheduler gets a turn. Call before
+  /// returning Pending when a run of immediately ready work uses its budget.
+  void reschedule() const {
+    if (m_blocking && xEventLoopCurrent())
+      m_reschedule = true;
+    else
+      waker().wake();
+  }
+
   /** @brief Park until waker().wake() is called. */
   void park() const {
     _::AwaitGuard guard;
@@ -176,6 +185,7 @@ private:
   bool         m_blocking     = false;
   mutable bool m_undriven     = false;
   mutable bool m_loop_pending = false;
+  mutable bool m_reschedule   = false;
 
   // An immediately ready poll never asks for a waker.
   mutable PromiseWaker m_waker;
@@ -191,7 +201,11 @@ inline void PromiseContext::park_waiter() const {
 #if XPP_FIBER
   if (s->fiber) {
     XPP_ASSERT(xFiberCurrent() == s->fiber, "park() on a fiber waker from another context");
-    while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified) {
+    // Queue the fiber only once the entire parent poll has returned Pending.
+    if (m_reschedule) waker().wake();
+    while (m_reschedule ||
+           s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified) {
+      m_reschedule = false;
       if (s->loop.as_deref()->stopping()) throw TaskCancelled();
       s->parked = true;
       xFiberSwitch(s->resumer);
@@ -201,6 +215,16 @@ inline void PromiseContext::park_waiter() const {
   }
 #endif
   if (auto *loop = s->loop.as_deref()) {
+    if (m_reschedule) {
+      // A normal self-wake would be consumed without dispatching anything.
+      // Wake the backend so one WAIT step can run without sleeping or
+      // consuming a stop intended for the next outer run.
+      m_reschedule   = false;
+      m_loop_pending = false;
+      xEventLoopWake(xEventLoopCurrent());
+      loop->wait();
+      return;
+    }
     // A loop-bound result needs a dispatch. Only give an independent
     // producer a short handoff when this loop has no work or deadline.
     if (!m_loop_pending && xEventLoopNextTimeout(xEventLoopCurrent()) < 0) {

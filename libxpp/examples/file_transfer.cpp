@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,49 +21,43 @@
 #include <xpp/net/tcp.h>
 #include <xpp/promise_combinators.h>
 #include <xpp/sync/cancellation_token.h>
-#include <xpp/sync/semaphore.h>
 #include <xpp/vec.h>
 
 namespace {
 
-using Count   = xpp::io::Result<size_t>;
-using Outcome = xpp::Option<Count>;
-using xpp::fs::File;
-using xpp::net::TcpStream;
-
 constexpr size_t kFrameSize = 64 * 1024;
 
-// io::copy owns the input buffer until write() settles. Reuse a single
+// xpp::io::copy_counted owns the input buffer until write() settles. Reuse a single
 // frame for the request and reply, and compare it with that original input.
 struct Transfer {
   Transfer(const char *address, const char *path) : address(address), path(path) {}
 
-  Count verify(const void *data, size_t len) {
+  xpp::io::Result<size_t> verify(const void *data, size_t len) {
     uint32_t size;
     std::memcpy(&size, frame.data(), sizeof(size));
     if (ntohl(size) != len || std::memcmp(frame.data() + sizeof(size), data, len) != 0)
       return xpp::err(xpp::io::Error(xpp::io::ErrorKind::InvalidData));
-    verified += len;
     return xpp::ok(len);
   }
 
-  xpp::Promise<Count> write(const void *data, size_t len) {
+  xpp::Promise<xpp::io::Result<size_t>> write(const void *data, size_t len) {
     // Match the copy buffer and allow short writes for larger inputs.
     if (len > kFrameSize) len = kFrameSize;
     const uint32_t size = htonl(static_cast<uint32_t>(len));
     if (frame.try_resize(sizeof(size) + len, 0).is_err())
-      return xpp::resolve(Count(xpp::err, xpp::io::Error(xpp::io::ErrorKind::OutOfMemory)));
+      return xpp::resolve<xpp::io::Result<size_t>>(
+        xpp::err(xpp::io::Error(xpp::io::ErrorKind::OutOfMemory)));
     std::memcpy(frame.data(), &size, sizeof(size));
     std::memcpy(frame.data() + sizeof(size), data, len);
     return exchange(data, len);
   }
 
-  xpp::Promise<Count> exchange(const void *data, size_t len) {
+  xpp::Promise<xpp::io::Result<size_t>> exchange(const void *data, size_t len) {
 #if XPP_HAS_COROUTINES
     auto sent = co_await xpp::io::write_all(peer, frame.data(), frame.len());
-    if (!sent) co_return Count(xpp::err, sent.unwrap_err());
+    if (!sent) co_return xpp::err(sent.unwrap_err());
     auto reply = co_await xpp::io::read_exact(peer, frame.data(), frame.len());
-    if (!reply) co_return Count(xpp::err, reply.unwrap_err());
+    if (!reply) co_return xpp::err(reply.unwrap_err());
     co_return verify(data, len);
 #else
     return xpp::io::write_all(peer, frame.data(), frame.len())
@@ -71,66 +66,62 @@ struct Transfer {
 #endif
   }
 
-  xpp::Promise<Count> operator()() {
+  xpp::Promise<xpp::io::Result<uint64_t>> operator()() {
 #if XPP_HAS_COROUTINES
-    auto opened = co_await File::open(path);
-    if (!opened) co_return Count(xpp::err, opened.unwrap_err());
-    auto connected = co_await TcpStream::connect(address);
-    if (!connected) co_return Count(xpp::err, connected.unwrap_err());
-    peer        = std::move(connected).unwrap();
-    auto copied = co_await xpp::io::copy<kFrameSize>(*opened, *this);
-    if (!copied) co_return Count(xpp::err, copied.unwrap_err());
-    co_return Count(xpp::ok, verified);
+    auto opened = co_await xpp::fs::File::open(path);
+    if (!opened) co_return xpp::err(opened.unwrap_err());
+    auto connected = co_await xpp::net::TcpStream::connect(address);
+    if (!connected) co_return xpp::err(connected.unwrap_err());
+    peer = std::move(connected).unwrap();
+    co_return co_await xpp::io::copy_counted<kFrameSize>(*opened, *this);
 #else
-    return File::open(path)
-      .and_then([this](File opened) {
+    return xpp::fs::File::open(path)
+      .and_then([this](xpp::fs::File opened) {
         file = std::move(opened);
-        return TcpStream::connect(address);
+        return xpp::net::TcpStream::connect(address);
       })
-      .and_then([this](TcpStream connected) {
+      .and_then([this](xpp::net::TcpStream connected) {
         peer = std::move(connected);
-        return xpp::io::copy<kFrameSize>(file, *this);
-      })
-      .map_ok([this] { return verified; });
+        return xpp::io::copy_counted<kFrameSize>(file, *this);
+      });
 #endif
   }
 
   const char *address;
   const char *path;
 #if !XPP_HAS_COROUTINES
-  File file;
+  xpp::fs::File file;
 #endif
-  TcpStream         peer;
-  xpp::Vec<uint8_t> frame;
-  size_t            verified = 0;
+  xpp::net::TcpStream peer;
+  xpp::Vec<uint8_t>   frame;
 };
 
 struct Report {
-  const char *path;
-  Outcome     outcome; // None means a sibling failed first.
+  const char                            *path;
+  xpp::Option<xpp::io::Result<uint64_t>> outcome; // None means a sibling failed first.
 };
 
 struct Batch {
   explicit Batch(const char *address) : address(address) {}
 
   const char                  *address;
-  xpp::sync::Semaphore         slots{2};
   xpp::sync::CancellationToken stop;
 
   xpp::Promise<Report> run(const char *path) {
-    auto cancelled = stop.cancelled().then([] { return Outcome(xpp::none); });
-    auto admitted  = slots.with_permit([this, path] {
-      // Start a five-second deadline only when the file has a slot.
-      return xpp::timeout(5000, xpp::lazy(Transfer(address, path))).then([this](Outcome result) {
-        if (!result) result = Count(xpp::err, xpp::io::Error(xpp::io::ErrorKind::TimedOut));
-        if (result.unwrap().is_err()) stop.cancel();
-        return result;
+    auto cancelled =
+      stop.cancelled().then([] { return xpp::Option<xpp::io::Result<uint64_t>>(xpp::none); });
+    auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address, path)))
+                      .then([this](xpp::Option<xpp::io::Result<uint64_t>> result) {
+                        if (!result)
+                          result = xpp::io::Result<uint64_t>(
+                            xpp::err, xpp::io::Error(xpp::io::ErrorKind::TimedOut));
+                        if (result.unwrap().is_err()) stop.cancel();
+                        return result;
+                      });
+    return xpp::race(std::move(cancelled), std::move(admitted))
+      .then([path](xpp::Option<xpp::io::Result<uint64_t>> result) {
+        return Report{path, std::move(result)};
       });
-    });
-    // Cancel a queued acquisition or an in-flight copy on the first error.
-    return xpp::race(std::move(cancelled), std::move(admitted)).then([path](Outcome result) {
-      return Report{path, std::move(result)};
-    });
   }
 };
 
@@ -145,11 +136,16 @@ int main(int argc, char **argv) {
   xpp::WaitScope       scope(loop);
   Batch                batch(argv[1]);
   xpp::JoinSet<Report> tasks;
-  for (int i = 2; i < argc; ++i) {
-    const char *path = argv[i];
-    tasks.spawn([&batch, path] { return batch.run(path); });
-  }
-  while (auto next = tasks.join_next().await()) {
+  // Keep a report for every file, including those never admitted after
+  // the first failure. Only the two active files need task state.
+  int index = 2;
+  for (;;) {
+    while (index < argc && tasks.size() < 2 && !batch.stop.is_cancelled()) {
+      const char *path = argv[index++];
+      tasks.spawn([&batch, path] { return batch.run(path); });
+    }
+    if (tasks.empty()) break;
+    auto        next   = tasks.join_next().await();
     const auto &report = next.unwrap();
     if (!report.outcome) {
       std::fprintf(stderr, "%s cancelled\n", report.path);
@@ -157,8 +153,10 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "%s failed: %s\n", report.path,
                    report.outcome.unwrap().unwrap_err().message());
     } else {
-      std::printf("%s verified=%zu\n", report.path, *report.outcome.unwrap());
+      std::printf("%s verified=%" PRIu64 "\n", report.path, *report.outcome.unwrap());
     }
   }
+  for (; index < argc; ++index)
+    std::fprintf(stderr, "%s cancelled\n", argv[index]);
   return batch.stop.is_cancelled() ? 1 : 0;
 }

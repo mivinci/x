@@ -16,15 +16,14 @@
 #include <utility>
 
 #include <xpp/io/utils.h>
+#include <xpp/join_set.h>
 #include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/sync/cancellation_token.h>
 #include <xpp/vec.h>
 
 namespace {
 
-using Transfer = xpp::io::Result<void>;
-
-bool complete(const Transfer &result, bool at_boundary = false) {
+bool complete(const xpp::io::Result<void> &result, bool at_boundary = false) {
   if (result.is_ok()) return true;
   const auto &error = result.unwrap_err();
   if (error.kind() == xpp::io::ErrorKind::EndOfStream && at_boundary) return false;
@@ -38,37 +37,51 @@ bool complete(const Transfer &result, bool at_boundary = false) {
 
 // One task owns the socket and reuses its buffer for the entire connection.
 struct Session {
-  explicit Session(xpp::net::TcpStream stream) : stream(std::move(stream)) {}
+  Session(xpp::net::TcpStream stream, xpp::sync::CancellationToken stop)
+      : stream(std::move(stream)), stop(std::move(stop)) {}
 
-  xpp::Promise<Transfer> read_payload() {
+  xpp::Promise<xpp::io::Result<void>> read_payload() {
     const size_t size = ntohl(header);
     if (size > 1024 * 1024)
-      return xpp::resolve(Transfer(xpp::err, xpp::io::Error(xpp::io::ErrorKind::InvalidInput)));
+      return xpp::resolve(
+        xpp::io::Result<void>(xpp::err, xpp::io::Error(xpp::io::ErrorKind::InvalidInput)));
     if (frame.try_resize(sizeof(header) + size, 0).is_err())
-      return xpp::resolve(Transfer(xpp::err, xpp::io::Error::from_xerrno(xErrno_NoMemory)));
+      return xpp::resolve(
+        xpp::io::Result<void>(xpp::err, xpp::io::Error::from_xerrno(xErrno_NoMemory)));
     std::memcpy(frame.data(), &header, sizeof(header));
     return xpp::io::read_exact(stream, frame.data() + sizeof(header), size);
   }
 
-  xpp::Promise<bool> operator()() {
+  xpp::Promise<bool> frame_once() {
+    // A complete header commits us to replying to this frame. Idle
+    // connections can close immediately when admission stops.
+    auto stopped = stop.cancelled().then([] {
+      return xpp::io::Result<void>(xpp::err, xpp::io::Error(xpp::io::ErrorKind::EndOfStream));
+    });
+    auto prefix =
+      xpp::race(std::move(stopped), xpp::io::read_exact(stream, &header, sizeof(header)));
 #if XPP_HAS_COROUTINES
-    auto prefix = co_await xpp::io::read_exact(stream, &header, sizeof(header));
-    if (!complete(prefix, true)) co_return false;
+    if (!complete(co_await std::move(prefix), true)) co_return false;
     if (!complete(co_await read_payload())) co_return false;
     co_return complete(co_await xpp::io::write_all(stream, frame.data(), frame.len()));
 #else
-    return xpp::io::read_exact(stream, &header, sizeof(header)).then([this](Transfer prefix) {
-      if (!complete(prefix, true)) return xpp::resolve(false);
+    return prefix.then([this](xpp::io::Result<void> result) {
+      if (!complete(result, true)) return xpp::resolve(false);
       return read_payload()
         .and_then([this] { return xpp::io::write_all(stream, frame.data(), frame.len()); })
-        .then([](Transfer sent) { return complete(sent); });
+        .then([](xpp::io::Result<void> sent) { return complete(sent); });
     });
 #endif
   }
 
-  xpp::net::TcpStream stream;
-  uint32_t            header = 0;
-  xpp::Vec<uint8_t>   frame;
+  xpp::Promise<void> operator()() {
+    return xpp::repeat_while([this] { return frame_once(); });
+  }
+
+  xpp::net::TcpStream          stream;
+  xpp::sync::CancellationToken stop;
+  uint32_t                     header = 0;
+  xpp::Vec<uint8_t>            frame;
 };
 
 } // namespace
@@ -82,19 +95,28 @@ int main(int argc, char **argv) {
   auto listener = example::listen(argc == 2 ? argv[1] : "0");
   if (listener.is_err()) return example::fail(listener.unwrap_err().message());
 
-  using Peer     = std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>;
-  int  status    = 0;
-  auto accepting = xpp::repeat_while([&] {
-    return listener.unwrap().accept().then([&](xpp::io::Result<Peer> peer) {
-      if (!peer) {
-        status = example::fail(peer.unwrap_err().message());
-        return false;
-      }
-      xpp::spawn(xpp::repeat_while(Session(std::move(peer->first))));
-      return true;
-    });
+  xpp::JoinSet<void> sessions;
+  int                status    = 0;
+  auto               accepting = xpp::repeat_while([&] {
+    if (sessions.size() >= 64)
+      return sessions.join_next().then([](xpp::Option<xpp::Void>) { return true; });
+    return listener.unwrap().accept().then(
+      [&](xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>> peer) {
+        if (!peer) {
+          status = example::fail(peer.unwrap_err().message());
+          return false;
+        }
+        sessions.spawn(Session(std::move(peer->first), stop.signal));
+        return true;
+      });
   });
-  // The race drops the pending accept. Loop teardown cancels remaining sessions.
-  xpp::race(stop.wait(), std::move(accepting)).await();
-  return status;
+  xpp::race(stop.signal.cancelled(), std::move(accepting)).await();
+  listener.unwrap() = {};
+  if (status) return status;
+  auto remaining = xpp::repeat_while([&] {
+    return sessions.join_next().then([](xpp::Option<xpp::Void> next) { return next.is_some(); });
+  });
+  if (!stop.drain(std::move(remaining)).await())
+    std::fprintf(stderr, "Closing unfinished frames after shutdown timeout\n");
+  return 0;
 }

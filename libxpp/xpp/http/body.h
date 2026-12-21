@@ -307,6 +307,16 @@ public:
     return m_storage && !m_storage.unwrap().is<Bytes>();
   }
 
+  /// Exact unread bytes when the complete body is available locally.
+  /// A live receiver or a recorded transfer error still requires a read.
+  Option<size_t> remaining_size() const noexcept {
+    if (!m_storage) return size_t{0};
+    const auto &source = m_storage.unwrap();
+    if (source.is<Bytes>()) return source.get<Bytes>().size();
+    if (source.is<ClosedChannel>() && !transfer_error()) return m_pending.size();
+    return none;
+  }
+
   /**
    * @brief Take the stored bytes of a Once body, leaving the Body empty.
    *
@@ -357,7 +367,9 @@ private:
   }
 
   io::Result<size_t> channel_eof() const noexcept {
-    if (transfer_error()) return xpp::err(io::Error(io::ErrorKind::Other));
+    if (auto *error = transfer_error())
+      return xpp::err(
+        io::Error(error->is_timeout() ? io::ErrorKind::TimedOut : io::ErrorKind::Other));
     return xpp::ok(size_t{0});
   }
 
@@ -429,7 +441,7 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
         if (body.m_on_drain) body.m_on_drain();
         if (!chunk.unwrap().empty()) return Count(ok, body.take_chunk(chunk.unwrap(), buf, len));
       }
-      cx.waker().wake();
+      cx.reschedule();
       return none;
     }
 

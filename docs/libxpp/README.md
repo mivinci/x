@@ -70,19 +70,20 @@ From the repository root, select the C++ standard in a separate build directory.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_stream_proxy
+cmake --build build11 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_stream_proxy
+cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy
 ```
 
-The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback, print their address and stop on SIGINT or SIGTERM. Omit the listen port to let the OS choose it.
+The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
-- `xpp_framed_echo [port]` reads a four-byte big-endian length and echoes the prefix and payload. Each connection reuses one buffer and accepts frames up to 1 MiB. See [exact transfers](io/utils.md).
-- `xpp_file_transfer host:port file [file ...]` opens up to two files at a time and verifies every echoed frame against the input. Each file gets five seconds starting when it acquires a [permit](promise/tasks.md). The first failure or timeout signals [cancellation](channels/cancellation_token.md) to queued and active siblings. The program collects all reports and exits with a failure status if any transfer failed.
+- `xpp_framed_echo [port]` handles up to 64 sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
+- `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
-- `xpp_http_batch URL [URL ...]` runs at most two GET attempts at once. Each 500 ms deadline covers the request and body read. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print in completion order. See [task groups and permits](promise/tasks.md).
+- `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and streams the rest through a 16 KiB buffer. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
+- [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 
-Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy<65536>`](io/utils.md#reading-through-eof) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
+Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy_counted<65536>`](io/utils.md#byte-counts-and-limits) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
 
 ```sh
 build11/libxpp/xpp_framed_echo 9090
@@ -102,6 +103,24 @@ build11/libxpp/xpp_stream_proxy 8000 8080
 build20/libxpp/xpp_http_batch http://127.0.0.1:8080/ http://127.0.0.1:8080/
 ```
 
+### Download files
+
+Pass one or more URL and destination pairs. This example assumes the HTTP server on port 8000 serves the repository root. Choose new destination names in an existing directory.
+
+```sh
+build20/libxpp/xpp_http_download --max-bytes 1048576 --timeout-ms 5000 \
+  http://127.0.0.1:8000/CMakeLists.txt build-config.txt \
+  http://127.0.0.1:8000/libxpp/examples/http_download.cpp download-example.cpp
+```
+
+Each GET requires HTTP 200. Redirects and partial responses fail. Each attempt has a 30-second deadline by default. `--timeout-ms` accepts 1 through 4294967295 milliseconds. `--max-bytes` sets an inclusive limit per file, defaulting to `UINT64_MAX`. A limit of zero accepts only empty bodies. The program prints progress to standard error at intervals of at least 1 MiB and writes a final byte and attempt count to standard output for each saved file.
+
+Timeouts, interrupted bodies, connection or transport I/O failures and HTTP 502, 503 and 504 allow two retries after 25 and 50 ms. Each attempt starts fresh. A size violation or local file error ends that download. Other files can still complete.
+
+Each attempt streams through a 64 KiB copy buffer to a temporary file in the destination directory. After EOF and a successful close, a POSIX hard link publishes the complete file. An existing name causes the link to fail, preserving the original. The filesystem must support hard links. The temporary name is removed on success, failure or cancellation.
+
+SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to two seconds to finish before the program drops them. An interrupted batch or any failed file produces a nonzero exit status.
+
 ## Design
 
 - **Scheduling** — Each event loop owns a ready queue shared by fibers and spawned promises. `Runtime` runs multiple loops. A task stays on the loop that accepted it.
@@ -120,7 +139,7 @@ build20/libxpp/xpp_http_batch http://127.0.0.1:8080/ http://127.0.0.1:8080/
   - [Task groups and concurrency limits](promise/tasks.md) — `JoinSet` and `Semaphore`
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
   - [Timers & Timeouts](promise/timers.md) — `after()` and `timeout()`
-  - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`
+  - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`, `for_each_concurrent()`
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model

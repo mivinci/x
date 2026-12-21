@@ -90,6 +90,10 @@ A pending loop-bound node records a dependency on the poll context if its owner 
 
 `PromiseContext` constructs a waker on demand. A waiting fiber reuses its own waker and switches to its actual resumer. An ordinary loop waiter rechecks its notification after each `X_RUN_WAIT` step. A waiter with no bound loop sleeps on a condition variable.
 
+After exhausting a batch of ready work, a node calls `cx.reschedule()` and returns pending. A scheduled task queues another poll. If the whole parent poll stays pending, a synchronous loop waiter wakes the backend and performs one `X_RUN_WAIT` step, and a fiber queues itself and switches to its resumer. This lets timers, signals and completed worker callbacks run even during a long sequence of immediate transfers. A loopless waiter can poll again immediately.
+
+[`for_each_concurrent`](combinators.md#bounded-traversal) periodically posts a refill on the loop's completion queue. A worker can publish a result before the loop releases the callable's captures. Placing the refill behind earlier completions gives that cleanup a turn even when several batches share a busy task. Dropping the batch releases its children immediately. The queued post holds only a weak resolver, and loop shutdown reclaims any undelivered post.
+
 When a pending operation needs loop dispatch, the waiter goes directly to the loop. For an independent producer, an idle loop with no timer deadline first checks the notification up to 256 times. This brief check runs once per park and can avoid a kernel wake if the producer is already running.
 
 | Notification | Action |

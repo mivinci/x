@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/executor.h>
+#include <xpp/fiber.h>
 #include <xpp/io/buf_reader.h>
 #include <xpp/io/buf_writer.h>
 #include <xpp/io/duplex.h>
@@ -25,7 +26,9 @@
 #include <xpp/io/sink.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
+#include <xpp/own.h>
 #include <xpp/promise_combinators.h>
+#include <xpp/sync/cancellation_token.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -119,6 +122,97 @@ TEST(IoTransferTest, ExactTransfersStopAtFrameBoundary) {
   EXPECT_TRUE(std::get<0>(results).is_ok());
   EXPECT_TRUE(std::get<1>(results).is_ok());
   EXPECT_TRUE(same_bytes(bytes, 4, "abcd", 4));
+}
+
+TEST(IoTransferTest, CountedCopyReportsOnlyAcceptedBytesIncludingShortWrites) {
+  struct Progress {
+    Own<uint64_t>  previous;
+    Vec<uint64_t> &updates;
+    void           operator()(uint64_t total) {
+      EXPECT_GT(total, *previous);
+      *previous = total;
+      updates.push(total);
+    }
+  };
+  Vec<uint64_t>        updates;
+  io::Take<io::Repeat> input(io::repeat('a'), 11);
+  LegacyShortWriter    writer(2);
+  auto                 op =
+    io::copy_counted<5>(input, writer, 11, Progress{Own<uint64_t>(new uint64_t(0)), updates});
+  EXPECT_EQ(input.remaining(), 11u);
+  auto copied = op.await();
+  ASSERT_TRUE(copied);
+  EXPECT_EQ(*copied, 11u);
+  EXPECT_TRUE(same_bytes(writer.bytes, "aaaaaaaaaaa", 11));
+  const uint64_t want[] = {2, 4, 5, 7, 9, 10, 11};
+  ASSERT_EQ(updates.len(), sizeof(want) / sizeof(want[0]));
+  for (size_t i = 0; i < updates.len(); ++i)
+    EXPECT_EQ(updates[i], want[i]);
+}
+
+TEST(IoTransferTest, LimitRequiresActualEofAndConsumesOnlyOneExcessByte) {
+  for (uint64_t limit : {0u, 1u, 4u, 5u, 7u}) {
+    io::Take<io::Repeat> input(io::repeat('x'), 10);
+    LegacyShortWriter    writer(3);
+    auto                 result = io::copy_counted<4>(input, writer, limit).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err().kind(), io::ErrorKind::LimitExceeded);
+    EXPECT_EQ(writer.bytes.len(), limit);
+    EXPECT_EQ(input.remaining(), 10 - limit - 1);
+  }
+  io::Take<io::Repeat> empty(io::repeat('x'), 0);
+  auto                 sink = io::sink();
+  auto                 zero = io::copy_counted(empty, sink, 0).await();
+  ASSERT_TRUE(zero);
+  EXPECT_EQ(*zero, 0u);
+  io::Take<io::Repeat> small(io::repeat('x'), 30);
+  auto                 size = io::copy_counted(small, sink).await();
+  ASSERT_TRUE(size);
+  EXPECT_EQ(*size, 30u);
+}
+
+TEST(IoTransferTest, CountedCopyPropagatesProbeAndPartialWriteErrors) {
+  const uint8_t    bytes[] = {0, 1};
+  TightShortReader input(bytes, sizeof(bytes));
+  input.terminal = io::Result<size_t>(err, io::Error::from_errno(ECONNRESET));
+  auto sink      = io::sink();
+  auto failed    = io::copy_counted(input, sink, 2).await();
+  ASSERT_TRUE(failed.is_err());
+  EXPECT_EQ(failed.unwrap_err().raw_os_error(), ECONNRESET);
+
+  for (int failure : {0, -1}) {
+    auto              source = io::repeat('b');
+    LegacyShortWriter writer(2);
+    writer.fail_on    = 2;
+    writer.failure    = failure;
+    uint64_t reported = 0;
+    auto result = io::copy_counted(source, writer, 9, [&](uint64_t n) { reported = n; }).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err().kind(),
+              failure ? io::ErrorKind::Other : io::ErrorKind::WriteZero);
+    EXPECT_EQ(reported, 2u);
+    EXPECT_TRUE(same_bytes(writer.bytes, "bb", 2));
+  }
+}
+
+TEST(IoTransferTest, CancelPendingCountedWriteAndResumeUsingTheSamePipe) {
+  auto                    pipe  = io::simplex(2);
+  auto                    input = io::repeat('c');
+  sync::CancellationToken stop;
+  uint64_t                written     = 0;
+  auto                    copy        = io::copy_counted<4>(input, pipe.second, 8, [&](uint64_t n) {
+    written = n;
+    stop.cancel();
+  });
+  auto                    interrupted = race(stop.cancelled(), copy.discard());
+  interrupted.await();
+  EXPECT_EQ(written, 2u);
+  char bytes[2];
+  EXPECT_TRUE(io::read_exact(pipe.first, bytes, 2).await());
+  EXPECT_TRUE(same_bytes(bytes, 2, "cc", 2));
+  EXPECT_TRUE(io::write_all(pipe.second, "ok", 2).await());
+  EXPECT_TRUE(io::read_exact(pipe.first, bytes, 2).await());
+  EXPECT_TRUE(same_bytes(bytes, 2, "ok", 2));
 }
 
 TEST(IoTransferTest, ExactReadDistinguishesTruncationAndEmptyEof) {
@@ -490,6 +584,29 @@ TEST(IoTransferTest, AlwaysReadyCopyYieldsToOtherTasksAndAbort) {
   auto      stop     = spawn([&] { task.abort(); });
   EXPECT_THROW(task.join().await(), TaskCancelled);
   stop.await();
+}
+
+TEST(IoTransferTest, DirectAndFiberWaitDispatchTimersDuringReadyCopy) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      check = [] {
+    // Finite input keeps a regression from hanging the test runner.
+    io::Take<io::Repeat> source(io::repeat(), 4096);
+    auto                 sink     = io::sink();
+    uint64_t             progress = 0;
+    auto copy = io::copy_counted<1>(source, sink, UINT64_MAX, [&](uint64_t n) { progress = n; });
+    auto deadline =
+      after(0).then([] { return io::Result<uint64_t>(err, io::Error(io::ErrorKind::TimedOut)); });
+    auto result = race(std::move(deadline), std::move(copy)).await();
+    ASSERT_TRUE(result.is_err());
+    EXPECT_EQ(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    EXPECT_GT(progress, 0u);
+    EXPECT_LT(progress, 4096u);
+  };
+  check();
+#if XPP_FIBER
+  fiber(check).await();
+#endif
 }
 
 } // namespace

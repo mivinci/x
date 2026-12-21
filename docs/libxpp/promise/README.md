@@ -60,6 +60,8 @@ With `Promise<Result<T, E>>`, use [`and_then`, `map_ok` and `map_err`](then.md) 
 
 A [`JoinSet<T>`](tasks.md) collects tasks in completion order and requests cancellation of unfinished tasks on destruction. Share a [`sync::Semaphore`](tasks.md#limit-concurrency-with-a-semaphore) across tasks to bound the number of operations in progress.
 
+For a large input range, [`for_each_concurrent`](combinators.md#bounded-traversal) creates a child promise only when a slot opens. A fallible step can stop the batch by returning `Err`.
+
 Each loop owns its runnable tasks and parked fibers. The owner performs every poll. Cross-thread producers publish results through a resolver and wake that loop. A `Runtime` provides several independent loop threads, with each submitted task pinned to one. See [Executors and tasks](executor.md).
 
 Use `.await()` at the synchronous entry point or in a fiber function. It drives the bound loop, suspends the fiber or waits for a remote producer on a condition variable. Inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, `.await()` throws `xpp::BlockingAwaitError` before polling. Return a promise from a task or use `co_await` in a coroutine. See [Waiting for a promise](await.md).
@@ -99,7 +101,7 @@ flowchart TD
 - [Error handling](error.md) — `Result`, exceptions, cancellation and recovery
 - [Deferred Resolution](deferred.md) — `async()`, `PromiseResolver`, cross-thread resolve
 - [Timers & Timeouts](timers.md) — `after(ms)` and `timeout(ms, operation)`
-- [Combinators](combinators.md) — poll order and cleanup in `all()`, `race()`, `timeout()` and `repeat_while()`
+- [Combinators](combinators.md) — poll order, branch cleanup and bounded traversal
 - [Utilities](utils.md) — `try_next()`, sequential fall-through
 - [Custom Adapters](adapter.md) — `adapt`, `work`, Adapter contract, `TimerAdapter`, `WorkAdapter`
 - [Internals](internals.md) — `PromiseNode` hierarchy, waker system, `ResolveState`
@@ -139,6 +141,7 @@ flowchart TD
 | `after(ms)` | Resolve after `ms` milliseconds. Returns `Promise<void>` |
 | `timeout(ms, operation)` | Return a promise of `Some(value)` on completion, `Some(xpp::Void{})` for `void`, or `None` on expiry |
 | `repeat_while(fn)` | Run one `Promise<bool>` step at a time until a step returns `false` |
+| `for_each_concurrent(items, limit, fn)` | Poll at most `limit` child promises while traversing the range |
 | `lazy(fn)` | Call `fn` on the first poll and flatten a returned promise |
 | `work(fn)` | Run the stored callable on the thread pool and return a promise for its synchronous result |
 | `adapt<T, Adapter>(args...)` | Custom adapter-backed promise |
