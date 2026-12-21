@@ -721,6 +721,123 @@ TEST_F(HttpServerTest, StreamingResponseCanFinishAfterTheHandlerReturns) {
   server = nullptr;
 }
 
+TEST_F(HttpServerTest, FramedWritesEndOnlyOnSuccessfulCompletion) {
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /stream";
+  conf.on_done        = [](xHttpCtx *ctx, void *) {
+    auto ready = [](xHttpCtx *, void *) { FAIL() << "small response should fit"; };
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, nullptr, 1, ready, nullptr), xErrno_InvalidArg);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "a", 1, nullptr, nullptr), xErrno_InvalidArg);
+    EXPECT_EQ(xHttpCtxSetHeader(ctx, "Content-Length", "12"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "a", 1, ready, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxWrite(ctx, "b", 1), xErrno_InvalidState);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, nullptr, 0, ready, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "bc", 2, ready, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  conf.pattern = "GET /interrupt";
+  conf.on_done = [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "a", 1, [](xHttpCtx *, void *) {}, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxAbortStream(ctx), xErrno_Ok);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  for (bool complete : {true, false}) {
+    int fd = connect_to(port);
+    ASSERT_GE(fd, 0);
+    std::string path = complete ? "/stream" : "/interrupt";
+    ASSERT_TRUE(
+      send_str(fd, "GET " + path + " HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"));
+    run_for(loop, 25);
+    auto reply = recv_all(fd);
+    for (;;) {
+      auto rest = recv_all(fd);
+      if (rest.empty()) break;
+      reply += rest;
+    }
+    close(fd);
+    EXPECT_NE(reply.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
+    EXPECT_EQ(reply.find("Content-Length:"), std::string::npos);
+    auto split = reply.find("\r\n\r\n");
+    ASSERT_NE(split, std::string::npos);
+    EXPECT_EQ(reply.substr(split + 4), complete ? "1\r\na\r\n2\r\nbc\r\n0\r\n\r\n" : "1\r\na\r\n");
+  }
+}
+
+TEST_F(HttpServerTest, FramedWritesReuseOnlyAfterEndAndDrainTheLastResponse) {
+  struct Requests {
+    xHttpCtx        *pending = nullptr;
+    std::atomic<int> admitted{0};
+    int              closed  = 0;
+    int              drained = 0;
+  } state;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /stream";
+  conf.arg            = &state;
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    auto &requests = *static_cast<Requests *>(arg);
+    EXPECT_EQ(requests.pending, nullptr);
+    EXPECT_EQ(requests.closed, requests.admitted.load());
+    requests.pending = ctx;
+    int index        = ++requests.admitted;
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "abc", 3, [](xHttpCtx *, void *) {}, nullptr), xErrno_Ok);
+    if (index == 2) EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+    EXPECT_EQ(requests.pending, ctx);
+  };
+  conf.on_close = [](xHttpCtx *ctx, void *arg) {
+    auto &requests = *static_cast<Requests *>(arg);
+    EXPECT_EQ(requests.pending, ctx);
+    requests.pending = nullptr;
+    ++requests.closed;
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  const std::string get = "GET /stream HTTP/1.1\r\nHost: local\r\n\r\n";
+  ASSERT_TRUE(send_str(fd, get + get + get + get));
+  run_until_count(loop, state.admitted, 1, 1000);
+  ASSERT_EQ(state.admitted.load(), 1);
+  EXPECT_EQ(state.closed, 0);
+  ASSERT_EQ(xHttpCtxEndStream(state.pending), xErrno_Ok);
+  run_until_count(loop, state.admitted, 3, 1000);
+  ASSERT_EQ(state.admitted.load(), 3);
+  EXPECT_EQ(state.closed, 2);
+  auto drained = [](void *arg) { ++static_cast<Requests *>(arg)->drained; };
+  ASSERT_EQ(xHttpServerShutdown(server, drained, &state), xErrno_Ok);
+  EXPECT_EQ(state.drained, 0);
+  ASSERT_EQ(xHttpCtxEndStream(state.pending), xErrno_Ok);
+  EXPECT_EQ(state.closed, 3);
+  EXPECT_EQ(state.drained, 1);
+  std::string reply;
+  for (;;) {
+    auto part = recv_all(fd);
+    if (part.empty()) break;
+    reply += part;
+  }
+  close(fd);
+  const std::string response = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n"
+                               "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+  EXPECT_EQ(reply, response + response + response);
+}
+
+TEST_F(HttpServerTest, FramedWritesUseConnectionCloseForHttp10) {
+  route("GET /stream", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "abc", 3, [](xHttpCtx *, void *) {}, nullptr), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+  });
+  listen_and_pump();
+  int fd = connect_to(port);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(send_str(fd, "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"));
+  run_for(loop, 50);
+  auto reply = recv_all(fd);
+  reply += recv_all(fd);
+  close(fd);
+  EXPECT_EQ(reply, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc");
+}
+
 /* ───────────────────── Write and Send are mutually exclusive ─────────── */
 
 static void write_then_send_handler(xHttpCtx *ctx, void *arg) {

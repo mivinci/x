@@ -65,6 +65,7 @@ XDEF_STRUCT(xHttpReq_) {
   xBuffer paused_buf;    /* single response chunk for redelivery */
   int     paused;        /* non-zero while the transfer is paused */
   int     upload_paused; /* on_read is waiting for input */
+  int     upload_eof_after_response; /* last read ended an upload after a response chunk */
 
   /* Read timeout (idle body detection) */
   long   read_timeout_ms; /* idle threshold (0 = disabled)          */
@@ -90,6 +91,7 @@ static inline size_t xHttpReadUpload(char *buf, size_t size, size_t nmemb, void 
     req->upload_paused = 1;
     return CURL_READFUNC_PAUSE;
   }
+  req->upload_eof_after_response = n == 0 && req->headers_done;
   return n == X_HTTP_READ_ABORT ? CURL_READFUNC_ABORT : n;
 }
 
