@@ -6,35 +6,59 @@
 
 ## Apply a timeout
 
+`xpp::timeout(ms, operation)` in `<xpp/promise_combinators.h>` takes a duration in milliseconds and consumes a `Promise<T>`. Move a named operation into the call. The returned promise carries an `xpp::Option<T>`, or `xpp::Option<xpp::Void>` for `void`.
+
+Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. The option preserves move-only values, references and expected errors. For example, a lookup that reports a missing key returns `Some(Err(...))` when its [`Result`](error.md) is ready.
+
 ```cpp
 #include <cassert>
+#include <utility>
+
 #include <xpp/promise_combinators.h>
+#include <xpp/result.h>
+
+enum class LookupError { Missing };
+using Lookup = xpp::Result<int, LookupError>;
 
 int main() {
     xpp::EventLoop loop;
     if (!loop) return 1;
     xpp::WaitScope scope(loop);
-    auto pending = xpp::async<int>();
-    int result = xpp::race(
-        std::move(pending.first),
-        xpp::after(5).then([] { return -1; })
-    ).await();
-    assert(result == -1);
-    pending.second.resolve(42);  // The consumer has already gone away.
+
+    auto pending = xpp::async<Lookup>();
+    auto expired = xpp::timeout(5, std::move(pending.first)).await();
+    assert(!expired && !pending.second.is_pending());
+
+    auto missing = xpp::resolve(Lookup(xpp::err, LookupError::Missing));
+    auto reply = xpp::timeout(0, std::move(missing)).await();
+    assert(reply && reply.unwrap().is_err());
+    assert(reply.unwrap().unwrap_err() == LookupError::Missing);
 }
 ```
 
-`race` polls in argument order. If both inputs are ready on the same poll, the first argument wins. Destroying the losing timer promise requests a stop. If the other branch is a task's join promise, discarding it detaches the task. Keep its [join handle](executor.md) to request cooperative cancellation with `abort()`.
+### When the clock starts
+
+- Every poll checks the operation first. If both the operation and the timer are ready, the operation wins. A synchronous poll can run past the deadline.
+- For a positive duration, the first **pending** poll starts a single timer on the current loop. Enter a `WaitScope` for that poll. An immediately ready result needs no timer. An operation such as `after(ms)` may already be running when you wrap it.
+- `timeout(0, operation)` polls the operation once and drops it if pending, without registering a timer.
+
+Completion stops the timeout timer. Expiry destroys the owned operation before the next `.then()` runs. Exceptions propagate through the promise. Passing an empty operation raises `std::logic_error` at the call.
+
+Timing out `task.join()` detaches the task. Retain the [handle](executor.md#join-detach-and-abort) to request cancellation. Timing out [`jobs.join_next()`](tasks.md) leaves the group and its results available for another wait.
 
 ## Sequence delays
 
 ```cpp
-xpp::after(10)
-    .then([] { return xpp::after(20); })
-    .await();
+#include <xpp/promise.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    xpp::after(10).then([] { return xpp::after(20); }).await();
+}
 ```
 
-The second timer starts when the first continuation runs. To start two timers together, create both before waiting and pass them to `xpp::all`. For periodic callbacks, use [Timer](../timer.md).
+The second timer starts when the first continuation runs. To start two timers together, create both before waiting and pass them to `xpp::all`. For periodic callbacks, [`xpp::Timer`](../timer.md) accepts a move-only callable and invokes the stored object on each tick.
 
 ## Timer lifetime
 
@@ -55,6 +79,14 @@ A remote stop can race with expiry. The owner checks the registration ID before 
 `xpp::yield()` returns an immediately ready unit promise. `xpp::lazy(fn)` runs `fn` on its first poll. Use `after(0)` when the continuation should wait for a timer dispatch.
 
 ```cpp
-int result = xpp::lazy([] { return 42; }).await();
-int value = xpp::yield().then([] { return 1; }).await();
+#include <cassert>
+#include <utility>
+
+#include <xpp/promise_combinators.h>
+
+int main() {
+    auto ready = xpp::lazy([] { return xpp::yield(); });
+    auto done = xpp::timeout(0, std::move(ready)).await();
+    assert(done.is_some());
+}
 ```

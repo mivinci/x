@@ -139,15 +139,17 @@ graph TD
 
 ## Usage Examples
 
+The examples use `<cassert>`, `<xpp/result.h>` and `<xpp/string.h>` for assertions and UTF-8 messages.
+
 ### Basic Ok / Err
 
 ```cpp
-xpp::Result<int, std::string> r(xpp::ok, 42);
+xpp::Result<int, xpp::String> r(xpp::ok, 42);
 if (r.is_ok()) {
-    int val = r.unwrap();  // 42
+    assert(r.unwrap() == 42);
 }
 
-xpp::Result<int, std::string> fail(xpp::err, std::string("not found"));
+xpp::Result<int, xpp::String> fail(xpp::err, xpp::String::from_utf8("not found").unwrap());
 // fail.unwrap();  // panics: "unwrap() on Err Result"
 ```
 
@@ -163,25 +165,29 @@ xpp::Result<int, const char*> failure = xpp::err("nope");
 
 ### map + and_then chains
 
-Here `parse_number` returns `xpp::Result<int, std::string>`. Giving the callback the same return type converts the `ok` and `err` carriers to a single result type.
+Here `parse_number` returns `xpp::Result<int, xpp::String>`. Giving the callback the same return type converts the `ok` and `err` carriers to a single result type.
 
 ```cpp
 auto result = parse_number("42")
     .map([](int x) { return x * 2; })          // 42 → 84
-    .and_then([](int x) -> xpp::Result<int, std::string> {
+    .and_then([](int x) -> xpp::Result<int, xpp::String> {
         if (x >= 84) return xpp::ok(x / 2);   // 84 → 42
-        return xpp::err("too small");
+        return xpp::err(xpp::String::from_utf8("too small").unwrap());
     });
 ```
 
 ### map_err and or_else
 
-Both configuration loaders return `xpp::Result<Config, std::string>`.
+Both configuration loaders return `xpp::Result<Config, xpp::String>`.
 
 ```cpp
 auto result = load_config()
-    .map_err([](const std::string &e) { return "config error: " + e; })
-    .or_else([](const std::string &e) {
+    .map_err([](const xpp::String &e) {
+        auto message = xpp::String::from_utf8("config error: ").unwrap();
+        message.push_str(e);
+        return message;
+    })
+    .or_else([](const xpp::String &e) {
         log_error(e);
         return load_default_config();  // fallback
     });
@@ -206,9 +212,9 @@ write_result
 ### Transpose: swap Result<Option<T>, E>
 
 ```cpp
-using Lookup = xpp::Result<xpp::Option<int>, std::string>;
+using Lookup = xpp::Result<xpp::Option<int>, xpp::String>;
 Lookup found = xpp::ok(xpp::some(42));
-auto transposed = std::move(found).transpose();  // Option<Result<int, std::string>>
+auto transposed = std::move(found).transpose();  // Option<Result<int, xpp::String>>
 // transposed == some(Ok(42))
 
 Lookup not_found = xpp::ok(xpp::Option<int>(xpp::none));

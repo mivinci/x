@@ -12,18 +12,20 @@ The first candidate returns an error after a timer fires. The second succeeds, s
 
 ```cpp
 #include <cassert>
-#include <vector>
+#include <utility>
 
 #include <xpp/promise_utils.h>
 #include <xpp/result.h>
+#include <xpp/vec.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     using Answer = xpp::Result<int, int>;
-    std::vector<int> ids = {10, 20, 30};
+    xpp::Vec<int> ids;
+    for (int id : {10, 20, 30}) ids.push(id);
     int attempts = 0;
-    auto next = xpp::try_next(ids, [&](int id) {
+    auto next = xpp::try_next(std::move(ids), [&](int id) {
         ++attempts;
         return xpp::after(1).then([id]() -> Answer {
             if (id == 20) return Answer(xpp::ok, id * 10);

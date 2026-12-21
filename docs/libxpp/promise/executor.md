@@ -60,7 +60,7 @@ int main() {
 }
 ```
 
-The caller copies or moves the callable into the submission. Create timers, sockets and other loop-bound operations **inside** that callable. Capture owned data by value, or arrange a lifetime and synchronization for shared references. Return an owned value, `void` or a promise of either. A returned promise is flattened. The result may be moved and destroyed by the joining thread.
+Create timers, sockets and other loop-bound operations **inside** the submitted callable. Capture owned data by value, or arrange a lifetime and synchronization for shared references. Return an owned value, `void` or a promise of either. A returned promise is flattened. The result may be moved and destroyed by the joining thread.
 
 Use `xpp::work(fn)` for a blocking operation. Its function runs on a separate task pool. A blocking system call made directly in an executor task delays all tasks and I/O on that worker.
 
@@ -72,37 +72,77 @@ Use `xpp::work(fn)` for a blocking operation. Its function runs on a separate ta
 | `xpp::spawn(fn)` | Current loop, deferred first poll | `Promise<T>` |
 | `executor.spawn(fn)` | Selected loop | `JoinHandle<T>` |
 | `runtime.spawn(fn)` | Next worker loop | `JoinHandle<T>` |
+| `jobs.spawn(fn)` / `jobs.spawn_on(executor, fn)` | Current or selected loop | `void`. Collect results with [`JoinSet<T>::join_next()`](tasks.md) |
 | `xpp::fiber(fn)` | Current loop, starts immediately on a separate stack | `Promise<T>` |
+
+## Move-only callbacks
+
+`.then()`, `xpp::lazy`, `xpp::work`, `xpp::fiber` (when enabled), the callable forms of `spawn`, `JoinSet::spawn_on` and `Semaphore::with_permit` store callbacks by value. They copy lvalues and move rvalues. Pass a temporary or use `std::move` on a named move-only callback. The stored object is invoked as an lvalue, so it can define `operator() &`.
+
+In C++11 a functor can own its input with [`xpp::Own`](../smart-pointers/own.md). Here the task keeps the functor alive while its returned promise waits on the timer. The continuation can read the input through `this` after suspension.
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/executor.h>
+#include <xpp/own.h>
+
+struct ReadLater {
+    xpp::Own<int> input;
+
+    xpp::Promise<int> operator()() & {
+        return xpp::after(1).then([this] { return *input; });
+    }
+};
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope scope(loop);
+    ReadLater read{xpp::Own<int>(new int(42))};
+    auto task = xpp::Executor::current().spawn(std::move(read));
+    int answer = task.join().await();
+    assert(answer == 42);
+}
+```
+
+The same lifetime rule applies when `.then()` or `xpp::lazy` flattens a returned promise. Move ownership into any separately spawned work that can outlive the chain.
 
 For C++20 coroutine lambdas, pass the callable itself to `spawn`. The task then keeps the closure alive across suspensions. When you pass an already-created coroutine promise, its frame may still borrow the original closure. Keep that closure alive until completion or use a named coroutine taking its parameters by value.
 
 ## Join, detach and abort
 
 - A `JoinHandle<T>` is move-only. Call `join()` once. The result supports `.then()`, `.await()`, `co_await` and the promise combinators. The handle can still call `abort()` after `join()`.
-- Dropping a handle or its join promise **detaches** the task. This also applies when a join loses a `race()`. Keep the handle if a timeout should request cancellation.
+- Dropping a handle before calling `join()`, or dropping the transferred join promise, **detaches** the task. A join that loses a `race()` or expires in `timeout()` also detaches. A transferred join promise remains usable if you drop just the handle.
+- A [`JoinSet`](tasks.md) requests cancellation of unfinished tasks on destruction. Dropping one `join_next()` wait leaves those tasks in the set.
 - `abort()` is idempotent and cooperative. A queued task can be cancelled before it starts. A pending task wakes and releases its chain on the owner. An active poll can finish first. Running worker functions, unrelated spawned tasks and separately started fibers have independent lifetimes.
 - A task exception reaches the join with its original type. Cancellation before completion gives `xpp::TaskCancelled`. Submission to a closed executor gives `xpp::ExecutorClosed`.
 - Consuming an empty promise with `.await()`, `co_await` or `xpp::spawn(promise)` raises `std::logic_error` at that call. A callable passed to `spawn(fn)` runs later. If it returns an empty promise, the exception reaches the result of `xpp::spawn(fn)` or the join promise of `Executor::spawn(fn)` and `Runtime::spawn(fn)`.
 
 If an executor task returns `xpp::fiber(fn)`, the task waits on the fiber's result. Aborting the task can release the outer callable while the fiber is still parked. Move owned data into `fn` or capture an owning handle by value. A reference to the outer callable's captures can expire before the fiber resumes. The same lifetime rule applies to a worker function already running in `xpp::work`.
 
+This task waits for a producer. When the [timeout](timers.md#apply-a-timeout) expires, the producer still has a consumer. The retained handle lets the caller request cancellation. Driving the loop then releases the pending chain.
+
 ```cpp
 #include <cassert>
+#include <utility>
+
 #include <xpp/executor.h>
+#include <xpp/promise_combinators.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    auto task = xpp::Executor::current().spawn([] { return xpp::after(60000); });
-    loop.run(xpp::RunMode::NoWait);  // Start the timer and suspend the task.
-    auto result = task.join();
-    task.abort();
-    try {
-        result.await();
-        return 1;
-    } catch (const xpp::TaskCancelled &) {
-        assert(!result);
-    }
+    auto signal = xpp::async<void>();
+    auto task = xpp::Executor::current().spawn([&signal] {
+        return std::move(signal.first);
+    });
+    loop.run(xpp::RunMode::NoWait);
+    auto done = xpp::timeout(1, task.join()).await();
+    assert(!done && signal.second.is_pending());
+    if (!done) task.abort();
+    loop.run();
+    assert(!signal.second.is_pending());
 }
 ```
 

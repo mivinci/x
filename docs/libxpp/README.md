@@ -8,7 +8,6 @@ The example uses the same worker operation and result type with both language st
 
 ```cpp
 #include <cassert>
-#include <string>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -16,11 +15,12 @@ The example uses the same worker operation and result type with both language st
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/string.h>
 
-using Count = xpp::Result<int, std::string>;
+using Count = xpp::Result<int, xpp::String>;
 
 Count checked_count(int value) {
-    if (value < 0) return Count(xpp::err, "negative count");
+    if (value < 0) return Count(xpp::err, xpp::String::from_utf8("negative count").unwrap());
     return Count(xpp::ok, value);
 }
 
@@ -64,6 +64,33 @@ int main() {
 
 Use synchronous `.await()` at the application entry point or directly in an independent fiber. Ordinary tasks return a promise or a `.then()` chain. Coroutines use `co_await`. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
 
+## Build the example applications
+
+From the repository root, select the C++ standard in a separate build directory. Each source provides a C++11 `.then()` implementation and a C++20 `co_await` implementation. The examples are explicit CMake targets.
+
+```sh
+cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
+cmake --build build11 --target xpp_framed_echo xpp_http_batch xpp_stream_proxy
+cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
+cmake --build build20 --target xpp_framed_echo xpp_http_batch xpp_stream_proxy
+```
+
+The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback, print their address and stop on SIGINT or SIGTERM. Omit the listen port to let the OS choose it.
+
+- `xpp_framed_echo [port]` reads a four-byte big-endian length and echoes the prefix and payload. Each connection reuses one buffer and accepts frames up to 1 MiB. See [exact transfers](io/utils.md).
+- `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
+- `xpp_http_batch URL [URL ...]` runs at most two GET attempts at once. Each 500 ms deadline covers the request and body read. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print in completion order. See [task groups and permits](promise/tasks.md).
+
+With a local HTTP server on port 8000, run the proxy in one terminal and the client in another.
+
+```sh
+build11/libxpp/xpp_stream_proxy 8000 8080
+```
+
+```sh
+build20/libxpp/xpp_http_batch http://127.0.0.1:8080/ http://127.0.0.1:8080/
+```
+
 ## Design
 
 - **Scheduling** — Each event loop owns a ready queue shared by fibers and spawned promises. `Runtime` runs multiple loops. A task stays on the loop that accepted it.
@@ -79,9 +106,10 @@ Use synchronous `.await()` at the application entry point or directly in an inde
   - [C++20 Coroutines](promise/coroutine.md) — `co_await` and `co_return` with the same promises
   - [Waiting](promise/await.md) — `.await()` at synchronous entry points and in fibers
   - [Executors and tasks](promise/executor.md) — `Executor`, `Runtime`, joining and cancellation
+  - [Task groups and concurrency limits](promise/tasks.md) — `JoinSet` and `Semaphore`
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
-  - [Timers & Timeouts](promise/timers.md) — `after()`, timeout pattern
-  - [Combinators (all/race)](promise/combinators.md) — `all()`, `race()`, waker sharing
+  - [Timers & Timeouts](promise/timers.md) — `after()` and `timeout()`
+  - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model

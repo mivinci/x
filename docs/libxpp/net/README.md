@@ -4,6 +4,21 @@
 
 `xpp::net` provides Promise-based async TCP, UDP, DNS, URL parsing, and TLS configuration — wrapping libx's C APIs into C++ types.
 
+## Address input
+
+The IPv4, IPv6, IP and socket address parsers accept `xpp::String`, `Span<const char>`, C strings and `std::string`. Length-delimited inputs are checked in full, including embedded NUL bytes. Socket ports use decimal digits in the range 0 through 65535. Enclose an IPv6 literal in brackets when including a port.
+
+```cpp
+#include <xpp/net/addr.h>
+#include <xpp/string.h>
+
+int main() {
+    auto text = xpp::String::from_utf8("[::1]:8080").unwrap();
+    auto address = xpp::net::SocketAddr::parse(text);
+    return address.is_ok() && address.unwrap().port() == 8080 ? 0 : 1;
+}
+```
+
 ## Loopback echo in C++11
 
 Register the accept before driving the connection. This example uses the port assigned by the OS and keeps both streams alive through the echo.
@@ -38,6 +53,8 @@ int main() {
     assert(reply == 'x');
 }
 ```
+
+Use [exact transfers](../io/utils.md#exact-transfers) for a fixed-size frame. A single `read` or `write` can complete with a short count.
 
 ## Scheduling and ownership
 

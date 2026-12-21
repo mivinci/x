@@ -161,7 +161,11 @@ router.route("GET /stream", [](http::Request) {
 });
 ```
 
-The server reads chunks until the channel closes. It reuses a buffer and yields after its I/O budget is exhausted. HTTP/1.1 streams use connection close to delimit the body. HTTP/2 finishes the individual stream. An empty channel closed by its producer yields an empty response.
+The server reads into a reusable 4 KiB buffer. When either the connection or the HTTP/2 stream has 64 KiB queued, it keeps the current bytes and waits for room before reading more. This is a threshold on queued data. The transport and the application can also hold bytes. See [the underlying writer](../../libx/http/server.md#response-flow-control).
+
+HTTP/1.1 uses chunked framing, so the same connection can carry later requests when keep-alive is enabled. HTTP/1.0 closes the connection at the end of the response. HTTP/2 sends DATA frames and ends the individual stream. Let the server select framing. An empty channel closed by its producer yields an empty response.
+
+A body error before the first write produces a 500 response. After streaming has started, the server closes the HTTP/1 connection or resets the HTTP/2 stream. The client can detect an incomplete transfer. A proxy can forward `response.into_body()` directly to preserve this behavior.
 
 ## Router and middleware
 
@@ -219,7 +223,7 @@ Register the layer with `app.layer(count_ok(count))` before dispatching. A neste
 
 ## Handler execution
 
-Handlers run as independent `xpp::spawn` tasks. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
+Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Handlers run as independent `xpp::spawn` tasks. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
 
 The server answers 500 if a handler returns `Err` or if a handler or middleware throws before producing a response. This includes exceptions raised after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
 

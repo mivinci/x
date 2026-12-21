@@ -114,12 +114,14 @@ A full specialization of `Option<Rc<T>>` at `sizeof(T*)` via the niche (nullptr 
 
 ## Usage Examples
 
-These snippets use `<xpp/weak.h>`, `<cassert>`, `<string>`, `<vector>` and `using namespace xpp;`.
+These snippets use `<xpp/rc.h>`, `<xpp/weak.h>`, `<xpp/string.h>`, `<xpp/vec.h>`,
+`<cassert>` and `<utility>`. Types from `xpp` are qualified explicitly with
+`xpp::`.
 
 ### Basic lifecycle
 
 ```cpp
-auto r1 = Rc<std::string>::make("hello");
+auto r1 = xpp::Rc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
 assert(r1.strong_count() == 1);
 
 {
@@ -137,36 +139,36 @@ assert(r1.strong_count() == 1);
 struct Base { virtual ~Base() = default; };
 struct Derived : Base {};
 
-Rc<Derived> derived = Rc<Derived>::make();
-Rc<Base>    base    = derived;                    // implicit covariant copy
+xpp::Rc<Derived> derived = xpp::Rc<Derived>::make();
+xpp::Rc<Base>    base    = derived;               // implicit covariant copy
 // Both point at the same inner, strong == 2.
 ```
 
 ### Option\<Rc\<T\>\> niche
 
 ```cpp
-Option<Rc<int>> opt = Rc<int>::make(42);          // Some
+xpp::Option<xpp::Rc<int>> opt = xpp::Rc<int>::make(42);  // Some
 assert(opt.is_some());
 
-Rc<int> taken = std::move(opt).unwrap();          // Move out
-assert(opt.is_none());                       // Niche preserved
+xpp::Rc<int> taken = std::move(opt).unwrap();            // Move out
+assert(opt.is_none());                            // Niche preserved
 
-static_assert(sizeof(Option<Rc<int>>) == sizeof(int*), "niche check");
+static_assert(sizeof(xpp::Option<xpp::Rc<int>>) == sizeof(int*), "niche check");
 ```
 
 ### Tree with cycle-free back-edges (Rc + Weak)
 
 ```cpp
 struct Node {
-    Weak<Node>              parent;               // weak — does NOT keep parent alive
-    std::vector<Rc<Node>>   children;             // strong — owns children
+    xpp::Weak<Node>          parent;               // weak — does NOT keep parent alive
+    xpp::Vec<xpp::Rc<Node>>  children;             // strong — owns children
 };
 
-Rc<Node> root  = Rc<Node>::make();
-Rc<Node> child = Rc<Node>::make();
+xpp::Rc<Node> root  = xpp::Rc<Node>::make();
+xpp::Rc<Node> child = xpp::Rc<Node>::make();
 
-root->children.push_back(child.clone());
-child->parent = Rc<Node>::downgrade(root);        // weak += 1, strong unchanged
+root->children.push(child.clone());
+child->parent = xpp::Rc<Node>::downgrade(root);   // weak += 1, strong unchanged
 
 // Walk up:
 if (auto p = child->parent.upgrade()) {
@@ -175,7 +177,7 @@ if (auto p = child->parent.upgrade()) {
 
 // When root goes out of scope:
 //   root's strong → 0 → T destroyed
-//   root's vector destroyed → child Rc dropped
+//   root's Vec destroyed → child Rc dropped
 //   child's strong → 0 → T destroyed → Weak::parent dtor → weak -= 1
 //   weak → 0 → inner freed
 // No leak. ✓
@@ -190,11 +192,11 @@ struct Observer {
 };
 
 class Subject {
-    std::vector<Weak<Observer>> m_observers;       // weak — doesn't own
+    xpp::Vec<xpp::Weak<Observer>> m_observers;       // weak — doesn't own
 
 public:
-    void attach(const Rc<Observer>& obs) {
-        m_observers.push_back(Weak<Observer>(obs));
+    void attach(const xpp::Rc<Observer>& obs) {
+        m_observers.push(xpp::Weak<Observer>(obs));
     }
 
     void notify() {
@@ -238,7 +240,7 @@ template <class T, class Allocator> struct RcInner {
 };
 ```
 
-Single allocation via `alloc.allocate(Layout::of<RcInner<T, Allocator>>())`, zero external control block. Used by both `Rc<T, Allocator>` and `Weak<T, Allocator>` sharing the same pointer. The `Allocator` is stored in `RcInner` (not in the handle) so `sizeof(Rc<T, Allocator>) == sizeof(T*)` for any `A`. When the last weak drops, the `Allocator` is moved out before `deallocate` frees the memory.
+`Rc<T, Allocator>` and `Weak<T, Allocator>` point to the same control block. A single allocation holds both counts, the value, the allocator and any [alignment padding](../allocator.md#globalallocator). Each handle occupies one pointer. When the last weak reference drops, the implementation moves the allocator out before freeing the block.
 
 ### Two-stage destruction
 

@@ -32,7 +32,6 @@ int main(int argc, char **argv) {
 `co_await` yields `io::Result<TcpStream>`. Check the result before moving out the stream. The C++ wrapper below goes out of scope after submission. The connector retains the underlying context during resolution and the handshake. The established transport holds its own reference until close.
 
 ```cpp
-#include <string>
 #include <utility>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
@@ -44,8 +43,9 @@ start_connection(const char *address, const char *ca) {
     return xpp::net::TcpStream::connect(address, tls);
 }
 
-xpp::Promise<bool> connect_and_check(std::string address, std::string ca) {
-    auto result = co_await start_connection(address.c_str(), ca.c_str());
+// argv owns both strings until main returns.
+xpp::Promise<bool> connect_and_check(const char *address, const char *ca) {
+    auto result = co_await start_connection(address, ca);
     if (result.is_err()) co_return false;
     auto stream = std::move(result).unwrap();
     co_return stream.is_open();
@@ -78,17 +78,17 @@ int main(int argc, char **argv) {
 | `with_skip_verify(bool)` | `TlsConfig&` | Builder: toggle verification |
 | `raw()` | `const xTlsConf*` | Underlying libx config |
 
-Each builder updates a named configuration in place. On a temporary, it returns `TlsConfig&&` so the result can move into a variable. `with_alpn` copies an `xpp::Vec<std::string>` of application protocols.
+Each builder updates a named configuration in place. On a temporary, it returns `TlsConfig&&` so the result can move into a variable. `with_alpn` copies its list of protocols from `xpp::Vec<xpp::String>` or `xpp::Vec<std::string>`. The configuration owns the copies and the C pointer table. Moves transfer the storage and reset the source. The path setters distinguish a null pointer from an explicitly supplied empty string.
 
 ```cpp
-#include <string>
 #include <xpp/net/tls.h>
+#include <xpp/string.h>
 #include <xpp/vec.h>
 
 int main() {
-    xpp::Vec<std::string> protocols;
-    protocols.push(std::string("h2"));
-    protocols.push(std::string("http/1.1"));
+    xpp::Vec<xpp::String> protocols;
+    protocols.push(xpp::String::from_utf8("h2").unwrap());
+    protocols.push(xpp::String::from_utf8("http/1.1").unwrap());
     auto config = xpp::net::TlsConfig::client().with_alpn(protocols);
     xpp::net::TlsContext tls(config);
     return tls.is_valid() ? 0 : 1;

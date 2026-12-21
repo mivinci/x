@@ -11,9 +11,9 @@ This C++11 adapter returns an integer after a delay. A successful registration t
 ```cpp
 #include <cassert>
 #include <exception>
-#include <memory>
 #include <stdexcept>
 #include <utility>
+#include <xpp/own.h>
 #include <xpp/promise.h>
 
 class DelayedNumber {
@@ -24,19 +24,19 @@ class DelayedNumber {
     xTimer timer;
 
     static void fire(void *arg) {
-        std::unique_ptr<Pending> pending(static_cast<Pending *>(arg));
+        xpp::Own<Pending> pending(static_cast<Pending *>(arg));
         pending->resolver.resolve(pending->value);
     }
 
     static void cancel(void *arg) {
-        std::unique_ptr<Pending> pending(static_cast<Pending *>(arg));
+        xpp::Own<Pending> pending(static_cast<Pending *>(arg));
         if (pending->resolver.is_pending())
             pending->resolver.reject(std::make_exception_ptr(xpp::TaskCancelled()));
     }
 
 public:
     DelayedNumber(xpp::PromiseResolver<int> resolver, int number, uint64_t ms) {
-        std::unique_ptr<Pending> pending(new Pending{std::move(resolver), number});
+        xpp::Own<Pending> pending(new Pending{std::move(resolver), number});
         timer = xTimerStartManaged(&fire, pending.get(), &cancel, ms, 0);
         if (timer) {
             pending.release();

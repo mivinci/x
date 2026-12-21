@@ -6,22 +6,41 @@
 
 Write the asynchronous API once, returning `xpp::Promise<T>`. A C++11 caller chains the next operation with `.then()`. A C++20 caller can use `co_await` on the same return type. Either implementation can call the other and return a promise to its caller.
 
-Suppose `fetch_value()` returns a `Promise<int>`. Both versions of `compute` below take ownership of that promise, wait for it and double its value. The call site is `compute(fetch_value())`.
+Both versions of `compute` take ownership of a `Promise<int>`, wait for it and double its value. The examples use a ready input. You can also pass a pending promise from an asynchronous operation.
 
 ### C++11 with `.then()`
 
 ```cpp
+#include <cassert>
+
+#include <xpp/promise.h>
+
 xpp::Promise<int> compute(xpp::Promise<int> input) {
     return input.then([](int x) { return x * 2; });
+}
+
+int main() {
+    int answer = compute(xpp::resolve(21)).await();
+    assert(answer == 42);
 }
 ```
 
 ### C++20 with `co_await`
 
 ```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/promise.h>
+
 xpp::Promise<int> compute(xpp::Promise<int> input) {
     int x = co_await std::move(input);
     co_return x * 2;
+}
+
+int main() {
+    int answer = compute(xpp::resolve(21)).await();
+    assert(answer == 42);
 }
 ```
 
@@ -29,19 +48,15 @@ The chain and the coroutine both use the caller's task and waker. A continuation
 
 ### Driving the result
 
-At a synchronous entry point, bind a loop with `WaitScope` and use `compute(fetch_value()).await()`. An independent fiber can also use `.await()` on its own stack.
-
-```cpp
-int result = xpp::fiber([]() {
-    return compute(fetch_value()).await();
-}).await();
-```
+An immediately ready input needs no event loop. For a local timer or I/O operation, bind the loop with `WaitScope` before starting the operation and drive it with `.await()` at the synchronous entry point. An independent [fiber](await.md#suspend-a-fiber) can also use `.await()` on its own stack.
 
 ## Execution and ownership
 
 A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and exceptions while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()`, `co_await` or `xpp::spawn`.
 
-Dropping a chain releases the nodes and coroutine frames it owns. An independent task or fiber owns its own execution. Dropping its result stops observing it. To request cancellation of an executor task, keep its `JoinHandle`, call `abort()` and observe completion through `join()`. Pass owned captures to any independent work that can outlive the parent.
+Dropping a chain releases the nodes and coroutine frames it owns. Independent tasks and fibers can outlive their result promises. Dropping an ordinary join detaches the task. Keep the `JoinHandle` to request cancellation with `abort()`. Pass [move-only callbacks](executor.md#move-only-callbacks) to transfer ownership of data that independent work needs.
+
+A [`JoinSet<T>`](tasks.md) collects tasks in completion order and requests cancellation of unfinished tasks on destruction. Share a [`sync::Semaphore`](tasks.md#limit-concurrency-with-a-semaphore) across tasks to bound the number of operations in progress.
 
 Each loop owns its runnable tasks and parked fibers. The owner performs every poll. Cross-thread producers publish results through a resolver and wake that loop. A `Runtime` provides several independent loop threads, with each submitted task pinned to one. See [Executors and tasks](executor.md).
 
@@ -77,11 +92,12 @@ flowchart TD
 - [Chaining with `.then()`](then.md) — transform a value or return another promise
 - [C++20 coroutines](coroutine.md) — `co_await` and `co_return` with `Promise<T>`
 - [`.await()` & Fiber](await.md) — waiting on a loop, in a fiber or on a separate thread
-- [Executors and tasks](executor.md) — `spawn`, `JoinHandle`, `Executor` and `Runtime`
+- [Executors and tasks](executor.md) — `spawn`, `JoinHandle`, `Executor`, `Runtime` and move-only callbacks
+- [JoinSet and Semaphore](tasks.md) — collect tasks in completion order and limit concurrency with permits
 - [Error handling](error.md) — `Result`, exceptions, cancellation and recovery
 - [Deferred Resolution](deferred.md) — `async()`, `PromiseResolver`, cross-thread resolve
-- [Timers & Timeouts](timers.md) — `after(ms)`, timeout pattern with `race`
-- [Combinators](combinators.md) — `all()`, `race()`, concurrent composition
+- [Timers & Timeouts](timers.md) — `after(ms)` and `timeout(ms, operation)`
+- [Combinators](combinators.md) — poll order and cleanup in `all()`, `race()`, `timeout()` and `repeat_while()`
 - [Utilities](utils.md) — `try_next()`, sequential fall-through
 - [Custom Adapters](adapter.md) — `adapt`, `work`, Adapter contract, `TimerAdapter`, `WorkAdapter`
 - [Internals](internals.md) — `PromiseNode` hierarchy, waker system, `ResolveState`
@@ -92,7 +108,7 @@ flowchart TD
 
 | Member | Description |
 | -------- | ------------- |
-| `auto then(Func fn)` | Chain transform. If `fn` returns `Promise<U>`, auto-flattens to `Promise<U>` |
+| `auto then(Func&& fn)` | Store a callback by value and flatten a returned `Promise<U>` |
 | `Promise<void> discard()` | Drop value, return `Promise<void>` |
 | `ValueType await()` | Consume the promise and return its value (`xpp::Void` for `void`) or rethrow the failure |
 | `operator bool()` | True if non-empty (holds a node) |
@@ -114,10 +130,12 @@ flowchart TD
 | `resolve(v)` / `resolve()` | Immediately fulfilled value or completion |
 | `spawn(fn)` / `spawn(promise)` | Queue a task on the current loop and return a result promise |
 | `yield()` | Immediately-resolved `Promise<void>` |
-| `fiber(fn)` | Run `fn` in a stackful fiber (64KB stack). Returns `Promise<decltype(fn())>` |
+| `fiber(fn)` | With `XPP_FIBER` enabled, run the stored callable on a separate stack (64 KiB by default) and return a promise for its result |
 | `after(ms)` | Resolve after `ms` milliseconds. Returns `Promise<void>` |
-| `lazy(fn)` | Wrap sync function as lazy promise; runs on first poll. T deduced from return type |
-| `work(fn)` | Run func on thread pool. T deduced from return type |
+| `timeout(ms, operation)` | Return a promise of `Some(value)` on completion, `Some(xpp::Void{})` for `void`, or `None` on expiry |
+| `repeat_while(fn)` | Run one `Promise<bool>` step at a time until a step returns `false` |
+| `lazy(fn)` | Call `fn` on the first poll and flatten a returned promise |
+| `work(fn)` | Run the stored callable on the thread pool and return a promise for its synchronous result |
 | `adapt<T, Adapter>(args...)` | Custom adapter-backed promise |
 | `async<T>()` | → `pair<Promise<T>, PromiseResolver<T>>` |
 | `all(Promise<Ts>...)` | Wait for all → `tuple` or `void` |

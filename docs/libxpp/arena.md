@@ -161,8 +161,8 @@ if (!arena.owns(d)) ::operator delete(d);
 ```cpp
 xpp::Arena<256> arena;
 
-using Text = std::string;
-auto* str = arena.make<Text>("hello");
+using Text = xpp::String;  // <xpp/string.h>
+auto* str = arena.make<Text>(Text::from_utf8("hello").unwrap());
 auto* num = arena.make<int>(42);
 
 assert(str && *str == "hello");

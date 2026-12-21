@@ -73,7 +73,6 @@ only at top level:
 ```cpp
 #include <cassert>
 #include <cstring>
-#include <string>
 #include <utility>
 
 #include <xpp/event.h>
@@ -88,23 +87,24 @@ int main() {
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
 
-  const std::string message = "hello, xpp!";
+  const char message[] = "hello, xpp!";
+  const auto length = sizeof(message) - 1;
   auto pipe = xpp::io::simplex(256);
   xpp::io::BufReader<xpp::io::SimplexReader> reader(std::move(pipe.first));
   xpp::io::BufWriter<xpp::io::SimplexWriter> writer(std::move(pipe.second));
 
   auto consumer = xpp::spawn([&] { return xpp::io::read_all(reader); });
   auto producer = xpp::spawn([&] {
-    return writer.write(message.data(), message.size()).then([&](ssize_t n) {
-      assert(n == static_cast<ssize_t>(message.size()));
+    return writer.write(message, length).then([&](ssize_t n) {
+      assert(n == static_cast<ssize_t>(length));
       return writer.flush().then([&] { writer.inner().close(); });
     });
   });
 
   auto bytes = consumer.await();
   producer.await();
-  assert(bytes.len() == message.size());
-  assert(std::memcmp(bytes.data(), message.data(), message.size()) == 0);
+  assert(bytes.len() == length);
+  assert(std::memcmp(bytes.data(), message, length) == 0);
   return 0;
 }
 ```
@@ -114,7 +114,7 @@ int main() {
 - [AsyncFd](async_fd.md) — Reactive I/O wrapper: register fd once, `readable()`/`writable()` as `Promise<void>`, fast-path `read()`/`write()`.
 - [I/O Error](error.md) — `io::Error`: niche-optimized (4-byte) error type with `ErrorKind`, `raw_os_error()`, `raw_xerrno()`. Mirrors Rust's `std::io::Error`.
 
-- [Utilities](utils.md) — `read_all` and `copy`: poll-driven template functions with 8KB internal buffers. The reader and writer must outlive the pending promise.
+- [Utilities](utils.md) — Use `read_exact` and `write_all` for a known byte count, `read_all` to collect a stream, and `copy` to pipe it to a writer. Each operation borrows its endpoints until completion or cancellation.
 - [BufReader](buf_reader.md) — `BufReader<R>`: buffered async reader. Reduces per-call Promise overhead for small reads.
 - [BufWriter](buf_writer.md) — `BufWriter<W>`: buffered async writer. Coalesces small writes and requires an explicit `flush()`.
 - [Take](take.md)

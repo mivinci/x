@@ -102,13 +102,15 @@ The coroutine awaiter saves an exception from polling and rethrows it in `await_
 ```cpp
 #include <cassert>
 #include <utility>
-#include <vector>
 #include <xpp/promise_utils.h>
 #include <xpp/result.h>
+#include <xpp/vec.h>
 
 int main() {
     using Attempt = xpp::Result<int, int>;
-    std::vector<int> keys{1, 2};
+    xpp::Vec<int> keys;
+    keys.push(1);
+    keys.push(2);
     auto attempt = xpp::try_next(std::move(keys), [](int key) {
         if (key == 1) return xpp::resolve(Attempt(xpp::err, key));
         return xpp::resolve(Attempt(xpp::ok, key));

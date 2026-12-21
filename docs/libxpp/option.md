@@ -196,8 +196,9 @@ ref.unwrap() = 99;           // b becomes 99, a unchanged
 ### Bridge to Result
 
 ```cpp
-auto r = std::move(maybe_user).ok_or<std::string>("user not found");
-// Result<User, string>: Ok(user) or Err("user not found")
+enum class LookupError { UserNotFound };
+auto r = std::move(maybe_user).ok_or(LookupError::UserNotFound);
+// Result<User, LookupError>
 
 // Lazy error:
 auto r2 = std::move(maybe).ok_or_else([&] {

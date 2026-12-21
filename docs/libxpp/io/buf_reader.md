@@ -69,72 +69,74 @@ If buffered data is already available, even a read of 8KB or more is served from
 
 ## Usage Examples
 
-Here `conn` is a connected `TcpStream`. The frame examples use a four-byte length in network byte order. Include `<arpa/inet.h>`, `<cstring>`, `<stdexcept>` and `<vector>`.
+### Length-prefixed frames
 
-### Byte-at-a-time parsing — `.await()`
+These functions read one frame from a buffered TCP connection. Pass the same reader to the next call so any bytes already buffered remain available. The prefix is a four-byte big-endian length. Both versions check the 1 MiB limit before allocating the payload and use [`read_exact`](utils.md) for short reads.
 
 ```cpp
-xpp::io::BufReader<xpp::net::TcpStream> buf(std::move(conn));
+#include <arpa/inet.h>
+#include <cstdint>
+#include <utility>
 
-// Read 4-byte header. A read may return fewer bytes than requested.
-char header[4];
-size_t done = 0;
-while (done < sizeof(header)) {
-    ssize_t n = buf.read(header + done, sizeof(header) - done).await();
-    if (n <= 0) throw std::runtime_error("incomplete header");
-    done += static_cast<size_t>(n);
-}
-uint32_t network_len;
-std::memcpy(&network_len, header, sizeof(network_len));
-uint32_t len = ntohl(network_len);
+#include <xpp/io/buf_reader.h>
+#include <xpp/io/utils.h>
+#include <xpp/net/tcp.h>
+#include <xpp/vec.h>
 
-// Read the payload (a large read may bypass the buffer).
-std::vector<char> payload(len);
-done = 0;
-while (done < len) {
-    ssize_t n = buf.read(payload.data() + done, len - done).await();
-    if (n <= 0) throw std::runtime_error("incomplete payload");
-    done += static_cast<size_t>(n);
+using Reader = xpp::io::BufReader<xpp::net::TcpStream>;
+using Frame = xpp::io::Result<xpp::Vec<uint8_t>>;
+
+Frame read_frame(Reader &reader) {
+    uint32_t length;
+    auto header = xpp::io::read_exact(reader, &length, sizeof(length)).await();
+    if (header.is_err()) return xpp::err(header.unwrap_err());
+    length = ntohl(length);
+    if (length > 1024 * 1024)
+        return xpp::err(xpp::io::Error(xpp::io::ErrorKind::InvalidInput));
+
+    xpp::Vec<uint8_t> payload;
+    if (payload.try_resize(length, 0).is_err())
+        return xpp::err(xpp::io::Error::from_xerrno(xErrno_NoMemory));
+    auto body = xpp::io::read_exact(reader, payload.data(), length).await();
+    if (body.is_err()) return xpp::err(body.unwrap_err());
+    return xpp::ok(std::move(payload));
 }
 ```
 
-### Byte-at-a-time parsing — `co_await` (C++20)
+At a synchronous entry point call `read_frame(reader)`. In a C++20 task use `co_await read_frame_async(reader)` with the same types and headers.
 
 ```cpp
-xpp::Promise<void> parse_frame(xpp::net::TcpStream conn) {
-    xpp::io::BufReader<xpp::net::TcpStream> buf(std::move(conn));
-    char header[4];
-    size_t done = 0;
-    while (done < sizeof(header)) {
-        ssize_t n = co_await buf.read(header + done, sizeof(header) - done);
-        if (n <= 0) co_return;
-        done += static_cast<size_t>(n);
-    }
-    uint32_t network_len;
-    std::memcpy(&network_len, header, sizeof(network_len));
-    uint32_t len = ntohl(network_len);
-    std::vector<char> payload(len);
-    done = 0;
-    while (done < len) {
-        ssize_t n = co_await buf.read(payload.data() + done, len - done);
-        if (n <= 0) co_return;
-        done += static_cast<size_t>(n);
-    }
+xpp::Promise<Frame> read_frame_async(Reader &reader) {
+    uint32_t length;
+    auto header = co_await xpp::io::read_exact(reader, &length, sizeof(length));
+    if (header.is_err()) co_return Frame(xpp::err, header.unwrap_err());
+    length = ntohl(length);
+    if (length > 1024 * 1024)
+        co_return Frame(xpp::err, xpp::io::Error(xpp::io::ErrorKind::InvalidInput));
+
+    xpp::Vec<uint8_t> payload;
+    if (payload.try_resize(length, 0).is_err())
+        co_return Frame(xpp::err, xpp::io::Error::from_xerrno(xErrno_NoMemory));
+    auto body = co_await xpp::io::read_exact(reader, payload.data(), length);
+    if (body.is_err()) co_return Frame(xpp::err, body.unwrap_err());
+    co_return Frame(xpp::ok, std::move(payload));
 }
 ```
+
+An `EndOfStream` while reading the prefix means the peer closed between frames. The same error while reading a nonempty payload means the frame is incomplete. A partial prefix or partial payload returns `UnexpectedEof`.
 
 ### Compose with io::read_all — `.await()`
 
-These examples read a space-delimited method followed by data that ends at EOF. The peer must close its write side after sending the data.
+Here `conn` is a connected `TcpStream`. These examples read a space-delimited method followed by data that ends at EOF. The peer must close its write side after sending the data.
 
 ```cpp
 xpp::io::BufReader<xpp::net::TcpStream> buf(std::move(conn));
-std::string method;
+xpp::Vec<char> method;
 char c;
 while (true) {
     ssize_t n = buf.read(&c, 1).await();
     if (n <= 0 || c == ' ') break;
-    method += c;
+    method.push(c);
 }
 auto body = xpp::io::read_all(buf).await();
 ```
@@ -144,11 +146,12 @@ auto body = xpp::io::read_all(buf).await();
 ```cpp
 xpp::Promise<void> read_request(xpp::net::TcpStream conn) {
     xpp::io::BufReader<xpp::net::TcpStream> buf(std::move(conn));
-    std::string method; char c;
+    xpp::Vec<char> method;
+    char c;
     while (true) {
         ssize_t n = co_await buf.read(&c, 1);
         if (n <= 0 || c == ' ') break;
-        method += c;
+        method.push(c);
     }
     auto body = co_await xpp::io::read_all(buf);
 }

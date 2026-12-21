@@ -10,18 +10,19 @@ The callback receives the input value. For a `Promise<void>` it takes no argumen
 
 ```cpp
 #include <cassert>
-#include <string>
+#include <utility>
 #include <xpp/promise.h>
+#include <xpp/string.h>
 
 int main() {
-    std::string message;
+    xpp::String message;
     xpp::Promise<void> done = xpp::resolve(10)
         .then([](int x) { return x * 2; })
-        .then([](int x) { return std::to_string(x + 1); })
-        .then([&message](std::string text) { message = text; });
+        .then([](int x) { return xpp::String::from_utf8(x >= 20 ? "ready" : "waiting").unwrap(); })
+        .then([&message](xpp::String text) { message = std::move(text); });
     assert(message.empty());
     done.await();
-    assert(message == "21");
+    assert(message == "ready");
 }
 ```
 

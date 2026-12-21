@@ -8,9 +8,11 @@
 #include <cassert>
 #include <utility>
 #include <xpp/net/url.h>
+#include <xpp/string.h>
 
 int main() {
-    auto r = xpp::net::Url::parse("https://example.com:8080/path?q=1");
+    auto text = xpp::String::from_utf8("https://example.com:8080/path?q=1").unwrap();
+    auto r = xpp::net::Url::parse(text);
     if (r.is_err()) return 1;
     auto u = std::move(r).unwrap();
     assert(u.scheme() == "https");
@@ -28,6 +30,7 @@ int main() {
 | Method | Returns | Description |
 | -------- | --------- | ------------- |
 | `parse(raw)` | `Result<Url, UrlParseError>` | Parse a URL string |
+| `parse(const xpp::String &)` | `Result<Url, UrlParseError>` | Parse the entire UTF-8 string |
 | `parse(std::string)` | `Result<Url, UrlParseError>` | Parse from std::string |
 | `scheme()` | `std::string` | e.g. "https" |
 | `host()` | `std::string` | e.g. "example.com" |
@@ -47,9 +50,9 @@ int main() {
 
 ## How it works
 
-`Url::parse()` calls `xUrlParse` which makes an internal copy of the input string. All accessor fields point into this copy. `~Url()` calls `xUrlFree` to release it.
+`Url::parse()` rejects embedded NUL bytes in `xpp::String` and `std::string` with `InvalidFormat`. The C parser copies the input. The fields available through `raw()` borrow this copy until the owner releases it with `xUrlFree`. Component accessors such as `host()` and `path()` return independent strings.
 
-The error type is a dedicated enum (`UrlParseError`) rather than the generic `xErrno` — matching the pattern of `AddrParseError` in `addr.h`.
+The wrapper maps parser failures to `UrlParseError::InvalidFormat`. An empty input has its own `Empty` variant.
 
 ## Usage Examples
 

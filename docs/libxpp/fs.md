@@ -24,7 +24,6 @@ positional read, and exercises failure reporting.
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <unistd.h>
 
 #include <fcntl.h>
@@ -33,24 +32,24 @@ positional read, and exercises failure reporting.
 #include <xpp/promise.h>
 
 int main() {
-  const std::string path =
-      "/tmp/xpp_fs_cpp11_" + std::to_string(static_cast<long>(getpid())) + ".txt";
-  std::remove(path.c_str());
+  char path[80];
+  std::snprintf(path, sizeof(path), "/tmp/xpp_fs_cpp11_%ld.txt", static_cast<long>(getpid()));
+  std::remove(path);
 
   xpp::EventLoop loop;
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
 
-  auto writer = xpp::fs::File::create(path.c_str()).await();
+  auto writer = xpp::fs::File::create(path).await();
   assert(writer.is_open());
 
-  std::string text = "hello\n";
-  writer.write_all(text).await();
+  const char text[] = "hello\n";
+  writer.write_all(text, sizeof(text) - 1).await();
   writer.close().await();
   assert(!writer.is_open());
   assert(writer.raw_fd() == -1);
 
-  auto reader = xpp::fs::File::open(path.c_str()).await();
+  auto reader = xpp::fs::File::open(path).await();
   assert(reader.is_open());
 
   char first[3] = {};
@@ -66,21 +65,23 @@ int main() {
   assert(reader.read(rest, sizeof(rest)).await() == 0);
 
   auto file_stat = reader.stat().await();
-  auto path_stat = xpp::fs::stat(path.c_str()).await();
+  auto path_stat = xpp::fs::stat(path).await();
   assert(file_stat.size == 6 && path_stat.size == 6);
   // file_stat.mtime/ctime are in seconds; path_stat values are in milliseconds.
 
-  auto missing = xpp::fs::File::open((path + ".missing").c_str()).await();
+  char absent[96];
+  std::snprintf(absent, sizeof(absent), "%s.missing", path);
+  auto missing = xpp::fs::File::open(absent).await();
   assert(!missing.is_open() && missing.raw_fd() == -1);
 
-  auto bad_io = xpp::fs::File::open(path.c_str(), O_WRONLY).await();
+  auto bad_io = xpp::fs::File::open(path, O_WRONLY).await();
   assert(bad_io.is_open());
   ssize_t error = bad_io.read(head, sizeof(head), 0).await();
   assert(error < 0);
 
   reader.close().await();
-  xpp::fs::remove_file(path.c_str()).await();
-  assert(!xpp::fs::exists(path.c_str()).await());
+  xpp::fs::remove_file(path).await();
+  assert(!xpp::fs::exists(path).await());
   return 0;
 }
 ```
@@ -94,7 +95,6 @@ top level in `main`.
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <unistd.h>
 
 #include <xpp/event.h>
@@ -105,9 +105,9 @@ xpp::Promise<void> round_trip(const char *path) {
   auto out = co_await xpp::fs::File::create(path);
   assert(out.is_open());
 
-  std::string data = "coroutine";
-  auto pending = out.write_all(data);
-  data.assign(data.size(), 'x');
+  char data[] = "coroutine";
+  auto pending = out.write_all(data, sizeof(data) - 1);
+  std::memset(data, 'x', sizeof(data) - 1);
   co_await std::move(pending);
   co_await out.close();
 
@@ -125,17 +125,17 @@ xpp::Promise<void> round_trip(const char *path) {
 }
 
 int main() {
-  const std::string path =
-      "/tmp/xpp_fs_cpp20_" + std::to_string(static_cast<long>(getpid())) + ".txt";
-  std::remove(path.c_str());
+  char path[80];
+  std::snprintf(path, sizeof(path), "/tmp/xpp_fs_cpp20_%ld.txt", static_cast<long>(getpid()));
+  std::remove(path);
 
   xpp::EventLoop loop;
   if (!loop) return 1;
   xpp::WaitScope scope(loop);
 
-  xpp::Promise<void> task = round_trip(path.c_str());
+  xpp::Promise<void> task = round_trip(path);
   task.await();
-  std::remove(path.c_str());
+  std::remove(path);
   return 0;
 }
 ```
@@ -243,8 +243,8 @@ synchronously before returning. The caller may immediately reuse or
 destroy the source buffer afterwards. `write_all(const std::string&)`
 delegates to the same copy.
 
-C paths and the rename target are copied into adapter-owned `std::string`
-storage during submission. The caller may reuse the `const char *` storage
+The adapter copies each path, including the rename target and its trailing NUL,
+into its own `xpp::Vec<char>` during submission. The caller may reuse the `const char *` storage
 after the call returns.
 
 `sync_all()`, `File::stat()`, `read_all()`, `read_to_string()`, and
