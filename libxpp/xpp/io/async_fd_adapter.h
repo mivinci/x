@@ -95,6 +95,10 @@ struct AsyncFdState final : xpp::_::LoopTask {
     return direction == xEvent_Read ? reader : writer;
   }
 
+  bool is_current_loop() const {
+    return thread == std::this_thread::get_id() && loop == xEventLoopCurrent();
+  }
+
   bool can_retry(const PromiseContext &cx) const {
     if (thread != std::this_thread::get_id())
       throw std::logic_error("descriptor operation requires its owning thread");
@@ -105,8 +109,7 @@ struct AsyncFdState final : xpp::_::LoopTask {
   template <class T> Promise<Result<T>> check(xEventMask direction) {
     if (registration_error != xErrno_Ok)
       return xpp::resolve(Result<T>(err, Error::from_xerrno(registration_error)));
-    if (thread != std::this_thread::get_id() || loop != xEventLoopCurrent())
-      return fd_logic_error<T>("AsyncFd requires its owning event loop");
+    if (!is_current_loop()) return fd_logic_error<T>("AsyncFd requires its owning event loop");
     if (slot(direction).busy())
       return fd_logic_error<T>("AsyncFd already has a waiter in this direction");
     return {};

@@ -95,6 +95,44 @@ Binding creates a listening socket with acceptance paused. The kernel queues inc
 
 One accept may be pending at a time. A second call rejects with `std::logic_error`. Moving a listener preserves the pending operation. Keep the new owner alive until completion or cancellation. The moved-from listener reports `is_open() == false`.
 
+### Incoming connections
+
+`xpp::net::incoming(std::move(listener))` in `<xpp/net/tcp.h>` produces a
+[Stream](../stream.md) of `io::Result<std::pair<TcpStream, SocketAddr>>`.
+Move the listener on its owner loop after finishing any direct `accept()`.
+An active accept or the wrong loop raises `std::logic_error` before transfer.
+
+The first poll of a pull arms acceptance. Cancelling the wait pauses an armed
+listener. If the callback already accepted a peer, the stream keeps that
+connection for the next pull. An accept error ends the stream after one
+`Err`. Dropping the stream and its outstanding requests closes the listener.
+See the [framed echo server](../#build-the-example-applications) for how to
+stop admission and drain active sessions separately.
+
+### Length-prefixed frames
+
+`xpp::io::length_delimited(std::move(socket), max_frame_bytes)` in
+`<xpp/io/length_delimited.h>` takes ownership of an idle `TcpStream` on its
+loop. It returns `xpp::Stream<xpp::io::Result<xpp::Bytes>>`. Each four-byte
+unsigned big-endian header counts payload bytes. The limit excludes the
+header. A zero limit accepts only empty frames.
+
+The decoder checks the limit before allocating the payload. A cancelled
+pull preserves partial header and payload bytes. The next pull resumes at
+the first missing byte. Each successful frame owns its payload.
+
+| Wire input | Result of `next_result()` |
+| --- | --- |
+| A complete frame, including length zero | `Ok(Some(bytes))` |
+| EOF between frames | `Ok(None)` |
+| EOF inside the header or payload | `Err(UnexpectedEof)` |
+| Length above the configured maximum | `Err(LimitExceeded)` |
+| Payload buffer allocation fails | `Err(OutOfMemory)` |
+
+A framing or transport error closes the connection and is delivered once.
+Later pulls see EOF. Closing the owner loop cancels pending TCP operations
+with `TaskCancelled`. See [pulling a frame](../stream.md#errors-and-end-of-stream).
+
 ### Handing a listener to HTTP
 
 Pass the bound listener directly to [`xpp::http::serve`](../http/server.md). The service takes ownership at the call and installs its own accept callback on first poll. Use `local_addr()` before the move to read a kernel-assigned port.

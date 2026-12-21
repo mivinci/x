@@ -11,6 +11,11 @@ Values are copied out of the shared ring buffer to each receiver, so `T` must
 be copy-constructible. The bounded buffer evicts the oldest value when it wraps;
 receivers that fall behind get `RecvError::Lagged`.
 
+With `<xpp/stream.h>`, move a subscription into
+`xpp::stream::from_receiver(std::move(rx))`. Its [`next_result()`](../stream.md#errors-and-end-of-stream)
+reports `Err(RecvError::Lagged)` once per observed gap. Pull again to resume at
+the oldest retained value. Closure after draining produces `Ok(None)`.
+
 ## Example — `.await()`
 
 ```cpp

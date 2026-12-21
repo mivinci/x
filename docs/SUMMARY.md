@@ -40,6 +40,7 @@
     - [Utilities (try\_next)](libxpp/promise/utils.md)
     - [Custom Adapters](libxpp/promise/adapter.md)
     - [Internals](libxpp/promise/internals.md)
+  - [Stream](libxpp/stream.md)
   - [Timer](libxpp/timer.md)
   - [Filesystem](libxpp/fs.md)
   - [I/O](libxpp/io/README.md)

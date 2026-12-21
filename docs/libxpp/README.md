@@ -77,10 +77,10 @@ cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch 
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
-- `xpp_framed_echo [port]` handles up to 64 sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
+- `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
-- `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and streams the rest through a 16 KiB buffer. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
+- `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and sums [body chunks](http/body.md#reading-chunks) with `fold` for streaming responses. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 
 Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy_counted<65536>`](io/utils.md#byte-counts-and-limits) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
@@ -143,6 +143,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model
+- [Stream](stream.md) — Pull messages, connections, frames and body chunks, combine streams and bound concurrent processing
 - [Synchronization](channels/) — [asynchronous mutexes and read/write locks](channels/locks.md), [cancellation](channels/cancellation_token.md) and [bounded channel reservations](channels/mpsc.md#reserve-capacity-before-building-a-message)
 - [Allocator](allocator.md) — Allocator protocol, GlobalAllocator, custom allocators
 - [Arena](arena.md) — Bump allocator for short-lived objects (`Arena<N>`)
