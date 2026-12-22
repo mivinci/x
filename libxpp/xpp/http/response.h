@@ -14,6 +14,7 @@
 #include <xpp/http/body.h>
 #include <xpp/http/header.h>
 #include <xpp/http/status.h>
+#include <xpp/http/version.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise_allocator.h>
@@ -28,6 +29,8 @@ class ResponseBuilder;
 class Response;
 
 namespace _ {
+
+Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status);
 
 // A route can defer a protocol switch through the same middleware and
 // asynchronous response path as a normal HTTP response.
@@ -115,6 +118,11 @@ public:
     return static_cast<uint16_t>(m_status);
   }
 
+  /// Negotiated protocol for a received response, Unknown for local responses.
+  Version::Value version() const noexcept {
+    return m_version;
+  }
+
   /* ── Headers ──────────────────────────────────────────────────── */
 
   const HeaderMap &headers() const noexcept {
@@ -169,9 +177,11 @@ public:
 private:
   friend class ResponseBuilder;
   friend struct _::Upgrade;
+  friend Result<Response> _::make_response(const xHttpCtx &ctx, bool error_for_status);
   _::Upgrade::Owner m_upgrade;
 
   StatusCode::Value m_status = StatusCode::Ok;
+  Version::Value    m_version = Version::Unknown;
   HeaderMap         m_headers;
   Body              m_body;
   Option<String>    m_final_url;

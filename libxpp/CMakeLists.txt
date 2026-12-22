@@ -16,6 +16,11 @@ foreach(example chat drop file_transfer framed_echo http_batch http_download str
   target_link_libraries(xpp_${example} PRIVATE xpp)
 endforeach()
 
+if(X_HTTP3)
+  add_executable(xpp_http3 EXCLUDE_FROM_ALL examples/http3.cpp)
+  target_link_libraries(xpp_http3 PRIVATE xpp)
+endif()
+
 if(TARGET xquic)
   # Keep the standalone echo independent of xpp's aggregate HTTP/P2P dependencies.
   add_executable(xpp_quic_echo EXCLUDE_FROM_ALL examples/quic_echo.cpp)

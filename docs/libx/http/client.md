@@ -70,7 +70,7 @@ graph TD
 | `xHttpReadFunc` | `size_t (*)(char *buf, size_t bufsize, void *arg)` — `on_read`, upload pull |
 | `xHttpDoneFunc` | `void (*)(xHttpCtx *ctx, void *arg)` — `on_done`, completion |
 | `xHttpMethod` | `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `TRACE` |
-| `xHttpVersion` | Enum: `Default`, `H1`, `H2`, `H2TLS`, `H2C` |
+| `xHttpVersion` | `Default`, `H1`, `H2`, `H2TLS`, `H2C`, `H3`, `H3Only` |
 | `xHttpRequestConf` | Per-request configuration (URL, method, headers, callbacks) |
 | `xHttpClientConf` | Client creation config (TLS, default HTTP version) |
 | `xSseEvent` | SSE event delivered to `xSseEventFunc` |
@@ -90,6 +90,7 @@ XDEF_STRUCT(xHttpCtx) {
     const char *headers;      /* Raw response headers     */
     size_t      headers_len;
     void       *internal_;    /* Internal (client: NULL)  */
+    xHttpVersion http_version; /* Negotiated protocol     */
 };
 ```
 
@@ -117,7 +118,7 @@ Zero-initialize for defaults: GET, no headers, no body, no callbacks, no timeout
 
 | Field | Notes |
 | --- | --- |
-| `content_length` | Set a known upload size or use `0` for an unknown length. The latter uses chunked encoding on HTTP/1.1 and DATA frames on HTTP/2. |
+| `content_length` | Set a known upload size or use `0` for an unknown length. The latter uses chunked encoding on HTTP/1.1 and DATA frames on HTTP/2 and HTTP/3. |
 | `timeout_ms` | For regular HTTP: total transfer timeout. For SSE: connection-phase timeout only; stalled streams are detected via libcurl's low-speed-time. |
 | `on_response` | Called before the first response chunk. Return nonzero to abort. For a bodyless response it runs at completion and its return value is ignored. |
 | `on_data` | Return zero to accept, a positive value to pause for redelivery or a negative value to abort. |
@@ -197,6 +198,24 @@ The `xHttpClientConf.http_version` field sets the default for all requests; `xHt
 | `xHttpVersion_H2` | Request HTTP/2 with fallback to HTTP/1.1 |
 | `xHttpVersion_H2TLS` | Try HTTP/2 over TLS and use HTTP/1.1 for cleartext |
 | `xHttpVersion_H2C` | HTTP/2 cleartext (Prior Knowledge) |
+| `xHttpVersion_H3` | Prefer HTTP/3 for HTTPS, allowing libcurl to reuse a connection or fall back. Plain HTTP and builds without H3 use default negotiation. |
+| `xHttpVersion_H3Only` | Require HTTPS and HTTP/3 for the request and each redirect. |
+
+Both regular and SSE requests use the policy. The [server option](server.md#http3) is independent. `xHttpClientSupportsHttp3()` checks strict HTTP/3 support in the compiled headers and the loaded libcurl. Preference requires libcurl 7.66 or later with `CURL_VERSION_HTTP3`. Strict selection requires 7.88 or later with that feature.
+
+```c
+#include <x/http/client.h>
+
+xErrno get_http3(xHttpClient client, const char *url, xHttpDoneFunc done, void *arg) {
+    xHttpRequestConf request = {0};
+    request.url = url;
+    request.http_version = xHttpVersion_H3Only;
+    request.on_done = done;
+    return xHttpClientGet(client, &request, arg);
+}
+```
+
+Strict requests use a dedicated libcurl connection cache, created on first use. A cleartext URL returns `xErrno_InvalidArg` and missing strict support returns `xErrno_NotSupported` before the first upload read. A failed submission leaves callback ownership with the caller. After submission, a redirect to HTTP or failed negotiation reaches `on_done` with a nonzero curl code. For regular requests, inspect `ctx->http_version` in `on_response` or `on_done` for the actual final protocol. It is `xHttpVersion_Default` when unknown.
 
 ### TLS Configuration
 

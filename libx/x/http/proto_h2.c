@@ -28,7 +28,6 @@
  * callbacks and their per-stream buffers, even on an abrupt disconnect. */
 XDEF_STRUCT(xH2StreamData) {
   struct xHttpStream_ *stream;
-  char                *method;
   xIOBuffer            stream_buf;
   size_t               withheld;
   int                  closed;
@@ -86,9 +85,9 @@ static int h2_on_begin_headers_callback(nghttp2_session *session, const nghttp2_
   sd->stream = stream;
   xIOBufferInit(&sd->stream_buf);
   stream->writer.pending = &sd->stream_buf;
-  xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
-  *h2->tail        = sd;
-  h2->tail         = &sd->next;
+  xHttpProtoH2 *h2       = (xHttpProtoH2 *)conn->proto.state;
+  *h2->tail              = sd;
+  h2->tail               = &sd->next;
   return 0;
 }
 
@@ -106,37 +105,8 @@ static int h2_on_header_callback(nghttp2_session *session, const nghttp2_frame *
     (xH2StreamData *)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
   if (!sd) return 0;
 
-  struct xHttpStream_ *stream = sd->stream;
-
-  if (stream->pending_error || !xHttpStreamAcceptHeaderBytes(stream, namelen) ||
-      !xHttpStreamAcceptHeaderBytes(stream, valuelen))
-    return 0;
-
-  if (namelen > 0 && name[0] == ':') {
-    if (namelen == 7 && memcmp(name, ":method", 7) == 0) {
-      free(sd->method);
-      sd->method = strndup((const char *)value, valuelen);
-    } else if (namelen == 5 && memcmp(name, ":path", 5) == 0) {
-      if (!stream->url) stream->url = xBufferCreate(256);
-      if (!stream->url) return NGHTTP2_ERR_CALLBACK_FAILURE;
-      xBufferReset(stream->url);
-      if (xBufferAppend(&stream->url, (const char *)value, valuelen) != xErrno_Ok)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-    }
-  } else {
-    if (!stream->headers_raw) stream->headers_raw = xBufferCreate(512);
-    if (!stream->headers_raw) return NGHTTP2_ERR_CALLBACK_FAILURE;
-
-    if (xBufferAppend(&stream->headers_raw, (const char *)name, namelen) != xErrno_Ok)
-      return NGHTTP2_ERR_CALLBACK_FAILURE;
-    if (xBufferAppend(&stream->headers_raw, ": ", 2) != xErrno_Ok)
-      return NGHTTP2_ERR_CALLBACK_FAILURE;
-    if (xBufferAppend(&stream->headers_raw, (const char *)value, valuelen) != xErrno_Ok)
-      return NGHTTP2_ERR_CALLBACK_FAILURE;
-    if (xBufferAppend(&stream->headers_raw, "\r\n", 2) != xErrno_Ok)
-      return NGHTTP2_ERR_CALLBACK_FAILURE;
-  }
-
+  if (xHttpStreamAddField(sd->stream, name, namelen, value, valuelen) < 0)
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
@@ -196,7 +166,6 @@ static int h2_on_stream_close_callback(nghttp2_session *session, int32_t stream_
 static void h2_free_stream(xH2StreamData *sd) {
   xHttpStreamDestroy(sd->stream);
   xIOBufferDeinit(&sd->stream_buf);
-  free(sd->method);
   free(sd);
 }
 
@@ -279,12 +248,19 @@ static int h2_finish_input(struct xHttpConn_ *conn) {
   return h2_flush_frames(conn);
 }
 
+/* Only a positive 31-bit request id can cross the nghttp2 boundary. */
+static int32_t h2_stream_id(const struct xHttpStream_ *stream) {
+  if (stream->stream_id <= 0 || stream->stream_id > INT32_MAX) return -1;
+  return (int32_t)stream->stream_id;
+}
+
 static int h2_resume_body(struct xHttpStream_ *stream) {
+  int32_t id = h2_stream_id(stream);
+  if (id < 0) return -1;
   xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
-  xH2StreamData *sd =
-    (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, stream->stream_id);
+  xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, id);
   if (sd && sd->withheld) {
-    if (nghttp2_session_consume_stream(h2->session, stream->stream_id, sd->withheld)) return -1;
+    if (nghttp2_session_consume_stream(h2->session, id, sd->withheld)) return -1;
     sd->withheld = 0;
   }
   return h2_finish_input(stream->conn);
@@ -311,20 +287,6 @@ static void h2_destroy(struct xHttpConn_ *conn) {
   }
   free(h2);
   conn->proto.state = NULL;
-}
-
-static const char *h2_method(struct xHttpStream_ *stream) {
-  if (!stream || !stream->conn) return "GET";
-
-  xHttpProtoH2 *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
-  if (!h2 || !h2->session) return "GET";
-
-  xH2StreamData *sd =
-    (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, stream->stream_id);
-  if (sd && sd->method) {
-    return sd->method;
-  }
-  return "GET";
 }
 
 /* A stream owns its body until the last frame is sent or the peer
@@ -358,16 +320,18 @@ static ssize_t h2_streaming_read_callback(nghttp2_session *session, int32_t stre
 
 static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
                             const char *body, size_t body_len) {
+  int32_t id = h2_stream_id(stream);
+  if (id < 0) return -1;
   xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
-  xH2StreamData *sd =
-    (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, stream->stream_id);
+  xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, id);
   if (!sd) return -1;
   if (body_len && xIOBufferAppend(&sd->stream_buf, body, body_len) != xErrno_Ok) return -1;
 
   /* Publish the known size of a one-shot reply, including when an upload
    * is still open. A streaming writer has no final size yet. */
-  int    add_length = !stream->writer.streaming && body_len > 0;
-  size_t count = 1;
+  int         add_length = !stream->writer.streaming && body_len > 0;
+  const char *alt_svc    = xHttpStreamAltSvc(stream);
+  size_t      count      = 1 + (alt_svc != NULL);
   for (struct xHttpHeader_ *h = headers; h; h = h->next)
     ++count;
   nghttp2_nv *nva = (nghttp2_nv *)calloc(count + add_length, sizeof(nghttp2_nv));
@@ -382,6 +346,14 @@ static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHtt
   nva[0].flags    = NGHTTP2_NV_FLAG_NO_COPY_NAME;
 
   size_t i = 1;
+  if (alt_svc) {
+    nva[i].name     = (uint8_t *)"alt-svc";
+    nva[i].namelen  = sizeof("alt-svc") - 1;
+    nva[i].value    = (uint8_t *)alt_svc;
+    nva[i].valuelen = strlen(alt_svc);
+    nva[i].flags    = NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE;
+    ++i;
+  }
   for (struct xHttpHeader_ *h = headers; h; h = h->next) {
     for (char *p = h->key; *p; p++)
       *p = (char)tolower((unsigned char)*p);
@@ -413,13 +385,14 @@ static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHtt
   provider.source.ptr    = sd;
   provider.read_callback = h2_streaming_read_callback;
   int has_body           = stream->writer.streaming || body_len > 0;
-  int rv =
-    nghttp2_submit_response(h2->session, stream->stream_id, nva, i, has_body ? &provider : NULL);
+  int rv = nghttp2_submit_response(h2->session, id, nva, i, has_body ? &provider : NULL);
   free(nva);
   return rv;
 }
 
 static int h2_write_data(struct xHttpStream_ *stream, const char *data, size_t len) {
+  int32_t id = h2_stream_id(stream);
+  if (id < 0) return -1;
   struct xHttpResponseWriter_ *w = &stream->writer;
   if (!w->streaming) {
     w->streaming = 1;
@@ -427,25 +400,27 @@ static int h2_write_data(struct xHttpStream_ *stream, const char *data, size_t l
   }
 
   xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
-  xH2StreamData *sd =
-    (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, stream->stream_id);
+  xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, id);
   if (!sd) return -1;
   if (len && xIOBufferAppend(&sd->stream_buf, data, len) != xErrno_Ok) return -1;
-  nghttp2_session_resume_data(h2->session, stream->stream_id);
+  nghttp2_session_resume_data(h2->session, id);
   return 0;
 }
 
 static int h2_end_stream(struct xHttpStream_ *stream) {
+  int32_t id = h2_stream_id(stream);
+  if (id < 0) return -1;
   xHttpProtoH2 *h2    = (xHttpProtoH2 *)stream->conn->proto.state;
   stream->writer.sent = 1;
-  nghttp2_session_resume_data(h2->session, stream->stream_id);
+  nghttp2_session_resume_data(h2->session, id);
   return 0;
 }
 
 static int h2_abort_stream(struct xHttpStream_ *stream) {
+  int32_t id = h2_stream_id(stream);
+  if (id < 0) return -1;
   xHttpProtoH2 *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
-  return nghttp2_submit_rst_stream(h2->session, NGHTTP2_FLAG_NONE, stream->stream_id,
-                                   NGHTTP2_INTERNAL_ERROR);
+  return nghttp2_submit_rst_stream(h2->session, NGHTTP2_FLAG_NONE, id, NGHTTP2_INTERNAL_ERROR);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -510,7 +485,7 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   conn->proto.shutdown      = h2_shutdown;
   conn->proto.flush_frames  = h2_flush_frames;
   conn->proto.destroy       = h2_destroy;
-  conn->proto.method        = h2_method;
+  conn->proto.version       = xHttpVersion_H2;
   conn->proto.send_response = h2_send_response;
   conn->proto.write_data    = h2_write_data;
   conn->proto.end_stream    = h2_end_stream;

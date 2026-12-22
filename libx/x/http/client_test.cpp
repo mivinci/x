@@ -30,6 +30,7 @@
 
 struct ResponseCtx {
   std::atomic<bool> done{false};
+  xHttpVersion      version{xHttpVersion_Default};
   long              status_code{0};
   int               curl_code{-1};
   std::string       body;
@@ -42,6 +43,7 @@ struct ResponseCtx {
 
 static void on_response(xHttpCtx *ctx, void *arg) {
   auto *c        = static_cast<ResponseCtx *>(arg);
+  c->version     = ctx->http_version;
   c->status_code = ctx->status_code;
   c->curl_code   = ctx->curl_code;
   if (ctx->headers && ctx->headers_len > 0) c->headers.assign(ctx->headers, ctx->headers_len);
@@ -232,6 +234,71 @@ TEST_F(HttpClientTest, GetRequest) {
   EXPECT_EQ(ctx.curl_code, 0);
   EXPECT_EQ(ctx.status_code, 200);
   EXPECT_FALSE(ctx.body.empty());
+  EXPECT_EQ(ctx.version, xHttpVersion_H1);
+}
+
+TEST_F(HttpClientTest, Http3PreferenceFallsBackToLocalHttpAndReportsH1) {
+  ResponseCtx      ctx;
+  auto             target = url("/get");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.http_version       = xHttpVersion_H3;
+  conf.on_response        = [](xHttpCtx *response, void *arg) {
+    EXPECT_EQ(response->http_version, xHttpVersion_H1);
+    auto &state = *static_cast<ResponseCtx *>(arg);
+    EXPECT_EQ(state.version, xHttpVersion_Default);
+    state.version = response->http_version;
+    return 0;
+  };
+  conf.on_data = on_data_collect;
+  conf.on_done = [](xHttpCtx *response, void *arg) {
+    EXPECT_EQ(static_cast<ResponseCtx *>(arg)->version, xHttpVersion_H1);
+    on_response(response, arg);
+  };
+  ASSERT_EQ(xHttpClientGet(client, &conf, &ctx), xErrno_Ok);
+  run_until(loop, ctx.done);
+  ASSERT_TRUE(ctx.done);
+  EXPECT_EQ(ctx.version, xHttpVersion_H1);
+  EXPECT_EQ(ctx.curl_code, 0);
+  EXPECT_EQ(ctx.status_code, 200);
+  EXPECT_EQ(ctx.body, "ok");
+}
+
+TEST_F(HttpClientTest, StrictHttp3RejectsPlaintextForRegularAndSseRequests) {
+  xHttpClientDestroy(client);
+  xHttpClientConf defaults = {};
+  defaults.http_version    = xHttpVersion_H3Only;
+  client                   = xHttpClientCreate(&defaults);
+  ASSERT_NE(client, nullptr);
+
+  auto             target = url("/post");
+  xHttpRequestConf conf   = {};
+  conf.url                = target.c_str();
+  conf.method             = xHttpMethod_POST;
+  conf.on_read            = [](char *, size_t, void *) -> size_t {
+    ADD_FAILURE() << "read an upload after rejecting the URL";
+    return X_HTTP_READ_ABORT;
+  };
+  conf.on_done = [](xHttpCtx *, void *) { ADD_FAILURE() << "completed a rejected request"; };
+  EXPECT_EQ(xHttpClientDo(client, &conf, nullptr), xErrno_InvalidArg);
+  auto event = [](const xSseEvent *, void *) { return 0; };
+  EXPECT_EQ(xHttpClientGetSse(client, conf.url, event, nullptr, nullptr), xErrno_InvalidArg);
+  conf.http_version = xHttpVersion_H3Only;
+  EXPECT_EQ(xHttpClientDoSse(client, &conf, event, nullptr, nullptr), xErrno_InvalidArg);
+}
+
+TEST_F(HttpClientTest, UnavailableStrictHttp3RejectsHttpsBeforeReadingUpload) {
+  if (xHttpClientSupportsHttp3()) GTEST_SKIP() << "libcurl supports strict HTTP/3";
+  xHttpRequestConf conf = {};
+  conf.url              = "https://127.0.0.1/";
+  conf.http_version     = xHttpVersion_H3Only;
+  conf.on_read          = [](char *, size_t, void *) -> size_t {
+    ADD_FAILURE() << "read an upload without HTTP/3 support";
+    return X_HTTP_READ_ABORT;
+  };
+  EXPECT_EQ(xHttpClientPost(client, &conf, nullptr), xErrno_NotSupported);
+  auto event = [](const xSseEvent *, void *) { return 0; };
+  EXPECT_EQ(xHttpClientDoSse(client, &conf, event, nullptr, nullptr), xErrno_NotSupported);
 }
 
 /* ───────────────────── POST request ───────────────────── */

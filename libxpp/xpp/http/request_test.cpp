@@ -22,11 +22,17 @@ TEST(HttpRequestTest, DefaultConstructorIsGetEmpty) {
   EXPECT_TRUE(r.url().empty());
   EXPECT_EQ(r.headers().size(), 0u);
   EXPECT_FALSE(r.has_body());
+  EXPECT_EQ(r.version(), Version::Unknown);
 }
 
 TEST(HttpRequestTest, BuilderSetsMethod) {
   auto r = Request::builder().method(Method::Post).body().unwrap();
   EXPECT_EQ(r.method(), Method::Post);
+}
+
+TEST(HttpRequestTest, PreferenceDoesNotReportANegotiatedVersion) {
+  auto request = Request::builder().http3_only().body().unwrap();
+  EXPECT_EQ(request.version(), Version::Unknown);
 }
 
 TEST(HttpRequestTest, BuilderSetsUrlString) {

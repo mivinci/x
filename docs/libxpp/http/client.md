@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Client` owns a libcurl multi handle. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>`.
+`xpp::http::Client` manages libcurl connections. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>`.
 
 ## Construction
 
@@ -21,6 +21,26 @@ auto client = xpp::http::Client::builder()
 All timeouts use milliseconds. `timeout` covers the transfer and defaults to no total limit. `connect_timeout` covers connection establishment. `read_timeout` starts with the first body chunk and restarts with each subsequent chunk. Zero disables this idle timer.
 
 `redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. The builder also accepts `proxy` and `no_proxy`. A request header overrides a default of the same name, with case-insensitive matching.
+
+## HTTP/3
+
+Use `.http3()` on the client builder to prefer HTTP/3 for HTTPS. libcurl can reuse a connection or fall back to HTTP/2 or HTTP/1.1. Plain HTTP and builds without HTTP/3 use ordinary negotiation. The [server build option](server.md#http3) is independent of the client.
+
+Use `.http3_only()` to require HTTPS and HTTP/3 on every hop. The client opens a separate connection pool on the first strict request. This keeps a warm TCP connection from serving a strict request to the same origin. The request builder overrides the client default for one transfer.
+
+```cpp
+auto client = xpp::http::Client::builder().http3().timeout(5000).build().unwrap();
+auto request = xpp::http::Request::builder().url(url).http3_only().body().unwrap();
+auto result = client.send(std::move(request)).await();
+if (!result) return 1;
+auto response = std::move(result).unwrap();
+if (response.version() != xpp::http::Version::H3) return 1;
+if (!response.bytes().await()) return 1;
+```
+
+`Response::version()` reports `H1`, `H2` or `H3` for the final response, including a bodyless one. A locally constructed response defaults to `Unknown`. `Client::supports_http3()` checks the strict option in the headers used to build xhttp and the capabilities of the loaded libcurl. For example, a macOS application linked to the system libcurl can report a different result from Homebrew's `curl --version`. Check the capability in the application.
+
+Strict requests return a protocol error for a cleartext URL, an unavailable backend or a redirect to HTTP. A failed connection can still produce a connection or timeout error. The client checks the URL and local support before reading a channel upload. It leaves fallback to libcurl and never resubmits a consumed body to try another protocol.
 
 ## Status handling
 
@@ -124,7 +144,7 @@ The server can start a successful response while the upload is still open. Keep 
 
 The client reads ahead into one 8 KiB buffer on its event loop. If the producer has no data ready, only that upload pauses. A transfer timeout includes time spent waiting for input. Dropping the pending upload promise cancels the request on the owner loop. Completion, cancellation and client destruction release the receiver, waking any blocked producers. If the loop itself shuts down, a pending request raises `xpp::TaskCancelled`.
 
-Let the client choose HTTP/1.1 chunked framing or HTTP/2 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source and a redirect that requires rewinding consumed channel data also produce body errors. To retry an upload, supply a fresh body.
+Let the client choose HTTP/1.1 chunked framing or HTTP/2 and HTTP/3 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source and a redirect that requires rewinding consumed channel data also produce body errors. To retry an upload, supply a fresh body.
 
 ## Error types
 

@@ -1,0 +1,441 @@
+/*
+ * Copyright 2026 The libx Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ */
+
+#ifdef X_HAS_HTTP3
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include <x/base/event.h>
+#include <x/http/server.h>
+#include <x/quic/quic.h>
+#include <x/quic/test_cert.h>
+
+namespace {
+
+// Drive requests directly over QUIC so a curl build without HTTP/3 still
+// exercises the server. Small literal field sections use QPACK's static table.
+std::string headers(unsigned method = 17, const std::string &path = "/", bool blocked = false) {
+  std::string fields(2, '\0');
+  fields[0] = blocked ? 2 : 0; // Required Insert Count 1 or 0, Delta Base 0.
+  fields += static_cast<char>(0xc0 | method);
+  fields += "\xd7\x50\x09localhost\x51"; // https, :authority, literal :path
+  fields += static_cast<char>(path.size());
+  fields += path;
+  if (blocked) fields += '\x80'; // First dynamic field.
+  return std::string("\x01") + static_cast<char>(fields.size()) + fields;
+}
+
+std::string data_frame(const std::string &body) {
+  return std::string(1, '\0') + static_cast<char>(body.size()) + body;
+}
+
+bool read_integer(const std::string &wire, size_t &pos, uint64_t &value) {
+  if (pos == wire.size()) return false;
+  unsigned char first = static_cast<unsigned char>(wire[pos++]);
+  size_t        size  = size_t{1} << (first >> 6);
+  if (size - 1 > wire.size() - pos) return false;
+  value = first & 63;
+  for (size_t i = 1; i < size; ++i)
+    value = (value << 8) | static_cast<unsigned char>(wire[pos++]);
+  return true;
+}
+
+struct HttpServerH3Test : ::testing::Test {
+  quic_test::Certificate   certificate;
+  xEventLoop               loop   = nullptr;
+  xHttpServer              server = nullptr;
+  xHttpRouteInfo           route  = {};
+  xQuicEndpoint            client = nullptr;
+  xQuicConn                conn   = nullptr;
+  std::vector<xQuicStream> streams;
+  xQuicStream              encoder = nullptr;
+  xHttpCtx                *pending = nullptr;
+  std::string              received;
+  int                      completed = 0;
+  int                      closed    = 0;
+  int                      writable  = 0;
+  int                      drained   = 0;
+
+  template <typename Predicate> bool wait(Predicate ready) {
+    bool expired = false;
+    auto timer =
+      xTimerStart([](void *arg) { *static_cast<bool *>(arg) = true; }, &expired, nullptr, 3000, 0);
+    if (!timer) return false;
+    while (!expired && !ready())
+      xEventLoopRun(loop, X_RUN_ONCE);
+    xTimerStop(timer);
+    return !expired;
+  }
+
+  xQuicStream open(xQuicDirection direction = xQuicDirection_Bidi) {
+    xQuicStream stream = nullptr;
+    EXPECT_EQ(xQuicConnOpen(conn, direction, &stream), xErrno_Ok);
+    streams.push_back(stream);
+    return stream;
+  }
+
+  void send(xQuicStream stream, const std::string &data, bool fin = true) {
+    size_t n = 0;
+    ASSERT_EQ(xQuicStreamWrite(stream, data.data(), data.size(), &n), xErrno_Ok);
+    ASSERT_EQ(n, data.size());
+    if (fin) ASSERT_EQ(xQuicStreamFinish(stream), xErrno_Ok);
+  }
+
+  void expect_body(xQuicStream stream, const std::string &expected) {
+    std::string wire;
+    ASSERT_TRUE(wait([&]() {
+      char buf[8192];
+      for (;;) {
+        size_t n  = 0;
+        auto   rc = xQuicStreamRead(stream, buf, sizeof(buf), &n);
+        if (rc == xErrno_Again) return false;
+        EXPECT_EQ(rc, xErrno_Ok);
+        if (rc != xErrno_Ok || !n) return true;
+        wire.append(buf, n);
+      }
+    }));
+    ASSERT_FALSE(wire.empty());
+    EXPECT_EQ(wire[0], 1); // HEADERS precede any DATA.
+    std::string body;
+    size_t      pos = 0;
+    while (pos < wire.size()) {
+      uint64_t type, len;
+      ASSERT_TRUE(read_integer(wire, pos, type));
+      ASSERT_TRUE(read_integer(wire, pos, len));
+      ASSERT_LE(len, wire.size() - pos);
+      if (type == 0) body.append(wire, pos, len);
+      pos += len;
+    }
+    EXPECT_EQ(body, expected);
+  }
+
+  static HttpServerH3Test &self(void *arg) {
+    return *static_cast<HttpServerH3Test *>(arg);
+  }
+
+  static void reply(xHttpCtx *ctx, void *arg) {
+    ++self(arg).completed;
+    EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok);
+  }
+
+  void SetUp() override {
+    ASSERT_TRUE(certificate.create());
+    loop = xEventLoopCreate();
+    ASSERT_NE(loop, nullptr);
+    xEventLoopEnter(loop);
+    route.arg            = this;
+    route.on_done        = reply;
+    route.on_close       = [](xHttpCtx *, void *arg) { ++self(arg).closed; };
+    xHttpServerConf conf = {};
+    conf.max_header_size = 64;
+    conf.router          = this;
+    conf.resolve         = [](void *arg, xHttpCtx *ctx) -> const xHttpRouteInfo         *{
+      EXPECT_EQ(ctx->http_version, xHttpVersion_H3);
+      EXPECT_NE(std::strstr(ctx->headers, "host: localhost\r\n"), nullptr);
+      return !std::strcmp(ctx->url, "/missing") ? nullptr : &self(arg).route;
+    };
+    server = xHttpServerCreate(&conf);
+    ASSERT_NE(server, nullptr);
+    const char *host = "127.0.0.1";
+    xTlsConf    tls  = {};
+    tls.cert         = certificate.cert;
+    tls.key          = certificate.key;
+    ASSERT_EQ(xHttpServerListenHttp3(server, host, 0, &tls), xErrno_Ok);
+    tls.cert = tls.key = nullptr;
+    tls.ca             = certificate.cert;
+    const char *alpn[] = {"h3", nullptr};
+    tls.alpn           = alpn;
+    ASSERT_EQ(xQuicEndpointBind(host, 0, xQuicRole_Client, &tls, nullptr, &client), xErrno_Ok);
+    ASSERT_EQ(xQuicEndpointConnect(client, host, xHttpServerPort(server), "localhost", &conn),
+              xErrno_Ok);
+    ASSERT_TRUE(wait([&] { return xQuicConnStatus(conn) != xErrno_Again; }));
+    ASSERT_EQ(xQuicConnStatus(conn), xErrno_Ok);
+    ASSERT_STREQ(xQuicConnAlpn(conn), "h3");
+    send(open(xQuicDirection_Uni), std::string("\x00\x04\x00", 3), false); // SETTINGS
+    encoder = open(xQuicDirection_Uni);
+    send(encoder, "\x02", false);
+    send(open(xQuicDirection_Uni), "\x03", false);
+  }
+
+  void TearDown() override {
+    for (auto stream : streams)
+      xQuicStreamDestroy(stream);
+    xQuicConnDestroy(conn);
+    xQuicEndpointDestroy(client);
+    xHttpServerDestroy(server);
+    if (loop) {
+      xEventLoopLeave();
+      xEventLoopDestroy(loop);
+    }
+  }
+
+  void destroy() {
+    auto old = server;
+    server   = nullptr;
+    xHttpServerDestroy(old);
+  }
+};
+
+TEST_F(HttpServerH3Test, FirstRequestErrorAndHeaderLimitAreStreamLocal) {
+  auto first = open();
+  ASSERT_EQ(xQuicStreamId(first), 0);
+  send(first, headers(17, "/missing"));
+  expect_body(first, "<html><body><h1>404 Not Found</h1></body></html>\r\n");
+  auto large = open();
+  send(large, headers(17, "/" + std::string(31, 'x')));
+  expect_body(large, "<html><body><h1>431 Request Header Fields Too Large</h1></body></html>\r\n");
+  auto next = open();
+  send(next, headers());
+  expect_body(next, "ok");
+  EXPECT_EQ(completed, 1);
+}
+
+TEST_F(HttpServerH3Test, QpackUnblocksPausedUploadWithoutStallingOtherRequests) {
+  route.on_request = [](xHttpCtx *ctx, void *arg) {
+    if (!std::strcmp(ctx->method, "POST")) {
+      EXPECT_NE(std::strstr(ctx->headers, "x: y\r\n"), nullptr);
+      self(arg).pending = ctx;
+    }
+    return 0;
+  };
+  route.on_data = [](const char *data, size_t n, void *arg) {
+    auto &test = self(arg);
+    if (test.received.empty()) EXPECT_EQ(xHttpCtxPauseBody(test.pending), xErrno_Ok);
+    test.received.append(data, n);
+    return 0;
+  };
+  auto upload = open();
+  send(upload, headers(20, "/", true) + data_frame("first") + data_frame("tail"));
+  auto second = open();
+  send(second, headers());
+  expect_body(second, "ok");
+  EXPECT_EQ(pending, nullptr);
+  // Set dynamic table capacity to 64, then insert x: y on the QPACK encoder.
+  send(encoder, "\x3f\x21\x41x\x01y", false);
+  ASSERT_TRUE(wait([&] { return !received.empty(); }));
+  EXPECT_EQ(received, "first");
+  auto third = open();
+  send(third, headers());
+  expect_body(third, "ok");
+  EXPECT_EQ(completed, 2);
+  ASSERT_EQ(xHttpCtxResumeBody(pending), xErrno_Ok);
+  expect_body(upload, "ok");
+  EXPECT_EQ(received, "firsttail");
+  EXPECT_EQ(completed, 3);
+}
+
+TEST_F(HttpServerH3Test, ResetCancelsOneUploadAndLeavesSiblingWritable) {
+  route.on_request = [](xHttpCtx *ctx, void *arg) {
+    self(arg).pending = ctx;
+    return 0;
+  };
+  auto upload = open();
+  send(upload, headers(20) + data_frame("one"), false);
+  ASSERT_TRUE(wait([&] { return pending != nullptr; }));
+  ASSERT_EQ(xQuicStreamReset(upload, 0x10c), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return closed != 0; }));
+  EXPECT_EQ(completed, 0);
+  auto next = open();
+  send(next, headers());
+  expect_body(next, "ok");
+  EXPECT_EQ(completed, 1);
+  ASSERT_TRUE(wait([&] { return closed == 2; }));
+}
+
+TEST_F(HttpServerH3Test, RejectedUploadAfterResponseStartedResetsOnlyThatStream) {
+  route.on_request = [](xHttpCtx *ctx, void *arg) {
+    if (!std::strcmp(ctx->method, "POST")) {
+      self(arg).pending = ctx;
+      EXPECT_EQ(xHttpCtxWrite(ctx, "partial", 7), xErrno_Ok);
+    }
+    return 0;
+  };
+  route.on_data = [](const char *, size_t, void *) { return -1; };
+  auto upload   = open();
+  send(upload, headers(20), false);
+  ASSERT_TRUE(wait([&] { return pending != nullptr; }));
+  send(upload, data_frame("reject"));
+  ASSERT_TRUE(wait([&] { return xQuicStreamReadError(upload).status != xErrno_Ok; }));
+  EXPECT_EQ(xQuicStreamReadError(upload).kind, xQuicError_Reset);
+  ASSERT_EQ(xQuicConnStatus(conn), xErrno_Ok);
+  EXPECT_EQ(closed, 1);
+  EXPECT_EQ(completed, 0);
+  auto sibling = open();
+  send(sibling, headers());
+  expect_body(sibling, "ok");
+}
+
+TEST_F(HttpServerH3Test, TrailersCountTowardsTheDecodedHeaderLimit) {
+  // One literal field x with a 24-byte value exceeds the remaining budget.
+  std::string trailer("\x01\x1d\x00\x00\x21x\x18", 7);
+  trailer.append(24, 't');
+  auto upload = open();
+  send(upload, headers(20) + data_frame("body") + trailer);
+  expect_body(upload, "<html><body><h1>431 Request Header Fields Too Large</h1></body></html>\r\n");
+  EXPECT_EQ(completed, 0);
+  auto next = open();
+  send(next, headers());
+  expect_body(next, "ok");
+  EXPECT_EQ(completed, 1);
+}
+
+TEST_F(HttpServerH3Test, AHandlerCanAbortAnAlreadyVisitedSiblingWithoutFurtherTraffic) {
+  route.on_request = [](xHttpCtx *ctx, void *arg) {
+    if (!std::strcmp(ctx->url, "/trigger")) self(arg).pending = ctx;
+    return 0;
+  };
+  route.on_done = [](xHttpCtx *ctx, void *arg) {
+    auto &test = self(arg);
+    if (!std::strcmp(ctx->url, "/target")) {
+      test.pending = ctx;
+      EXPECT_EQ(xHttpCtxWrite(ctx, "partial", 7), xErrno_Ok);
+    } else {
+      EXPECT_EQ(xHttpCtxAbortStream(test.pending), xErrno_Ok);
+      test.pending = ctx;
+      ++test.completed;
+    }
+  };
+  auto trigger = open();
+  send(trigger, headers(20, "/trigger"), false);
+  ASSERT_TRUE(wait([&] { return pending != nullptr; }));
+  auto target = open();
+  send(target, headers(17, "/target"));
+  // Finish the older request only after the newer response is visible.
+  std::string wire;
+  ASSERT_TRUE(wait([&] {
+    char   buf[128];
+    size_t n = 0;
+    if (xQuicStreamRead(target, buf, sizeof(buf), &n) == xErrno_Ok) wire.append(buf, n);
+    return wire.find("partial") != std::string::npos;
+  }));
+  ASSERT_EQ(xQuicStreamFinish(trigger), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return completed == 1; }));
+  EXPECT_EQ(closed, 1);
+  ASSERT_TRUE(wait([&] { return xQuicStreamReadError(target).status != xErrno_Ok; }));
+  EXPECT_EQ(xQuicStreamReadError(target).kind, xQuicError_Reset);
+  ASSERT_EQ(xHttpCtxSend(pending, "ok", 2), xErrno_Ok);
+  expect_body(trigger, "ok");
+}
+
+TEST_F(HttpServerH3Test, HeadAndNoContentResponsesOmitBufferedAndStreamingData) {
+  route.on_done = [](xHttpCtx *ctx, void *) {
+    if (!std::strcmp(ctx->method, "HEAD")) {
+      EXPECT_EQ(xHttpCtxSend(ctx, "hidden", 6), xErrno_Ok);
+      return;
+    }
+    xHttpCtxSetStatus(ctx, !std::strcmp(ctx->url, "/") ? 204 : 304);
+    EXPECT_EQ(xHttpCtxWrite(ctx, "a", 1), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxWrite(ctx, "b", 1), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+  };
+  for (const auto &request : {headers(18), headers(), headers(17, "/cached")}) {
+    auto stream = open();
+    send(stream, request);
+    expect_body(stream, "");
+  }
+}
+
+TEST_F(HttpServerH3Test, AckRearmsWriterAndDeliversFinalChunkOnce) {
+  received.assign(65536, 'w');
+  route.on_done = [](xHttpCtx *ctx, void *arg) {
+    auto ready = [](xHttpCtx *ctx, void *arg) {
+      ++self(arg).writable;
+      EXPECT_EQ(xHttpCtxTryWrite(ctx, "tail", 4, reply, arg), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+    };
+    auto &body = self(arg).received;
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, body.data(), body.size(), ready, arg), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "tail", 4, ready, arg), xErrno_Again);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Busy);
+  };
+  auto stream = open();
+  send(stream, headers());
+  expect_body(stream, received + "tail");
+  EXPECT_EQ(writable, 1);
+  EXPECT_EQ(completed, 0);
+}
+
+TEST_F(HttpServerH3Test, ShutdownSendsGoawayAndDrainsAdmittedRequest) {
+  route.on_done = [](xHttpCtx *ctx, void *arg) { self(arg).pending = ctx; };
+  auto stream   = open();
+  send(stream, headers());
+  ASSERT_TRUE(wait([&] { return pending != nullptr; }));
+  ASSERT_EQ(xHttpServerShutdown(server, [](void *arg) { ++self(arg).drained; }, this), xErrno_Ok);
+  EXPECT_EQ(drained, 0);
+  EXPECT_EQ(xHttpServerPort(server), 0);
+  xQuicStream control = nullptr;
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(conn, xQuicDirection_Uni, &control) == xErrno_Ok; }));
+  streams.push_back(control);
+  ASSERT_EQ(xQuicStreamId(control), 3);
+  std::string frames;
+  ASSERT_TRUE(wait([&] {
+    char   buf[256];
+    size_t n = 0;
+    if (xQuicStreamRead(control, buf, sizeof(buf), &n) == xErrno_Ok) frames.append(buf, n);
+    return frames.find(std::string("\x07\x01\x04", 3)) != std::string::npos;
+  }));
+  EXPECT_EQ(drained, 0);
+  ASSERT_EQ(xHttpCtxSend(pending, "done", 4), xErrno_Ok);
+  expect_body(stream, "done");
+  ASSERT_TRUE(wait([&] { return drained == 1; }));
+  EXPECT_EQ(closed, 1);
+}
+
+TEST_F(HttpServerH3Test, DestroyFromRequestCallbackClosesOnce) {
+  route.on_request = [](xHttpCtx *, void *arg) {
+    self(arg).destroy();
+    return 0;
+  };
+  auto stream = open();
+  send(stream, headers());
+  ASSERT_TRUE(wait([&] { return !server; }));
+  EXPECT_EQ(closed, 1);
+  EXPECT_EQ(completed, 0);
+}
+
+TEST_F(HttpServerH3Test, DestroyFromWritableCallbackDisarmsOtherWaits) {
+  route.on_done = [](xHttpCtx *ctx, void *arg) {
+    auto &test = self(arg);
+    if (!test.pending) {
+      test.pending = ctx;
+      return;
+    }
+    auto ready = [](xHttpCtx *, void *arg) {
+      ++self(arg).writable;
+      self(arg).destroy();
+    };
+    std::string data(65536, 'x');
+    for (auto writer : {test.pending, ctx}) {
+      EXPECT_EQ(xHttpCtxTryWrite(writer, data.data(), data.size(), ready, arg), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxTryWrite(writer, "tail", 4, ready, arg), xErrno_Again);
+    }
+  };
+  for (int i = 0; i < 2; ++i)
+    send(open(), headers());
+  ASSERT_TRUE(wait([&] { return !server; }));
+  EXPECT_EQ(writable, 1);
+  EXPECT_EQ(closed, 2);
+}
+
+TEST_F(HttpServerH3Test, DestroyFromCloseCallbackDoesNotReenterIt) {
+  route.on_close = [](xHttpCtx *, void *arg) {
+    ++self(arg).closed;
+    self(arg).destroy();
+  };
+  send(open(), headers());
+  ASSERT_TRUE(wait([&] { return !server; }));
+  EXPECT_EQ(completed, 1);
+  EXPECT_EQ(closed, 1);
+}
+
+} // namespace
+
+#endif // X_HAS_HTTP3

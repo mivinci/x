@@ -5,7 +5,7 @@
 **xhttp** is libx's HTTP module: a fully asynchronous HTTP **client** and **server**, plus **WebSocket** and **SSE** support — all powered by xbase's event loop.
 
 - The **client** uses libcurl's multi-socket API for non-blocking HTTP, SSE streaming, and WebSocket connections. TLS is configured at client creation time via `xTlsConf` (custom CA, mTLS, verification control).
-- The **server** uses an `xHttpProto` vtable for protocol-abstracted parsing, supporting both HTTP/1.1 (llhttp) and HTTP/2 (nghttp2, h2c Prior Knowledge) on the same port. Routing is decoupled into an `xHttpMux` and resolved per-request via a pluggable resolver callback. TLS listeners via `xHttpServerListenTls`.
+- The **server** handles HTTP/1.1 (llhttp) and HTTP/2 (nghttp2) on TCP. The optional [HTTP/3 listener](server.md#http3) adds QUIC on the same HTTPS port. All three protocols use the same route resolver, `xHttpMux` and response writer.
 - **WebSocket** support is symmetric: `xWsConnect()` for clients, `xWsUpgrade()` (inside an HTTP handler) or `xWsServe()` (one-liner) for servers. Frame codec, ping/pong, fragment reassembly, and close negotiation are handled automatically.
 
 ## Unified Type Model
@@ -24,6 +24,7 @@ XDEF_STRUCT(xHttpCtx) {
   const char *headers;      /* Raw headers (NUL-terminated)                              */
   size_t      headers_len;  /* Length of headers in bytes                               */
   void       *internal_;    /* Internal use (server-side response state)                 */
+  xHttpVersion http_version; /* Negotiated H1, H2 or H3, Default when unknown            */
 };
 ```
 
@@ -89,7 +90,7 @@ graph TD
         SERVER["xHttpServer"]
         RESOLVER["Resolver<br/>(xHttpMuxResolve or custom)"]
         MUX["xHttpMux<br/>(pattern router)"]
-        PROTO["xHttpProto vtable<br/>(H1 / H2)"]
+        PROTO["xHttpProto vtable<br/>(H1 / H2 / H3)"]
         WS_S["WebSocket Server<br/>(xWsUpgrade / xWsServe)"]
     end
 
@@ -133,7 +134,7 @@ graph TD
 | File | Description | Doc |
 | --- | --- | --- |
 | `client.h` | Async HTTP client (xHttpCtx, xHttpRequestConf, GET/POST/Do, SSE) | [client.md](client.md) |
-| `server.h` | Async HTTP/1.1 & HTTP/2 server (resolver, xHttpMux, xHttpCtx write API) | [server.md](server.md) |
+| `server.h` | Async HTTP/1.1, HTTP/2 and HTTP/3 server (resolver, xHttpMux, xHttpCtx write API) | [server.md](server.md) |
 | `sse.c` | SSE stream parser and request handler | [sse.md](sse.md) |
 | `ws.h` (server) | WebSocket server API (xWsUpgrade, xWsServe, send, close) | [ws_server.md](ws_server.md) |
 | `ws.h` (client) | WebSocket client API (xWsConnect, send, close) | [ws_client.md](ws_client.md) |
@@ -257,3 +258,4 @@ int main(void) {
 - **libcurl** — External dependency (client). Multi-socket API (`curl_multi_socket_action`) for non-blocking HTTP and SSE.
 - **llhttp** — External dependency (server). Incremental HTTP/1.1 parsing, isolated behind the `xHttpProto` vtable in `proto_h1.c`.
 - **nghttp2** — External dependency (server). HTTP/2 frame processing and HPACK, isolated behind the `xHttpProto` vtable in `proto_h2.c`.
+- **nghttp3** handles HTTP/3 framing and QPACK in `proto_h3.c`. [xquic](../quic.md) provides UDP, TLS 1.3, stream flow control and retransmission. [Client protocol selection](client.md#http-version-configuration) uses libcurl.

@@ -147,7 +147,7 @@ xpp::Promise<xpp::http::Result<xpp::http::Response>> echo(xpp::http::Request req
 
 The handler always receives a streaming body, even when the request contains zero bytes. Read it to observe EOF. If the parser finishes with at most one chunk before the handler starts, the body serves those bytes directly. A second chunk or a handler starting before EOF creates a 256-slot queue.
 
-When the queue fills, one pending send keeps the current chunk until the reader frees a slot. HTTP/1.1 suspends reads on the connection. HTTP/2 withholds receive credit for the affected stream and keeps other streams moving. Bytes already in flight may arrive together when reading resumes. An application that needs a size limit should count bytes as it reads.
+When the queue fills, one pending send keeps the current chunk until the reader frees a slot. HTTP/1.1 suspends reads on the connection. HTTP/2 and HTTP/3 withhold receive credit for the affected stream and keep other streams moving. Bytes already in flight may arrive together when reading resumes. An application that needs a size limit should count bytes as it reads.
 
 Dropping the reader after an early reply lets the server discard the remaining upload and reuse the connection. If the peer disconnects before finishing, the reader reports a body error after it consumes the queued bytes. During graceful shutdown, a handler holding a request body must continue reading it or drop it so the upload can finish. See [Body](body.md) for incremental reads.
 
@@ -162,11 +162,11 @@ router.route("GET /stream", [](xpp::http::Request) {
 });
 ```
 
-The server reads into a reusable 4 KiB buffer. When either the connection or the HTTP/2 stream has 64 KiB queued, it keeps the current bytes and waits for room before reading more. This is a threshold on queued data. The transport and the application can also hold bytes. See [the underlying writer](../../libx/http/server.md#response-flow-control).
+The server reads into a reusable 4 KiB buffer. When a write reaches the stream or connection threshold, it keeps the current bytes and waits for room before reading more. HTTP/3 counts unacknowledged response data toward its 64 KiB stream and 1 MiB connection thresholds. See [the underlying writer](../../libx/http/server.md#response-flow-control).
 
-HTTP/1.1 uses chunked framing, so the same connection can carry later requests when keep-alive is enabled. HTTP/1.0 closes the connection at the end of the response. HTTP/2 sends DATA frames and ends the individual stream. Let the server select framing. An empty channel closed by its producer yields an empty response.
+HTTP/1.1 uses chunked framing, so the same connection can carry later requests when keep-alive is enabled. HTTP/1.0 closes the connection at the end of the response. HTTP/2 and HTTP/3 send DATA frames and end the individual stream. Let the server select framing. An empty channel closed by its producer yields an empty response.
 
-A body error before the first write produces a 500 response. After streaming has started, the server closes the HTTP/1 connection or resets the HTTP/2 stream. The client can detect an incomplete transfer. A proxy can forward `response.into_body()` directly to preserve this behavior.
+A body error before the first write produces a 500 response. After streaming has started, the server closes the HTTP/1 connection or resets the affected HTTP/2 or HTTP/3 stream. The client can detect an incomplete transfer. A proxy can forward `response.into_body()` directly to preserve this behavior.
 
 ## Router and middleware
 
@@ -272,6 +272,46 @@ auto secure = xpp::http::Server::builder()
     .build().unwrap();
 auto serving = secure.serve();
 ```
+
+## HTTP/3
+
+Enable [QUIC](../../libx/quic.md#build) and the HTTP/3 server together. Install nghttp3 1.12 or newer with its pkg-config file. The example takes a PEM certificate and key, followed by an optional port. Use a certificate valid for `127.0.0.1` and a curl build with HTTP/3 support.
+
+```sh
+cmake -S . -B build-h3 -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl
+cmake --build build-h3 --target xpp_http3
+build-h3/libxpp/xpp_http3 cert.pem key.pem 8443
+```
+
+In a second terminal, use the issuing CA to verify the server. The first request shows the `Alt-Svc` header. The second streams the upload back through `/echo` and prints the negotiated version.
+
+```sh
+curl --http2 --cacert ca.pem -i https://127.0.0.1:8443/
+curl --http3-only --cacert ca.pem --data-binary 'hello' -w '\nHTTP/%{http_version}\n' https://127.0.0.1:8443/echo
+```
+
+Use `xpp::http::Server::supports_http3()` to check this build. Add `.http3()` to a TLS server builder to share one router, middleware stack and body API across HTTP/1.1, HTTP/2 and HTTP/3. Inside a handler, `request.version()` reports the negotiated protocol.
+
+```cpp
+auto built = xpp::http::Server::builder()
+    .bind("127.0.0.1", 0)
+    .tls(xpp::net::TlsConfig::server("cert.pem", "key.pem"))
+    .http3()
+    .route("POST /echo", [](xpp::http::Request request) {
+        return xpp::http::Response::ok(request.into_body());
+    })
+    .build();
+if (!built) return 1;
+auto server = std::move(built).unwrap();
+auto running = server.serve();
+if (!server.port()) return 1;
+```
+
+`build()` checks the backend and TLS credentials. `serve()` binds TCP first, then UDP on the same IPv4 address and port. Port zero lets TCP choose the number. A failure releases the pair and resolves `running` with an error. `server.port()` returns zero until the first successful bind and remembers that port after shutdown. The TCP listener advertises the bound UDP port on HTTPS responses unless a handler sets its own `Alt-Svc`. The [TCP listener overload](#starting-a-service) serves TCP only. WebSocket upgrades use HTTP/1.1.
+
+The paired listeners use server authentication by default. To require a client certificate on both transports, pass the client CA as the third argument of `TlsConfig::server` and keep peer verification enabled. TCP uses the selected TLS backend. QUIC uses TLS 1.3 through OpenSSL.
+
+`shutdown()` stops advertising HTTP/3 and admitting new connections. The server sends GOAWAY, keeps the UDP socket active for admitted requests and closes remaining HTTP/3 sessions after five seconds. Await `running` for the drain result. The [client](client.md#http3) checks its own libcurl capability independently.
 
 ## Related
 

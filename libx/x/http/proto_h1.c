@@ -157,6 +157,16 @@ static const char *h1_method(struct xHttpStream_ *stream) {
   return llhttp_method_name((llhttp_method_t)h1->parser.method);
 }
 
+static int h1_alt_svc(struct xHttpStream_ *stream) {
+  const char *value = xHttpStreamAltSvc(stream);
+  if (!value) return 0;
+  xIOBuffer *wb = &stream->conn->write_buf;
+  if (xIOBufferAppendStr(wb, "Alt-Svc: ") != xErrno_Ok ||
+      xIOBufferAppendStr(wb, value) != xErrno_Ok || xIOBufferAppendStr(wb, "\r\n") != xErrno_Ok)
+    return -1;
+  return 0;
+}
+
 static int h1_send_response(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
                             const char *body, size_t body_len) {
   struct xHttpConn_ *conn = stream->conn;
@@ -177,6 +187,7 @@ static int h1_send_response(struct xHttpStream_ *stream, int status, struct xHtt
     xIOBufferAppendStr(wb, "Connection: close\r\n");
   }
 
+  if (h1_alt_svc(stream) < 0) return -1;
   /* User-supplied headers. Skip any "Connection" header the caller may have
    * set via xHttpCtxSetHeader: the keep-alive policy is authoritative
    * (derived from the parser), and emitting two Connection headers would
@@ -227,6 +238,7 @@ static int h1_write_data(struct xHttpStream_ *stream, const char *data, size_t l
       return -1;
     if (chunked && xIOBufferAppendStr(wb, "Transfer-Encoding: chunked\r\n") != xErrno_Ok) return -1;
 
+    if (h1_alt_svc(stream) < 0) return -1;
     /* Skip user-supplied "Connection" header — see h1_send_response. */
     for (struct xHttpHeader_ *h = w->headers; h; h = h->next) {
       if (!strcasecmp(h->key, "Connection")) continue;
@@ -289,6 +301,7 @@ int xHttpProtoH1Init(struct xHttpConn_ *conn) {
   llhttp_init(&h1->parser, HTTP_REQUEST, &h1->settings);
   h1->parser.data = conn;
 
+  conn->proto.version       = xHttpVersion_H1;
   conn->proto.on_data       = h1_on_data;
   conn->proto.reset         = h1_reset;
   conn->proto.destroy       = h1_destroy;

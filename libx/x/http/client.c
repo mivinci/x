@@ -13,7 +13,7 @@
 
 /* ── Forward declarations ──────────────────────────────────────────────── */
 
-static void check_multi_info(struct xHttpClient_ *c);
+static void check_multi_info(xHttpPool_ *pool);
 static void destroy_client(struct xHttpClient_ *c);
 static void on_read_timeout(void *arg);
 static int  socket_callback(CURL *easy, curl_socket_t fd, int what, void *userp, void *socketp);
@@ -31,6 +31,29 @@ static const struct xHttpReqVtable oneshot_vtable = {
   .on_cleanup = oneshot_on_cleanup,
 };
 
+static xHttpVersion negotiated_version(CURL *easy) {
+  long version = 0;
+  if (curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &version) != CURLE_OK)
+    return xHttpVersion_Default;
+  switch (version) {
+  case CURL_HTTP_VERSION_1_0:
+  case CURL_HTTP_VERSION_1_1:
+    return xHttpVersion_H1;
+  case CURL_HTTP_VERSION_2_0:
+    return xHttpVersion_H2;
+#if LIBCURL_VERSION_NUM >= 0x074200
+  case CURL_HTTP_VERSION_3:
+    return xHttpVersion_H3;
+#endif
+  default:
+    return xHttpVersion_Default;
+  }
+}
+
+int xHttpProtocolMatches(struct xHttpReq_ *req) {
+  return req->pool != &req->client->strict_h3 || negotiated_version(req->easy) == xHttpVersion_H3;
+}
+
 /* ── curl data callbacks ───────────────────────────────────────────────── */
 
 /* Build the xHttpCtx for callback delivery. Idempotent — safe to call
@@ -46,7 +69,8 @@ static void req_build_ctx(struct xHttpReq_ *req, CURLcode result) {
   while (header_len > 0 && header_data[header_len - 1] == '\0')
     header_len--;
 
-  ctx->method = NULL;
+  ctx->method       = NULL;
+  ctx->http_version = negotiated_version(req->easy);
   /* Effective URL after redirects (client side): curl reports the URL the
    * request ultimately used. For non-redirected requests this equals the
    * request URL. NULL before the URL is known. */
@@ -71,6 +95,7 @@ static void req_build_ctx(struct xHttpReq_ *req, CURLcode result) {
  * Returns 0 on success, non-zero on abort. */
 static int req_maybe_call_on_response(struct xHttpReq_ *req) {
   if (req->headers_done) return 0;
+  if (!xHttpProtocolMatches(req)) return -1;
   req->headers_done = 1;
   if (req->on_response) {
     req_build_ctx(req, CURLE_OK);
@@ -137,7 +162,13 @@ static void finish_request(struct xHttpReq_ *req, CURLcode result, const char *r
   while (*link && *link != req)
     link = &(*link)->next;
   if (*link) *link = req->next;
-  curl_multi_remove_handle(c->multi, req->easy);
+  /* Refusing a body in the write callback surfaces as CURLE_WRITE_ERROR.
+   * Report the protocol mismatch without masking connection or TLS errors. */
+  if ((result == CURLE_OK || result == CURLE_WRITE_ERROR) && !xHttpProtocolMatches(req)) {
+    result         = CURLE_UNSUPPORTED_PROTOCOL;
+    req->errbuf[0] = '\0';
+  }
+  curl_multi_remove_handle(req->pool->multi, req->easy);
   if (req->read_timer) {
     xTimerStop(req->read_timer);
     req->read_timer = NULL;
@@ -154,11 +185,12 @@ static void finish_request(struct xHttpReq_ *req, CURLcode result, const char *r
   free(req);
 }
 
-static void check_multi_info(struct xHttpClient_ *c) {
+static void check_multi_info(xHttpPool_ *pool) {
   CURLMsg *msg;
   int      msgs_in_queue;
 
-  while (!c->closing && (msg = curl_multi_info_read(c->multi, &msgs_in_queue)) != NULL) {
+  while (!pool->owner->closing &&
+         (msg = curl_multi_info_read(pool->multi, &msgs_in_queue)) != NULL) {
     if (msg->msg != CURLMSG_DONE) continue;
 
     CURL    *easy   = msg->easy_handle;
@@ -175,16 +207,17 @@ static void end_dispatch(struct xHttpClient_ *c) {
   if (--c->dispatch_depth == 0 && c->closing) destroy_client(c);
 }
 
-static void drive_client(struct xHttpClient_ *c, curl_socket_t fd, int events) {
-  int running = 0;
+static void drive_client(xHttpPool_ *pool, curl_socket_t fd, int events) {
+  struct xHttpClient_ *c       = pool->owner;
+  int                  running = 0;
   ++c->dispatch_depth;
   c->in_transfer = 1;
-  curl_multi_socket_action(c->multi, fd, events, &running);
+  curl_multi_socket_action(pool->multi, fd, events, &running);
   c->in_transfer = 0;
-  check_multi_info(c);
+  check_multi_info(pool);
   /* Threaded DNS can leave running transfers without a curl timer. */
-  if (fd == CURL_SOCKET_TIMEOUT && running > 0 && !c->timer && !c->closing)
-    c->timer = xTimerStart(on_timeout, c, NULL, 100, 0);
+  if (fd == CURL_SOCKET_TIMEOUT && running > 0 && !pool->timer && !c->closing)
+    pool->timer = xTimerStart(on_timeout, pool, NULL, 100, 0);
   end_dispatch(c);
 }
 
@@ -206,7 +239,8 @@ static int completed_early_reply(struct xHttpReq_ *req) {
 }
 
 static void oneshot_on_done(struct xHttpReq_ *req, CURLcode result) {
-  if (result == CURLE_SEND_ERROR && completed_early_reply(req)) result = CURLE_OK;
+  if (result == CURLE_SEND_ERROR && xHttpProtocolMatches(req) && completed_early_reply(req))
+    result = CURLE_OK;
 
   /* If on_response hasn't been called yet (no body or error), call it now.
    * Ignore the return value since the transfer is already complete. */
@@ -250,14 +284,14 @@ static void oneshot_on_cleanup(struct xHttpReq_ *req) {
 
 static int socket_callback(CURL *easy, curl_socket_t fd, int what, void *userp, void *socketp) {
   (void)easy;
-  struct xHttpClient_    *c   = (struct xHttpClient_ *)userp;
-  struct xHttpSocketCtx_ *ctx = (struct xHttpSocketCtx_ *)socketp;
+  xHttpPool_             *pool = userp;
+  struct xHttpSocketCtx_ *ctx  = (struct xHttpSocketCtx_ *)socketp;
 
   if (what == CURL_POLL_REMOVE) {
     if (ctx) {
       xEventDel(ctx->src);
       free(ctx);
-      curl_multi_assign(c->multi, fd, NULL);
+      curl_multi_assign(pool->multi, fd, NULL);
     }
     return 0;
   }
@@ -276,14 +310,14 @@ static int socket_callback(CURL *easy, curl_socket_t fd, int what, void *userp, 
     /* First time seeing this fd — register with event loop */
     ctx = (struct xHttpSocketCtx_ *)calloc(1, sizeof(*ctx));
     if (!ctx) return -1;
-    ctx->fd     = (int)fd;
-    ctx->client = c;
-    ctx->src    = xEventAdd((int)fd, mask, fd_ready_callback, ctx);
+    ctx->fd   = (int)fd;
+    ctx->pool = pool;
+    ctx->src  = xEventAdd((int)fd, mask, fd_ready_callback, ctx);
     if (!ctx->src) {
       free(ctx);
       return -1;
     }
-    curl_multi_assign(c->multi, fd, ctx);
+    curl_multi_assign(pool->multi, fd, ctx);
   } else {
     /* Already tracked — just update the event mask */
     xEventMod(ctx->src, mask);
@@ -296,28 +330,27 @@ static int socket_callback(CURL *easy, curl_socket_t fd, int what, void *userp, 
 
 static void fd_ready_callback(int fd, xEventMask mask, void *arg) {
   struct xHttpSocketCtx_ *ctx = (struct xHttpSocketCtx_ *)arg;
-  struct xHttpClient_    *c   = (struct xHttpClient_ *)ctx->client;
 
   int ev_bitmask = 0;
   if (mask & xEvent_Read) ev_bitmask |= CURL_CSELECT_IN;
   if (mask & xEvent_Write) ev_bitmask |= CURL_CSELECT_OUT;
 
-  drive_client(c, (curl_socket_t)fd, ev_bitmask);
+  drive_client(ctx->pool, (curl_socket_t)fd, ev_bitmask);
 }
 
 /* ── Timer callback (CURLMOPT_TIMERFUNCTION) ───────────────────────────── */
 
 static int timer_callback(CURLM *multi, long timeout_ms, void *userp) {
   (void)multi;
-  struct xHttpClient_ *c = (struct xHttpClient_ *)userp;
+  xHttpPool_ *pool = userp;
 
   /* Cancel any existing timer */
-  if (c->timer) {
-    xTimerStop(c->timer);
-    c->timer = NULL;
+  if (pool->timer) {
+    xTimerStop(pool->timer);
+    pool->timer = NULL;
   }
 
-  if (timeout_ms == -1 || c->closing) {
+  if (timeout_ms == -1 || pool->owner->closing) {
     /* curl says no timeout needed */
     return 0;
   }
@@ -333,17 +366,17 @@ static int timer_callback(CURLM *multi, long timeout_ms, void *userp) {
   if (timeout_ms > 200) timeout_ms = 200;
 
   /* Schedule a new timer */
-  c->timer = xTimerStart(on_timeout, c, NULL, (uint64_t)timeout_ms, 0);
+  pool->timer = xTimerStart(on_timeout, pool, NULL, (uint64_t)timeout_ms, 0);
   return 0;
 }
 
 /* ── Timer expiry callback (xTimerFunc) ───────────────────────────── */
 
 static void on_timeout(void *arg) {
-  struct xHttpClient_ *c = (struct xHttpClient_ *)arg;
-  c->timer               = NULL;
+  xHttpPool_ *pool = arg;
+  pool->timer      = NULL;
 
-  drive_client(c, CURL_SOCKET_TIMEOUT, 0);
+  drive_client(pool, CURL_SOCKET_TIMEOUT, 0);
 }
 
 /* ── Read timeout (idle body detection) ───────────────────────────────── */
@@ -429,6 +462,21 @@ static void apply_client_conf(struct xHttpClient_ *c, const xHttpClientConf *con
   c->no_proxy   = xstrdup_(conf->no_proxy);
 }
 
+static xErrno init_pool(xHttpPool_ *pool, struct xHttpClient_ *owner) {
+  pool->owner = owner;
+  pool->multi = curl_multi_init();
+  if (!pool->multi) return xErrno_NoMemory;
+  if (curl_multi_setopt(pool->multi, CURLMOPT_SOCKETFUNCTION, socket_callback) ||
+      curl_multi_setopt(pool->multi, CURLMOPT_SOCKETDATA, pool) ||
+      curl_multi_setopt(pool->multi, CURLMOPT_TIMERFUNCTION, timer_callback) ||
+      curl_multi_setopt(pool->multi, CURLMOPT_TIMERDATA, pool)) {
+    curl_multi_cleanup(pool->multi);
+    pool->multi = NULL;
+    return xErrno_SysError;
+  }
+  return xErrno_Ok;
+}
+
 xHttpClient xHttpClientCreate(const xHttpClientConf *conf) {
   xEventLoop loop = xEventLoopCurrent();
   if (!loop) return NULL;
@@ -436,14 +484,12 @@ xHttpClient xHttpClientCreate(const xHttpClientConf *conf) {
   struct xHttpClient_ *c = (struct xHttpClient_ *)calloc(1, sizeof(struct xHttpClient_));
   if (!c) return NULL;
 
-  c->multi = curl_multi_init();
-  if (!c->multi) {
+  if (init_pool(&c->regular, c) != xErrno_Ok) {
     free(c);
     return NULL;
   }
 
   c->loop     = loop;
-  c->timer    = NULL;
   c->http_ver = xHttpVersion_Default;
 
   /* Apply client-level configuration (redirects, timeouts, proxy, UA,
@@ -451,11 +497,6 @@ xHttpClient xHttpClientCreate(const xHttpClientConf *conf) {
   apply_client_conf(c, conf);
   if (conf && conf->tls) apply_tls_conf(c, conf->tls);
   if (conf && conf->http_version != xHttpVersion_Default) c->http_ver = conf->http_version;
-
-  curl_multi_setopt(c->multi, CURLMOPT_SOCKETFUNCTION, socket_callback);
-  curl_multi_setopt(c->multi, CURLMOPT_SOCKETDATA, c);
-  curl_multi_setopt(c->multi, CURLMOPT_TIMERFUNCTION, timer_callback);
-  curl_multi_setopt(c->multi, CURLMOPT_TIMERDATA, c);
 
   return (xHttpClient)c;
 }
@@ -469,24 +510,119 @@ void xHttpClientDestroy(xHttpClient client) {
 }
 
 static void destroy_client(struct xHttpClient_ *c) {
-  /* Cancel the curl timeout timer if active */
-  if (c->timer) {
-    xTimerStop(c->timer);
-    c->timer = NULL;
-  }
+  if (c->regular.timer) xTimerStop(c->regular.timer);
+  if (c->strict_h3.timer) xTimerStop(c->strict_h3.timer);
+  c->regular.timer = c->strict_h3.timer = NULL;
 
   while (c->reqs)
     finish_request(c->reqs, CURLE_ABORTED_BY_CALLBACK, "Request aborted: client destroyed");
 
-  curl_multi_cleanup(c->multi);
+  curl_multi_cleanup(c->regular.multi);
+  if (c->strict_h3.multi) curl_multi_cleanup(c->strict_h3.multi);
   tls_conf_free(c);
   client_strs_free(c);
   free(c);
 }
 
-/* ── Internal: configure and submit an easy handle ─────────────────────── */
+/* libcurl added HTTP/3 in 7.66.0 and the strict option in 7.88.0.
+ * Headers can be newer than the library loaded by the application. */
+#if LIBCURL_VERSION_NUM >= 0x074200
+static int supports_h3(unsigned minimum) {
+  const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+  return info && info->version_num >= minimum && (info->features & CURL_VERSION_HTTP3);
+}
+#endif
 
-static xErrno http_submit(struct xHttpClient_ *c, struct xHttpReq_ *req) {
+int xHttpClientSupportsHttp3(void) {
+#if LIBCURL_VERSION_NUM >= 0x075800
+  return supports_h3(0x075800);
+#else
+  return 0;
+#endif
+}
+
+static xErrno apply_version(struct xHttpReq_ *req, const xHttpRequestConf *conf) {
+  struct xHttpClient_ *client  = req->client;
+  xHttpVersion         version = conf->http_version;
+  if (version == xHttpVersion_Default) version = client->http_ver;
+  req->pool = &client->regular;
+  long value;
+  switch (version) {
+  case xHttpVersion_Default:
+    return xErrno_Ok;
+  case xHttpVersion_H1:
+    value = CURL_HTTP_VERSION_1_1;
+    break;
+  case xHttpVersion_H2:
+    value = CURL_HTTP_VERSION_2;
+    break;
+  case xHttpVersion_H2TLS:
+    value = CURL_HTTP_VERSION_2TLS;
+    break;
+  case xHttpVersion_H2C:
+    value = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
+    break;
+  case xHttpVersion_H3:
+#if LIBCURL_VERSION_NUM >= 0x074200
+    if (!curl_strnequal(conf->url, "https://", 8) || !supports_h3(0x074200)) return xErrno_Ok;
+    value = CURL_HTTP_VERSION_3;
+    break;
+#else
+    return xErrno_Ok;
+#endif
+  case xHttpVersion_H3Only:
+    if (!curl_strnequal(conf->url, "https://", 8)) return xErrno_InvalidArg;
+#if LIBCURL_VERSION_NUM >= 0x075800
+    if (!xHttpClientSupportsHttp3()) return xErrno_NotSupported;
+    /* A version preference alone can reuse a pooled lower-version connection.
+     * Keep every hop in the strict cache, including same-host redirects. */
+    req->pool = &client->strict_h3;
+    if (curl_easy_setopt(req->easy, CURLOPT_PROTOCOLS_STR, "https") ||
+        curl_easy_setopt(req->easy, CURLOPT_REDIR_PROTOCOLS_STR, "https"))
+      return xErrno_NotSupported;
+    value = CURL_HTTP_VERSION_3ONLY;
+    break;
+#else
+    return xErrno_NotSupported;
+#endif
+  default:
+    return xErrno_InvalidArg;
+  }
+  CURLcode rc = curl_easy_setopt(req->easy, CURLOPT_HTTP_VERSION, value);
+  if (rc == CURLE_OK) return xErrno_Ok;
+  return rc == CURLE_OUT_OF_MEMORY ? xErrno_NoMemory : xErrno_NotSupported;
+}
+
+xErrno xHttpSubmitTransfer(struct xHttpReq_ *req, const xHttpRequestConf *conf) {
+  xErrno rc = apply_version(req, conf);
+  if (rc != xErrno_Ok) return rc;
+  struct xHttpClient_ *client = req->client;
+  CURL                *easy   = req->easy;
+  curl_easy_setopt(easy, CURLOPT_PRIVATE, req);
+  curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, req->errbuf);
+  curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+  if (client->tls_skip_verify) {
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 0L);
+  }
+  if (client->tls_ca) curl_easy_setopt(easy, CURLOPT_CAINFO, client->tls_ca);
+  if (client->tls_cert) curl_easy_setopt(easy, CURLOPT_SSLCERT, client->tls_cert);
+  if (client->tls_key) curl_easy_setopt(easy, CURLOPT_SSLKEY, client->tls_key);
+  if (client->tls_key_password) curl_easy_setopt(easy, CURLOPT_KEYPASSWD, client->tls_key_password);
+
+  if (!req->pool->multi) {
+    rc = init_pool(req->pool, client);
+    if (rc != xErrno_Ok) return rc;
+  }
+  if (curl_multi_add_handle(req->pool->multi, easy) != CURLM_OK) return xErrno_SysError;
+  req->next    = client->reqs;
+  client->reqs = req;
+  return xErrno_Ok;
+}
+
+/* ── Internal: configure an easy handle ───────────────────────────────── */
+
+static void configure_request(struct xHttpReq_ *req) {
   /* Write callback: single handler covers streaming (on_data) and discard */
   curl_easy_setopt(req->easy, CURLOPT_WRITEFUNCTION, write_callback);
   curl_easy_setopt(req->easy, CURLOPT_WRITEDATA, req);
@@ -500,57 +636,20 @@ static xErrno http_submit(struct xHttpClient_ *c, struct xHttpReq_ *req) {
     curl_easy_setopt(req->easy, CURLOPT_READDATA, req);
   }
 
-  curl_easy_setopt(req->easy, CURLOPT_PRIVATE, req);
-  curl_easy_setopt(req->easy, CURLOPT_ERRORBUFFER, req->errbuf);
-  curl_easy_setopt(req->easy, CURLOPT_NOSIGNAL, 1L);
-
   /* Apply client-level defaults: redirects, connect_timeout, proxy, UA.
    * Per-request total timeout is handled in xHttpClientDo (it knows both
    * the request's timeout_ms and the client default, and applies the
    * per-request value if set, otherwise the client default). */
-  if (req->client) {
-    struct xHttpClient_ *cl = req->client;
-
-    /* Redirects */
-    if (cl->follow_location) {
-      curl_easy_setopt(req->easy, CURLOPT_FOLLOWLOCATION, 1L);
-      curl_easy_setopt(req->easy, CURLOPT_MAXREDIRS, cl->max_redirects);
-    }
-
-    /* Connect-phase-only timeout (no per-request override — client only) */
-    if (cl->connect_timeout_ms > 0) {
-      curl_easy_setopt(req->easy, CURLOPT_CONNECTTIMEOUT_MS, cl->connect_timeout_ms);
-    }
-
-    /* Identity / proxy */
-    if (cl->user_agent) curl_easy_setopt(req->easy, CURLOPT_USERAGENT, cl->user_agent);
-    if (cl->proxy) curl_easy_setopt(req->easy, CURLOPT_PROXY, cl->proxy);
-    if (cl->no_proxy) curl_easy_setopt(req->easy, CURLOPT_NOPROXY, cl->no_proxy);
-
-    /* Apply TLS configuration */
-    if (cl->tls_skip_verify) {
-      curl_easy_setopt(req->easy, CURLOPT_SSL_VERIFYPEER, 0L);
-      curl_easy_setopt(req->easy, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
-    if (cl->tls_ca) curl_easy_setopt(req->easy, CURLOPT_CAINFO, cl->tls_ca);
-    if (cl->tls_cert) curl_easy_setopt(req->easy, CURLOPT_SSLCERT, cl->tls_cert);
-    if (cl->tls_key) curl_easy_setopt(req->easy, CURLOPT_SSLKEY, cl->tls_key);
-    if (cl->tls_key_password) curl_easy_setopt(req->easy, CURLOPT_KEYPASSWD, cl->tls_key_password);
+  struct xHttpClient_ *cl = req->client;
+  if (cl->follow_location) {
+    curl_easy_setopt(req->easy, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(req->easy, CURLOPT_MAXREDIRS, cl->max_redirects);
   }
-
-  CURLMcode mc = curl_multi_add_handle(c->multi, req->easy);
-  if (mc != CURLM_OK) {
-    curl_easy_cleanup(req->easy);
-    oneshot_on_cleanup(req);
-    free(req);
-    return xErrno_Unknown;
-  }
-
-  /* Track in client's request list */
-  req->next = c->reqs;
-  c->reqs   = req;
-
-  return xErrno_Ok;
+  if (cl->connect_timeout_ms > 0)
+    curl_easy_setopt(req->easy, CURLOPT_CONNECTTIMEOUT_MS, cl->connect_timeout_ms);
+  if (cl->user_agent) curl_easy_setopt(req->easy, CURLOPT_USERAGENT, cl->user_agent);
+  if (cl->proxy) curl_easy_setopt(req->easy, CURLOPT_PROXY, cl->proxy);
+  if (cl->no_proxy) curl_easy_setopt(req->easy, CURLOPT_NOPROXY, cl->no_proxy);
 }
 
 static struct xHttpReq_ *http_req_new(struct xHttpClient_ *c, const xHttpRequestConf *conf,
@@ -671,7 +770,7 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
     if (conf->content_length > 0) {
       curl_easy_setopt(req->easy, CURLOPT_INFILESIZE_LARGE, (curl_off_t)conf->content_length);
     }
-    /* An unknown length uses HTTP/1.1 chunking or HTTP/2 DATA frames. */
+    /* Unknown lengths use HTTP/1.1 chunking or HTTP/2 and HTTP/3 DATA frames. */
 
     /* Disable Expect: 100-continue — libcurl adds it for uploads >1KB
      * on Linux, and our server doesn't send 100 Continue, causing
@@ -708,8 +807,14 @@ xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg
   /* Read timeout (idle body detection): client-level option. */
   req->read_timeout_ms = c->read_timeout_ms;
 
-  xHttpApplyVersion(req, conf->http_version);
-  return http_submit(c, req);
+  configure_request(req);
+  xErrno rc = xHttpSubmitTransfer(req, conf);
+  if (rc != xErrno_Ok) {
+    curl_easy_cleanup(req->easy);
+    oneshot_on_cleanup(req);
+    free(req);
+  }
+  return rc;
 }
 
 /* ── Public API: Resume (backpressure) ────────────────────────────────── */

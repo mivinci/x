@@ -19,15 +19,23 @@
 #include <xpp/http/body.h>
 #include <xpp/http/header.h>
 #include <xpp/http/method.h>
+#include <xpp/http/version.h>
 #include <xpp/option.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
+#include <x/http/client.h>
+
 namespace xpp {
 namespace http {
 
+class Request;
+class RequestBuilder;
+
 namespace _ {
+
+Result<Request> make_request(xHttpCtx *ctx);
 
 inline bool has_nul(const String &text) {
   return !text.empty() && std::memchr(text.as_bytes().data(), '\0', text.len());
@@ -72,8 +80,6 @@ template <class Builder> bool parse_header_lines(Builder &builder, const char *p
 
 } // namespace _
 
-class RequestBuilder;
-
 /**
  * @brief HTTP request value.
  *
@@ -114,6 +120,11 @@ public:
     return m_headers;
   }
 
+  /// Negotiated protocol for an incoming request, Unknown for local requests.
+  Version::Value version() const noexcept {
+    return m_version;
+  }
+
   Body &body() noexcept {
     return m_body;
   }
@@ -144,7 +155,9 @@ public:
 
 private:
   friend class RequestBuilder;
+  friend class Client;
   friend class Router;
+  friend Result<Request> _::make_request(xHttpCtx *ctx);
 
   void add_path_param(String name, String value) {
     m_path_params.push(std::make_pair(std::move(name), std::move(value)));
@@ -154,6 +167,8 @@ private:
   String                         m_url;
   HeaderMap                      m_headers;
   Body                           m_body;
+  Version::Value                 m_version    = Version::Unknown;
+  xHttpVersion                   m_preference = xHttpVersion_Default;
   Vec<std::pair<String, String>> m_path_params;
 };
 
@@ -236,6 +251,30 @@ public:
     return *this;
   }
 
+  /* ── Protocol preference ──────────────────────────────────────── */
+
+  RequestBuilder &http1_only() noexcept {
+    m_preference = xHttpVersion_H1;
+    return *this;
+  }
+
+  RequestBuilder &http2_prior_knowledge() noexcept {
+    m_preference = xHttpVersion_H2C;
+    return *this;
+  }
+
+  /// Prefer HTTP/3 for HTTPS, allowing fallback to HTTP/2 or HTTP/1.1.
+  RequestBuilder &http3() noexcept {
+    m_preference = xHttpVersion_H3;
+    return *this;
+  }
+
+  /// Require HTTP/3 without an HTTP/2 or HTTP/1.1 fallback.
+  RequestBuilder &http3_only() noexcept {
+    m_preference = xHttpVersion_H3Only;
+    return *this;
+  }
+
   /* ── Body terminators (return Result<Request>) ─────────────────── */
 
   Result<Request> body(Body b) {
@@ -249,6 +288,7 @@ public:
     r.m_url     = std::move(m_url);
     r.m_headers = std::move(m_headers);
     r.m_body    = std::move(b);
+    r.m_preference = m_preference;
     return Result<Request>(xpp::ok, std::move(r));
   }
 
@@ -284,6 +324,7 @@ private:
   bool          m_invalid_header = false;
   String        m_url;
   HeaderMap     m_headers;
+  xHttpVersion  m_preference = xHttpVersion_Default;
 };
 
 inline RequestBuilder Request::builder() {

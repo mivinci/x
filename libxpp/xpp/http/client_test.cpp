@@ -47,6 +47,11 @@ TEST(ClientTest, BuilderRejectsNoEventLoop) {
   EXPECT_TRUE(client_r.unwrap_err().is_connect());
 }
 
+TEST(ClientTest, Http3CapabilityMatchesTheLinkedLibcurl) {
+  const bool supports = Client::supports_http3();
+  EXPECT_EQ(supports, xHttpClientSupportsHttp3() != 0);
+}
+
 /* ───────────────────────────────────────────────────────────────────
  *  End-to-end send via test::Server
  * ─────────────────────────────────────────────────────────────────── */
@@ -75,12 +80,68 @@ TEST(ClientSendTest, GetReturns200WithBody) {
   Response resp = std::move(resp_r).unwrap();
 
   EXPECT_EQ(resp.status(), StatusCode::Ok);
+  EXPECT_EQ(resp.version(), Version::H1);
   auto ct = resp.headers().get(String::from_utf8("content-type").unwrap());
   ASSERT_TRUE(ct.is_some());
   EXPECT_EQ(ct.unwrap(), String::from_utf8("text/plain").unwrap());
 
   auto body = resp.bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("hello").unwrap());
+}
+
+TEST(ClientSendTest, RequestPolicyOverridesStrictClientAndReportsActualVersion) {
+  EventLoop              loop;
+  WaitScope              scope(loop);
+  test::TestResponseSpec spec;
+  spec.body = test::payload_of(128 * 1024, 's');
+  test::Server server(spec);
+  auto         client = Client::builder().http3_only().build().unwrap();
+  auto         strict = client.get(server.url()).await();
+  ASSERT_TRUE(strict.is_err());
+  EXPECT_TRUE(strict.unwrap_err().is_protocol());
+
+  auto request  = Request::builder().http3_only().http1_only().url(server.url()).body().unwrap();
+  auto response = client.send(std::move(request)).await().unwrap();
+  EXPECT_EQ(response.version(), Version::H1);
+  EXPECT_EQ(response.bytes().await().unwrap().size(), spec.body.size());
+
+  auto preferred = Request::builder().http3().url(server.url()).body().unwrap();
+  auto fallback  = client.send(std::move(preferred)).await().unwrap();
+  EXPECT_EQ(fallback.version(), Version::H1);
+  EXPECT_EQ(fallback.bytes().await().unwrap().size(), spec.body.size());
+}
+
+TEST(ClientSendTest, StrictRequestRejectsPlaintextBeforePollingUpload) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      client  = Client::builder().http3().build().unwrap();
+  auto      channel = sync::mpsc::channel<Bytes>(1);
+  ASSERT_TRUE(channel.first.try_send(Bytes::from("unread")).is_ok());
+  int  consumed = 0;
+  auto body     = Body::from_channel(std::move(channel.second), [&] { ++consumed; });
+  auto request  = Request::builder()
+                   .method(Method::Post)
+                   .http3_only()
+                   .url("http://127.0.0.1/")
+                   .body(std::move(body))
+                   .unwrap();
+  auto response = client.send(std::move(request)).await();
+  ASSERT_TRUE(response.is_err());
+  EXPECT_TRUE(response.unwrap_err().is_protocol());
+  after(0).await();
+  EXPECT_EQ(consumed, 0);
+  auto rejected = channel.first.try_send(Bytes::from("second"));
+  ASSERT_TRUE(rejected.is_err());
+  EXPECT_EQ(rejected.unwrap_err().kind, sync::mpsc::TrySendError<Bytes>::Closed);
+}
+
+TEST(ClientSendTest, BodylessResponsePreservesNegotiatedVersion) {
+  xHttpCtx ctx     = {};
+  ctx.status_code  = 204;
+  ctx.http_version = xHttpVersion_H3;
+  EXPECT_EQ(http::_::make_response(ctx, true).unwrap().version(), Version::H3);
+  ctx.http_version = xHttpVersion_Default;
+  EXPECT_EQ(http::_::make_response(ctx, true).unwrap().version(), Version::Unknown);
 }
 
 TEST(ClientSendTest, BufferedBodyOutlivesClient) {

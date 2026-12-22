@@ -6,6 +6,7 @@ list(FILTER XHTTP_HEADERS EXCLUDE REGEX "_test")
 list(FILTER XHTTP_SOURCES EXCLUDE REGEX "transport_")
 list(FILTER XHTTP_SOURCES EXCLUDE REGEX "ws_crypto_")
 list(FILTER XHTTP_SOURCES EXCLUDE REGEX "ws_deflate")
+list(FILTER XHTTP_SOURCES EXCLUDE REGEX "proto_h3[.]c$")
 add_library(xhttp ${X_LIB_TYPE} ${XHTTP_SOURCES} ${XHTTP_HEADERS})
 x_source_group(xhttp "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(xhttp PROPERTIES FOLDER "libx")
@@ -26,6 +27,37 @@ target_compile_definitions(xhttp PUBLIC X_HAS_NGHTTP2)
 target_link_libraries(xhttp PRIVATE Nghttp2::Nghttp2)
 
 message(STATUS "xhttp: nghttp2 integration enabled")
+
+if(X_HTTP3)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(XHTTP_NGHTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.12.0)
+  include(CheckCSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES PkgConfig::XHTTP_NGHTTP3)
+  check_c_source_compiles([=[
+    #include <nghttp3/nghttp3.h>
+    int main(void) {
+      nghttp3_conn *conn;
+      nghttp3_callbacks callbacks = {0};
+      nghttp3_settings settings;
+      nghttp3_settings_default(&settings);
+      if (nghttp3_conn_server_new(&conn, &callbacks, &settings, NULL, NULL)) return 1;
+      nghttp3_conn_read_stream2(conn, 0, NULL, 0, 0, 0);
+      nghttp3_conn_update_ack_offset(conn, 0, 0);
+      nghttp3_conn_del(conn);
+      return 0;
+    }
+  ]=] XHTTP_NGHTTP3_LINKS)
+  cmake_pop_check_state()
+  if(NOT XHTTP_NGHTTP3_LINKS)
+    message(FATAL_ERROR "X_HTTP3 needs matching nghttp3 headers and library (1.12+). Check PKG_CONFIG_PATH.")
+  endif()
+  target_sources(xhttp PRIVATE proto_h3.c)
+  target_compile_definitions(xhttp PUBLIC X_HAS_HTTP3)
+  target_link_libraries(xhttp PRIVATE xquic PkgConfig::XHTTP_NGHTTP3)
+  message(STATUS "xhttp: HTTP/3 server enabled (xquic, nghttp3)")
+endif()
 
 # ── permessage-deflate (zlib) ──────────────────────────────────────────
 option(X_WS_DEFLATE "Enable WebSocket permessage-deflate" ON)
@@ -110,6 +142,9 @@ if(XHTTP_BUILD_TESTS)
   if(XHTTP_TEST_SOURCES)
     add_executable(xhttp_test ${XHTTP_TEST_SOURCES})
     target_link_libraries(xhttp_test PRIVATE xhttp Nghttp2::Nghttp2 GTest::gtest_main)
+    if(X_HTTP3)
+      target_link_libraries(xhttp_test PRIVATE xquic)
+    endif()
     x_source_group(xhttp_test "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(xhttp_test PROPERTIES FOLDER "libx")
     # Link TLS library for integration tests (client-side TLS)

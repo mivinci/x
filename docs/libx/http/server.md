@@ -1,8 +1,8 @@
-# server.h — Asynchronous HTTP/1.1 & HTTP/2 Server
+# server.h — Asynchronous HTTP Server
 
 ## Introduction
 
-`server.h` provides `xHttpServer`, an asynchronous, non-blocking HTTP server powered by xbase's event loop. The server supports both **HTTP/1.1** (llhttp) and **HTTP/2** (nghttp2, h2c Prior Knowledge) on the same port with automatic protocol detection. TLS/HTTPS listeners are supported via `xHttpServerListenTls()` with pluggable TLS backends (OpenSSL or Mbed TLS). All connection handling, request parsing, and response writing happen on a single thread — no locks or thread pools.
+`xHttpServer` runs HTTP/1.1, HTTP/2 and optional [HTTP/3](#http3) on one xbase event loop. A TCP listener detects HTTP/1.1 and cleartext HTTP/2 by the connection preface. For HTTPS, `xHttpServerListenTls()` negotiates HTTP/1.1 or HTTP/2 over TLS. `xHttpServerListenHttp3()` also accepts QUIC on the same port number over UDP.
 
 Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver callback that maps each incoming request to a `xHttpRouteInfo` (a struct of `on_request`, `on_data`, `on_done` and `on_close` callbacks). The built-in `xHttpMux` provides pattern-based routing; custom resolvers can dispatch on any criterion.
 
@@ -10,7 +10,7 @@ Routing is decoupled from the server: `xHttpServerCreate(conf)` takes a resolver
 
 1. **Single-Threaded Event-Driven I/O** — Accept, read, parse, dispatch, and write all happen on the event loop thread, eliminating synchronization overhead.
 
-2. **Protocol-Abstracted Parsing** — Request parsing is delegated to a protocol handler behind the `xHttpProto` vtable. HTTP/1.1 (`proto_h1.c`) uses llhttp; HTTP/2 (`proto_h2.c`) uses nghttp2. Both share the same connection management, routing, and response-writing layers.
+2. **Protocol handling** — `xHttpProto` selects llhttp for HTTP/1.1, nghttp2 for HTTP/2 or nghttp3 for [HTTP/3](#http3). They share routing, body callbacks and response writing. Read `ctx->http_version` in the resolver or handler to identify the actual protocol.
 
 3. **Decoupled Resolver** — `xHttpServerConf.resolve` is a function pointer. The server does not own route state — your resolver returns a `xHttpRouteInfo *` (which may come from a `xHttpMux`, a static table, or computed on the fly). This makes routing trivially extensible.
 
@@ -41,6 +41,7 @@ graph TD
         PROTO["xHttpProto (vtable)"]
         PARSER_H1["proto_h1 (llhttp)"]
         PARSER_H2["proto_h2 (nghttp2)"]
+        PARSER_H3["proto_h3 (nghttp3)"]
         STREAM["xHttpStream_<br/>(per request)"]
     end
 
@@ -51,9 +52,12 @@ graph TD
     end
 
     APP -->|"xHttpMuxHandle"| MUX
-    APP -->|"Listen, ListenOn or ListenTls"| SERVER
+    APP -->|"Listen, ListenOn, ListenTls or ListenHttp3"| SERVER
     SERVER --> LISTENER["xTcpListener"]
     LISTENER -->|"accepted connection"| CONN
+    SERVER -->|"ListenHttp3"| QUIC["xQuicEndpoint (UDP)"]
+    QUIC -->|"h3 over QUIC"| PARSER_H3
+    QUIC --> LOOP
     SERVER -.->|"TLS handshake"| TLS
     TLS -.-> CONN
     CONN --> DETECT
@@ -61,12 +65,14 @@ graph TD
     DETECT -->|"H2 preface"| PARSER_H2
     PARSER_H1 --> PROTO
     PARSER_H2 --> PROTO
+    PARSER_H3 --> PROTO
     PROTO -->|"headers complete"| STREAM
     STREAM --> RESOLVER
     RESOLVER --> MUX
     MUX -->|"first match"| HANDLER
     HANDLER -->|"xHttpCtxSend / xHttpCtxTryWrite"| STREAM
     STREAM -->|"H1: xIOBuffer / H2: nghttp2 frames"| CONN
+    STREAM -->|"H3 frames"| QUIC
     CONN --> SOCK
     SOCK --> LOOP
     TIMER --> LOOP
@@ -147,27 +153,50 @@ XDEF_STRUCT(xHttpRouteInfo) {
 | `xHttpServerCreate` | `xHttpServer xHttpServerCreate(const xHttpServerConf *conf)` | Create a server. `conf` may be NULL for defaults (no resolver → 404). |
 | `xHttpServerListen` | `xErrno xHttpServerListen(xHttpServer server, const char *host, uint16_t port)` | Start listening for HTTP (cleartext). |
 | `xHttpServerListenOn` | `xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener)` | Adopt a bound listener on the same event loop. |
-| `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the primary port, the TLS port for a TLS-only server, or zero when both listeners are closed. |
+| `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the primary port, the HTTPS port if it is the only port, or zero after admission stops. |
 | `xHttpServerShutdown` | `xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Stop admission and drain existing HTTP requests. |
 | `xHttpServerShutdownAll` | `xErrno xHttpServerShutdownAll(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Drain HTTP requests and close upgraded WebSockets. |
 | `xHttpServerListenTls` | `xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port, const xTlsConf *config)` | Start listening for HTTPS. ALPN selects H1/H2. Returns `xErrno_NotSupported` if no TLS backend was compiled. Can coexist with `Listen` on a different port. |
+| `xHttpServerSupportsHttp3` | `int xHttpServerSupportsHttp3(void)` | Test whether xhttp includes the HTTP/3 backend. |
+| `xHttpServerListenHttp3` | `xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t port, const xTlsConf *config)` | Start HTTPS on TCP and HTTP/3 on UDP together. |
 | `xHttpServerDestroy` | `void xHttpServerDestroy(xHttpServer server)` | Destroy server, close all connections. Safe to call with NULL. |
 
 Call the listen and shutdown functions on the server loop. `xHttpServerListenOn` replaces the [TCP listener](../net/tcp.md)'s callback and takes ownership on success, including any pending TLS handshakes. On failure the caller keeps ownership. Choose one of `Listen` and `ListenOn` for the primary port. A separate `ListenTls` port can coexist with it.
 
-`xHttpServerShutdown` closes both listeners and idle connections. HTTP/1.1 finishes the admitted request with connection reuse disabled. HTTP/2 sends GOAWAY and finishes the admitted streams. The optional callback runs once after the remaining HTTP connections close and can run synchronously if the server is idle. It may destroy the server. A second shutdown or a new listen attempt returns `xErrno_InvalidState`. Destruction during the drain closes active connections and cancels the callback. Upgraded WebSockets live until they close or the server is destroyed.
+`xHttpServerShutdown` stops admitting connections on every listener. HTTP/1.1 closes idle connections and finishes the admitted request with connection reuse disabled. HTTP/2 and HTTP/3 send GOAWAY and drain admitted streams. The optional callback runs once after the remaining HTTP connections close and can run synchronously if the server is idle. It may destroy the server. A second shutdown or a new listen attempt returns `xErrno_InvalidState`. Destruction during the drain closes active connections and cancels the callback. Upgraded WebSockets live until they close or the server is destroyed.
 
 `xHttpServerShutdownAll` also initiates a 1001 Close on each open [WebSocket](ws_server.md#flow-control) and rejects late upgrades with HTTP 503. Its drain callback waits for all HTTP and WebSocket connections, including their close callbacks. A WebSocket whose peer misses the close deadline ends locally with 1006. An idle server can invoke `on_drained` inside the shutdown call.
 
-On both protocols, an admitted upload can finish during shutdown even if the handler has already replied. A successful upload reaches `on_done`, then `on_close`. An interrupted or rejected upload can skip `on_done`, so release request state in `on_close`.
+An admitted upload can finish during shutdown even if the handler has already replied. A successful upload reaches `on_done`, then `on_close`. An interrupted or rejected upload can skip `on_done`, so release request state in `on_close`.
+
+### HTTP/3
+
+Configure with `-DX_QUIC=ON -DX_HTTP3=ON`. The server needs the [QUIC dependencies](../quic.md#build), a TCP TLS backend and nghttp3 1.12 or newer. The xhttp target exports `X_HAS_HTTP3` when enabled. The listen function returns `xErrno_NotSupported` in a build without this backend. See the [runnable example](../../libxpp/http/server.md#http3).
+
+```c
+#include <x/http/server.h>
+
+xErrno serve_https(xHttpServer server, const char *cert, const char *key) {
+    xTlsConf tls = {0};
+    tls.cert = cert;
+    tls.key = key;
+    return xHttpServerListenHttp3(server, "127.0.0.1", 0, &tls);
+}
+```
+
+Call this on the owning loop. TCP picks the port when the requested port is zero. UDP binds the same IPv4 address and port. If either step fails, the server releases both resources and allows another attempt. A separate primary HTTP listener retains its own port and takes precedence in `xHttpServerPort`.
+
+The paired listener selects `h2` or `http/1.1` on TCP and `h3` on QUIC. Both present the same certificate. Set `ca` and leave `skip_verify` clear to require client certificates on both transports. Without a client CA the paired listener uses server authentication. HTTPS responses on TCP advertise the actual UDP port through `Alt-Svc`. A handler can supply its own value, including `clear`.
+
+Shutdown ends admission and advertising immediately. HTTP/3 sends GOAWAY and retains the UDP socket to drive active streams and acknowledgements. Each session has five seconds to drain before the server closes it and releases outstanding requests.
 
 ### Configuration
 
 | Function | Description | Default |
 | --- | --- | --- |
-| `xHttpServerSetMaxHeaderSize(server, max_size)` | Set the header budget before `Listen`, `ListenOn` or `ListenTls`. Exceeding it yields 431. | 8192 bytes |
+| `xHttpServerSetMaxHeaderSize(server, max_size)` | Set the header budget before starting a listener. Exceeding it yields 431. | 8192 bytes |
 
-Set `idle_timeout_ms` and `max_header_size` in `xHttpServerConf` at creation time. HTTP/1.1 counts the request target, field names and values. HTTP/2 counts decoded names and values, including pseudo-headers, separately for each stream. Exceeding the limit on one HTTP/2 stream leaves the others available.
+Set `idle_timeout_ms` and `max_header_size` in `xHttpServerConf` at creation time. HTTP/1.1 counts the request target, field names and values. HTTP/2 and HTTP/3 count decoded names and values, including pseudo-headers, separately for each stream. HTTP/3 also counts trailers. Exceeding the limit on one stream leaves the others available.
 
 ### Mux (built-in router)
 
@@ -194,6 +223,8 @@ Routes are matched in registration order (first match wins). Path segments suppo
 
 A pause defers subsequent bytes and `on_done`. On HTTP/1.1 the server stops reading the socket after the current parser batch. On HTTP/2 the server continues to return connection credit and withholds only the paused stream's credit. The first callback after a resume can combine bytes from that batch or receive window.
 
+HTTP/3 withholds credit for paused DATA and continues to process other requests, control frames and QPACK updates. The connection window reserves space for the unidirectional streams even when all 64 request streams have filled their 64 KiB windows.
+
 Save the context in per-request state during `on_request`. Each accepted chunk is delivered once. A nonzero `on_data` return still requests a 413 response. Resuming can synchronously call `on_data`, `on_done` or `on_close`, and a consumer can pause again. Cancel outstanding resume work in `on_close` before releasing the context.
 
 ### Response writing — `xHttpCtx*` functions
@@ -215,7 +246,7 @@ An accepted write may still be buffered. A permanent transport error during the 
 
 ### Response flow control
 
-Use `xHttpCtxTryWrite` on the server loop for each chunk of a streaming response. Supply a non-null `ready(ctx, arg)` callback. Let the server set the framing headers. The write checks the connection buffer and the current stream's pending buffer before accepting the chunk. The 64 KiB threshold applies to each buffer separately. An accepted chunk can take a buffer past the threshold, so choose bounded chunk sizes.
+Use `xHttpCtxTryWrite` on the server loop for each chunk of a streaming response. Supply a non-null `ready(ctx, arg)` callback. Let the server set the framing headers. The write checks the connection buffer and the current stream's pending buffer before accepting the chunk. HTTP/1 and HTTP/2 use a 64 KiB threshold per buffer. HTTP/3 counts queued and unacknowledged response data against 64 KiB per stream and 1 MiB per connection. An accepted chunk can take a buffer past the threshold, so choose bounded chunk sizes.
 
 | Return value | Producer action |
 | --- | --- |
@@ -223,7 +254,7 @@ Use `xHttpCtxTryWrite` on the server loop for each chunk of a streaming response
 | `xErrno_Again` | Keep the current bytes and pause the producer. Retry the same chunk when `ready` runs. |
 | `xErrno_Busy` | A previous callback is still armed. Wait for that callback before another write or end. |
 
-The callback is disarmed before invocation, so a retry can register a new wait. Closing the request cancels the wait. Use `on_close` to release pending producer state. Finish a successful stream with `xHttpCtxEndStream`. If the source fails after streaming starts, `xHttpCtxAbortStream` closes the HTTP/1 connection or resets the affected HTTP/2 stream. It can invoke `on_close` synchronously. Release all references to the context on success.
+The callback is disarmed before invocation, so a retry can register a new wait. Closing the request cancels the wait. Use `on_close` to release pending producer state. Finish a successful stream with `xHttpCtxEndStream`. If the source fails after streaming starts, `xHttpCtxAbortStream` closes the HTTP/1 connection or resets the affected HTTP/2 or HTTP/3 stream. It can invoke `on_close` synchronously. Release all references to the context on success.
 
 ### TLS Configuration
 
@@ -234,7 +265,7 @@ The callback is disarmed before invocation, so a retry can register a new wait. 
 | `ca` | Path to CA cert file for client verification (optional — enables mTLS). |
 | `skip_verify` | Non-zero to skip peer verification. Default 0 (verify enabled). |
 
-With the default `skip_verify = 0`, the server requires a client certificate. Set `ca` to the CA that issues those certificates. For one-way TLS set `skip_verify = 1` on the **server**. The client independently verifies the server certificate.
+For `xHttpServerListenTls`, the default `skip_verify = 0` requires a client certificate. Set `ca` to the CA that issues those certificates. For one-way TLS set `skip_verify = 1` on the **server**. The [paired listener](#http3) enables client authentication when a CA is supplied and verification is enabled. The client independently verifies the server certificate.
 
 ## Usage Examples
 
@@ -680,7 +711,7 @@ For an HTTP/1.1 response, `xHttpCtxSend()` writes the following fields in order.
 6. Body is appended.
 7. `xHttpConnTryFlush()` attempts an immediate write through the transport. On `EAGAIN`, the loop resumes the write when the socket becomes writable.
 
-Choose a single writing API per response. `xHttpCtxTryWrite` uses chunked framing on HTTP/1.1 and permits connection reuse. HTTP/1.0 uses connection close as the delimiter. The original `xHttpCtxWrite` sends raw HTTP/1 bytes and closes the connection at the end. Both APIs use DATA frames on HTTP/2. Finish a successful stream with `xHttpCtxEndStream()`.
+Choose a single writing API per response. `xHttpCtxTryWrite` uses chunked framing on HTTP/1.1 and permits connection reuse. HTTP/1.0 uses connection close as the delimiter. The original `xHttpCtxWrite` sends raw HTTP/1 bytes and closes the connection at the end. Both APIs use DATA frames on HTTP/2 and HTTP/3. Finish a successful stream with `xHttpCtxEndStream()`.
 
 ### Keep-Alive & Pipelining
 
@@ -730,4 +761,5 @@ Each connection has an idle timeout (default 60 s). If no data is received withi
 - **xnet** — Provides `xTlsConf` and the TLS backend abstraction used by `xHttpServerListenTls`.
 - **llhttp** — External dependency. Incremental HTTP/1.1 parsing via callbacks, isolated behind the `xHttpProto` vtable in `proto_h1.c`.
 - **nghttp2** — External dependency. HTTP/2 frame processing, HPACK header compression, and stream management, isolated behind the `xHttpProto` vtable in `proto_h2.c`.
+- **[xquic](../quic.md) and nghttp3** — xquic manages QUIC transport and acknowledgements. `proto_h3.c` uses nghttp3 for HTTP/3 framing and QPACK.
 - **OpenSSL / Mbed TLS** — External dependency (TLS backend, compile-time selection via `X_TLS_BACKEND`). Provides TLS handshake, encryption, certificate verification, and ALPN negotiation for `xHttpServerListenTls()`.

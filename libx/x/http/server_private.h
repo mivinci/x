@@ -19,6 +19,9 @@
 #include <x/buf/io.h>
 #include <x/http/server.h>
 #include <x/net/transport.h>
+#ifdef X_HAS_HTTP3
+#include <x/quic/quic.h>
+#endif
 
 /* ───────────────────── Default configuration ───────────────────── */
 
@@ -98,6 +101,7 @@ XDEF_STRUCT(xHttpResponseWriter_) {
 /* ───────────────────── Protocol handler vtable ───────────────────── */
 
 XDEF_STRUCT(xHttpProto) {
+  xHttpVersion version; /**< Negotiated protocol, independent of stream id. */
   /* Data ingestion */
   int (*on_data)(struct xHttpConn_ *conn, const char *buf, size_t len);
   int (*resume_body)(struct xHttpStream_ *stream);
@@ -110,6 +114,7 @@ XDEF_STRUCT(xHttpProto) {
   const char *(*method)(struct xHttpStream_ *stream);
   /* Response serialization (protocol-specific) */
   int (*flush_frames)(struct xHttpConn_ *conn);
+  int (*writable)(struct xHttpStream_ *stream);
   int (*send_response)(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
                        const char *body, size_t body_len);
   int (*write_data)(struct xHttpStream_ *stream, const char *data, size_t len);
@@ -122,12 +127,15 @@ XDEF_STRUCT(xHttpProto) {
 
 XDEF_STRUCT(xHttpStream_) {
   struct xHttpConn_ *conn;      /**< Back-pointer to the connection   */
-  int32_t            stream_id; /**< Stream ID (0 for H1)             */
+  int64_t            stream_id; /**< HTTP/3 request IDs include zero. */
+  void              *proto_data;
 
   /* Request parsing state (accumulated during parsing) */
-  xBuffer url;          /**< Parsed URL                       */
-  xBuffer headers_raw;  /**< Accumulated raw headers          */
-  size_t  header_bytes; /**< Total header bytes received      */
+  char   *method;        /**< Decoded :method on HTTP/2 and HTTP/3. */
+  xBuffer url;           /**< Parsed URL                       */
+  xBuffer headers_raw;   /**< Accumulated raw headers          */
+  size_t  header_bytes;  /**< Total header bytes received      */
+  bool    has_authority; /**< :authority already supplied the Host field. */
 
   /* Response writer for this stream */
   struct xHttpResponseWriter_ writer;
@@ -147,7 +155,7 @@ XDEF_STRUCT(xHttpStream_) {
   int         request_complete; /**< Request fully parsed          */
   int         in_body_callback;
   int         body_paused;
-  xBuffer     deferred_body;        /**< Remainder of the read or HTTP/2 receive window */
+  xBuffer     deferred_body;        /**< Remainder of the current read or stream window */
   int         pending_error;        /**< Error status to send          */
   const char *pending_error_reason; /**< Error reason string        */
 
@@ -166,6 +174,7 @@ XDEF_STRUCT(xHttpConn_) {
   /* Transport layer (vtable) */
   xTransport transport;      /**< Transport I/O interface          */
   int        handshake_done; /**< Whether TLS handshake is complete */
+  int        tls_listener;   /**< Accepted by this server's own HTTPS listener. */
 
   /* Protocol handler (vtable) */
   xHttpProto proto; /**< Protocol handler interface       */
@@ -200,6 +209,10 @@ XDEF_STRUCT(xHttpServer_) {
   xSocket tls_listen_sock; /**< TLS listening socket              */
   int     tls_listen_fd;   /**< TLS listening socket fd (raw)     */
   xTlsCtx tls_ctx;         /**< TLS context from xTlsCtxCreate()  */
+#ifdef X_HAS_HTTP3
+  xQuicEndpoint h3_endpoint;
+  char          alt_svc[sizeof("h3=\":65535\"")];
+#endif
 
   /* Resolver */
   xHttpResolveFunc resolve; /**< Route resolver (may be NULL)     */
@@ -210,7 +223,7 @@ XDEF_STRUCT(xHttpServer_) {
   struct xHttpConn_ *drain_next; /**< Iterator updated by reentrant closes. */
 
   /* Active WebSocket connections (doubly-linked list) */
-  struct xWsConn_ *ws_conns;   /**< Head of WS connection list        */
+  struct xWsConn_ *ws_conns; /**< Head of WS connection list        */
   struct xWsConn_ *ws_drain_next;
   int              drain_websockets;
   int              destroying; /**< A close callback can reenter server destruction */
@@ -239,6 +252,7 @@ static inline int xHttpStreamAcceptHeaderBytes(struct xHttpStream_ *stream, size
 }
 
 static inline int xHttpStreamWritable(struct xHttpStream_ *stream) {
+  if (stream->conn->proto.writable) return stream->conn->proto.writable(stream);
   return xIOBufferLen(&stream->conn->write_buf) < XHTTP_WRITE_HIGH_WATER &&
          (!stream->writer.pending || xIOBufferLen(stream->writer.pending) < XHTTP_WRITE_HIGH_WATER);
 }
@@ -299,12 +313,23 @@ static inline int xHttpStreamReceiveBody(struct xHttpStream_ *stream, const char
   return 0;
 }
 
-XCAPI(struct xHttpStream_ *) xHttpStreamCreate(struct xHttpConn_ *conn, int32_t stream_id);
+XCAPI(struct xHttpStream_ *) xHttpStreamCreate(struct xHttpConn_ *conn, int64_t stream_id);
 XCAPI(void)                  xHttpStreamDestroy(struct xHttpStream_ *stream);
 XCAPI(void)                  xHttpStreamReset(struct xHttpStream_ *stream);
+XCAPI_LOCAL(int)
+xHttpStreamAddField(struct xHttpStream_ *stream, const uint8_t *name, size_t namelen,
+                    const uint8_t *value, size_t valuelen);
+XCAPI_LOCAL(const char *) xHttpStreamAltSvc(struct xHttpStream_ *stream);
 
 /* Connection management (server.c) */
 XCAPI_LOCAL(void) xHttpServerFinishClose(struct xHttpServer_ *server);
+XCAPI_LOCAL(void) xHttpConnAttach(struct xHttpServer_ *server, struct xHttpConn_ *conn);
+XCAPI_LOCAL(void) xHttpConnFinishDispatch(struct xHttpConn_ *conn, int rc);
+#ifdef X_HAS_HTTP3
+XCAPI_LOCAL(xErrno)
+xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_t port,
+                   const xTlsConf *config);
+#endif
 XCAPI(void) xHttpConnClose(struct xHttpConn_ *conn);
 XCAPI(void) xHttpConnResetParser(struct xHttpConn_ *conn);
 XCAPI(void) xHttpConnDispatchRequest(struct xHttpConn_ *conn);
