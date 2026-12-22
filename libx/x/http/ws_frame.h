@@ -27,6 +27,9 @@
 #define XWS_OPCODE_PING         0x9
 #define XWS_OPCODE_PONG         0xA
 
+/* Default ceiling for one frame or a reassembled wire message. */
+#define XWS_DEFAULT_MAX_PAYLOAD (16u * 1024 * 1024)
+
 /* ───────────────────── Close status codes ───────────────────── */
 
 #define XWS_CLOSE_NORMAL       1000
@@ -35,6 +38,10 @@
 #define XWS_CLOSE_UNSUPPORTED  1003
 #define XWS_CLOSE_NO_STATUS    1005
 #define XWS_CLOSE_ABNORMAL     1006
+#define XWS_CLOSE_INVALID_DATA 1007
+#define XWS_CLOSE_POLICY       1008
+#define XWS_CLOSE_TOO_LARGE    1009
+#define XWS_CLOSE_INTERNAL_ERR 1011
 
 /* ───────────────────── Parse result ───────────────────── */
 
@@ -46,6 +53,8 @@ XDEF_ENUM(xWsFrameResult){
   xWsFrameResult_Ok = 0,
   /** Not enough data in the buffer; call again after more I/O. */
   xWsFrameResult_NeedMore = 1,
+  /** A data frame exceeds the connection's remaining message budget. */
+  xWsFrameResult_TooLarge = -2,
   /** Protocol error detected (caller should send Close 1002). */
   xWsFrameResult_Error = -1,
 };
@@ -135,8 +144,8 @@ XCAPI(void) xWsFrameParserReset(xWsFrameParser *parser);
  * parser->frame. The consumed bytes are removed from @p io.
  * The caller is responsible for freeing parser->frame.payload.
  *
- * On xWsFrameResult_NeedMore, no data is consumed; the caller
- * should read more data and call again.
+ * On xWsFrameResult_NeedMore, the parser retains partial input.
+ * Read more data and call again with the same parser and buffer.
  *
  * On xWsFrameResult_Error, a protocol violation was detected.
  * The caller should send a Close frame with status 1002.
@@ -146,6 +155,14 @@ XCAPI(void) xWsFrameParserReset(xWsFrameParser *parser);
  * @return Parse result.
  */
 XCAPI(xWsFrameResult) xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io);
+
+/** Connection-level limits checked as soon as the frame length is known.
+ * Continuations use the remaining budget of the first fragment. Only a
+ * new compressed data frame carries RSV1. Control frames have their own
+ * 125-byte limit. */
+XCAPI_LOCAL(xWsFrameResult)
+xWsFrameParseLimited(xWsFrameParser *parser, xIOBuffer *io, size_t payload_limit,
+                     size_t compressed_limit);
 
 /**
  * Encode a WebSocket frame and append it to the I/O buffer.

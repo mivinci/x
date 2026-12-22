@@ -94,7 +94,7 @@ graph TD
 | `xHttpDoneFunc` | `void (*)(xHttpCtx *ctx, void *arg)` — `on_done`, request complete |
 | `xHttpResolveFunc` | `const xHttpRouteInfo *(*)(void *router, xHttpCtx *ctx)` — maps a request to a route |
 | `xHttpCloseFunc` | `void (*)(xHttpCtx *ctx, void *arg)` runs when a request ends, including a disconnect |
-| `xHttpDrainedFunc` | `void (*)(void *arg)` runs when the last HTTP connection closes after shutdown |
+| `xHttpDrainedFunc` | `void (*)(void *arg)` runs after the connections included in the shutdown have closed |
 | `xHttpRouteInfo` | The four route callbacks and their shared argument |
 | `xHttpServerConf` | Server creation config: `resolve`, `router`, `idle_timeout_ms`, `max_header_size` |
 | `xHttpRouteConf` | Route registration for `xHttpMux`: `pattern` + the four callbacks + `arg` |
@@ -147,8 +147,9 @@ XDEF_STRUCT(xHttpRouteInfo) {
 | `xHttpServerCreate` | `xHttpServer xHttpServerCreate(const xHttpServerConf *conf)` | Create a server. `conf` may be NULL for defaults (no resolver → 404). |
 | `xHttpServerListen` | `xErrno xHttpServerListen(xHttpServer server, const char *host, uint16_t port)` | Start listening for HTTP (cleartext). |
 | `xHttpServerListenOn` | `xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener)` | Adopt a bound listener on the same event loop. |
-| `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the port bound via `Listen` or `ListenOn`, or zero when that listener is closed. |
+| `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the primary port, the TLS port for a TLS-only server, or zero when both listeners are closed. |
 | `xHttpServerShutdown` | `xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Stop admission and drain existing HTTP requests. |
+| `xHttpServerShutdownAll` | `xErrno xHttpServerShutdownAll(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Drain HTTP requests and close upgraded WebSockets. |
 | `xHttpServerListenTls` | `xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port, const xTlsConf *config)` | Start listening for HTTPS. ALPN selects H1/H2. Returns `xErrno_NotSupported` if no TLS backend was compiled. Can coexist with `Listen` on a different port. |
 | `xHttpServerDestroy` | `void xHttpServerDestroy(xHttpServer server)` | Destroy server, close all connections. Safe to call with NULL. |
 
@@ -156,7 +157,9 @@ Call the listen and shutdown functions on the server loop. `xHttpServerListenOn`
 
 `xHttpServerShutdown` closes both listeners and idle connections. HTTP/1.1 finishes the admitted request with connection reuse disabled. HTTP/2 sends GOAWAY and finishes the admitted streams. The optional callback runs once after the remaining HTTP connections close and can run synchronously if the server is idle. It may destroy the server. A second shutdown or a new listen attempt returns `xErrno_InvalidState`. Destruction during the drain closes active connections and cancels the callback. Upgraded WebSockets live until they close or the server is destroyed.
 
-On both protocols, an admitted upload can finish during shutdown even if the handler has already replied. A successful upload reaches `on_done`, then `on_close`. The server calls `on_drained` after the last HTTP connection closes. An interrupted or rejected upload can skip `on_done`, so release request state in `on_close`.
+`xHttpServerShutdownAll` also initiates a 1001 Close on each open [WebSocket](ws_server.md#flow-control) and rejects late upgrades with HTTP 503. Its drain callback waits for all HTTP and WebSocket connections, including their close callbacks. A WebSocket whose peer misses the close deadline ends locally with 1006. An idle server can invoke `on_drained` inside the shutdown call.
+
+On both protocols, an admitted upload can finish during shutdown even if the handler has already replied. A successful upload reaches `on_done`, then `on_close`. An interrupted or rejected upload can skip `on_done`, so release request state in `on_close`.
 
 ### Configuration
 

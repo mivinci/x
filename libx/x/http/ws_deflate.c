@@ -13,6 +13,7 @@
 
 #include "ws_deflate.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,9 @@ static const uint8_t DEFLATE_TAIL[] = {0x00, 0x00, 0xFF, 0xFF};
 
 /* Initial output buffer size for compress/decompress */
 #define DEFLATE_INIT_BUF_SIZE 4096
+
+/* Legacy decompression cap, in bytes. */
+#define DEFLATE_LEGACY_MAX_OUTPUT ((size_t)64 * 1024 * 1024)
 
 /* ───────────────── Context structure ───────────────── */
 
@@ -159,7 +163,16 @@ int xWsDeflateCompress(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len, uin
 
 int xWsDeflateDecompress(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len, uint8_t **out,
                          size_t *out_len) {
-  if (!ctx || !out || !out_len) return -1;
+  int rc = xWsDeflateDecompressLimited(ctx, in, in_len, out, out_len, DEFLATE_LEGACY_MAX_OUTPUT);
+  return rc < 0 ? -1 : 0;
+}
+
+int xWsDeflateDecompressLimited(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len, uint8_t **out,
+                                size_t *out_len, size_t max_output) {
+  if (!ctx || !out || !out_len || (!in && in_len > 0)) return -1;
+  *out     = NULL;
+  *out_len = 0;
+  if (in_len > (size_t)UINT_MAX - sizeof(DEFLATE_TAIL)) return -1;
 
   /* Reset stream if no_context_takeover */
   if (ctx->no_context_takeover_recv) {
@@ -173,56 +186,49 @@ int xWsDeflateDecompress(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len, u
   if (in_len > 0) memcpy(full_in, in, in_len);
   memcpy(full_in + in_len, DEFLATE_TAIL, sizeof(DEFLATE_TAIL));
 
-  /* Allocate output buffer */
-  size_t buf_sz = DEFLATE_INIT_BUF_SIZE;
-  if (in_len * 4 > buf_sz) buf_sz = in_len * 4;
-  uint8_t *buf = (uint8_t *)malloc(buf_sz);
-  if (!buf) {
-    free(full_in);
-    return -1;
-  }
+  z_stream *strm = &ctx->inflate_strm;
+  strm->next_in  = full_in;
+  strm->avail_in = (uInt)full_len;
 
-  ctx->inflate_strm.next_in   = full_in;
-  ctx->inflate_strm.avail_in  = (uInt)full_len;
-  ctx->inflate_strm.next_out  = buf;
-  ctx->inflate_strm.avail_out = (uInt)buf_sz;
-
-  int rc = inflate(&ctx->inflate_strm, Z_SYNC_FLUSH);
-
-  /* Grow buffer and continue if needed */
-  while (rc == Z_OK && ctx->inflate_strm.avail_in > 0) {
-    size_t written = buf_sz - ctx->inflate_strm.avail_out;
-    buf_sz *= 2;
-    /* Limit decompressed size to 64 MB to prevent zip bombs */
-    if (buf_sz > 64 * 1024 * 1024) {
-      free(buf);
-      free(full_in);
-      return -1;
+  /* Probe with a single byte at the limit. Inflate may still have to
+   * consume the sync marker after filling the last byte of output. */
+  size_t   capacity = max_output < DEFLATE_INIT_BUF_SIZE ? max_output : DEFLATE_INIT_BUF_SIZE;
+  size_t   written  = 0;
+  uint8_t *buf      = capacity ? malloc(capacity) : NULL;
+  int      result   = -1;
+  if (capacity && !buf) goto done;
+  for (;;) {
+    if (written == capacity && capacity < max_output) {
+      size_t   next  = capacity > max_output / 2 ? max_output : capacity * 2;
+      uint8_t *grown = realloc(buf, next);
+      if (!grown) goto done;
+      buf      = grown;
+      capacity = next;
     }
-    uint8_t *tmp = (uint8_t *)realloc(buf, buf_sz);
-    if (!tmp) {
-      free(buf);
-      free(full_in);
-      return -1;
+
+    uint8_t probe;
+    size_t  room     = capacity - written;
+    int     at_limit = !room;
+    if (room > UINT_MAX) room = UINT_MAX;
+    strm->next_out  = at_limit ? &probe : buf + written;
+    strm->avail_out = at_limit ? 1 : (uInt)room;
+    int rc          = inflate(strm, Z_SYNC_FLUSH);
+    if (rc != Z_OK && rc != Z_BUF_ERROR) goto done;
+    if (at_limit && !strm->avail_out) {
+      result = -2;
+      goto done;
     }
-    buf                         = tmp;
-    ctx->inflate_strm.next_out  = buf + written;
-    ctx->inflate_strm.avail_out = (uInt)(buf_sz - written);
-    rc                          = inflate(&ctx->inflate_strm, Z_SYNC_FLUSH);
+    if (!at_limit) written += room - strm->avail_out;
+    if (!strm->avail_in && strm->avail_out) break;
+    if (rc == Z_BUF_ERROR) goto done;
   }
-
-  if (rc != Z_OK && rc != Z_BUF_ERROR) {
-    free(buf);
-    free(full_in);
-    return -1;
-  }
-
-  size_t total = buf_sz - ctx->inflate_strm.avail_out;
-  free(full_in);
-
   *out     = buf;
-  *out_len = total;
-  return 0;
+  *out_len = written;
+  result   = 0;
+done:
+  if (result) free(buf);
+  free(full_in);
+  return result;
 }
 
 /* ───────────────── Header parsing ───────────────── */

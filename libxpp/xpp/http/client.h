@@ -112,6 +112,11 @@ public:
   /** @brief Entry point for fluent construction. */
   static ClientBuilder builder();
 
+  /// Whether the client can submit requests on the current event loop.
+  bool is_active() const noexcept {
+    return m_client && m_client->handle && m_client->loop == xEventLoopCurrent();
+  }
+
   /**
    * @brief Send a fully-constructed `Request` asynchronously.
    *
@@ -785,7 +790,7 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
 /* ── Client::send implementation ────────────────────────────────── */
 
 inline Promise<http::Result<Response>> Client::send(Request req) {
-  if (!m_client || !m_client->handle || m_client->loop != xEventLoopCurrent()) {
+  if (!is_active()) {
     return xpp::resolve(http::Result<Response>(
       xpp::err, Error(Error::Kind::Io,
                       String::from_utf8("HTTP client is not active on this loop").unwrap())));

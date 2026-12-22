@@ -148,7 +148,7 @@ xHttpServer xWsServe(
     void *arg);
 ```
 
-Convenience function that creates an HTTP server with a built-in `xHttpMux`, registers a catch-all `GET /` route that upgrades every incoming request to WebSocket, and starts listening. Internally it builds an `xHttpServerConf` with `xHttpMuxResolve`, creates the server, and calls `xHttpServerListen()`.
+This convenience function creates an HTTP server, registers `GET /` on a built-in `xHttpMux` and starts listening. Connect to the root path. To choose a different path or serve other routes, use `xWsUpgrade` with your own mux.
 
 Returns the server handle for later cleanup via `xHttpServerDestroy()`, or `NULL` on failure. The mux and route context are freed automatically when the server is destroyed — do not call `xHttpMuxDestroy()` yourself.
 
@@ -170,9 +170,9 @@ xErrno xWsUpgrade(
     void *arg);
 ```
 
-Call from a route's `on_request` or `on_done` callback to upgrade the HTTP connection to WebSocket. On success, the handler **must return immediately** — the HTTP connection has been hijacked and the `xHttpCtx*` is no longer valid.
+Call from a route's `on_request` or `on_done` callback, or from a deferred handler on the same loop while the HTTP context is live and the response has yet to start. Return immediately after the call. The upgrade can release the HTTP context synchronously. A successful switch preserves any bytes of the first frame already received with the request.
 
-`xWsUpgrade` validates the request headers (`Upgrade`, `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) and sends the `101 Switching Protocols` response automatically. On failure (missing headers, wrong version, etc.) an appropriate HTTP error response (400/405) is sent and a non-Ok error code is returned — the handler may then return normally.
+`xWsUpgrade` validates the HTTP/1.1 request headers (`Upgrade`, `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) and sends `101 Switching Protocols`. Invalid requests receive HTTP 400 or 405. During [`xHttpServerShutdownAll`](server.md#lifecycle), a late upgrade receives 503.
 
 **Parameters:**
 
@@ -192,7 +192,22 @@ xErrno xWsSend(
 
 Send a message over the WebSocket connection. The payload is framed and queued for asynchronous transmission.
 
-**Returns:** `xErrno_Ok` on success, `xErrno_InvalidState` if the connection is closing.
+`xErrno_Ok` means the frame was accepted. A closing connection returns `xErrno_InvalidState`. Invalid UTF-8 text, invalid data arguments or a frame that cannot fit the configured write budget return `xErrno_InvalidArg`. A frame that can fit once pending bytes drain returns `xErrno_Again`.
+
+#### Flow control
+
+Install an `xWsFlowControl` with `xWsSetFlowControl(conn, &flow)` inside `on_open`. The library copies the structure. The same API works for the [client](ws_client.md).
+
+| Field | Meaning of a nonzero value | Default |
+| --- | --- | --- |
+| `max_message_bytes` | Limit on incoming messages, including fragments and decompressed data | 16 MiB frame and reassembly limit, 64 MiB decompression limit |
+| `max_write_bytes` | Queue budget for data frames including headers and the client mask | Unlimited |
+| `close_timeout_ms` | Close deadline in milliseconds, up to `INT64_MAX` | 5000 |
+| `on_drain` | Called with `(conn, arg)` when previously blocked output drains completely | `NULL` |
+
+Use `xWsBufferedAmount(conn)` to inspect queued wire bytes. If a send returns `xErrno_Again`, keep the payload and retry it from `on_drain`. An accepted frame belongs to the transport. An incoming message exceeding the configured limit triggers a 1009 close.
+
+Call `xWsPause(conn)` to stop incoming message delivery while writes continue. Copy any payload needed after `on_message` returns. `xWsResume(conn)` can invoke callbacks synchronously, including another pause or a close. Keep all operations on the owner loop. Discard the connection handle after `on_close`.
 
 #### xWsClose
 
@@ -200,7 +215,7 @@ Send a message over the WebSocket connection. The payload is framed and queued f
 xErrno xWsClose(xWsConn conn, uint16_t code);
 ```
 
-Initiate a graceful close. Sends a Close frame with the given status code. The connection remains open until the peer responds or a 5-second timeout expires.
+`xWsClose` sends a Close frame and resumes paused reads for the handshake. `xWsIsOpen` becomes false as soon as closing starts. A missed deadline or an explicit `xWsAbort(conn)` delivers local code 1006. `xWsAbort` can run `on_close` synchronously.
 
 ### Close Status Codes
 
@@ -212,6 +227,10 @@ Initiate a graceful close. Sends a Close frame with the given status code. The c
 | 1003 | `XWS_CLOSE_UNSUPPORTED` | Unsupported data |
 | 1005 | `XWS_CLOSE_NO_STATUS` | No status received |
 | 1006 | `XWS_CLOSE_ABNORMAL` | Abnormal closure |
+| 1007 | `XWS_CLOSE_INVALID_DATA` | Invalid UTF-8 text or close reason |
+| 1008 | `XWS_CLOSE_POLICY` | Excess control traffic while writes are blocked |
+| 1009 | `XWS_CLOSE_TOO_LARGE` | Message exceeds the size limit |
+| 1011 | `XWS_CLOSE_INTERNAL_ERR` | Internal error |
 
 ## Usage Examples
 
@@ -219,6 +238,7 @@ Initiate a graceful close. Sends a Close frame with the given status code. The c
 
 ```c
 #include <x/base/event.h>
+#include <x/http/server.h>
 #include <x/http/ws.h>
 #include <stdio.h>
 #include <string.h>
@@ -250,14 +270,15 @@ int main(void) {
     xEventLoopEnter(loop);
 
     xHttpServer srv = xWsServe("0.0.0.0", 8080, &ws_cbs, NULL);
-    if (!srv) return 1;
-
-    printf("ws://localhost:8080/\n");
-    xEventLoopRun(loop);
-
-    xHttpServerDestroy(srv);
+    int status = srv ? 0 : 1;
+    if (srv) {
+        printf("ws://localhost:8080/\n");
+        xEventLoopRun(loop, X_RUN_DEFAULT);
+        xHttpServerDestroy(srv);
+    }
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status;
 }
 ```
 
@@ -272,23 +293,21 @@ Use this pattern when you need mixed HTTP + WebSocket endpoints on the same serv
 #include <stdio.h>
 #include <string.h>
 
-static const xWsCallbacks ws_cbs = {
-    .on_open    = on_open,
-    .on_message = on_message,
-    .on_close   = on_close,
-};
+static void echo(xWsConn conn, xWsOpcode op, const void *data, size_t len, void *arg) {
+    (void)arg;
+    xWsSend(conn, op, data, len);
+}
 
-/* Route callback — invoked by xHttpMuxResolve after the request is complete.
- * Type is xHttpDoneFunc (or xHttpInitFunc, depending on which field you
- * register it in). Receives xHttpCtx*. */
+static int on_health(xHttpCtx *ctx, void *arg) {
+    (void)arg;
+    xHttpCtxSend(ctx, "ok", 2);
+    return 0;
+}
+
 static void ws_handler(xHttpCtx *ctx, void *arg) {
     (void)arg;
-    xErrno err = xWsUpgrade(ctx, &ws_cbs, NULL);
-    if (err != xErrno_Ok) {
-        /* xWsUpgrade already sent a 400/405; just return. */
-        return;
-    }
-    /* On success the connection has been hijacked — do not touch ctx. */
+    xWsCallbacks callbacks = {.on_message = echo};
+    xWsUpgrade(ctx, &callbacks, NULL);
 }
 
 int main(void) {
@@ -299,7 +318,7 @@ int main(void) {
 
     xHttpRouteConf ws_route = {
         .pattern = "GET /ws",
-        .on_done = ws_handler,              /* or on_request */
+        .on_done = ws_handler,
     };
     xHttpMuxHandle(mux, &ws_route);
 
@@ -318,10 +337,11 @@ int main(void) {
     xHttpServerListen(srv, "0.0.0.0", 8080);
 
     printf("ws://localhost:8080/ws\n");
-    xEventLoopRun(loop);
+    xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xHttpServerDestroy(srv);
     xHttpMuxDestroy(mux);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
@@ -503,7 +523,7 @@ XDEF_ENUM(xWsCloseState){
 };
 ```
 
-- **Server-initiated close:** `xWsClose()` sends a Close frame and transitions to `CLOSE_SENT`. A 5-second timer waits for the peer's Close response.
+- **Server-initiated close** — `xWsClose()` sends a Close frame and transitions to `CLOSE_SENT`. The configured close deadline covers the wait for the peer's response.
 - **Peer-initiated close:** The peer's Close frame is echoed back, transitioning to `CLOSE_RECEIVED`. After the echo is flushed, `on_close` fires and the connection is destroyed.
 - **Idle timeout:** After the configured idle period with no data, a Close frame with code 1001 (Going Away) is sent.
 

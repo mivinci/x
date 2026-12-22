@@ -15,12 +15,31 @@
 #include <xpp/http/header.h>
 #include <xpp/http/status.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
+#include <xpp/promise_allocator.h>
 #include <xpp/string.h>
+
+#include <x/http/client.h>
 
 namespace xpp {
 namespace http {
 
 class ResponseBuilder;
+class Response;
+
+namespace _ {
+
+// A route can defer a protocol switch through the same middleware and
+// asynchronous response path as a normal HTTP response.
+struct Upgrade {
+  using Owner                                = Own<Upgrade, xpp::_::PromiseNodeAllocator>;
+  virtual ~Upgrade()                         = default;
+  virtual Promise<void> start(xHttpCtx *ctx) = 0;
+  static Response       response(Owner operation);
+  static Owner          take(Response &response);
+};
+
+} // namespace _
 
 /**
  * @brief HTTP response value.
@@ -118,6 +137,9 @@ public:
   Body into_body() noexcept {
     return std::move(m_body);
   }
+  bool ends_on_shutdown() const noexcept {
+    return m_end_on_shutdown;
+  }
   bool has_body() const noexcept {
     return !m_body.is_empty();
   }
@@ -146,11 +168,14 @@ public:
 
 private:
   friend class ResponseBuilder;
+  friend struct _::Upgrade;
+  _::Upgrade::Owner m_upgrade;
 
   StatusCode::Value m_status = StatusCode::Ok;
   HeaderMap         m_headers;
   Body              m_body;
   Option<String>    m_final_url;
+  bool              m_end_on_shutdown = false;
 };
 
 /**
@@ -202,6 +227,12 @@ public:
     return *this;
   }
 
+  /// End a long-lived streaming response when the server starts draining.
+  ResponseBuilder &end_on_shutdown() {
+    m_end_on_shutdown = true;
+    return *this;
+  }
+
   /* ── Terminators ──────────────────────────────────────────────── */
 
   Response body(Body b) {
@@ -210,6 +241,7 @@ public:
     r.m_headers   = std::move(m_headers);
     r.m_body      = std::move(b);
     r.m_final_url = std::move(m_final_url);
+    r.m_end_on_shutdown = m_end_on_shutdown;
     return r;
   }
 
@@ -235,7 +267,19 @@ private:
   StatusCode::Value m_status = StatusCode::Ok;
   HeaderMap         m_headers;
   Option<String>    m_final_url;
+  bool              m_end_on_shutdown = false;
 };
+
+inline Response _::Upgrade::response(Owner operation) {
+  Response response;
+  response.m_status  = StatusCode::SwitchingProtocols;
+  response.m_upgrade = std::move(operation);
+  return response;
+}
+
+inline _::Upgrade::Owner _::Upgrade::take(Response &response) {
+  return std::move(response.m_upgrade);
+}
 
 inline ResponseBuilder Response::builder() {
   return ResponseBuilder();

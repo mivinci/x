@@ -388,8 +388,9 @@ xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener) {
 
 uint16_t xHttpServerPort(xHttpServer server) {
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
-  if (!s || !s->listener) return 0;
-  int                fd = xSocketFd(xTcpListenerSocket(s->listener));
+  if (!s) return 0;
+  int fd = s->listener ? xSocketFd(xTcpListenerSocket(s->listener)) : s->tls_listen_fd;
+  if (fd < 0) return 0;
   struct sockaddr_in addr;
   socklen_t          len = sizeof(addr);
   if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) return 0;
@@ -407,13 +408,13 @@ static void server_stop_listening(struct xHttpServer_ *s) {
 /* Multiple connections can close each other from their route callbacks.
  * Deliver the drain notification (or free the server) only after the
  * outermost close, when no callback still borrows the server. */
-static void server_finish_close(struct xHttpServer_ *s) {
+void xHttpServerFinishClose(struct xHttpServer_ *s) {
   if (--s->closing) return;
   if (s->destroying) {
     xTlsCtxDestroy(s->tls_ctx);
     if (s->aux_free) s->aux_free(s->aux_data);
     free(s);
-  } else if (!s->conns && s->on_drained) {
+  } else if (!s->conns && (!s->drain_websockets || !s->ws_conns) && s->on_drained) {
     xHttpDrainedFunc done = s->on_drained;
     s->on_drained         = NULL;
     done(s->drain_arg);
@@ -427,11 +428,12 @@ void xHttpServerDestroy(xHttpServer server) {
   s->destroying = 1;
   server_stop_listening(s);
 
-  /* Close all active WebSocket connections. xWsConnClose/Destroy are
-   * declared in ws_private.h (included via server_private.h). */
+  /* A pending upgrade still belongs to xWsUpgrade until on_open runs. */
   while (s->ws_conns) {
-    xWsConnClose(s->ws_conns, 1001, NULL, 0);
-    xWsConnDestroy(s->ws_conns);
+    if (s->ws_conns->opened)
+      xWsAbort(s->ws_conns);
+    else
+      xWsConnDestroy(s->ws_conns);
   }
 
   /* Close all active connections */
@@ -439,7 +441,7 @@ void xHttpServerDestroy(xHttpServer server) {
     xHttpConnClose(s->conns);
   }
 
-  server_finish_close(s);
+  xHttpServerFinishClose(s);
 }
 
 /* ── Configuration ─────────────────────────────────────────────────────── */
@@ -598,7 +600,8 @@ static void conn_destroy(struct xHttpConn_ *conn) {
   free(conn);
 }
 
-xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg) {
+static xErrno server_shutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg,
+                              int websockets) {
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
   if (!s) return xErrno_InvalidArg;
   if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
@@ -608,7 +611,17 @@ xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void
   s->draining   = 1;
   s->on_drained = on_drained;
   s->drain_arg  = arg;
+  s->drain_websockets = websockets;
   server_stop_listening(s);
+
+  if (websockets) {
+    s->ws_drain_next = s->ws_conns;
+    while (s->ws_drain_next) {
+      struct xWsConn_ *ws = s->ws_drain_next;
+      s->ws_drain_next    = ws->next;
+      xWsConnClose(ws, XWS_CLOSE_GOING_AWAY, NULL, 0);
+    }
+  }
 
   s->drain_next = s->conns;
   while (s->drain_next) {
@@ -632,8 +645,16 @@ xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void
         xHttpConnClose(conn);
     }
   }
-  server_finish_close(s);
+  xHttpServerFinishClose(s);
   return xErrno_Ok;
+}
+
+xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg) {
+  return server_shutdown(server, on_drained, arg, 0);
+}
+
+xErrno xHttpServerShutdownAll(xHttpServer server, xHttpDrainedFunc on_drained, void *arg) {
+  return server_shutdown(server, on_drained, arg, 1);
 }
 
 static void conn_finish_socket(xSocket sock) {
@@ -690,7 +711,7 @@ void xHttpConnClose(struct xHttpConn_ *conn) {
   /* on_request can run inside llhttp_execute. Keep its parser and request
    * alive until the outermost dispatch has returned. */
   if (!conn->dispatch_depth) conn_destroy(conn);
-  server_finish_close(s);
+  xHttpServerFinishClose(s);
 }
 
 void xHttpConnHijack(struct xHttpConn_ *conn) {

@@ -223,6 +223,16 @@ XCAPI(xErrno) xTcpConnectManaged(const char *host, uint16_t port, const xTcpConn
                                  xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel,
                                  void *arg);
 
+XDEF_HANDLE(xTcpConnectOp);
+
+/** As xTcpConnectManaged, with a handle valid until either callback begins. */
+XCAPI(xErrno) xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *conf,
+                               xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg,
+                               xTcpConnectOp *out);
+
+/** Cancel a pending connection on its loop, invoking on_cancel synchronously. */
+XCAPI(void) xTcpConnectCancel(xTcpConnectOp op);
+
 /* ═══════════════════════════════════════════════════════════════════
  *  xTcpListener — async TCP listener
  * ═══════════════════════════════════════════════════════════════════

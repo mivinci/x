@@ -6,8 +6,10 @@
  * ws_frame_test.cpp - WebSocket frame masking unit tests
  */
 
+#include "ws_deflate.h"
 #include "ws_frame.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -229,3 +231,259 @@ TEST(WsFrameMask, MaskedCloseFrame) {
   free(parser.frame.payload);
   xIOBufferDeinit(&io);
 }
+
+TEST(WsFrameLimit, RejectsMalformedHeadersBeforeAllocation) {
+  const uint8_t invalid[][10] = {
+    {0x82, 126, 0, 125},                       // 16-bit length for a short frame
+    {0x82, 127, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, // 64-bit length for a 16-bit frame
+    {0x82, 127, 0x80},                         // reserved high bit
+    {0x82, 127, 0, 0, 0, 0, 1, 0, 0, 1},       // 16 MiB + 1
+    {0x83, 0},                                 // reserved data opcode
+    {0x8b, 0},                                 // reserved control opcode
+    {0xc0, 0},                                 // RSV1 on a continuation
+    {0x89, 126},                               // extended control frame
+  };
+  for (const auto &header : invalid) {
+    xIOBuffer io;
+    xIOBufferInit(&io);
+    xIOBufferAppend(&io, header, sizeof(header));
+    xWsFrameParser parser;
+    xWsFrameParserInit(&parser, 0);
+    parser.allow_rsv1 = 1;
+    EXPECT_EQ(xWsFrameParse(&parser, &io), xWsFrameResult_Error);
+    EXPECT_EQ(parser.frame.payload, nullptr);
+    xIOBufferDeinit(&io);
+  }
+}
+
+TEST(WsFrameLimit, AcceptsExactDefaultLengthBoundary) {
+  xIOBuffer io;
+  xIOBufferInit(&io);
+
+  /* Masked, FIN + BINARY, 64-bit length = 16 MiB exactly */
+  uint8_t hdr[] = {0x82, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
+  xIOBufferAppend(&io, hdr, sizeof(hdr));
+
+  xWsFrameParser parser;
+  xWsFrameParserInit(&parser, 1);
+
+  EXPECT_EQ(xWsFrameParse(&parser, &io), xWsFrameResult_NeedMore);
+  EXPECT_EQ(parser.frame.payload_len, static_cast<uint64_t>(16 * 1024 * 1024));
+  EXPECT_EQ(parser.frame.payload, nullptr);
+
+  xIOBufferDeinit(&io);
+}
+
+#ifdef XHTTP_WS_DEFLATE
+static xWsDeflateCtx *ws_test_deflate_create(int no_context_takeover) {
+  xWsDeflateParams params           = {};
+  params.enabled                    = 1;
+  params.server_max_window_bits     = 15;
+  params.client_max_window_bits     = 15;
+  params.server_no_context_takeover = no_context_takeover;
+  params.client_no_context_takeover = no_context_takeover;
+  return xWsDeflateCreate(&params, 0);
+}
+
+static uint8_t *ws_test_deflate_compress(xWsDeflateCtx *ctx, const uint8_t *payload, size_t len,
+                                         size_t *out_len) {
+  uint8_t *out = nullptr;
+  *out_len     = 0;
+  if (xWsDeflateCompress(ctx, payload, len, &out, out_len) != 0) return nullptr;
+  return out;
+}
+
+TEST(WsDeflateLimit, AcceptsExactExpandedLengthAndRejectsBelow) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(1);
+  ASSERT_NE(ctx, nullptr);
+
+  size_t   len   = 3000;
+  uint8_t *input = static_cast<uint8_t *>(malloc(len));
+  ASSERT_NE(input, nullptr);
+  memset(input, 'A', len);
+
+  size_t   comp_len = 0;
+  uint8_t *comp     = ws_test_deflate_compress(ctx, input, len, &comp_len);
+  ASSERT_NE(comp, nullptr);
+  EXPECT_LT(comp_len, len);
+
+  uint8_t *out     = nullptr;
+  size_t   out_len = 0;
+  ASSERT_EQ(xWsDeflateDecompressLimited(ctx, comp, comp_len, &out, &out_len, len), 0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out_len, len);
+  EXPECT_EQ(memcmp(out, input, len), 0);
+  free(out);
+
+  out     = nullptr;
+  out_len = 99;
+  EXPECT_EQ(xWsDeflateDecompressLimited(ctx, comp, comp_len, &out, &out_len, len - 1), -2);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  free(comp);
+  free(input);
+  xWsDeflateDestroy(ctx);
+}
+
+TEST(WsDeflateLimit, StopsCompressedExpansionAtLimit) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(1);
+  ASSERT_NE(ctx, nullptr);
+
+  size_t   len   = 16384;
+  uint8_t *input = static_cast<uint8_t *>(malloc(len));
+  ASSERT_NE(input, nullptr);
+  memset(input, 'A', len);
+
+  size_t   comp_len = 0;
+  uint8_t *comp     = ws_test_deflate_compress(ctx, input, len, &comp_len);
+  ASSERT_NE(comp, nullptr);
+  EXPECT_LT(comp_len, 128u);
+
+  uint8_t *out     = nullptr;
+  size_t   out_len = 0;
+  EXPECT_EQ(xWsDeflateDecompressLimited(ctx, comp, comp_len, &out, &out_len, 4096), -2);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  free(comp);
+  free(input);
+  xWsDeflateDestroy(ctx);
+}
+
+TEST(WsDeflateLimit, ZeroLimitAllowsOnlyEmptyOutput) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(1);
+  ASSERT_NE(ctx, nullptr);
+
+  size_t   empty_len = 0;
+  uint8_t *empty     = ws_test_deflate_compress(ctx, nullptr, 0, &empty_len);
+  ASSERT_NE(empty, nullptr);
+
+  uint8_t *out     = reinterpret_cast<uint8_t *>(1);
+  size_t   out_len = 99;
+  EXPECT_EQ(xWsDeflateDecompressLimited(ctx, empty, empty_len, &out, &out_len, 0), 0);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  uint8_t  input    = 'A';
+  size_t   comp_len = 0;
+  uint8_t *comp     = ws_test_deflate_compress(ctx, &input, 1, &comp_len);
+  ASSERT_NE(comp, nullptr);
+
+  out     = reinterpret_cast<uint8_t *>(1);
+  out_len = 99;
+  EXPECT_EQ(xWsDeflateDecompressLimited(ctx, comp, comp_len, &out, &out_len, 0), -2);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  free(comp);
+  free(empty);
+  xWsDeflateDestroy(ctx);
+}
+
+TEST(WsDeflateLimit, RejectsInputLengthOverflow) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(1);
+  ASSERT_NE(ctx, nullptr);
+
+  uint8_t  byte    = 0;
+  uint8_t *out     = reinterpret_cast<uint8_t *>(1);
+  size_t   out_len = 99;
+  EXPECT_EQ(xWsDeflateDecompressLimited(ctx, &byte, static_cast<size_t>(-1), &out, &out_len, 1024),
+            -1);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  xWsDeflateDestroy(ctx);
+}
+
+TEST(WsDeflateCompatibility, LegacyDecompressContractUnchanged) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(1);
+  ASSERT_NE(ctx, nullptr);
+
+  size_t   len   = 3000;
+  uint8_t *input = static_cast<uint8_t *>(malloc(len));
+  ASSERT_NE(input, nullptr);
+  memset(input, 'A', len);
+
+  size_t   comp_len = 0;
+  uint8_t *comp     = ws_test_deflate_compress(ctx, input, len, &comp_len);
+  ASSERT_NE(comp, nullptr);
+
+  uint8_t *out     = nullptr;
+  size_t   out_len = 0;
+  ASSERT_EQ(xWsDeflateDecompress(ctx, comp, comp_len, &out, &out_len), 0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out_len, len);
+  EXPECT_EQ(memcmp(out, input, len), 0);
+  free(out);
+
+  size_t   empty_len = 0;
+  uint8_t *empty     = ws_test_deflate_compress(ctx, nullptr, 0, &empty_len);
+  ASSERT_NE(empty, nullptr);
+
+  out     = nullptr;
+  out_len = 99;
+  ASSERT_EQ(xWsDeflateDecompress(ctx, empty, empty_len, &out, &out_len), 0);
+  EXPECT_EQ(out_len, 0u);
+  free(out);
+
+  const uint8_t garbage[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  out                     = nullptr;
+  out_len                 = 0;
+  EXPECT_EQ(xWsDeflateDecompress(ctx, garbage, sizeof(garbage), &out, &out_len), -1);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out_len, 0u);
+
+  free(empty);
+  free(comp);
+  free(input);
+  xWsDeflateDestroy(ctx);
+}
+
+TEST(WsDeflateLimit, SupportsSequentialContextTakeover) {
+  xWsDeflateCtx *ctx = ws_test_deflate_create(0);
+  ASSERT_NE(ctx, nullptr);
+
+  size_t   first_len = 1024;
+  uint8_t *first     = static_cast<uint8_t *>(malloc(first_len));
+  ASSERT_NE(first, nullptr);
+  memset(first, 'A', first_len);
+
+  size_t   second_len = 2048;
+  uint8_t *second     = static_cast<uint8_t *>(malloc(second_len));
+  ASSERT_NE(second, nullptr);
+  memset(second, 'B', second_len);
+
+  size_t   first_comp_len = 0;
+  uint8_t *first_comp     = ws_test_deflate_compress(ctx, first, first_len, &first_comp_len);
+  ASSERT_NE(first_comp, nullptr);
+
+  size_t   second_comp_len = 0;
+  uint8_t *second_comp     = ws_test_deflate_compress(ctx, second, second_len, &second_comp_len);
+  ASSERT_NE(second_comp, nullptr);
+
+  uint8_t *out     = nullptr;
+  size_t   out_len = 0;
+  ASSERT_EQ(xWsDeflateDecompressLimited(ctx, first_comp, first_comp_len, &out, &out_len, first_len),
+            0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out_len, first_len);
+  EXPECT_EQ(memcmp(out, first, first_len), 0);
+  free(out);
+
+  out     = nullptr;
+  out_len = 0;
+  ASSERT_EQ(
+    xWsDeflateDecompressLimited(ctx, second_comp, second_comp_len, &out, &out_len, second_len), 0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out_len, second_len);
+  EXPECT_EQ(memcmp(out, second, second_len), 0);
+  free(out);
+
+  free(second_comp);
+  free(first_comp);
+  free(second);
+  free(first);
+  xWsDeflateDestroy(ctx);
+}
+#endif /* XHTTP_WS_DEFLATE */

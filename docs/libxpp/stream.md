@@ -50,6 +50,8 @@ or accept before moving its owner into a stream.
 | [TCP listener](net/tcp.md#incoming-connections) via `xpp::net::incoming(std::move(listener))` | `xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>>` | After an accept error |
 | [TCP frames](net/tcp.md#length-prefixed-frames) via `xpp::io::length_delimited(std::move(socket), max_frame_bytes)` | `xpp::io::Result<xpp::Bytes>` | EOF at a frame boundary or after an error |
 | [HTTP body](http/body.md#reading-chunks) via `std::move(body).into_stream()` | `xpp::http::Result<xpp::Bytes>` | Buffered data and any final transfer error have been delivered |
+| [WebSocket](http/websocket.md) via `socket.messages()` | `xpp::ws::Result<xpp::ws::Message>` | Queued message and any terminal close error have been delivered |
+| [Server-sent events](http/sse.md) via `xpp::sse::decode(std::move(body))` or `xpp::sse::subscribe(url)` | `xpp::http::Result<xpp::sse::Event>` | End of one decoded body, or subscription termination after HTTP 204, exhausted retries or a terminal error |
 
 ## Errors and end of stream
 

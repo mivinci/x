@@ -83,6 +83,13 @@ void xWsFrameParserReset(xWsFrameParser *parser) {
 }
 
 xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
+  xWsFrameResult rc =
+    xWsFrameParseLimited(parser, io, XWS_DEFAULT_MAX_PAYLOAD, XWS_DEFAULT_MAX_PAYLOAD);
+  return rc == xWsFrameResult_TooLarge ? xWsFrameResult_Error : rc;
+}
+
+xWsFrameResult xWsFrameParseLimited(xWsFrameParser *parser, xIOBuffer *io, size_t payload_limit,
+                                    size_t compressed_limit) {
   xWsFrame *f = &parser->frame;
 
   /* Phase: HEADER — read 2-byte base header */
@@ -100,9 +107,12 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
 
     /* RSV1 is only allowed when permessage-deflate is active,
      * and only on data frames (not control frames). */
-    if (f->rsv1) {
-      if (!parser->allow_rsv1 || is_control_opcode(f->opcode)) return xWsFrameResult_Error;
-    }
+    if (f->rsv1 && (!parser->allow_rsv1 || is_control_opcode(f->opcode) ||
+                    f->opcode == XWS_OPCODE_CONTINUATION))
+      return xWsFrameResult_Error;
+    if ((f->opcode > XWS_OPCODE_BINARY && f->opcode < XWS_OPCODE_CLOSE) ||
+        f->opcode > XWS_OPCODE_PONG)
+      return xWsFrameResult_Error;
 
     /* Validate mask bit against expected mode (RFC 6455 §5.1):
      * Server mode: client frames MUST be masked.
@@ -110,6 +120,7 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
     if ((int)f->masked != parser->expect_masked) return xWsFrameResult_Error;
 
     uint8_t len7 = hdr[1] & 0x7F;
+    if (is_control_opcode(f->opcode) && (!f->fin || len7 >= 126)) return xWsFrameResult_Error;
 
     if (len7 < 126) {
       f->payload_len = len7;
@@ -122,13 +133,6 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
       xIOBufferConsume(io, 2);
       parser->phase = xWsFrameParserPhase_Len64;
     }
-
-    /* Control frame validation */
-    if (is_control_opcode(f->opcode)) {
-      if (!f->fin) return xWsFrameResult_Error;
-      /* Control frames with extended length are checked below */
-      if (len7 >= 126) return xWsFrameResult_Error;
-    }
   }
 
   /* Phase: LEN16 — read 2-byte extended length */
@@ -136,6 +140,7 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
     uint8_t buf[2];
     if (!io_peek(io, buf, 2)) return xWsFrameResult_NeedMore;
     f->payload_len = ((uint64_t)buf[0] << 8) | buf[1];
+    if (f->payload_len < 126) return xWsFrameResult_Error;
     xIOBufferConsume(io, 2);
     parser->phase = f->masked ? xWsFrameParserPhase_Mask : xWsFrameParserPhase_Payload;
   }
@@ -148,11 +153,16 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
     for (int i = 0; i < 8; i++) {
       f->payload_len = (f->payload_len << 8) | buf[i];
     }
-    /* MSB must be 0 (RFC 6455 §5.2) */
-    if (f->payload_len >> 63) return xWsFrameResult_Error;
+    /* Only the shortest encoding is valid and the high bit is reserved. */
+    if (f->payload_len <= UINT16_MAX || f->payload_len >> 63) return xWsFrameResult_Error;
     xIOBufferConsume(io, 8);
     parser->phase = f->masked ? xWsFrameParserPhase_Mask : xWsFrameParserPhase_Payload;
   }
+
+  /* Reject excess data before waiting for the mask or allocating the payload. */
+  if (!is_control_opcode(f->opcode) &&
+      f->payload_len > (f->rsv1 ? compressed_limit : payload_limit))
+    return xWsFrameResult_TooLarge;
 
   /* Phase: MASK — read 4-byte masking key */
   if (parser->phase == xWsFrameParserPhase_Mask) {
@@ -170,8 +180,6 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
 
     /* Allocate payload buffer on first entry */
     if (!f->payload) {
-      /* Limit single frame to 16 MB to prevent OOM */
-      if (f->payload_len > (16 * 1024 * 1024)) return xWsFrameResult_Error;
       f->payload = (uint8_t *)malloc((size_t)f->payload_len);
       if (!f->payload) return xWsFrameResult_Error;
       parser->payload_read = 0;
@@ -200,13 +208,6 @@ xWsFrameResult xWsFrameParse(xWsFrameParser *parser, xIOBuffer *io) {
   return xWsFrameResult_NeedMore;
 
 done:
-  /* Control frame payload must be <= 125 bytes */
-  if (is_control_opcode(f->opcode) && f->payload_len > 125) {
-    free(f->payload);
-    f->payload = NULL;
-    return xWsFrameResult_Error;
-  }
-
   return xWsFrameResult_Ok;
 }
 

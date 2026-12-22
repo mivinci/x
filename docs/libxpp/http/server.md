@@ -8,7 +8,7 @@
 
 Bind on the loop that will run the server. The C++ listener serves plain TCP over IPv4. An IPv4 literal binds immediately. A hostname requires a lookup first. Port zero asks the kernel to choose a port, which you can read from `listener.local_addr().unwrap().port()` before moving the listener. The kernel can queue connections while the listener is paused.
 
-For HTTPS, the [C server API](../../libx/http/server.md#lifecycle) can create a TLS listener with `xHttpServerListenTls` or take ownership of an existing TLS listener with `xHttpServerListenOn`.
+For HTTPS and secure WebSockets, use [`ServerBuilder::tls`](#server-handle-api). A router can serve ordinary HTTP requests, [WebSocket upgrades](websocket.md) and [server-sent events](sse.md) on the same port.
 
 The following functions serve one route until cancellation. They convert a bind failure from `io::Error` to `xpp::http::Error` at the boundary so callers have one result type.
 
@@ -58,7 +58,8 @@ Pass a third argument of type `xpp::Promise<void>` to choose when to stop. The [
 1. Calling `serve` moves the listener, router and optional shutdown promise into the operation. Pass an idle listener. A closed listener, an outstanding `accept()` or a first poll on the wrong loop yields an HTTP I/O error. Releasing the listener cancels a pending accept.
 2. The first poll installs the router on the bound port. The same task polls the shutdown signal. A signal that is already ready can shut down the service immediately.
 3. When the signal resolves, the server releases the port and closes idle connections. HTTP/1.1 finishes the admitted request and closes the connection. HTTP/2 sends GOAWAY and drains the admitted streams. A client can still finish an in-progress upload.
-4. The service returns `Ok` after the last HTTP connection closes, including any buffered writes. A streaming response can keep shutdown pending until its producer closes, the connection ends or the service is cancelled.
+4. The server initiates a 1001 close on upgraded WebSockets. A pending route that attempts an upgrade during the drain receives HTTP 503. Streaming responses marked with `Response::builder().end_on_shutdown()` finish at shutdown. [SSE channels](sse.md#publishing-to-a-live-response) set this flag automatically. Ordinary response streams can keep the drain pending until their producers close.
+5. The service returns `Ok` after the last HTTP connection closes, buffered writes finish and WebSocket sessions exit. Each WebSocket has its own close deadline. Use [`timeout`](../promise/timers.md) around the service for an overall deadline.
 
 Dropping the service promise directly closes its listener and connections. This also applies before the first poll and when the operation loses a `race`. A shutdown signal that throws propagates the exception and cancels the service. A closed stream wakes its pending handler or response writer for cancellation on the owner loop. While the service is alive, a suspended handler gets a final poll to observe an interrupted upload. Once the service is cancelled, pending handlers release their operations on the next poll.
 
@@ -251,18 +252,32 @@ uint16_t port = server.port();
 
 Call `serve()` once on that loop. It binds and listens immediately. Port zero requests a kernel-assigned port, available through `port()` after successful startup. A failed or repeated listen produces an error in the returned `xpp::Promise<xpp::http::Result<void>>`. A successful call leaves that promise pending while the loop processes connections.
 
-The `Server` owns the listener and active connections. The `running` promise from this example observes a stop notification. At a synchronous entry point, after the client has finished, complete that notification and check its result.
+The `Server` owns the listener and active connections. To [drain](#graceful-shutdown) an active server, call `shutdown()` on its loop. In `main()`, check the immediate result and await the original `serve()` promise for completion.
 
 ```cpp
-server.stop();
-auto stopped = running.await();
+if (!server.shutdown()) return 1;
+return running.await() ? 0 : 1;
 ```
 
-`stop()` signals the waiter once. The listener can still accept requests while the server lives and its loop runs. Destroying the server closes the listener and active connections and also signals any outstanding waiter. It can interrupt a response. A handler already running may finish later, at which point the server discards the response to a closed stream. If the owner loop shuts down first, a pending notification rejects with `xpp::TaskCancelled`.
+Call `shutdown()` once while `serve()` is active. A call before startup, after the stop notification or during an existing shutdown returns an I/O error. `stop()` signals the waiter immediately. The listener can still accept requests while the server lives and its loop runs. Destroying the server closes the listener and active connections and signals any outstanding waiter. It can interrupt a response. A handler already running may finish later, at which point the server discards the response to a closed stream. If the owner loop shuts down first, a pending notification rejects with `xpp::TaskCancelled`.
+
+For a TLS listener, move a [server configuration](../net/tls.md) into the builder. This example presents a server certificate and allows clients to connect without a client certificate. Clients verify the server certificate using their configured trust roots.
+
+```cpp
+auto tls = xpp::net::TlsConfig::server("cert.pem", "key.pem").with_skip_verify(true);
+auto secure = xpp::http::Server::builder()
+    .bind("127.0.0.1", 0)
+    .tls(std::move(tls))
+    .route("GET /health", [](xpp::http::Request) { return xpp::http::Response::ok("ok"); })
+    .build().unwrap();
+auto serving = secure.serve();
+```
 
 ## Related
 
 - [Body](body.md)
 - [Client](client.md)
+- [WebSockets](websocket.md)
+- [Server-sent events](sse.md)
 - [Executors and tasks](../promise/executor.md)
 - [libx HTTP Server (C API)](../../libx/http/server.md)

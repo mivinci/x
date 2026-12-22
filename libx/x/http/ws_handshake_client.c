@@ -71,15 +71,12 @@ int xWsClientBuildUpgradeRequest(xIOBuffer *io, const xUrl *url, const char *hea
     path_len = url->path_len;
   }
 
-  /* Build Host header value */
+  /* xUrl strips the brackets needed around an IPv6 literal in Host. */
   char host_buf[512];
-  int  host_len;
-  if (url->port && url->port_len > 0) {
-    host_len = snprintf(host_buf, sizeof(host_buf), "%.*s:%.*s", (int)url->host_len, url->host,
-                        (int)url->port_len, url->port);
-  } else {
-    host_len = snprintf(host_buf, sizeof(host_buf), "%.*s", (int)url->host_len, url->host);
-  }
+  int  ipv6     = memchr(url->host, ':', url->host_len) != NULL;
+  int  host_len = snprintf(host_buf, sizeof(host_buf), "%s%.*s%s%s%.*s", ipv6 ? "[" : "",
+                           (int)url->host_len, url->host, ipv6 ? "]" : "", url->port_len ? ":" : "",
+                           (int)url->port_len, url->port ? url->port : "");
   if (host_len < 0 || (size_t)host_len >= sizeof(host_buf)) return -1;
 
   /* Build the full request */

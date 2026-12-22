@@ -117,8 +117,12 @@ graph LR
 | --- | --- | --- |
 | `xTcpConnect` | `xErrno xTcpConnect(const char *host, uint16_t port, const xTcpConnectConf *conf, xTcpConnectFunc callback, void *arg)` | Initiate async TCP connection |
 | `xTcpConnectManaged` | `xErrno xTcpConnectManaged(const char *host, uint16_t port, const xTcpConnectConf *conf, xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg)` | Initiate async connection with shutdown cleanup |
+| `xTcpConnectStart` | `xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *conf, xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg, xTcpConnectOp *out)` | Start a managed connection and return a cancellation handle |
+| `xTcpConnectCancel` | `void xTcpConnectCancel(xTcpConnectOp op)` | Cancel a pending operation on its owner loop |
 
 `xTcpConnect()` is `xTcpConnectManaged()` with `on_cancel = NULL`. Both require the owning loop to be current (`xEventLoopEnter(loop)`).
+
+Use `xTcpConnectStart` to cancel during DNS, TCP or TLS setup. On successful submission, the handle in `*out` is valid until entry to the completion or cancellation callback. Clear any stored handle at that point. Explicit cancellation releases the operation and calls `on_cancel(arg)` synchronously when provided. Loop destruction uses the same cancellation path. Each accepted request runs at most one callback. The completion callback owns any connected socket it receives.
 
 #### xTcpConnectConf Fields
 
