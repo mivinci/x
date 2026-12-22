@@ -225,6 +225,7 @@ static size_t sse_write_callback(char *ptr, size_t size, size_t nmemb, void *use
   struct xSseReq_ *req   = (struct xSseReq_ *)userdata;
   size_t           total = size * nmemb;
 
+  if (!xHttpProtocolMatches(&req->base)) return 0;
   int r = sse_parser_feed(&req->parser, ptr, total, req->on_event, req->base.arg);
   if (r != 0) {
     /* User requested close — return 0 to signal error to curl */
@@ -280,7 +281,8 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
   req->on_done     = on_done;
   sse_parser_init(&req->parser);
 
-  CURL *easy = curl_easy_init();
+  xErrno rc   = xErrno_SysError;
+  CURL  *easy = curl_easy_init();
   if (!easy) goto fail;
   req->base.easy = easy;
 
@@ -352,9 +354,6 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
   curl_easy_setopt(easy, CURLOPT_HTTPHEADER, req->sse_headers);
   curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, sse_write_callback);
   curl_easy_setopt(easy, CURLOPT_WRITEDATA, req);
-  curl_easy_setopt(easy, CURLOPT_PRIVATE, &req->base);
-  curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, req->base.errbuf);
-  curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
 
   /* HTTP 4xx/5xx must not be handed to the SSE parser as if it were
    * event data — the body will be a JSON/HTML error page that the
@@ -364,26 +363,8 @@ xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSs
    * with CURLE_HTTP_RETURNED_ERROR so on_done surfaces a real error. */
   curl_easy_setopt(easy, CURLOPT_FAILONERROR, 1L);
 
-  xHttpApplyVersion(&req->base, config->http_version);
-
-  /* Apply TLS configuration */
-  if (c->tls_skip_verify) {
-    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 0L);
-  }
-  if (c->tls_ca) curl_easy_setopt(easy, CURLOPT_CAINFO, c->tls_ca);
-  if (c->tls_cert) curl_easy_setopt(easy, CURLOPT_SSLCERT, c->tls_cert);
-  if (c->tls_key) curl_easy_setopt(easy, CURLOPT_SSLKEY, c->tls_key);
-  if (c->tls_key_password) curl_easy_setopt(easy, CURLOPT_KEYPASSWD, c->tls_key_password);
-
-  CURLMcode mc = curl_multi_add_handle(c->multi, easy);
-  if (mc != CURLM_OK) goto fail_easy;
-
-  /* Track alongside ordinary requests for completion and client cleanup. */
-  req->base.next = c->reqs;
-  c->reqs        = &req->base;
-
-  return xErrno_Ok;
+  rc = xHttpSubmitTransfer(&req->base, config);
+  if (rc == xErrno_Ok) return rc;
 
 fail_easy:
   curl_easy_cleanup(easy);
@@ -393,5 +374,5 @@ fail:
   if (req->sse_headers) curl_slist_free_all(req->sse_headers);
   sse_parser_free(&req->parser);
   free(req);
-  return xErrno_SysError;
+  return rc;
 }

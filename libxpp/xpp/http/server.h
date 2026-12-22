@@ -5,8 +5,8 @@
  *
  * server.h - xpp::http::serve, Server and ServerBuilder.
  *
- * Asynchronous HTTP/1.1 + HTTP/2 server wrapping libx's xHttpServer
- * (llhttp/nghttp2 + xEventLoop). Handlers are async-first: a route
+ * Asynchronous HTTP/1.1, HTTP/2 and optional HTTP/3 server wrapping
+ * libx's xHttpServer. Handlers are async-first: a route
  * handler receives an `xpp::http::Request` (reusing the client Request
  * type — hyper style) and returns `Response`, `Result<Response>`, or
  * `Promise<Result<Response>>`; the last lets the handler `co_await`
@@ -151,10 +151,12 @@ public:
   xEventLoop                            m_loop   = nullptr;
   Vec<char>                             m_host;
   uint16_t                              m_port            = 0;
+  uint16_t                              m_bound_port      = 0;
   uint64_t                              m_idle_timeout_ms = 60000;
   Router                                m_router; ///< all routing + middleware
   xHttpRouteInfo                        m_route = {};
   Option<net::TlsConfig>                m_tls;
+  bool                                  m_http3  = false;
   Arc<ServerLifetime>                   lifetime = Arc<ServerLifetime>::make();
 };
 
@@ -326,7 +328,9 @@ inline Result<Request> make_request(xHttpCtx *ctx) {
   builder.url(ctx->url ? ctx->url : "/");
   if (!parse_header_lines(builder, ctx->headers, ctx->headers_len))
     return err(Error(Error::Kind::Protocol, String::from_utf8("invalid request header").unwrap()));
-  return builder.body();
+  auto request = builder.body();
+  if (request) request.unwrap().m_version = negotiated_version(ctx->http_version);
+  return request;
 }
 
 inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
@@ -532,6 +536,11 @@ public:
 
   static ServerBuilder builder();
 
+  /// Availability of the QUIC and HTTP/3 server backend in xhttp.
+  static bool supports_http3() noexcept {
+    return xHttpServerSupportsHttp3() != 0;
+  }
+
   /**
    * @brief Start listening (synchronously) and return a Promise that
    * resolves after `shutdown()` drains, `stop()` signals or the server is destroyed.
@@ -543,11 +552,15 @@ public:
   Promise<Result<void>> serve() {
     if (!m_impl || !m_impl->m_server) return xpp::resolve(Result<void>(xpp::err, err_listen()));
     auto  &impl = *m_impl;
-    xErrno rc   = impl.m_tls ? xHttpServerListenTls(impl.m_server, impl.m_host.data(), impl.m_port,
-                                                    impl.m_tls.unwrap().raw())
-                             : xHttpServerListen(impl.m_server, impl.m_host.data(), impl.m_port);
+    xErrno rc;
+    if (impl.m_tls) {
+      auto listen = impl.m_http3 ? xHttpServerListenHttp3 : xHttpServerListenTls;
+      rc = listen(impl.m_server, impl.m_host.data(), impl.m_port, impl.m_tls.unwrap().raw());
+    } else {
+      rc = xHttpServerListen(impl.m_server, impl.m_host.data(), impl.m_port);
+    }
     if (rc != xErrno_Ok) return xpp::resolve(Result<void>(xpp::err, err_listen()));
-    m_impl->m_port = xHttpServerPort(m_impl->m_server);
+    impl.m_bound_port = xHttpServerPort(impl.m_server);
     auto pr = xpp::_::manual_promise<Result<void>>(&xpp::_::LoopState::get(EventLoop::current()));
     m_impl->lifetime->stop_resolver = xpp::some(std::move(pr.second));
     return std::move(pr.first);
@@ -568,9 +581,9 @@ public:
     return Result<void>(ok);
   }
 
-  /** @brief The actual bound port (after serve(); bind(0) supported). */
+  /** @brief Port from the last successful serve(), or zero before binding. */
   uint16_t port() const noexcept {
-    return m_impl ? m_impl->m_port : 0;
+    return m_impl ? m_impl->m_bound_port : 0;
   }
 
 private:
@@ -641,6 +654,12 @@ public:
     return *this;
   }
 
+  /// Serve HTTP/3 over UDP on the HTTPS port and advertise it on TCP.
+  ServerBuilder &http3(bool enabled = true) noexcept {
+    m_http3 = enabled;
+    return *this;
+  }
+
   /** @brief Connection idle timeout in ms (0 selects the 60000 ms default). */
   ServerBuilder &idle_timeout(uint64_t ms) {
     m_idle_timeout_ms = ms;
@@ -654,6 +673,16 @@ public:
   Result<Server> build() {
     if (m_host.empty())
       return err(Error(Error::Kind::Io, String::from_utf8("missing listen address").unwrap()));
+    if (m_http3) {
+      if (!Server::supports_http3())
+        return err(Error(Error::Kind::Protocol,
+                         String::from_utf8("HTTP/3 server support is disabled").unwrap()));
+      if (!m_tls || !m_tls.unwrap().cert() || !m_tls.unwrap().key() ||
+          !net::TlsContext(m_tls.unwrap()))
+        return err(
+          Error(Error::Kind::Protocol,
+                String::from_utf8("HTTP/3 requires a valid TLS certificate and key").unwrap()));
+    }
     auto impl               = Own<_::ServerImpl>(new _::ServerImpl());
     impl->m_host            = m_host;
     impl->m_port            = m_port;
@@ -661,6 +690,7 @@ public:
 
     impl->m_router = std::move(m_router);
     impl->m_tls    = std::move(m_tls);
+    impl->m_http3  = m_http3;
     if (impl->open() != xErrno_Ok) {
       return Result<Server>(
         xpp::err, Error(Error::Kind::Io, String::from_utf8("xHttpServerCreate failed").unwrap()));
@@ -675,6 +705,7 @@ private:
   uint64_t m_idle_timeout_ms = 60000;
   Router   m_router;
   Option<net::TlsConfig> m_tls;
+  bool                   m_http3 = false;
 };
 
 inline ServerBuilder Server::builder() {

@@ -2,7 +2,7 @@
 
 2026-12-22 已确认先建设可独立使用的 `xquic` 和 `xpp::quic`，再把 HTTP/3 作为第一个上层协议。
 第一阶段已实现 [QUIC v1 传输](../docs/libx/quic.md) 和 [C++ 异步接口](../docs/libxpp/quic.md)。
-下一阶段接入 HTTP/3 服务端和客户端。下文的 HTTP/3 接口与开关仍为草案。
+第二阶段已接入 [HTTP/3 服务端](../docs/libx/http/server.md#http3) 和 [客户端](../docs/libxpp/http/client.md#http3)，提供[同端口示例](../libxpp/examples/http3.cpp)。
 
 ## 依赖与边界
 
@@ -17,7 +17,7 @@ QUIC 会话可独立承载自定义 ALPN、双向流和单向流。一个只用 
 | `xhttp` 服务端 | 在 `xquic` 上用 nghttp3 实现 H3 控制流、SETTINGS、QPACK、请求和响应，复用现有 HTTP 分派。 |
 | `xpp::http` | 在已有 ServerBuilder 和 ClientBuilder 上选择协议。客户端首版沿用 libcurl。 |
 
-`X_QUIC` 默认关闭。计划用 `X_HTTP3` 显式开启 H3 服务端。服务端 H3 依赖 QUIC，QUIC 可单独开启。
+`X_QUIC` 默认关闭。`X_HTTP3` 默认关闭，开启时需要 nghttp3 1.12 及以上版本和 TCP TLS 后端。服务端 H3 依赖 QUIC，QUIC 可单独开启。
 CMake 对显式请求的功能做编译和链接探测，缺依赖时报告具体组件。常规 TCP/TLS 后端继续由
 `X_TLS_BACKEND` 选择。首个 QUIC 后端单独探测 OpenSSL 与 ngtcp2 的适配库，复用证书、密钥、
 信任根和验证策略，另建 QUIC TLS 会话。C 公开头只暴露项目类型，保留替换后端的空间。
@@ -75,7 +75,7 @@ CMake 对显式请求的功能做编译和链接探测，缺依赖时报告具�
 
 ## HTTP/3 服务端
 
-拟议入口沿用 [ServerBuilder](../libxpp/xpp/http/server.h)。调用方在已有的 `xpp::WaitScope` 中运行。
+服务端入口沿用 [ServerBuilder](../libxpp/xpp/http/server.h)。调用方在已有的 `xpp::WaitScope` 中运行。
 
 ```cpp
 xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router router) {
@@ -105,8 +105,8 @@ xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router r
 
 ## HTTP 客户端
 
-扩展 [xHttpVersion](../libx/x/http/client.h)、[libcurl 选项映射](../libx/x/http/client_private.h)
-和 [ClientBuilder](../libxpp/xpp/http/client.h)，保留请求级配置优先于客户端默认值的规则。
+[xHttpVersion](../libx/x/http/client.h)、[libcurl 选项映射](../libx/x/http/client.c)
+和 [ClientBuilder](../libxpp/xpp/http/client.h) 均遵循请求级配置优先于客户端默认值的规则。
 
 | 策略 | 行为 |
 | --- | --- |
@@ -117,7 +117,7 @@ xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router r
 严格模式在发送前隔离低版本连接的复用，逐跳检查重定向策略，交付响应前核实实际协议。
 覆盖已经预热的 H1/H2 连接池和一次性流式上传，防止应用层重发已消费的请求体。
 
-## 实施顺序与验收
+## 验收范围
 
 1. **独立 QUIC**。先跑真实客户端与服务端握手和自定义 ALPN 回显。验证不受信证书、
    主机名错误、ALPN 不匹配、同端点多连接、双向与单向流、FIN、重置和空闲超时。
@@ -132,6 +132,10 @@ xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router r
 QUIC 已验证自定义 ALPN、多流回显、双向证书认证，以及与 aioquic 客户端和服务端的互通。
 UDP 代理覆盖了首包丢失、周期性丢包、重排与延迟。aioquic 对端启用 20 毫秒 ACK 定时器时，
 双向互通均验证了负载内容、FIN 和发送缓冲上限。
+HTTP/3 已用 curl 和 aioquic 验证流式传输、并发请求和取消，并在 Edge 上验证从 H2 通过 Alt-Svc 切换到 H3。服务端保留独立的原始 QUIC 对端测试，覆盖首个请求流 0、QPACK 解阻、背压和 GOAWAY。
+
+## 后续触发条件
+
 当应用确有低延迟恢复需求并定义了重放策略时再评估 0-RTT。有网络切换需求时评估主动迁移，
 有不可靠消息或浏览器双向会话需求时评估 QUIC DATAGRAM 与 WebTransport。原生 H3 客户端
 留待 libcurl 无法满足连接复用或流控需求时再评估。

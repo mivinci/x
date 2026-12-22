@@ -18,6 +18,7 @@ include(cmake/Functions.cmake)
 option(X_BUILD_STATIC     "Build libx as static libraries"           OFF)
 option(X_BUILD_TESTS      "Build libx tests"                          ON)
 option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
+option(X_HTTP3            "Serve HTTP/3 over the QUIC transport"      OFF)
 
 # X_BUILD_SHARED: When ON, enables symbol-visibility control (POSIX
 # -fvisibility=hidden) and Windows dllexport/dllimport machinery.
@@ -28,6 +29,12 @@ option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
 option(X_BUILD_SHARED     "Build with explicit symbol export (shared-lib ABI)" OFF)
 
 set(X_TLS_BACKEND "auto" CACHE STRING "TLS backend: auto, openssl, mbedtls, none")
+if(X_HTTP3 AND NOT X_QUIC)
+  message(FATAL_ERROR "X_HTTP3 requires the standalone QUIC transport. Configure with -DX_QUIC=ON.")
+endif()
+if(X_HTTP3 AND X_TLS_BACKEND STREQUAL "none")
+  message(FATAL_ERROR "X_HTTP3 requires an HTTPS listener. Select a TCP TLS backend with X_TLS_BACKEND.")
+endif()
 set(X_DEBUG_LEVEL 0 CACHE STRING "Debug logging level (0-3, higher means more verbose)")
 
 if(X_BUILD_STATIC)

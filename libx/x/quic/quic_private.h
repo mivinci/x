@@ -122,6 +122,7 @@ struct xQuicStream_ {
   xQuicError read_error;
   xQuicError write_error;
   xIOBuffer  rx;
+  size_t     uncredited; /**< Bytes held by a parser after advancing rx. */
   QuicWrite *head;
   QuicWrite *tail;
   QuicWrite *unsent;

@@ -22,6 +22,7 @@ TEST(HttpResponseTest, DefaultConstructorIsOkEmpty) {
   EXPECT_EQ(r.headers().size(), 0u);
   EXPECT_FALSE(r.has_body());
   EXPECT_TRUE(r.url().is_none());
+  EXPECT_EQ(r.version(), Version::Unknown);
 }
 
 /* ───────────────────────────────────────────────────────────────────

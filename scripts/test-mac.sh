@@ -33,7 +33,7 @@ fi
 OPENSSL_ROOT=$(brew --prefix openssl 2>/dev/null || echo "")
 MBEDTLS_ROOT=$(brew --prefix mbedtls 2>/dev/null || echo "")
 
-CMAKE_EXTRA_FLAGS=("-DX_QUIC=${X_QUIC:-OFF}")
+CMAKE_EXTRA_FLAGS=("-DX_QUIC=${X_QUIC:-OFF}" "-DX_HTTP3=${X_HTTP3:-OFF}")
 if [[ -n "$OPENSSL_ROOT" ]]; then
   CMAKE_EXTRA_FLAGS+=("-DOPENSSL_ROOT_DIR=$OPENSSL_ROOT")
 fi

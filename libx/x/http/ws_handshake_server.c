@@ -112,7 +112,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   if (!stream) return xErrno_InvalidArg;
   struct xHttpConn_ *conn = stream->conn;
   if (conn->closed || stream->writer.sent || stream->writer.streaming) return xErrno_InvalidState;
-  if (stream->stream_id) {
+  if (conn->proto.version != xHttpVersion_H1) {
     xHttpCtxSetStatus(ctx, 400);
     xHttpCtxSend(ctx, NULL, 0);
     return xErrno_NotSupported;

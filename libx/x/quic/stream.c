@@ -149,8 +149,9 @@ static int stream_acked(ngtcp2_conn *quic, int64_t id, uint64_t offset, uint64_t
 /* ngtcp2 returns credit for bytes never delivered to stream_data. We own
  * only the bytes already delivered and still waiting for the application. */
 static void discard_received(xQuicStream s) {
-  size_t unread = xIOBufferLen(&s->rx);
+  size_t unread = xIOBufferLen(&s->rx) + s->uncredited;
   if (unread && s->conn->quic) ngtcp2_conn_extend_max_offset(s->conn->quic, unread);
+  s->uncredited = 0;
   xIOBufferReset(&s->rx);
 }
 
@@ -348,11 +349,18 @@ static void consumed(xQuicStream s, size_t len) {
 }
 
 xErrno xQuicStreamConsume(xQuicStream s, size_t len) {
+  return xQuicStreamAdvance(s, len, len);
+}
+
+xErrno xQuicStreamAdvance(xQuicStream s, size_t len, size_t credit) {
   xErrno err = check_stream(s, true);
-  if (err || !len) return err;
-  if (len > xIOBufferLen(&s->rx)) return xErrno_InvalidArg;
-  xIOBufferConsume(&s->rx, len);
-  consumed(s, len);
+  if (err) return err;
+  if (len > xIOBufferLen(&s->rx) || len > SIZE_MAX - s->uncredited || credit > s->uncredited + len)
+    return xErrno_InvalidArg;
+  s->uncredited += len;
+  s->uncredited -= credit;
+  if (len) xIOBufferConsume(&s->rx, len);
+  if (credit) consumed(s, credit);
   return xErrno_Ok;
 }
 

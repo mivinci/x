@@ -124,6 +124,14 @@ XCAPI(xErrno) xQuicStreamRead(xQuicStream stream, void *dst, size_t len, size_t 
 /** Borrow one contiguous prefix until the next read, consume, stop or loop step. */
 XCAPI(xErrno) xQuicStreamPeek(xQuicStream stream, const uint8_t **data, size_t *len);
 XCAPI(xErrno) xQuicStreamConsume(xQuicStream stream, size_t len);
+/**
+ * Advance a protocol parser by len buffered bytes and return credit for
+ * consumed bytes. Credit may cover this prefix and any previously advanced
+ * bytes that are still outstanding. Pass len = 0 to release deferred credit.
+ * Invalid counts leave both the buffer and the receive window unchanged.
+ * Stopping or dropping the receiver returns outstanding connection credit.
+ */
+XCAPI(xErrno) xQuicStreamAdvance(xQuicStream stream, size_t len, size_t consumed);
 
 /** Copy up to len bytes. The caller can immediately reuse its buffer.
  * For nonempty requests, xErrno_Again means both no acceptance and no space. */

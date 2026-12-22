@@ -27,6 +27,25 @@
 XDEF_HANDLE(xHttpClient);
 
 /**
+ * @brief HTTP version preference for requests.
+ *
+ * Controls which HTTP protocol version libcurl will use.
+ * Zero-initialized structs default to xHttpVersion_Default.
+ */
+XDEF_ENUM(xHttpVersion){
+  xHttpVersion_Default = 0, /**< Inherit the client or libcurl default        */
+  xHttpVersion_H1      = 1, /**< Force HTTP/1.1                              */
+  xHttpVersion_H2      = 2, /**< Request HTTP/2 with fallback to HTTP/1.1     */
+  xHttpVersion_H2TLS   = 3, /**< Try HTTP/2 over TLS, use HTTP/1.1 for HTTP  */
+  xHttpVersion_H2C     = 4, /**< HTTP/2 cleartext (Prior Knowledge)           */
+  xHttpVersion_H3      = 5, /**< Prefer HTTP/3 on HTTPS, allow fallback. */
+  xHttpVersion_H3Only  = 6, /**< Require HTTPS and HTTP/3 on every hop. */
+};
+
+/** Whether the compiled headers and runtime libcurl support strict HTTP/3. */
+XCAPI(int) xHttpClientSupportsHttp3(void);
+
+/**
  * @brief Per-request context shared between the client and the user callbacks.
  *
  * Built by the library and passed to @ref xHttpInitFunc (after response headers
@@ -38,15 +57,16 @@ XDEF_HANDLE(xHttpClient);
  * @ref xHttpDataFunc, or discarded if @ref xHttpRequestConf.on_data is NULL.
  */
 XDEF_STRUCT(xHttpCtx) {
-  const char *method;      /**< Request method (client: NULL)                */
-  const char *url;         /**< Effective URL after redirects (client side);
-                                NULL if not yet known. server: matched route */
-  long        status_code; /**< HTTP status code (e.g. 200), 0 on failure    */
-  int         curl_code;   /**< CURLcode (0 = CURLE_OK on success)           */
-  const char *curl_error;  /**< Human-readable curl error, or NULL           */
-  const char *headers;     /**< Raw response headers (NUL-terminated)        */
-  size_t      headers_len; /**< Length of @p headers in bytes                */
-  void       *internal_;   /**< Internal use (server-side; client: NULL)     */
+  const char *method;        /**< Request method (client: NULL)                */
+  const char *url;           /**< Effective URL after redirects (client side);
+                                  NULL if not yet known. server: matched route */
+  long         status_code;  /**< HTTP status code (e.g. 200), 0 on failure    */
+  int          curl_code;    /**< CURLcode (0 = CURLE_OK on success)           */
+  const char  *curl_error;   /**< Human-readable curl error, or NULL           */
+  const char  *headers;      /**< Raw response headers (NUL-terminated)        */
+  size_t       headers_len;  /**< Length of @p headers in bytes                */
+  void        *internal_;    /**< Internal use (server-side; client: NULL)     */
+  xHttpVersion http_version; /**< Actual H1, H2 or H3, Default if unknown. */
 };
 
 /**
@@ -111,20 +131,6 @@ typedef size_t (*xHttpReadFunc)(char *buf, size_t bufsize, void *arg);
 XDEF_ENUM(xHttpMethod){
   xHttpMethod_GET = 0,   xHttpMethod_POST = 1, xHttpMethod_PUT = 2,     xHttpMethod_DELETE = 3,
   xHttpMethod_PATCH = 4, xHttpMethod_HEAD = 5, xHttpMethod_OPTIONS = 6, xHttpMethod_TRACE = 7,
-};
-
-/**
- * @brief HTTP version preference for requests.
- *
- * Controls which HTTP protocol version libcurl will use.
- * Zero-initialized structs default to xHttpVersion_Default.
- */
-XDEF_ENUM(xHttpVersion){
-  xHttpVersion_Default = 0, /**< Inherit the client or libcurl default        */
-  xHttpVersion_H1      = 1, /**< Force HTTP/1.1                              */
-  xHttpVersion_H2      = 2, /**< Request HTTP/2 with fallback to HTTP/1.1     */
-  xHttpVersion_H2TLS   = 3, /**< Try HTTP/2 over TLS, use HTTP/1.1 for HTTP  */
-  xHttpVersion_H2C     = 4, /**< HTTP/2 cleartext (Prior Knowledge)           */
 };
 
 /**

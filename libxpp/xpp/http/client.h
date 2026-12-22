@@ -112,6 +112,11 @@ public:
   /** @brief Entry point for fluent construction. */
   static ClientBuilder builder();
 
+  /// Strict HTTP/3 capability of the linked libcurl and its compile-time API.
+  static bool supports_http3() noexcept {
+    return xHttpClientSupportsHttp3() != 0;
+  }
+
   /// Whether the client can submit requests on the current event loop.
   bool is_active() const noexcept {
     return m_client && m_client->handle && m_client->loop == xEventLoopCurrent();
@@ -356,6 +361,18 @@ public:
   /** @brief Force HTTP/2 with prior knowledge (no ALPN). */
   ClientBuilder &http2_prior_knowledge() {
     m_http_version = xHttpVersion_H2C;
+    return *this;
+  }
+
+  /// Prefer HTTP/3 for HTTPS, allowing fallback to HTTP/2 or HTTP/1.1.
+  ClientBuilder &http3() {
+    m_http_version = xHttpVersion_H3;
+    return *this;
+  }
+
+  /// Require HTTP/3. Requests can override this with http1_only().
+  ClientBuilder &http3_only() {
+    m_http_version = xHttpVersion_H3Only;
     return *this;
   }
 
@@ -650,6 +667,9 @@ inline Error error_from_curl(int curl_code, long status_code, const char *curl_e
   }
 
   switch (curl_code) {
+  case 1:  // CURLE_UNSUPPORTED_PROTOCOL
+  case 95: // CURLE_HTTP3
+    return Error(Error::Kind::Protocol, std::move(msg));
   case 3:
     return Error(Error::Kind::InvalidUrl, std::move(msg));
   case 6:
@@ -667,6 +687,7 @@ inline Error error_from_curl(int curl_code, long status_code, const char *curl_e
   case 64:
     return Error(Error::Kind::Tls, std::move(msg));
   case 5:
+  case 96: // CURLE_QUIC_CONNECT_ERROR
     return Error(Error::Kind::Connect, std::move(msg));
   case 23: // CURLE_WRITE_ERROR
     return Error(Error::Kind::Body, String::from_utf8("response body delivery failed").unwrap());
@@ -702,7 +723,9 @@ inline Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status
   }
   if (!parse_raw_headers(builder, ctx.headers, ctx.headers_len))
     return err(Error(Error::Kind::Protocol, String::from_utf8("invalid response header").unwrap()));
-  return ok(builder.body());
+  auto response      = builder.body();
+  response.m_version = negotiated_version(ctx.http_version);
+  return ok(std::move(response));
 }
 
 inline int on_response_cb(xHttpCtx *ctx, void *arg) {
@@ -894,12 +917,13 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   xHttpRequestConf conf = {};
   conf.method           = method;
   conf.url              = url;
+  conf.http_version     = req.m_preference;
   conf.headers          = fields.data();
   conf.on_response      = _::on_response_cb;
   conf.on_data          = _::on_data_cb;
   conf.on_done          = _::on_done_cb;
 
-  // Unknown-length uploads use HTTP/1.1 chunking or HTTP/2 DATA frames.
+  // Unknown-length uploads use HTTP/1.1 chunking or HTTP/2 and HTTP/3 DATA frames.
   // The adapter owns the source. Neither the driver nor the send promise
   // keeps a completed transfer alive.
   if (req_body.is_channel()) {
@@ -917,8 +941,15 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
   xErrno rc = xHttpClientDo(m_client->handle, &conf, adapter.get());
 
   if (rc != xErrno_Ok) {
-    return xpp::resolve(http::Result<Response>(
-      xpp::err, Error(Error::Kind::Io, String::from_utf8("xHttpClientDo failed").unwrap())));
+    auto        kind    = Error::Kind::Io;
+    const char *message = "xHttpClientDo failed";
+    if (rc == xErrno_NotSupported || rc == xErrno_InvalidArg) {
+      kind    = Error::Kind::Protocol;
+      message = rc == xErrno_NotSupported ? "HTTP version unavailable in libcurl"
+                                          : "invalid HTTP version or URL scheme";
+    }
+    return xpp::resolve(
+      http::Result<Response>(xpp::err, Error(kind, String::from_utf8(message).unwrap())));
   }
 
   adapter.release(); // on_done now owns the request.

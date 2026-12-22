@@ -75,7 +75,7 @@ jobs:
         run: |
           brew install googletest llhttp nghttp2 openssl mbedtls libusrsctp curl
           if [[ "${{ matrix.tls }}" == openssl ]]; then
-            brew install libngtcp2 pkgconf
+            brew install libngtcp2 libnghttp3 pkgconf
           fi
 
       # ── Detect test scope ───────────────────────────────────────────
@@ -151,6 +151,7 @@ jobs:
           CTEST_ARGS: ${{ steps.scope-cxx.outputs.filter }}
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
           X_QUIC: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
+          X_HTTP3: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
 
         run: |
           rm -f build/CMakeCache.txt
@@ -169,15 +170,18 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git cmake ninja-build g++ pkgconf openssl libssl-dev \
             libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev libusrsctp-dev \
-            libnghttp2-dev libllhttp-dev libcurl4-openssl-dev zlib1g-dev
+            libnghttp2-dev libnghttp3-dev libllhttp-dev libcurl4-openssl-dev zlib1g-dev
       - uses: actions/checkout@v4
-      - name: Build and test QUIC
+      - name: Build and test QUIC and HTTP/3
         run: |
-          cmake -B build -G Ninja -DX_QUIC=ON -DX_TLS_BACKEND=openssl \
+          cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
-          cmake --build build --target xquic_test quic_async_test xpp_quic_echo -j 3
-          ctest --test-dir build -R quic --output-on-failure --no-tests=error --timeout 120
+          cmake --build build --target xquic_test quic_async_test xpp_quic_echo \
+            xhttp_test http_http3_test xpp_http3 -j 3
+          ctest --test-dir build -R 'quic|http_http3_test' --output-on-failure --no-tests=error --timeout 120
+          build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
           ./scripts/check-exports.sh build/libx/x/quic/libxquic.so scripts/export-allowlist.txt
+          ./scripts/check-exports.sh build/libx/x/http/libxhttp.so scripts/export-allowlist.txt
 
   # ── ThreadSanitizer ───────────────────────────────────────────────────
   # TSan sees data races ASan cannot (order/protocol races in the sync
@@ -222,7 +226,7 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install googletest llhttp nghttp2 openssl libusrsctp curl libngtcp2 pkgconf
+          brew install googletest llhttp nghttp2 openssl libusrsctp curl libngtcp2 libnghttp3 pkgconf
 
       - name: Build & Test (Linux, TSan)
         if: runner.os == 'Linux'
@@ -234,6 +238,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           X_QUIC: 'ON'
+          X_HTTP3: 'ON'
         run: |
           rm -f build-tsan/CMakeCache.txt
           zsh scripts/test-mac.sh -t openssl -j $(sysctl -n hw.ncpu) -B build-tsan --tsan

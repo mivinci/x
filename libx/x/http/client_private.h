@@ -21,10 +21,17 @@
 
 /* ───────────────────── Per-socket context ───────────────────── */
 
+/* A multi handle owns both its connection cache and its wakeup timer. */
+XDEF_STRUCT(xHttpPool_) {
+  struct xHttpClient_ *owner;
+  CURLM               *multi;
+  xTimer               timer;
+};
+
 XDEF_STRUCT(xHttpSocketCtx_) {
-  xEventSource src;    /* event source handle from xEventAdd */
-  int          fd;     /* the socket file descriptor         */
-  void        *client; /* back-pointer to xHttpClient_       */
+  xEventSource src; /* event source handle from xEventAdd */
+  int          fd;  /* the socket file descriptor         */
+  xHttpPool_  *pool;
 };
 
 /* ───────────────────── Vtable for request polymorphism ───────────────── */
@@ -45,9 +52,10 @@ XDEF_STRUCT(xHttpReqVtable) {
 /* ───────────────────── Per-request context ───────────────────── */
 
 XDEF_STRUCT(xHttpReq_) {
-  const struct xHttpReqVtable *vt;                      /**< vtable for polymorphism      */
-  CURL                        *easy;                    /* curl easy handle            */
-  struct xHttpClient_         *client;                  /* back-pointer to client      */
+  const struct xHttpReqVtable *vt;     /**< vtable for polymorphism      */
+  CURL                        *easy;   /* curl easy handle            */
+  struct xHttpClient_         *client; /* back-pointer to client      */
+  xHttpPool_                  *pool;
   void                        *arg;                     /* user argument               */
   char                         errbuf[CURL_ERROR_SIZE]; /* curl error   */
 
@@ -62,9 +70,9 @@ XDEF_STRUCT(xHttpReq_) {
   char              *post_data;    /* copy of POST body (owned)           */
   struct curl_slist *req_headers;  /* custom request headers              */
   /* Backpressure pause (on_data returned > 0) */
-  xBuffer paused_buf;    /* single response chunk for redelivery */
-  int     paused;        /* non-zero while the transfer is paused */
-  int     upload_paused; /* on_read is waiting for input */
+  xBuffer paused_buf;                /* single response chunk for redelivery */
+  int     paused;                    /* non-zero while the transfer is paused */
+  int     upload_paused;             /* on_read is waiting for input */
   int     upload_eof_after_response; /* last read ended an upload after a response chunk */
 
   /* Read timeout (idle body detection) */
@@ -98,9 +106,9 @@ static inline size_t xHttpReadUpload(char *buf, size_t size, size_t nmemb, void 
 /* ───────────────────── Client internal structure ───────────────────── */
 
 XDEF_STRUCT(xHttpClient_) {
-  CURLM       *multi;          /* curl multi handle                   */
+  xHttpPool_   regular;
+  xHttpPool_   strict_h3;      /* Lazily initialized. Redirects share only H3 connections. */
   xEventLoop   loop;           /* the event loop we are bound to      */
-  xTimer       timer;          /* current curl timeout timer, or NULL */
   unsigned     dispatch_depth; /* callbacks using the multi handle */
   int          in_transfer;    /* curl is executing data callbacks */
   int          closing;        /* destroy after the last callback */
@@ -130,27 +138,8 @@ XDEF_STRUCT(xHttpClient_) {
   struct xHttpReq_ *reqs; /* linked list of in-flight requests   */
 };
 
-/* Resolve the protocol once before curl chooses upload framing. */
-static inline void xHttpApplyVersion(struct xHttpReq_ *req, xHttpVersion version) {
-  if (version == xHttpVersion_Default) version = req->client->http_ver;
-  long curl_version;
-  switch (version) {
-  case xHttpVersion_H1:
-    curl_version = CURL_HTTP_VERSION_1_1;
-    break;
-  case xHttpVersion_H2:
-    curl_version = CURL_HTTP_VERSION_2;
-    break;
-  case xHttpVersion_H2TLS:
-    curl_version = CURL_HTTP_VERSION_2TLS;
-    break;
-  case xHttpVersion_H2C:
-    curl_version = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
-    break;
-  default:
-    return;
-  }
-  curl_easy_setopt(req->easy, CURLOPT_HTTP_VERSION, curl_version);
-}
+/* Shared by ordinary HTTP requests and SSE. Takes ownership on success. */
+XCAPI_LOCAL(xErrno) xHttpSubmitTransfer(struct xHttpReq_ *req, const xHttpRequestConf *conf);
+XCAPI_LOCAL(int) xHttpProtocolMatches(struct xHttpReq_ *req);
 
 #endif /* XHTTP_CLIENT_PRIVATE_H */

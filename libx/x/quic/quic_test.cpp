@@ -503,6 +503,48 @@ TEST_F(QuicTest, SmallWindowsRetryRefWritesAckAndReturnConsumedCredit) {
   xQuicStreamDestroy(recv);
 }
 
+TEST_F(QuicTest, ParserDefersCreditAndReleasesItOnceAcrossStreams) {
+  xQuicOptions options          = {};
+  options.stream_receive_window = 64;
+  options.receive_window        = 64;
+  bind_server(&options);
+  bind_trusted_client();
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+
+  xQuicStream send = nullptr;
+  xQuicStream recv = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Bidi, &send), xErrno_Ok);
+  const std::string body(128, 'x');
+  ASSERT_TRUE(write_all(send, body.data(), body.size()));
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.server, xQuicDirection_Bidi, &recv) == xErrno_Ok; }));
+  const uint8_t *data = nullptr;
+  size_t         len  = 0;
+  ASSERT_TRUE(wait([&] { return xQuicStreamPeek(recv, &data, &len) == xErrno_Ok && len == 64; }));
+  EXPECT_EQ(xQuicStreamAdvance(recv, 65, 0), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicStreamAdvance(recv, 64, 65), xErrno_InvalidArg);
+  ASSERT_EQ(xQuicStreamAdvance(recv, 64, 4), xErrno_Ok);
+  EXPECT_EQ(xQuicStreamPeek(recv, &data, &len), xErrno_Again);
+  EXPECT_EQ(xQuicStreamAdvance(recv, 0, 61), xErrno_InvalidArg);
+  ASSERT_EQ(xQuicStreamAdvance(recv, 0, 60), xErrno_Ok);
+  EXPECT_EQ(xQuicStreamAdvance(recv, 0, 1), xErrno_InvalidArg);
+  ASSERT_TRUE(wait([&] { return xQuicStreamPeek(recv, &data, &len) == xErrno_Ok && len == 64; }));
+  ASSERT_EQ(xQuicStreamAdvance(recv, 64, 0), xErrno_Ok);
+  xQuicStreamDestroy(recv);
+  xQuicStreamDestroy(send);
+
+  // Dropping the parser returns its outstanding connection credit.
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &send), xErrno_Ok);
+  ASSERT_TRUE(write_all(send, "next", 4));
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.server, xQuicDirection_Uni, &recv) == xErrno_Ok; }));
+  EXPECT_EQ(read_exact(recv, 4), "next");
+  xQuicStreamDestroy(recv);
+  xQuicStreamDestroy(send);
+}
+
 TEST_F(QuicTest, SnapshotsAndCancelledHandshakesDoNotConsumeAdmissionSlots) {
   xQuicOptions options    = {};
   options.max_connections = 1;

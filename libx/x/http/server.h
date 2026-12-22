@@ -3,9 +3,9 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * server.h - Asynchronous HTTP/1.1 + HTTP/2 server powered by xEventLoop
+ * server.h - Asynchronous HTTP/1.1, HTTP/2 and HTTP/3 server
  *
- * Integrates llhttp (H1) / nghttp2 (H2) with xEventLoop to provide a
+ * Integrates llhttp, nghttp2 and optional nghttp3 with xEventLoop to provide a
  * single-threaded, non-blocking HTTP server. All callbacks are dispatched
  * on the event loop thread.
  */
@@ -141,7 +141,7 @@ typedef void (*xHttpDrainedFunc)(void *arg);
  * @brief Stop accepting and let admitted requests finish writing.
  *
  * Call once on the server loop. Closes idle connections, disables HTTP/1
- * reuse and sends HTTP/2 GOAWAY. The optional callback may run before this
+ * reuse and sends HTTP/2 and HTTP/3 GOAWAY. The optional callback may run before this
  * function returns. Destroying the server first cancels the callback and
  * closes active connections. Upgraded WebSockets live until destruction.
  */
@@ -206,7 +206,7 @@ XCAPI(const xHttpRouteInfo *) xHttpMuxResolve(void *router, xHttpCtx *ctx);
  *
  * Call inside a server on_data callback and return zero. A nonzero
  * callback return still rejects the upload with 413. HTTP/1 stops reading
- * the connection. HTTP/2 withholds flow-control credit for this stream
+ * the connection. HTTP/2 and HTTP/3 withhold flow-control credit for this stream
  * while continuing to process other streams. Bytes already in flight
  * may be combined into a single chunk on resume.
  */
@@ -259,7 +259,7 @@ XCAPI(xErrno) xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len);
  * Another write or end while waiting returns xErrno_Busy.
  *
  * HTTP/1.1 uses chunked framing and permits connection reuse. HTTP/1.0
- * closes after the response. HTTP/2 uses DATA frames.
+ * closes after the response. HTTP/2 and HTTP/3 use DATA frames.
  * Use it for every chunk of a response. Finish with xHttpCtxEndStream.
  */
 XCAPI(xErrno) xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHttpDoneFunc ready,
@@ -268,7 +268,7 @@ XCAPI(xErrno) xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHtt
 /**
  * @brief Terminate a failed streaming response without a successful EOF.
  *
- * Closes the HTTP/1 connection or resets only this HTTP/2 stream. This
+ * Closes the HTTP/1 connection or resets only this HTTP/2 or HTTP/3 stream. This
  * can invoke on_close synchronously. Stop using the context on success.
  */
 XCAPI(xErrno) xHttpCtxAbortStream(xHttpCtx *ctx);
@@ -318,5 +318,21 @@ typedef xTlsConf xHttpTlsServerConf;
  */
 XCAPI(xErrno) xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port,
                                    const xTlsConf *config);
+
+/** Whether this build includes the HTTP/3 server backend. */
+XCAPI(int) xHttpServerSupportsHttp3(void);
+
+/**
+ * Start HTTPS over TCP (HTTP/2 and HTTP/1.1) and QUIC (HTTP/3) together.
+ * Both listeners use the same IPv4 address, port and certificate. With port
+ * zero, TCP selects the port first. If either bind fails, both are rolled
+ * back. The HTTPS listener advertises HTTP/3 via Alt-Svc until shutdown.
+ * The server selects h2/http/1.1 on TCP and h3 on QUIC. Supplying a CA
+ * with skip_verify clear requires client certificates on both transports.
+ * The server may also have a separate plain HTTP listener. Requires X_HTTP3
+ * and X_QUIC at build time, otherwise returns xErrno_NotSupported.
+ */
+XCAPI(xErrno) xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t port,
+                                     const xTlsConf *config);
 
 #endif /* XHTTP_SERVER_H */
