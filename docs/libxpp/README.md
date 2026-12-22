@@ -66,20 +66,21 @@ Use synchronous `.await()` at the application entry point or directly in an inde
 
 ## Build the example applications
 
-From the repository root, select the C++ standard in a separate build directory. Each source provides a C++11 `.then()` implementation and a C++20 `co_await` implementation. The examples are explicit CMake targets.
+From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat server uses the same C++11 promise chains in both builds. The other examples also provide C++20 `co_await` implementations.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy
+cmake --build build11 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy
+cmake --build build20 --target xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat
 ```
 
-The programs live in `build11/libxpp/` and `build20/libxpp/`. Both servers bind to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
+The programs live in `build11/libxpp/` and `build20/libxpp/`. All three servers bind to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
 - `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
+- `xpp_chat [port]` serves a [chat page and WebSocket rooms](http/websocket.md#chat-rooms) on one port. Each connection drains a bounded broadcast subscription independently.
 - `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and sums [body chunks](http/body.md#reading-chunks) with `fold` for streaming responses. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 
@@ -164,6 +165,8 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
 - [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
 - [HTTP](http/) — Serve a router on a bound TCP listener, stream bodies and send client requests
+  - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages
+  - [Server-sent events](http/sse.md) — Stream events, reconnect and resume from a committed ID
 - [Panic](panic.md) — Assert macros
 - [Compiler Macros](compiler.md) — Attribute/deprecation helpers
 - [Opaque Handle Wrapper](handle.md) — RAII for `XDEF_HANDLE` typedefs

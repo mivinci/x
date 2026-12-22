@@ -134,7 +134,7 @@ XCAPI(xErrno) xHttpServerListen(xHttpServer server, const char *host, uint16_t p
  */
 XCAPI(xErrno) xHttpServerListenOn(xHttpServer server, xTcpListener listener);
 
-/** @brief Called once on the server loop after the last HTTP connection closes. */
+/** @brief Called once on the server loop when the requested drain completes. */
 typedef void (*xHttpDrainedFunc)(void *arg);
 
 /**
@@ -147,8 +147,13 @@ typedef void (*xHttpDrainedFunc)(void *arg);
  */
 XCAPI(xErrno) xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg);
 
+/** As xHttpServerShutdown, also send Going Away to upgraded WebSockets.
+ * The notification waits for their close handshakes or close deadlines.
+ * During this drain the server rejects new upgrades with HTTP 503. */
+XCAPI(xErrno) xHttpServerShutdownAll(xHttpServer server, xHttpDrainedFunc on_drained, void *arg);
+
 /**
- * @brief The actual bound port (useful after xHttpServerListen with port 0).
+ * @brief The bound primary port, or the TLS port on a TLS-only server.
  * @return The port in host byte order, or 0 if not listening.
  */
 XCAPI(uint16_t) xHttpServerPort(xHttpServer server);

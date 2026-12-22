@@ -49,7 +49,7 @@ typedef struct xWsDeflateCtx_ xWsDeflateCtx;
  * @param is_client  Non-zero for client side.
  * @return Context, or NULL on failure.
  */
-xWsDeflateCtx *xWsDeflateCreate(const xWsDeflateParams *params, int is_client);
+XCAPI(xWsDeflateCtx *) xWsDeflateCreate(const xWsDeflateParams *params, int is_client);
 
 /**
  * Destroy a deflate context and free zlib resources.
@@ -91,6 +91,27 @@ XCAPI(int) xWsDeflateCompress(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_l
  */
 XCAPI(int) xWsDeflateDecompress(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len, uint8_t **out,
                                 size_t *out_len);
+
+/**
+ * Decompress a message payload with an exact output limit.
+ *
+ * Same as xWsDeflateDecompress(), but fails as soon as the stream
+ * produces more than @p max_output bytes. The output is allocated
+ * incrementally and never grows beyond @p max_output, so compressed
+ * expansion is bounded during inflation. A limit of 0 permits only
+ * empty output.
+ *
+ * @param ctx         Deflate context.
+ * @param in          Compressed payload.
+ * @param in_len      Compressed length.
+ * @param out         Receives decompressed data (heap).
+ * @param out_len     Receives decompressed length.
+ * @param max_output  Maximum decompressed bytes; 0 permits only empty output.
+ * @return 0 on success, -2 when decompressed output exceeds @p max_output,
+ *         -1 on another error.
+ */
+XCAPI(int) xWsDeflateDecompressLimited(xWsDeflateCtx *ctx, const uint8_t *in, size_t in_len,
+                                       uint8_t **out, size_t *out_len, size_t max_output);
 
 /**
  * Parse a Sec-WebSocket-Extensions header value and populate

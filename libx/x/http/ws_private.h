@@ -66,10 +66,14 @@ XDEF_STRUCT(xWsConn_) {
   /* User callbacks */
   xWsCallbacks callbacks;
   void        *user_arg;
+  xWsFlowControl flow;
 
   /* Connection state */
   int      is_client;      /**< Non-zero for client-side connection */
   int      writing;        /**< Whether we are flushing writes      */
+  int      paused;         /**< Application has stopped taking messages. */
+  int      reading;        /**< Guard the incremental parser against reentrant reads. */
+  int      opened;         /**< on_open has begun; on_close now owns the user argument. */
   unsigned dispatch_depth; /**< Upgrade and callbacks still using the connection */
 
 #ifdef XHTTP_WS_DEFLATE
@@ -103,6 +107,10 @@ XDEF_STRUCT(xWsConn_) {
 XCAPI(struct xWsConn_ *) xWsConnCreate(struct xHttpServer_ *server, xEventLoop loop, xSocket sock,
                                        xTransport transport, const xWsCallbacks *callbacks,
                                        void *arg, int timeout_ms);
+
+/** Dispatch on_open and consume bytes already available at the protocol switch.
+ * The connection may close and be freed during this call. */
+XCAPI_LOCAL(void) xWsConnOpen(struct xWsConn_ *conn);
 
 /**
  * Destroy a WebSocket connection and free all resources.

@@ -44,6 +44,7 @@ XDEF_ENUM(xTcpConnectPhase_){
  */
 
 XDEF_STRUCT(xTcpConnector_) {
+  xEventLoop            loop;
   xTcpConnectFunc       callback;
   xTcpConnectCancelFunc on_cancel;
   void                 *user_arg;
@@ -197,15 +198,21 @@ static void connector_timeout_cb(void *arg) {
 
 /* An ordinary timer's cleanup only runs on loop destruction. Explicit
  * stop on a successful or failed connection leaves cleanup to that path. */
-static void connector_shutdown_cb(void *arg) {
-  xTcpConnector_       *c        = (xTcpConnector_ *)arg;
+void xTcpConnectCancel(xTcpConnectOp op) {
+  xTcpConnector_ *c = op;
+  if (!c || c->loop != xEventLoopCurrent()) return;
   xTcpConnectCancelFunc cancel   = c->on_cancel;
   void                 *user_arg = c->user_arg;
-  c->timer                       = NULL;
-  /* The loop discards DNS completions and reclaims their work separately. */
-  c->dns_query = NULL;
   connector_destroy(c);
   if (cancel) cancel(user_arg);
+}
+
+static void connector_shutdown_cb(void *arg) {
+  xTcpConnector_ *c = arg;
+  c->timer          = NULL;
+  /* The loop discards DNS completions and reclaims their work separately. */
+  c->dns_query = NULL;
+  xTcpConnectCancel(c);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -333,12 +340,20 @@ xErrno xTcpConnect(const char *host, uint16_t port, const xTcpConnectConf *conf,
 
 xErrno xTcpConnectManaged(const char *host, uint16_t port, const xTcpConnectConf *conf,
                           xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg) {
+  return xTcpConnectStart(host, port, conf, callback, on_cancel, arg, NULL);
+}
+
+xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *conf,
+                        xTcpConnectFunc callback, xTcpConnectCancelFunc on_cancel, void *arg,
+                        xTcpConnectOp *out) {
+  if (out) *out = NULL;
   xEventLoop loop = xEventLoopCurrent();
   if (!loop || !host || !callback) return xErrno_InvalidArg;
 
   xTcpConnector_ *c = (xTcpConnector_ *)calloc(1, sizeof(xTcpConnector_));
   if (!c) return xErrno_NoMemory;
 
+  c->loop      = loop;
   c->callback  = callback;
   c->on_cancel = on_cancel;
   c->user_arg  = arg;
@@ -390,5 +405,6 @@ xErrno xTcpConnectManaged(const char *host, uint16_t port, const xTcpConnectConf
     return xErrno_SysError;
   }
 
+  if (out) *out = c;
   return xErrno_Ok;
 }

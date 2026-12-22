@@ -19,12 +19,12 @@
  * and `.router(r)` hands over a pre-composed one.
  *
  * `serve(listener, router, shutdown)` owns the bound listener, starts
- * dispatch on first poll and drains HTTP connections on shutdown.
+ * dispatch on first poll and drains HTTP and WebSocket sessions on shutdown.
  *
  * The handle API: `Server::builder().route(...).bind(host, port).build()` →
- * `server.serve()` returns a `Promise<Result<void>>` that resolves when
- * `server.stop()` is called or the server is destroyed. The Server owns
- * the listener and active connections until destruction. Use port 0
+ * `server.serve()` returns a `Promise<Result<void>>` that resolves after
+ * `shutdown()` drains, `stop()` signals or the server is destroyed.
+ * The Server owns the listener and active connections. Use port 0
  * and read `server.port()` after serve() for a kernel-assigned port.
  *
  * C++11-compatible. Header-only.
@@ -45,12 +45,14 @@
 #include <xpp/http/router.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
+#include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/spawn.h>
 #include <xpp/string.h>
+#include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/vec.h>
 
@@ -70,6 +72,21 @@ namespace _ {
 struct ServerLifetime {
   bool destroyed       = false;
   bool cancel_handlers = false;
+  bool                                  drained         = false;
+  size_t                                sessions        = 0;
+  sync::CancellationToken               shutdown;
+  Option<PromiseWaker>                  waiter;
+  Option<PromiseResolver<Result<void>>> stop_resolver;
+
+  void stop() {
+    if (stop_resolver) stop_resolver.take().unwrap().resolve(Result<void>(xpp::ok));
+  }
+
+  void notify() {
+    if (!drained || sessions) return;
+    if (waiter) waiter.take().unwrap().wake();
+    stop();
+  }
 };
 
 struct ReqState {
@@ -112,19 +129,22 @@ public:
     if (rebind) xEventLoopEnter(m_loop);
     xHttpServerDestroy(server);
     if (rebind) xEventLoopLeave();
-    if (cancelled && m_stop_resolver) {
-      m_stop_resolver.unwrap().reject(std::make_exception_ptr(TaskCancelled()));
-      m_stop_resolver = none;
+    if (cancelled && lifetime->stop_resolver) {
+      lifetime->stop_resolver.take().unwrap().reject(std::make_exception_ptr(TaskCancelled()));
     } else {
-      stop();
+      lifetime->stop();
     }
   }
 
-  void stop() {
-    if (m_stop_resolver) {
-      m_stop_resolver.unwrap().resolve(Result<void>(xpp::ok));
-      m_stop_resolver = none;
-    }
+  xErrno shutdown() {
+    auto done = [](void *arg) {
+      auto &life   = *static_cast<ServerLifetime *>(arg);
+      life.drained = true;
+      life.notify();
+    };
+    auto rc = xHttpServerShutdownAll(m_server, done, lifetime.get());
+    if (rc == xErrno_Ok) lifetime->shutdown.cancel();
+    return rc;
   }
 
   xHttpServer                           m_server = nullptr;
@@ -134,7 +154,7 @@ public:
   uint64_t                              m_idle_timeout_ms = 60000;
   Router                                m_router; ///< all routing + middleware
   xHttpRouteInfo                        m_route = {};
-  Option<PromiseResolver<Result<void>>> m_stop_resolver;
+  Option<net::TlsConfig>                m_tls;
   Arc<ServerLifetime>                   lifetime = Arc<ServerLifetime>::make();
 };
 
@@ -179,8 +199,10 @@ struct ServerHandler final : xpp::_::PromiseNode<Result<Response>> {
 // Reuse a single buffer and the normal I/O poll budget. A long response
 // must not grow a recursive promise chain with every chunk it writes.
 struct StreamResponse final : xpp::_::PromiseNode<void> {
-  StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Body body)
-      : ctx(ctx), conn(std::move(conn)), body(std::move(body)) {}
+  StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Body body, bool end_on_shutdown)
+      : ctx(ctx), conn(std::move(conn)), body(std::move(body)) {
+    if (end_on_shutdown) shutdown = xpp::_::_extract_node(this->conn->server->shutdown.cancelled());
+  }
 
   // The C request owns ReqState through on_close, even if the task ends
   // before a queued write can resume.
@@ -203,6 +225,13 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
   Option<Void> poll(const PromiseContext &cx) override {
     conn->waiter = none;
     while (!conn->closed) {
+      if (shutdown && shutdown->poll(cx)) {
+        if (buffered)
+          xHttpCtxAbortStream(ctx);
+        else
+          finish(false);
+        break;
+      }
       if (!buffered) {
         Option<io::Result<size_t>> n;
         try {
@@ -245,6 +274,7 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
   size_t           buffered = 0;
   bool             started = false;
   io::_::PendingIo pending;
+  xpp::_::OwnPromiseNode<void> shutdown;
 };
 
 inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Response> r) {
@@ -255,6 +285,17 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
     return xpp::resolve();
   }
   Response resp = std::move(r).unwrap();
+  if (auto upgrade = Upgrade::take(resp)) {
+    auto server  = conn->server;
+    auto session = upgrade->start(ctx);
+    // Switching protocols retires the HTTP context synchronously. The
+    // server also waits for the handler's last poll after the socket closes.
+    ++server->sessions;
+    return session.then([server] {
+      --server->sessions;
+      server->notify();
+    });
+  }
   xHttpCtxSetStatus(ctx, resp.status_code());
   HeaderBuffer text;
   for (auto kv : resp.headers()) {
@@ -270,7 +311,8 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
     xHttpCtxSend(ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
     return xpp::resolve();
   }
-  return io::_::operation<void, StreamResponse>(ctx, std::move(conn), std::move(body));
+  return io::_::operation<void, StreamResponse>(ctx, std::move(conn), std::move(body),
+                                                resp.ends_on_shutdown());
 }
 
 /* ── C callback trampolines ────────────────────────────────────────── */
@@ -415,21 +457,14 @@ struct Serve final : xpp::_::PromiseNode<Result<void>> {
     if (shutdown) {
       if (!shutdown->poll(cx)) return none;
       shutdown.reset();
-      if (xHttpServerShutdown(server.m_server, on_drained, this) != xErrno_Ok)
-        return fail("cannot shut down HTTP server");
+      if (server.shutdown() != xErrno_Ok) return fail("cannot shut down HTTP server");
     }
-    if (drained) {
+    if (server.lifetime->drained && !server.lifetime->sessions) {
       server.close();
       return Result<void>(xpp::ok);
     }
-    waiter = cx.waker();
+    server.lifetime->waiter = cx.waker();
     return none;
-  }
-
-  static void on_drained(void *arg) {
-    auto &self   = *static_cast<Serve *>(arg);
-    self.drained = true;
-    if (self.waiter) self.waiter.unwrap().wake();
   }
 
   Result<void> fail(const char *message) {
@@ -440,8 +475,6 @@ struct Serve final : xpp::_::PromiseNode<Result<void>> {
 
   net::TcpListener             listener;
   xpp::_::OwnPromiseNode<void> shutdown;
-  Option<PromiseWaker>         waiter;
-  bool                         drained = false;
   ServerImpl                   server;
 };
 
@@ -501,7 +534,7 @@ public:
 
   /**
    * @brief Start listening (synchronously) and return a Promise that
-   * resolves when `stop()` is called or the server is destroyed.
+   * resolves after `shutdown()` drains, `stop()` signals or the server is destroyed.
    *
    * Call once on the loop that built the server. A successful call makes
    * port() usable immediately. A failed or repeated listen returns Err.
@@ -509,17 +542,30 @@ public:
    */
   Promise<Result<void>> serve() {
     if (!m_impl || !m_impl->m_server) return xpp::resolve(Result<void>(xpp::err, err_listen()));
-    xErrno rc = xHttpServerListen(m_impl->m_server, m_impl->m_host.data(), m_impl->m_port);
+    auto  &impl = *m_impl;
+    xErrno rc   = impl.m_tls ? xHttpServerListenTls(impl.m_server, impl.m_host.data(), impl.m_port,
+                                                    impl.m_tls.unwrap().raw())
+                             : xHttpServerListen(impl.m_server, impl.m_host.data(), impl.m_port);
     if (rc != xErrno_Ok) return xpp::resolve(Result<void>(xpp::err, err_listen()));
     m_impl->m_port = xHttpServerPort(m_impl->m_server);
     auto pr = xpp::_::manual_promise<Result<void>>(&xpp::_::LoopState::get(EventLoop::current()));
-    m_impl->m_stop_resolver = xpp::some(std::move(pr.second));
+    m_impl->lifetime->stop_resolver = xpp::some(std::move(pr.second));
     return std::move(pr.first);
   }
 
   /** @brief Resolve the serve() notification. Destroy the Server to close sockets. */
   void stop() {
-    if (m_impl) m_impl->stop();
+    if (m_impl) m_impl->lifetime->stop();
+  }
+
+  /// Start draining an active serve() operation and close upgraded sessions.
+  /// Await the original serve() promise for completion.
+  Result<void> shutdown() {
+    if (!m_impl || !m_impl->m_server || !m_impl->lifetime->stop_resolver ||
+        m_impl->shutdown() != xErrno_Ok)
+      return err(
+        Error(Error::Kind::Io, String::from_utf8("cannot shut down HTTP server").unwrap()));
+    return Result<void>(ok);
   }
 
   /** @brief The actual bound port (after serve(); bind(0) supported). */
@@ -589,6 +635,12 @@ public:
     return *this;
   }
 
+  /// Serve HTTPS and WSS on the bound address.
+  ServerBuilder &tls(net::TlsConfig config) {
+    m_tls = std::move(config);
+    return *this;
+  }
+
   /** @brief Connection idle timeout in ms (0 selects the 60000 ms default). */
   ServerBuilder &idle_timeout(uint64_t ms) {
     m_idle_timeout_ms = ms;
@@ -608,6 +660,7 @@ public:
     impl->m_idle_timeout_ms = m_idle_timeout_ms;
 
     impl->m_router = std::move(m_router);
+    impl->m_tls    = std::move(m_tls);
     if (impl->open() != xErrno_Ok) {
       return Result<Server>(
         xpp::err, Error(Error::Kind::Io, String::from_utf8("xHttpServerCreate failed").unwrap()));
@@ -621,6 +674,7 @@ private:
   uint16_t m_port            = 8080;
   uint64_t m_idle_timeout_ms = 60000;
   Router   m_router;
+  Option<net::TlsConfig> m_tls;
 };
 
 inline ServerBuilder Server::builder() {

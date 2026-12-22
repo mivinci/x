@@ -54,7 +54,7 @@ See [Waiting for a promise](docs/libxpp/promise/await.md) and [Executors and tas
 
 | Library | Language | Description |
 |---------|----------|-------------|
-| **libxpp** | C++11 | Stackful fibers, `Promise<T>`, channels, I/O combinators, smart pointers |
+| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, channels, I/O, HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), smart pointers |
 | **libx** | C99 | Event loop, async I/O, HTTP/2, WebSocket, WebRTC, P2P, DNS, filesystem |
 
 ## Quick Start

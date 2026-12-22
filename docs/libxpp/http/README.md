@@ -2,6 +2,8 @@
 
 [Client](client.md) sends requests, [xpp::http::serve](server.md) dispatches them through a router, and [Body](body.md) carries bytes in either direction. These header-only bindings use the current libx event loop. Requests, responses and whole-body helpers return `xpp::Promise<xpp::http::Result<T>>`. A streaming body also implements the [I/O reader](../io/) contract through `read()`.
 
+For a two-way session, return a [WebSocket upgrade](websocket.md) from a route. For one-way updates over HTTP, publish [server-sent events](sse.md). Both clients expose a [Stream](../stream.md) with one owned item per pull.
+
 ## One request, two ways to read it
 
 The C++11 program below starts a local server on a kernel-assigned port, fetches a path parameter and checks the text returned by the handler. The caller submits the GET before passing its promise to `read_text`. [`and_then`](../promise/then.md#chain-operations-on-one-branch-of-a-result) forwards a request error or waits for the text of a successful response.
@@ -66,7 +68,7 @@ xpp::Promise<xpp::http::Result<xpp::String>> read_text(
 | `TcpListener::bind(addr)` | Binds an IPv4 address during the call or resolves a hostname first | Returns `io::Result<TcpListener>` |
 | `xpp::http::serve(listener, app)` | Takes ownership during the call and accepts on first poll | Runs until cancellation or returns a startup error |
 | `xpp::http::serve(listener, app, shutdown)` | Takes ownership during the call and accepts on first poll | Returns `xpp::http::Result<void>` after draining, or a startup error |
-| `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error, or completes when `stop()` is called or the server is destroyed |
+| `server.serve()` (handle API) | Binds and listens during the call | Reports a listen error or completes after `shutdown()` drains, `stop()` signals or the server is destroyed |
 | `client.send(request)` | Submits the request during the call | Publishes a response on the first body chunk, at completion for a bodyless response, or reports an error |
 | `body.read(buf, len)` | Reads on the first poll | Returns `io::Result<size_t>` with a byte count, `Ok(0)` at EOF for a nonempty buffer, or a transfer error |
 | `body.bytes()` or `body.text()` | Takes ownership immediately and polls a live stream on demand | Returns the accumulated body or a read or decoding error |

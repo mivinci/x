@@ -96,7 +96,7 @@ XDEF_STRUCT(xWsConnectConf) {
 | --- | --- |
 | `url` | WebSocket URL. Must start with `ws://` or `wss://`. Required. |
 | `tls` | TLS configuration for `wss://` connections. `NULL` uses system CA with verification enabled. Ignored for `ws://`. Ignored when `tls_ctx` is set. |
-| `tls_ctx` | Pre-created shared TLS context from `xTlsCtxCreate()`. Takes priority over `tls`. The caller retains ownership and must keep it alive for the lifetime of the connection. `NULL` = create from `tls` (or use defaults). |
+| `tls_ctx` | Shared context from `xTlsCtxCreate()`. Takes priority over `tls`. The connector retains it during submission. Release the caller's reference after submitting the last connection that uses it. |
 | `headers` | Extra HTTP headers appended to the Upgrade request. Format: `"Key: Value\r\nKey2: Value2\r\n"`. `NULL` for none. |
 | `timeout_ms` | Timeout for the entire connection process in milliseconds. `0` uses the default (10000 ms). |
 
@@ -130,6 +130,20 @@ Initiate an asynchronous WebSocket client connection. Returns immediately; the c
 
 **Returns:** `xErrno_Ok` if the async connection started, `xErrno_InvalidArg` for bad parameters (NULL pointers, invalid URL scheme).
 
+#### xWsConnectStart and xWsConnectCancel
+
+```c
+xErrno xWsConnectStart(const xWsConnectConf *conf, const xWsCallbacks *callbacks,
+                       void *arg, xWsConnectOp *out);
+void xWsConnectCancel(xWsConnectOp op);
+```
+
+Submit on the current event loop. Both entry points copy the callback table, build the request and consume the URL, headers and TLS settings during submission. Keep `arg` alive through the last callback. An immediate error returns directly to the caller. An asynchronous failure calls `on_close(NULL, ...)` with 1002 for a rejected Upgrade or 1006 for a transport error or timeout.
+
+`xWsConnectStart` returns a pending handle in `*out`. It expires at entry to `on_open` or `on_close`. Cancel a pending handshake once on the owner loop. Explicit cancellation and loop destruction discard a pending handshake without calling either WebSocket callback. Release the application state on that path. After `on_open`, use `xWsClose` or `xWsAbort` on the connection.
+
+Client and server connections share [flow control](ws_server.md#flow-control). The first message can follow `on_open` in the same event loop turn when the server writes the Upgrade response and a frame together.
+
 #### xWsSend
 
 ```c
@@ -152,6 +166,8 @@ Initiate a graceful close. Identical to the server-side API.
 
 ### Connect and echo
 
+Run this client against either [echo server](ws_server.md#usage-examples). The default URL uses the root path registered by `xWsServe`. Pass `ws://127.0.0.1:8080/ws` as the first argument for the mixed HTTP and WebSocket server.
+
 ```c
 #include <x/base/event.h>
 #include <x/http/ws.h>
@@ -173,14 +189,15 @@ static void on_message(xWsConn conn, xWsOpcode op, const void *data, size_t len,
 static void on_close(xWsConn conn, uint16_t code, const char *reason, size_t len, void *arg) {
     (void)conn; (void)reason; (void)len; (void)arg;
     printf("Closed: %u\n", code);
+    xEventLoopStop(xEventLoopCurrent());
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     xEventLoop loop = xEventLoopCreate();
     xEventLoopEnter(loop);
 
     xWsConnectConf conf = {0};
-    conf.url = "ws://localhost:8080/ws";
+    conf.url = argc > 1 ? argv[1] : "ws://127.0.0.1:8080/";
 
     xWsCallbacks cbs = {
         .on_open    = on_open,
@@ -188,11 +205,12 @@ int main(void) {
         .on_close   = on_close,
     };
 
-    xWsConnect(&conf, &cbs, NULL);
+    xErrno rc = xWsConnect(&conf, &cbs, NULL);
 
-    xEventLoopRun(loop);
+    if (rc == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return rc == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -200,7 +218,7 @@ int main(void) {
 
 ```c
 xTlsConf tls = {0};
-tls.skip_verify = 1;                       /* dev only */
+tls.ca = "ca.pem";
 
 xWsConnectConf conf = {0};
 conf.url        = "wss://echo.example.com/ws";
@@ -222,11 +240,12 @@ xTlsCtx ctx = xTlsCtxCreate(&tls);
 /* All connections share the same ctx */
 xWsConnectConf conf = {0};
 conf.url     = "wss://echo.example.com/ws";
-conf.tls_ctx = ctx;                        /* shared, not copied */
+conf.tls_ctx = ctx;
 
 xWsConnect(&conf, &cbs, NULL);
 
-/* Destroy ctx only after all connections are closed. */
+/* Release our reference after the last submission. */
+xTlsCtxDestroy(ctx);
 ```
 
 ### Custom headers (authentication)
@@ -296,7 +315,7 @@ static void on_open(xWsConn conn, void *arg) {
 
 ### Connection State Machine
 
-The `xWsConnector` drives the connection through five phases, all on the event loop thread:
+The [TCP connector](../net/tcp.md) owns DNS, TCP and TLS setup. `xWsConnector` takes over the connected transport and uses the remaining deadline for the Upgrade exchange.
 
 ```mermaid
 stateDiagram-v2
@@ -321,10 +340,10 @@ stateDiagram-v2
 
 | Phase | What Happens |
 | --- | --- |
-| **DNS** | `xDnsResolve()` resolves the hostname asynchronously. On success, proceeds to TCP. |
+| **DNS** | `xTcpConnectStart()` resolves the host and tries the returned addresses. |
 | **TCP Connect** | Creates an `xSocket`, calls `connect()`. Waits for the writable event (EINPROGRESS). |
 | **TLS Handshake** | For `wss://` URLs only. Initializes the TLS transport and drives the handshake via read/write events. |
-| **HTTP Upgrade Write** | Builds the Upgrade request (with random `Sec-WebSocket-Key`) and flushes it to the server. |
+| **HTTP Upgrade Write** | Flushes the request built at submission, including a random `Sec-WebSocket-Key`. |
 | **HTTP Upgrade Read** | Reads the server's response, validates `HTTP/1.1 101`, `Upgrade: websocket`, `Connection: Upgrade`, and `Sec-WebSocket-Accept`. |
 
 ### Handshake Flow
@@ -360,6 +379,4 @@ A configurable timeout (default 10 seconds) covers the entire connection process
 | `ws_connect.c` | Async connection state machine |
 | `ws_handshake_client.h/c` | Build Upgrade request, validate 101 response |
 | `ws_crypto.h` | SHA-1 + Base64 for `Sec-WebSocket-Accept` |
-| `transport_tls_client.h` | TLS client transport init (shared `xTlsCtx` → per-connection SSL) |
-| `transport_tls_client_openssl.c` | OpenSSL TLS client transport implementation |
-| `transport_tls_client_mbedtls.c` | mbedTLS TLS client transport implementation |
+| `../net/tcp_connect.c` | Cancellable TCP and TLS setup, including address retries |

@@ -208,12 +208,15 @@ public:
    * @param xfer_error Optional shared error written by the transfer
    *        owner before closing the channel. If the transfer failed,
    *        the reader reports the error after draining buffered data.
+   * @param initial Optional bytes delivered before the first channel item.
    * @return A body that owns the receiver.
    */
   static Body from_channel(sync::mpsc::Receiver<Bytes> rx,
                            std::function<void()>       on_drain   = std::function<void()>(),
-                           Arc<Option<Error>>          xfer_error = Arc<Option<Error>>::make()) {
+                           Arc<Option<Error>>          xfer_error = Arc<Option<Error>>::make(),
+                           Bytes                       initial    = {}) {
     Body b;
+    b.m_pending    = std::move(initial);
     b.m_on_drain   = std::move(on_drain);
     b.m_xfer_error = std::move(xfer_error);
     b.m_storage    = xpp::some(Storage(std::move(rx)));

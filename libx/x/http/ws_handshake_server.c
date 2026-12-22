@@ -89,6 +89,13 @@ static int header_contains_token(const char *value, size_t value_len, const char
 
 /* ───────────────────── Handshake ───────────────────── */
 
+/* An asynchronous handler may run after the HTTP parser has returned.
+ * In that case no dispatch remains to finish an error response for us. */
+static void upgrade_error(struct xHttpConn_ *conn, int status, const char *reason) {
+  xHttpConnSendError(conn, status, reason);
+  if (!conn->dispatch_depth) xHttpConnFlushWrite(conn);
+}
+
 /**
  * Upgrade an HTTP connection to WebSocket.
  *
@@ -104,13 +111,21 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
   if (!stream) return xErrno_InvalidArg;
   struct xHttpConn_ *conn = stream->conn;
-  if (conn->closed || stream->stream_id || stream->writer.sent || stream->writer.streaming)
-    return xErrno_InvalidState;
+  if (conn->closed || stream->writer.sent || stream->writer.streaming) return xErrno_InvalidState;
+  if (stream->stream_id) {
+    xHttpCtxSetStatus(ctx, 400);
+    xHttpCtxSend(ctx, NULL, 0);
+    return xErrno_NotSupported;
+  }
   struct xHttpServer_ *s = conn->server;
+  if (s->drain_websockets) {
+    upgrade_error(conn, 503, "Service Unavailable");
+    return xErrno_Cancelled;
+  }
 
   /* 1. Method must be GET */
   if (!ctx->method || strcmp(ctx->method, "GET") != 0) {
-    xHttpConnSendError(conn, 405, "Method Not Allowed");
+    upgrade_error(conn, 405, "Method Not Allowed");
     return xErrno_InvalidArg;
   }
 
@@ -120,14 +135,14 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   /* Upgrade: websocket */
   const char *upgrade = find_header(ctx->headers, ctx->headers_len, "Upgrade", &val_len);
   if (!upgrade || !header_contains_token(upgrade, val_len, "websocket")) {
-    xHttpConnSendError(conn, 400, "Missing Upgrade: websocket");
+    upgrade_error(conn, 400, "Missing Upgrade: websocket");
     return xErrno_InvalidArg;
   }
 
   /* Connection: Upgrade */
   const char *connection = find_header(ctx->headers, ctx->headers_len, "Connection", &val_len);
   if (!connection || !header_contains_token(connection, val_len, "Upgrade")) {
-    xHttpConnSendError(conn, 400, "Missing Connection: Upgrade");
+    upgrade_error(conn, 400, "Missing Connection: Upgrade");
     return xErrno_InvalidArg;
   }
 
@@ -135,7 +150,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   const char *version =
     find_header(ctx->headers, ctx->headers_len, "Sec-WebSocket-Version", &val_len);
   if (!version || val_len != 2 || version[0] != '1' || version[1] != '3') {
-    xHttpConnSendError(conn, 400, "Unsupported WebSocket version");
+    upgrade_error(conn, 400, "Unsupported WebSocket version");
     return xErrno_InvalidArg;
   }
 
@@ -143,7 +158,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   size_t      key_len;
   const char *ws_key = find_header(ctx->headers, ctx->headers_len, "Sec-WebSocket-Key", &key_len);
   if (!ws_key || key_len == 0 || key_len > 128) {
-    xHttpConnSendError(conn, 400, "Missing Sec-WebSocket-Key");
+    upgrade_error(conn, 400, "Missing Sec-WebSocket-Key");
     return xErrno_InvalidArg;
   }
 
@@ -151,7 +166,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
    *    Base64(SHA1(key + GUID)) */
   char concat[256];
   if (key_len + sizeof(WS_GUID) > sizeof(concat)) {
-    xHttpConnSendError(conn, 400, "Key too long");
+    upgrade_error(conn, 400, "Key too long");
     return xErrno_InvalidArg;
   }
   memcpy(concat, ws_key, key_len);
@@ -201,7 +216,7 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
                            accept_value, ext_resp_hdr);
 
   if (resp_len < 0 || (size_t)resp_len >= sizeof(response)) {
-    xHttpConnSendError(conn, 500, "Internal Server Error");
+    upgrade_error(conn, 500, "Internal Server Error");
     return xErrno_SysError;
   }
 
@@ -255,10 +270,8 @@ xErrno xWsUpgrade(xHttpCtx *ctx, const xWsCallbacks *callbacks, void *arg) {
   }
 #endif
 
-  /* 6. Fire on_open callback */
-  if (ws->callbacks.on_open) {
-    ws->callbacks.on_open((xWsConn)ws, ws->user_arg);
-  }
+  /* 6. The HTTP parser may have already read the first WebSocket frame. */
+  xWsConnOpen(ws);
 
   return xErrno_Ok;
 }

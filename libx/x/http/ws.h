@@ -42,6 +42,7 @@ XDEF_HANDLE(xHttpServer);
  * xWsClose() at any time (from the event loop thread).
  */
 XDEF_HANDLE(xWsConn);
+XDEF_HANDLE(xWsConnectOp);
 
 /**
  * @brief WebSocket message type.
@@ -104,6 +105,37 @@ XDEF_STRUCT(xWsCallbacks) {
   xWsOnCloseFunc   on_close;   /**< Connection closed (optional) */
 };
 
+/** Called on the loop when a previously blocked output queue becomes empty.
+ * The callback receives the connection's original user argument. */
+typedef void (*xWsOnDrainFunc)(xWsConn conn, void *arg);
+
+/** Optional limits, installed from on_open. Zero selects the default. */
+XDEF_STRUCT(xWsFlowControl) {
+  size_t         max_message_bytes; /**< Incoming message, including reassembly and inflation. */
+  size_t         max_write_bytes;   /**< Pending wire bytes for data frames, including headers. */
+  uint64_t       close_timeout_ms;  /**< Close deadline, up to INT64_MAX (default 5000 ms). */
+  xWsOnDrainFunc on_drain;
+};
+
+/** Copy the settings for an open connection before reading its first frame. */
+XCAPI(xErrno) xWsSetFlowControl(xWsConn conn, const xWsFlowControl *flow);
+
+/** Stop delivering messages after the current callback. Writes still make progress. */
+XCAPI(xErrno) xWsPause(xWsConn conn);
+
+/** Resume reads, delivering any buffered frames synchronously on the owner loop.
+ * A callback can pause again or close the connection before this returns. */
+XCAPI(xErrno) xWsResume(xWsConn conn);
+
+/** Number of wire bytes still waiting for the local transport. */
+XCAPI(size_t) xWsBufferedAmount(xWsConn conn);
+
+/** True while the connection still accepts new data messages. */
+XCAPI(int) xWsIsOpen(xWsConn conn);
+
+/** Terminate immediately. Delivers on_close once with code 1006. */
+XCAPI(void) xWsAbort(xWsConn conn);
+
 /* ── Send / Close ──────────────────────────────────────────────────────── */
 
 /**
@@ -117,7 +149,9 @@ XDEF_STRUCT(xWsCallbacks) {
  * @param opcode   Message type (xWsOpcode_Text or xWsOpcode_Binary).
  * @param payload  Message data.
  * @param len      Length of payload in bytes.
- * @return         xErrno_Ok on success, or an error code.
+ * @return         xErrno_Ok on acceptance. With a write limit, xErrno_Again
+ *                 means retry after on_drain. xErrno_InvalidArg indicates
+ *                 an invalid message or a frame larger than the limit.
  */
 XCAPI(xErrno) xWsSend(xWsConn conn, xWsOpcode opcode, const void *payload, size_t len);
 
@@ -139,18 +173,16 @@ XCAPI(xErrno) xWsClose(xWsConn conn, uint16_t code);
 /**
  * @brief Upgrade an HTTP connection to WebSocket.
  *
- * Call this inside a regular HTTP handler (on_request or on_done) to
- * perform the WebSocket upgrade handshake (RFC 6455). On success the
- * HTTP connection is hijacked and a new xWsConn is created; the
- * handler must return immediately after a successful upgrade.
+ * Call from a regular HTTP handler or a deferred response on its loop,
+ * before starting a response. Return immediately after this call, which
+ * can release the HTTP context synchronously.
  *
  * The function validates the request headers (Upgrade, Connection,
  * Sec-WebSocket-Key, Sec-WebSocket-Version) and sends the 101
  * Switching Protocols response automatically.
  *
- * On failure (missing headers, wrong version, etc.) an appropriate
- * HTTP error response (400/405) is sent and the function returns
- * a non-Ok error code. The handler may then return normally.
+ * Invalid requests receive 400 or 405. New upgrades during
+ * xHttpServerShutdownAll receive 503.
  *
  * @param ctx        The request context from the handler.
  * @param callbacks  WebSocket event callbacks (must not be NULL).
@@ -181,8 +213,8 @@ XDEF_STRUCT(xWsConnectConf) {
   /**
    * Pre-created TLS context for wss:// connections.
    * Takes priority over @c tls. When set, the context is
-   * shared (not owned) — the caller must keep it alive for
-   * the lifetime of the connection.
+   * retained on submission. The caller can release its reference
+   * once the call returns.
    * NULL = create from @c tls (or use defaults).
    */
   xTlsCtx tls_ctx;
@@ -213,7 +245,6 @@ XDEF_STRUCT(xWsConnectConf) {
  * is invoked with an appropriate error code (on_open is NOT
  * called).
  *
- * @param loop       Event loop to run the connection on.
  * @param conf       Connection configuration (must not be NULL).
  * @param callbacks  WebSocket event callbacks (must not be NULL).
  * @param arg        User argument forwarded to callbacks.
@@ -222,20 +253,25 @@ XDEF_STRUCT(xWsConnectConf) {
  */
 XCAPI(xErrno) xWsConnect(const xWsConnectConf *conf, const xWsCallbacks *callbacks, void *arg);
 
+/** Start a cancellable handshake. On success, *out is valid until entry to
+ * on_open or on_close. The operation and callbacks belong to the current loop. */
+XCAPI(xErrno) xWsConnectStart(const xWsConnectConf *conf, const xWsCallbacks *callbacks, void *arg,
+                              xWsConnectOp *out);
+
+/** Cancel a pending handshake on its owner loop. No callbacks run after cancellation. */
+XCAPI(void) xWsConnectCancel(xWsConnectOp op);
+
 /* ── Convenience: WebSocket-only server ─────────────────────────────── */
 
 /**
  * @brief Create a WebSocket-only HTTP server.
  *
- * Convenience function that creates an HTTP server, registers a
- * catch-all route that upgrades every incoming request to WebSocket,
- * and starts listening on the given address and port.
+ * Create an HTTP server with a GET / WebSocket route and start
+ * listening on the given address and port.
  *
- * The returned handle can be used with xHttpServerDestroy() for
- * cleanup, or with xHttpMuxHandle() to add extra HTTP endpoints
- * (e.g. a health-check page).
+ * Use xHttpServerDestroy() for cleanup. To add HTTP endpoints, use
+ * xWsUpgrade() with an application-owned HTTP router instead.
  *
- * @param loop       Event loop (must not be NULL).
  * @param host       Bind address (e.g. "0.0.0.0"), or NULL.
  * @param port       Port number to listen on.
  * @param callbacks  WebSocket event callbacks (must not be NULL).

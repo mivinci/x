@@ -24,6 +24,7 @@
 XDEF_STRUCT(xHttpProtoH1) {
   llhttp_t          parser;
   llhttp_settings_t settings;
+  int               defer_upgrade;
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -72,6 +73,13 @@ static int on_headers_complete(llhttp_t *parser) {
 
   conn->keep_alive = llhttp_should_keep_alive(parser);
 
+  /* A synchronous Upgrade handler can take the socket immediately. Save
+   * every byte after the headers before dispatching a bodyless upgrade. */
+  xHttpProtoH1 *h1  = conn->proto.state;
+  h1->defer_upgrade = parser->upgrade && parser->method == HTTP_GET &&
+                      !(parser->flags & F_CHUNKED) && !parser->content_length;
+  if (h1->defer_upgrade) return HPE_OK;
+
   /* Resolve route and call on_request (if no error so far) */
   if (!conn->stream->pending_error) {
     xHttpStreamResolve(conn->stream);
@@ -114,9 +122,12 @@ static int h1_on_data(struct xHttpConn_ *conn, const char *buf, size_t len) {
     /* llhttp stops exactly at the message boundary. Save bytes from the
      * next request until this response has finished, even for async routes. */
     const char *next = llhttp_get_error_pos(&h1->parser);
-    if (conn->keep_alive && next && next < buf + len &&
-        xIOBufferAppend(&conn->read_buf, next, (size_t)(buf + len - next)) != xErrno_Ok)
+    if ((conn->keep_alive || h1->defer_upgrade) && next && next < buf + len &&
+        xIOBufferAppend(&conn->read_buf, next, (size_t)(buf + len - next)) != xErrno_Ok) {
+      if (h1->defer_upgrade) return -1;
       conn->keep_alive = 0;
+    }
+    if (h1->defer_upgrade) xHttpStreamResolve(conn->stream);
     return 1;
   }
 

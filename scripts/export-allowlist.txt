@@ -216,6 +216,7 @@ xHttpServerListenTls
 xHttpServerPort
 xHttpServerSetMaxHeaderSize
 xHttpServerShutdown
+xHttpServerShutdownAll
 xIOBlockAcquire
 xIOBlockPoolDrain
 xIOBlockPoolWarmup
@@ -506,7 +507,9 @@ xTcpConnTakeTransport
 xTcpConnTransport
 xTcpConnWriter
 xTcpConnect
+xTcpConnectCancel
 xTcpConnectManaged
+xTcpConnectStart
 xTcpListenerCreate
 xTcpListenerDestroy
 xTcpListenerSetCallback
@@ -546,16 +549,22 @@ xWorkCancel
 xWorkSubmit
 xWrite
 xWritev
+xWsAbort
 xWsBase64Encode
+xWsBufferedAmount
 xWsClientBuildUpgradeRequest
 xWsClientParseDeflateResponse
 xWsClientValidateUpgradeResponse
 xWsClose
 xWsConnect
+xWsConnectCancel
+xWsConnectStart
 xWsDeflateBuildClientOffer
 xWsDeflateBuildServerResponse
 xWsDeflateCompress
+xWsDeflateCreate
 xWsDeflateDecompress
+xWsDeflateDecompressLimited
 xWsDeflateDestroy
 xWsDeflateParseOffer
 xWsFrameEncode
@@ -564,9 +573,13 @@ xWsFrameEncodeEx
 xWsFrameParse
 xWsFrameParserInit
 xWsFrameParserReset
+xWsIsOpen
+xWsPause
+xWsResume
 xWsSHA1
 xWsSend
 xWsServe
+xWsSetFlowControl
 xWsUpgrade
 xstrerror
 # ── Internal symbols (from *_private.h, exported for test/cross-module access) ──

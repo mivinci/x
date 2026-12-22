@@ -3,609 +3,232 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * ws_connect.c - WebSocket client async connection state machine
- *
- * Implements xWsConnect(): URL parse → DNS → TCP → [TLS] →
- * HTTP Upgrade → xWsConn creation, all fully asynchronous.
+ * ws_connect.c - WebSocket client handshake over the TCP/TLS connector.
  */
 
 #include "ws_handshake_client.h"
 #include "ws_private.h"
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <unistd.h>
+#include <strings.h>
 
-#include <x/base/log.h>
-#include <x/net/dns.h>
-#include <x/net/transport_private.h>
+#include <x/base/compat.h>
+#include <x/net/tcp.h>
 #include <x/net/url.h>
 
-/* Default connect timeout: 10 seconds */
 #define XWS_DEFAULT_TIMEOUT_MS 10000
-
-/* Max HTTP response header size we'll buffer */
 #define XWS_MAX_RESPONSE_SIZE 4096
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Connection phases
- * ═══════════════════════════════════════════════════════════════════
- */
-
-XDEF_ENUM(xWsConnectPhase){
-  xWsConnectPhase_Dns,
-  xWsConnectPhase_TcpConnect,
-  xWsConnectPhase_TlsHandshake,
-  xWsConnectPhase_HttpUpgradeWrite,
-  xWsConnectPhase_HttpUpgradeRead,
-  xWsConnectPhase_Done,
-};
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Connector state
- * ═══════════════════════════════════════════════════════════════════
- */
-
+/* DNS, TCP and TLS share the TCP connector's timer. After it hands off the
+ * socket we use only the remaining time for the HTTP Upgrade exchange. */
 XDEF_STRUCT(xWsConnector) {
-  xEventLoop   loop;
-  xWsCallbacks callbacks;
-  void        *user_arg;
+  xEventLoop    loop;
+  xWsCallbacks  callbacks;
+  void         *user_arg;
+  xTcpConnectOp pending;
+  xTcpConn      tcp;
+  uint64_t      deadline;
+  xTimer        timer;
 
-  /* URL */
-  xUrl url;
-  int  use_tls;
-
-  /* TLS config (may be NULL) */
-  const xTlsConf *tls_conf;
-
-  /* Pre-created TLS context from conf (may be NULL) */
-  xTlsCtx conf_tls_ctx;
-
-  /* Resolved TLS context (set during handshake) */
-  xTlsCtx tls_ctx;
-  int     owns_tls_ctx;
-
-  /* Extra headers */
-  const char *headers;
-
-  /* DNS */
-  xDnsQuery   dns_query;
-  xDnsResult *dns_result;
-  xDnsAddr   *current_addr; /* Current address being tried */
-
-  /* Socket */
-  xSocket sock;
-  int     fd;
-
-  /* Transport */
-  xTransport transport;
-
-  /* Timeout */
-  xTimer timer;
-  int    timeout_ms;
-
-  /* HTTP Upgrade */
-  xIOBuffer write_buf;
+  xIOBuffer request;
   char      expected_accept[64];
-
-  /* Response buffer */
-  char   resp_buf[XWS_MAX_RESPONSE_SIZE];
-  size_t resp_len;
-
-  /* Current phase */
-  xWsConnectPhase phase;
+  char      response[XWS_MAX_RESPONSE_SIZE];
+  size_t    received;
 };
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Forward declarations
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_destroy(xWsConnector *c);
-static void connector_fail(xWsConnector *c, uint16_t code);
-static void connector_dns_cb(xDnsResult *result, void *arg);
-static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg);
-static void connector_timeout_cb(void *arg);
-static void connector_do_tcp_connect(xWsConnector *c);
-static void connector_try_next_addr(xWsConnector *c);
-static void connector_do_tls_handshake(xWsConnector *c);
-static void connector_do_http_upgrade(xWsConnector *c);
-static void connector_on_writable(xWsConnector *c);
-static void connector_on_readable(xWsConnector *c);
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Cleanup
- * ═══════════════════════════════════════════════════════════════════
- */
 
 static void connector_destroy(xWsConnector *c) {
-  if (!c) return;
-
-  if (c->timer) {
-    xTimerStop(c->timer);
-    c->timer = NULL;
-  }
-  if (c->dns_query) {
-    xDnsCancel(c->dns_query);
-    c->dns_query = NULL;
-  }
-  if (c->dns_result) {
-    xDnsResultFree(c->dns_result);
-    c->dns_result = NULL;
-  }
-  if (c->transport.destroy) {
-    c->transport.destroy(c->transport.ctx);
-    memset(&c->transport, 0, sizeof(c->transport));
-  }
-  if (c->sock) {
-    xSocketDestroy(c->sock);
-    c->sock = NULL;
-  }
-  if (c->owns_tls_ctx && c->tls_ctx) {
-    xTlsCtxDestroy(c->tls_ctx);
-    c->tls_ctx = NULL;
-  }
-  xIOBufferDeinit(&c->write_buf);
-  xUrlFree(&c->url);
+  if (c->timer) xTimerStop(c->timer);
+  xTcpConnClose(c->tcp);
+  xIOBufferDeinit(&c->request);
   free(c);
 }
 
-static void connector_fail(xWsConnector *c, uint16_t code) {
-  xWsCallbacks cbs = c->callbacks;
-  void        *arg = c->user_arg;
+static void connector_cancelled(void *arg) {
+  xWsConnector *c = arg;
+  c->timer        = NULL;
   connector_destroy(c);
-
-  /* Fire on_close without ever calling on_open */
-  if (cbs.on_close) {
-    cbs.on_close(NULL, code, NULL, 0, arg);
-  }
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Timeout
- * ═══════════════════════════════════════════════════════════════════
- */
+void xWsConnectCancel(xWsConnectOp op) {
+  xWsConnector *c = op;
+  if (!c || c->loop != xEventLoopCurrent()) return;
+  if (c->pending) {
+    xTcpConnectCancel(c->pending); /* invokes connector_cancelled */
+    return;
+  }
+  connector_destroy(c);
+}
 
-static void connector_timeout_cb(void *arg) {
-  xWsConnector *c = (xWsConnector *)arg;
+static void connector_fail(xWsConnector *c, uint16_t code) {
+  xWsOnCloseFunc close = c->callbacks.on_close;
+  void          *arg   = c->user_arg;
+  connector_destroy(c);
+  if (close) close(NULL, code, NULL, 0, arg);
+}
+
+static void connector_timeout(void *arg) {
+  xWsConnector *c = arg;
   c->timer        = NULL;
   connector_fail(c, XWS_CLOSE_ABNORMAL);
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  DNS callback
- * ═══════════════════════════════════════════════════════════════════
- */
+static void connector_upgrade(xWsConnector *c, size_t headers) {
+  if (xWsClientValidateUpgradeResponse(c->response, headers, c->expected_accept) < 0) {
+    connector_fail(c, XWS_CLOSE_PROTOCOL_ERR);
+    return;
+  }
 
-static void connector_dns_cb(xDnsResult *result, void *arg) {
-  xWsConnector *c = (xWsConnector *)arg;
-  c->dns_query    = NULL;
-
-  if (result->error != xErrno_Ok || !result->addrs) {
-    xDnsResultFree(result);
+  struct xWsConn_ *ws = xWsConnCreate(NULL, c->loop, xTcpConnSocket(c->tcp),
+                                      *xTcpConnTransport(c->tcp), &c->callbacks, c->user_arg, 0);
+  if (!ws) {
     connector_fail(c, XWS_CLOSE_ABNORMAL);
     return;
   }
+  xTcpConnTakeSocket(c->tcp);
+  xTcpConnTakeTransport(c->tcp);
 
-  c->dns_result   = result;
-  c->current_addr = result->addrs; /* Start with first address */
-  c->phase        = xWsConnectPhase_TcpConnect;
-  connector_do_tcp_connect(c);
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  TCP connect
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_try_next_addr(xWsConnector *c) {
-  /* Destroy the failed socket before trying the next address */
-  if (c->sock) {
-    xSocketDestroy(c->sock);
-    c->sock = NULL;
-  }
-
-  /* Advance to next address */
-  c->current_addr = c->current_addr->next;
-  if (!c->current_addr) {
-    /* No more addresses to try */
+  /* A single read can contain the 101 response and multiple frames. */
+  if (c->received > headers &&
+      xIOBufferAppend(&ws->read_buf, c->response + headers, c->received - headers) != xErrno_Ok) {
+    xWsConnDestroy(ws);
     connector_fail(c, XWS_CLOSE_ABNORMAL);
     return;
   }
-  connector_do_tcp_connect(c);
-}
-
-static void connector_do_tcp_connect(xWsConnector *c) {
-  xDnsAddr *addr = c->current_addr;
-
-  /* Create socket */
-  c->sock = xSocketCreate(addr->family, SOCK_STREAM, 0, xEvent_Write, connector_sock_cb, c);
-  if (!c->sock) {
-    connector_try_next_addr(c);
-    return;
-  }
-
-  c->fd = xSocketFd(c->sock);
-
-  /* Initiate async connect */
-  int ret = connect(c->fd, (struct sockaddr *)&addr->addr, addr->addrlen);
-  if (ret == 0) {
-    /* Connected immediately (unlikely for TCP) */
-    if (c->use_tls) {
-      c->phase = xWsConnectPhase_TlsHandshake;
-      connector_do_tls_handshake(c);
-    } else {
-      connector_do_http_upgrade(c);
-    }
-  } else if (errno == EINPROGRESS) {
-    /* Normal: wait for writable event */
-    /* Socket is already watching xEvent_Write */
-  } else {
-    connector_try_next_addr(c);
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  TLS handshake
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_do_tls_handshake(xWsConnector *c) {
-  /* Resolve TLS context: prefer tls_ctx, fall back to creating from tls conf */
-  if (!c->tls_ctx) {
-    if (c->conf_tls_ctx) {
-      c->tls_ctx      = c->conf_tls_ctx;
-      c->owns_tls_ctx = 0;
-    } else {
-      /* Create from tls_conf (or defaults if NULL) */
-      xTlsConf        defaults;
-      const xTlsConf *conf = c->tls_conf;
-      if (!conf) {
-        memset(&defaults, 0, sizeof(defaults));
-        conf = &defaults;
-      }
-      c->tls_ctx = xTlsCtxCreate(conf);
-      if (!c->tls_ctx) {
-        connector_fail(c, XWS_CLOSE_ABNORMAL);
-        return;
-      }
-      c->owns_tls_ctx = 1;
-    }
-  }
-
-  /* Extract hostname as NUL-terminated string */
-  char   hostname[256];
-  size_t hlen = c->url.host_len;
-  if (hlen >= sizeof(hostname)) hlen = sizeof(hostname) - 1;
-  memcpy(hostname, c->url.host, hlen);
-  hostname[hlen] = '\0';
-
-  if (xTransportTlsClientInit(&c->transport, c->tls_ctx, hostname, c->fd) < 0) {
-    connector_fail(c, XWS_CLOSE_ABNORMAL);
-    return;
-  }
-
-  /* Drive the handshake */
-  int result = c->transport.handshake(c->transport.ctx);
-  switch (result) {
-  case xTransportResult_Done:
-    connector_do_http_upgrade(c);
-    break;
-  case xTransportResult_WantRead:
-    xSocketSetMask(c->sock, xEvent_Read);
-    break;
-  case xTransportResult_WantWrite:
-    xSocketSetMask(c->sock, xEvent_Write);
-    break;
-  default:
-    connector_fail(c, XWS_CLOSE_ABNORMAL);
-    break;
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  HTTP Upgrade
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_do_http_upgrade(xWsConnector *c) {
-  c->phase = xWsConnectPhase_HttpUpgradeWrite;
-
-  /* Build the Upgrade request */
-  if (xWsClientBuildUpgradeRequest(&c->write_buf, &c->url, c->headers, c->expected_accept,
-                                   sizeof(c->expected_accept)) < 0) {
-    connector_fail(c, XWS_CLOSE_ABNORMAL);
-    return;
-  }
-
-  /* Set up plain transport if not using TLS */
-  if (!c->use_tls) {
-    xTransportPlainInit(&c->transport, c->fd);
-  }
-
-  /* Try to write immediately */
-  connector_on_writable(c);
-}
-
-static void connector_on_writable(xWsConnector *c) {
-  if (c->phase == xWsConnectPhase_TcpConnect) {
-    /* TCP connect completed: check for errors */
-    int       err    = 0;
-    socklen_t errlen = sizeof(err);
-    getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
-    if (err != 0) {
-      /* Try next address in the list */
-      connector_try_next_addr(c);
-      return;
-    }
-
-    if (c->use_tls) {
-      c->phase = xWsConnectPhase_TlsHandshake;
-      connector_do_tls_handshake(c);
-    } else {
-      connector_do_http_upgrade(c);
-    }
-    return;
-  }
-
-  if (c->phase == xWsConnectPhase_TlsHandshake) {
-    int result = c->transport.handshake(c->transport.ctx);
-    switch (result) {
-    case xTransportResult_Done:
-      connector_do_http_upgrade(c);
-      break;
-    case xTransportResult_WantRead:
-      xSocketSetMask(c->sock, xEvent_Read);
-      break;
-    case xTransportResult_WantWrite:
-      xSocketSetMask(c->sock, xEvent_Write);
-      break;
-    default:
-      connector_fail(c, XWS_CLOSE_ABNORMAL);
-      break;
-    }
-    return;
-  }
-
-  if (c->phase == xWsConnectPhase_HttpUpgradeWrite) {
-    /* Flush the Upgrade request */
-    while (!xIOBufferEmpty(&c->write_buf)) {
-      struct iovec iov[16];
-      int          cnt = xIOBufferReadIov(&c->write_buf, iov, 16);
-      if (cnt == 0) break;
-
-      ssize_t n = c->transport.writev(c->transport.ctx, iov, cnt);
-      if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          xSocketSetMask(c->sock, xEvent_Write);
-          return;
-        }
-        connector_fail(c, XWS_CLOSE_ABNORMAL);
-        return;
-      }
-      if (n > 0) xIOBufferConsume(&c->write_buf, (size_t)n);
-    }
-
-    /* Request fully sent: switch to reading response */
-    c->phase    = xWsConnectPhase_HttpUpgradeRead;
-    c->resp_len = 0;
-    xSocketSetMask(c->sock, xEvent_Read);
-    return;
-  }
-}
-
-static void connector_on_readable(xWsConnector *c) {
-  if (c->phase == xWsConnectPhase_TlsHandshake) {
-    int result = c->transport.handshake(c->transport.ctx);
-    switch (result) {
-    case xTransportResult_Done:
-      connector_do_http_upgrade(c);
-      break;
-    case xTransportResult_WantRead:
-      xSocketSetMask(c->sock, xEvent_Read);
-      break;
-    case xTransportResult_WantWrite:
-      xSocketSetMask(c->sock, xEvent_Write);
-      break;
-    default:
-      connector_fail(c, XWS_CLOSE_ABNORMAL);
-      break;
-    }
-    return;
-  }
-
-  if (c->phase == xWsConnectPhase_HttpUpgradeRead) {
-    /* Read response data */
-    size_t space = sizeof(c->resp_buf) - c->resp_len - 1;
-    if (space == 0) {
-      /* Response too large */
-      connector_fail(c, XWS_CLOSE_PROTOCOL_ERR);
-      return;
-    }
-
-    ssize_t n = c->transport.read(c->transport.ctx, c->resp_buf + c->resp_len, space);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      connector_fail(c, XWS_CLOSE_ABNORMAL);
-      return;
-    }
-    if (n == 0) {
-      /* EOF before complete response */
-      connector_fail(c, XWS_CLOSE_ABNORMAL);
-      return;
-    }
-
-    c->resp_len += (size_t)n;
-    c->resp_buf[c->resp_len] = '\0';
-
-    /* Check if we have the complete response headers */
-    char *end = strstr(c->resp_buf, "\r\n\r\n");
-    if (!end) return; /* Need more data */
-
-    size_t hdr_end = (size_t)(end - c->resp_buf) + 4;
-
-    /* Validate the 101 response */
-    if (xWsClientValidateUpgradeResponse(c->resp_buf, hdr_end, c->expected_accept) < 0) {
-      connector_fail(c, XWS_CLOSE_PROTOCOL_ERR);
-      return;
-    }
-
-    /* Success! Create the xWsConn in client mode */
-    c->phase = xWsConnectPhase_Done;
-
-    /* Cancel timeout */
-    if (c->timer) {
-      xTimerStop(c->timer);
-      c->timer = NULL;
-    }
-
-    /* Transfer ownership of socket and transport */
-    xSocket      sock      = c->sock;
-    xTransport   transport = c->transport;
-    xEventLoop   loop      = c->loop;
-    xWsCallbacks cbs       = c->callbacks;
-    void        *arg       = c->user_arg;
-
-    /* Prevent connector_destroy from closing these */
-    c->sock = NULL;
-    memset(&c->transport, 0, sizeof(c->transport));
-
-    /* Create WS connection (server=NULL → client mode) */
-    struct xWsConn_ *ws = xWsConnCreate(NULL, loop, sock, transport, &cbs, arg, 0);
-
-    if (!ws) {
-      /* Restore and clean up */
-      if (transport.destroy) transport.destroy(transport.ctx);
-      xSocketDestroy(sock);
-      connector_destroy(c);
-      if (cbs.on_close) cbs.on_close(NULL, XWS_CLOSE_ABNORMAL, NULL, 0, arg);
-      return;
-    }
-
-    /* Transfer any extra data after the HTTP headers
-     * into the WS read buffer */
-    if (c->resp_len > hdr_end) {
-      xIOBufferAppend(&ws->read_buf, c->resp_buf + hdr_end, c->resp_len - hdr_end);
-    }
 
 #ifdef XHTTP_WS_DEFLATE
-    /* Check if server accepted permessage-deflate */
-    {
-      xWsDeflateParams dp;
-      if (xWsClientParseDeflateResponse(c->resp_buf, hdr_end, &dp) == 0 && dp.enabled) {
-        ws->deflate_params = dp;
-        ws->deflate_ctx    = xWsDeflateCreate(&dp, 1);
-        if (ws->deflate_ctx) {
-          ws->parser.allow_rsv1 = 1;
-        }
+  xWsDeflateParams params;
+  if (xWsClientParseDeflateResponse(c->response, headers, &params) == 0 && params.enabled) {
+    ws->deflate_params = params;
+    ws->deflate_ctx    = xWsDeflateCreate(&params, 1);
+    if (!ws->deflate_ctx) {
+      xWsConnDestroy(ws);
+      connector_fail(c, XWS_CLOSE_ABNORMAL);
+      return;
+    }
+    ws->parser.allow_rsv1 = 1;
+  }
+#endif
+  connector_destroy(c);
+  xWsConnOpen(ws);
+}
+
+static void connector_io(xSocket sock, xEventMask mask, void *arg) {
+  xWsConnector *c = arg;
+  if (!xIOBufferEmpty(&c->request)) {
+    if (!(mask & xEvent_Write)) return;
+    xTransport *transport = xTcpConnTransport(c->tcp);
+    while (!xIOBufferEmpty(&c->request)) {
+      ssize_t n = xIOBufferWriteWith(&c->request, transport->writev, transport->ctx);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      if (n <= 0) {
+        connector_fail(c, XWS_CLOSE_ABNORMAL);
+        return;
       }
     }
-#endif
-
-    /* Clean up connector (socket/transport already transferred) */
-    connector_destroy(c);
-
-    /* Fire on_open */
-    if (ws->callbacks.on_open) {
-      ws->callbacks.on_open((xWsConn)ws, ws->user_arg);
+    if (xSocketSetMask(sock, xEvent_Read) != xErrno_Ok) {
+      connector_fail(c, XWS_CLOSE_ABNORMAL);
+      return;
     }
+  }
+
+  /* Keep reading until the header is complete or the transport blocks.
+   * A TLS record boundary need not produce another readiness edge. */
+  while (c->received < sizeof(c->response)) {
+    ssize_t n = xTcpConnRecv(c->tcp, c->response + c->received, sizeof(c->response) - c->received);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n <= 0) {
+      connector_fail(c, XWS_CLOSE_ABNORMAL);
+      return;
+    }
+    size_t from = c->received > 3 ? c->received - 3 : 0;
+    c->received += (size_t)n;
+    const char *end = memmem(c->response + from, c->received - from, "\r\n\r\n", 4);
+    if (end) {
+      connector_upgrade(c, (size_t)(end - c->response) + 4);
+      return;
+    }
+  }
+  connector_fail(c, XWS_CLOSE_PROTOCOL_ERR);
+}
+
+static void connector_connected(xTcpConn tcp, xErrno err, void *arg) {
+  xWsConnector *c = arg;
+  c->pending      = NULL;
+  c->tcp          = tcp;
+  uint64_t now    = xMonoMs();
+  if (err != xErrno_Ok || now >= c->deadline) {
+    connector_fail(c, XWS_CLOSE_ABNORMAL);
     return;
   }
+  c->timer     = xTimerStart(connector_timeout, c, connector_cancelled, c->deadline - now, 0);
+  xSocket sock = xTcpConnSocket(tcp);
+  if (!c->timer || xSocketSetCallback(sock, connector_io, c) != xErrno_Ok ||
+      xSocketSetMask(sock, xEvent_Write) != xErrno_Ok) {
+    connector_fail(c, XWS_CLOSE_ABNORMAL);
+    return;
+  }
+  connector_io(sock, xEvent_Write, c);
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Socket event handler
- * ═══════════════════════════════════════════════════════════════════
- */
-
-static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg) {
-  xWsConnector *c = (xWsConnector *)arg;
-  (void)sock;
-
-  if (mask & xEvent_Write) {
-    connector_on_writable(c);
-  }
-  if (mask & xEvent_Read) {
-    connector_on_readable(c);
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Public API: xWsConnect
- * ═══════════════════════════════════════════════════════════════════
- */
-
-xErrno xWsConnect(const xWsConnectConf *conf, const xWsCallbacks *callbacks, void *arg) {
-  xEventLoop loop = xEventLoopCurrent();
-  if (!loop || !conf || !callbacks) return xErrno_InvalidArg;
-  if (!conf->url) return xErrno_InvalidArg;
-
-  /* Parse URL */
-  xUrl url;
-  memset(&url, 0, sizeof(url));
-  if (xUrlParse(conf->url, &url) != xErrno_Ok) return xErrno_InvalidArg;
-
-  /* Validate scheme */
-  int use_tls = 0;
-  if (url.scheme_len == 2 && strncmp(url.scheme, "ws", 2) == 0) {
-    use_tls = 0;
-  } else if (url.scheme_len == 3 && strncmp(url.scheme, "wss", 3) == 0) {
-    use_tls = 1;
-  } else {
-    xUrlFree(&url);
+static xErrno connector_start(xWsConnector *c, const xWsConnectConf *conf, const xUrl *url) {
+  xTcpConnectConf tcp      = {0};
+  xTlsConf        defaults = {0};
+  if (url->scheme_len == 3 && strncasecmp(url->scheme, "wss", 3) == 0) {
+    tcp.tls_ctx = conf->tls_ctx;
+    tcp.tls     = conf->tls ? conf->tls : &defaults;
+  } else if (url->scheme_len != 2 || strncasecmp(url->scheme, "ws", 2) != 0) {
     return xErrno_InvalidArg;
   }
+  uint16_t port = xUrlPort(url);
+  if (!port || url->fragment || url->userinfo || (url->port && !url->port_len) ||
+      strpbrk(conf->url, " \t\r\n"))
+    return xErrno_InvalidArg;
+  if (xWsClientBuildUpgradeRequest(&c->request, url, conf->headers, c->expected_accept,
+                                   sizeof(c->expected_accept)) < 0)
+    return xErrno_InvalidArg;
 
-  /* Allocate connector */
-  xWsConnector *c = (xWsConnector *)calloc(1, sizeof(xWsConnector));
+  char *host = malloc(url->host_len + 1);
+  if (!host) return xErrno_NoMemory;
+  memcpy(host, url->host, url->host_len);
+  host[url->host_len] = '\0';
+  tcp.timeout_ms      = conf->timeout_ms > 0 ? conf->timeout_ms : XWS_DEFAULT_TIMEOUT_MS;
+  c->deadline         = xMonoMs() + (uint64_t)tcp.timeout_ms;
+  xErrno rc =
+    xTcpConnectStart(host, port, &tcp, connector_connected, connector_cancelled, c, &c->pending);
+  free(host);
+  return rc;
+}
+
+xErrno xWsConnectStart(const xWsConnectConf *conf, const xWsCallbacks *callbacks, void *arg,
+                       xWsConnectOp *out) {
+  if (out) *out = NULL;
+  xEventLoop loop = xEventLoopCurrent();
+  if (!loop || !conf || !callbacks || !conf->url) return xErrno_InvalidArg;
+  xUrl   url;
+  xErrno rc = xUrlParse(conf->url, &url);
+  if (rc != xErrno_Ok) return rc;
+  xWsConnector *c = calloc(1, sizeof(*c));
   if (!c) {
     xUrlFree(&url);
     return xErrno_NoMemory;
   }
-
-  c->loop         = loop;
-  c->callbacks    = *callbacks;
-  c->user_arg     = arg;
-  c->url          = url; /* Transfer ownership */
-  c->use_tls      = use_tls;
-  c->tls_conf     = conf->tls;
-  c->conf_tls_ctx = conf->tls_ctx;
-  c->headers      = conf->headers;
-  c->phase        = xWsConnectPhase_Dns;
-
-  xIOBufferInit(&c->write_buf);
-
-  /* Set timeout */
-  c->timeout_ms = conf->timeout_ms > 0 ? conf->timeout_ms : XWS_DEFAULT_TIMEOUT_MS;
-  c->timer      = xTimerStart(connector_timeout_cb, c, NULL, (uint64_t)c->timeout_ms, 0);
-
-  /* Extract hostname for DNS */
-  char   hostname[256];
-  size_t hlen = c->url.host_len;
-  if (hlen >= sizeof(hostname)) hlen = sizeof(hostname) - 1;
-  memcpy(hostname, c->url.host, hlen);
-  hostname[hlen] = '\0';
-
-  /* Get port string */
-  char     port_str[8];
-  uint16_t port = xUrlPort(&c->url);
-  snprintf(port_str, sizeof(port_str), "%u", port);
-
-  /* Start DNS resolution */
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family   = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  c->dns_query = xDnsResolve(hostname, port_str, &hints, connector_dns_cb, c);
-  if (!c->dns_query) {
+  c->loop      = loop;
+  c->callbacks = *callbacks;
+  c->user_arg  = arg;
+  xIOBufferInit(&c->request);
+  rc = connector_start(c, conf, &url);
+  xUrlFree(&url);
+  if (rc != xErrno_Ok)
     connector_destroy(c);
-    return xErrno_SysError;
-  }
+  else if (out)
+    *out = c;
+  return rc;
+}
 
-  return xErrno_Ok;
+xErrno xWsConnect(const xWsConnectConf *conf, const xWsCallbacks *callbacks, void *arg) {
+  return xWsConnectStart(conf, callbacks, arg, NULL);
 }

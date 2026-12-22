@@ -418,6 +418,53 @@ TEST(TcpConnectManagedTest, SubmissionAndShutdownTransferOwnershipExactlyOnce) {
   EXPECT_EQ(releases, 1);
 }
 
+TEST_F(TcpTest, FailedSubmissionClearsOutputAndKeepsUserArgument) {
+  int           releases = 0;
+  xTcpConnectOp op       = &releases;
+  auto          complete = [](xTcpConn, xErrno, void *) { ADD_FAILURE(); };
+  auto          cancel   = [](void *arg) { ++*static_cast<int *>(arg); };
+  EXPECT_NE(xTcpConnectStart("", 1, nullptr, complete, cancel, &releases, &op), xErrno_Ok);
+  EXPECT_EQ(op, nullptr);
+  EXPECT_EQ(releases, 0);
+}
+
+TEST_F(TcpTest, CancelDuringDnsReclaimsOnceWithoutLateCompletion) {
+  int           releases = 0;
+  xTcpConnectOp op       = nullptr;
+  auto          complete = [](xTcpConn, xErrno, void *) { ADD_FAILURE(); };
+  auto          cancel   = [](void *arg) { ++*static_cast<int *>(arg); };
+  ASSERT_EQ(xTcpConnectStart("127.0.0.1", 1, nullptr, complete, cancel, &releases, &op), xErrno_Ok);
+  ASSERT_NE(op, nullptr);
+  xTcpConnectCancel(op);
+  EXPECT_EQ(releases, 1);
+  run_for(loop, 10);
+  EXPECT_EQ(releases, 1);
+}
+
+TEST_F(TcpTest, SuccessfulConnectRetiresCancellation) {
+  auto accept = [](xTcpListener, xTcpConn conn, const struct sockaddr *, socklen_t, void *) {
+    xTcpConnClose(conn);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accept, nullptr);
+  ASSERT_NE(listener, nullptr);
+  std::atomic<int> completed{0};
+  auto             complete = [](xTcpConn conn, xErrno result, void *arg) {
+    EXPECT_EQ(result, xErrno_Ok);
+    EXPECT_NE(conn, nullptr);
+    xTcpConnClose(conn);
+    ++*static_cast<std::atomic<int> *>(arg);
+  };
+  xTcpConnectOp op = nullptr;
+  ASSERT_EQ(xTcpConnectStart(
+              "127.0.0.1", listener_port(listener), nullptr, complete,
+              [](void *) { ADD_FAILURE(); }, &completed, &op),
+            xErrno_Ok);
+  EXPECT_NE(op, nullptr);
+  run_until_count(loop, completed, 1, 2000);
+  xTcpListenerDestroy(listener);
+  EXPECT_EQ(completed.load(), 1);
+}
+
 TEST_F(TcpTest, ListenerNullArgs) {
   auto noop = [](xTcpListener, xTcpConn, const struct sockaddr *, socklen_t, void *) {};
   xEventLoopLeave();

@@ -75,6 +75,8 @@
     - [Client](libxpp/http/client.md)
     - [Server](libxpp/http/server.md)
     - [Body](libxpp/http/body.md)
+    - [WebSockets](libxpp/http/websocket.md)
+    - [Server-sent events](libxpp/http/sse.md)
 
 - [libx](libx/README.md)
   - [base — Core Primitives](libx/base/README.md)

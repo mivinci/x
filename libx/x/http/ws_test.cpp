@@ -581,13 +581,22 @@ TEST_F(WsServerTest, UpgradeFromOnRequestTransfersTheSocketOnce) {
   ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
   listen_and_pump();
 
-  int fd = ws_connect();
+  int fd = connect_to(port);
   ASSERT_GE(fd, 0);
+  uint8_t mask[]  = {1, 2, 3, 4};
+  auto    frame   = build_client_frame(1, XWS_OPCODE_TEXT, "first", 5, mask);
+  auto    request = ws_handshake_request("/ws");
+  request.append(reinterpret_cast<const char *>(frame.data()), frame.size());
+  ASSERT_TRUE(send_str(fd, request));
+  run_for(loop, 50);
+  EXPECT_NE(recv_all(fd, 1000).find("101"), std::string::npos);
   EXPECT_EQ(ws_ctx.http_close_count, 1);
   EXPECT_EQ(ws_ctx.open_count.load(), 1);
+  EXPECT_EQ(ws_ctx.last_message, "first");
   EXPECT_TRUE(ws_send_frame(fd, 1, XWS_OPCODE_TEXT, "hello", 5));
   run_for(loop, 50);
   EXPECT_EQ(ws_ctx.last_message, "hello");
+  EXPECT_EQ(ws_ctx.message_count.load(), 2);
   close(fd);
   run_for(loop, 50);
   EXPECT_EQ(ws_ctx.http_close_count, 1);

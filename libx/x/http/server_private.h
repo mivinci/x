@@ -211,6 +211,8 @@ XDEF_STRUCT(xHttpServer_) {
 
   /* Active WebSocket connections (doubly-linked list) */
   struct xWsConn_ *ws_conns;   /**< Head of WS connection list        */
+  struct xWsConn_ *ws_drain_next;
+  int              drain_websockets;
   int              destroying; /**< A close callback can reenter server destruction */
 
   /* Configuration */
@@ -302,6 +304,7 @@ XCAPI(void)                  xHttpStreamDestroy(struct xHttpStream_ *stream);
 XCAPI(void)                  xHttpStreamReset(struct xHttpStream_ *stream);
 
 /* Connection management (server.c) */
+XCAPI_LOCAL(void) xHttpServerFinishClose(struct xHttpServer_ *server);
 XCAPI(void) xHttpConnClose(struct xHttpConn_ *conn);
 XCAPI(void) xHttpConnResetParser(struct xHttpConn_ *conn);
 XCAPI(void) xHttpConnDispatchRequest(struct xHttpConn_ *conn);

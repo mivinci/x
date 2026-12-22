@@ -6,14 +6,19 @@
  * ws_connect_test.cpp - WebSocket client integration tests
  */
 
+#include "server_private.h"
 #include "server_test_helper.h"
+#include "ws_crypto.h"
+#include "ws_handshake_client.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
 #include <gtest/gtest.h>
 
+#include <x/base/event.h>
 #include <x/http/server.h>
 #include <x/http/ws.h>
 
@@ -126,6 +131,30 @@ protected:
  *  Tests
  * ═══════════════════════════════════════════════════════════════════
  */
+
+TEST(WsUpgradeRequestTest, BracketsIpv6HostsAndPreservesPathAndQuery) {
+  const struct {
+    const char *url;
+    const char *prefix;
+  } cases[] = {
+    {"ws://[::1]:8080/echo?x=1", "GET /echo?x=1 HTTP/1.1\r\nHost: [::1]:8080\r\n"},
+    {"wss://[::1]", "GET / HTTP/1.1\r\nHost: [::1]\r\n"},
+    {"ws://localhost:9000", "GET / HTTP/1.1\r\nHost: localhost:9000\r\n"},
+  };
+  for (const auto &item : cases) {
+    xUrl url = {};
+    ASSERT_EQ(xUrlParse(item.url, &url), xErrno_Ok);
+    xIOBuffer io;
+    xIOBufferInit(&io);
+    char accept[64];
+    EXPECT_EQ(xWsClientBuildUpgradeRequest(&io, &url, nullptr, accept, sizeof(accept)), 0);
+    std::string request(xIOBufferLen(&io), '\0');
+    if (!request.empty()) xIOBufferCopyTo(&io, &request[0]);
+    xIOBufferDeinit(&io);
+    xUrlFree(&url);
+    EXPECT_EQ(request.find(item.prefix), 0u) << item.url;
+  }
+}
 
 TEST_F(WsConnectTest, ConnectAndEcho) {
   SetUpEchoServer();
@@ -296,4 +325,146 @@ TEST_F(WsConnectTest, ConnectWithPath) {
   xWsClose(client_ctx.conn, 1000);
   for (int i = 0; i < 100 && client_ctx.close_count == 0; i++)
     run_for(loop, 10);
+}
+
+TEST_F(WsConnectTest, CancelDuringDnsAndBeforeUpgradeResponse) {
+  std::atomic<int> requests{0};
+  route(
+    "GET /waiting", [](xHttpCtx *, void *arg) { ++*static_cast<std::atomic<int> *>(arg); },
+    &requests);
+  listen_and_pump();
+  char url[128];
+  std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u/waiting", port);
+  xWsConnectConf conf    = {};
+  conf.url               = url;
+  xWsCallbacks callbacks = {};
+  callbacks.on_open      = client_on_open;
+  callbacks.on_close     = client_on_close;
+  xWsConnectOp op        = nullptr;
+  ASSERT_EQ(xWsConnectStart(&conf, &callbacks, &client_ctx, &op), xErrno_Ok);
+  ASSERT_NE(op, nullptr);
+  xWsConnectCancel(op);
+
+  ASSERT_EQ(xWsConnectStart(&conf, &callbacks, &client_ctx, &op), xErrno_Ok);
+  run_until_count(loop, requests, 1, 2000);
+  ASSERT_EQ(requests.load(), 1);
+  ASSERT_EQ(client_ctx.close_count.load(), 0);
+  xWsConnectCancel(op);
+  xHttpServerDestroy(server);
+  server = nullptr;
+  run_for(loop, 10);
+  EXPECT_EQ(client_ctx.open_count.load(), 0);
+  EXPECT_EQ(client_ctx.close_count.load(), 0);
+}
+
+TEST_F(WsConnectTest, UpgradeResponseSharesTheConnectDeadline) {
+  std::atomic<int> requests{0};
+  route(
+    "GET /silent", [](xHttpCtx *, void *arg) { ++*static_cast<std::atomic<int> *>(arg); },
+    &requests);
+  listen_and_pump();
+  char url[128];
+  std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u/silent", port);
+  xWsConnectConf conf    = {};
+  conf.url               = url;
+  conf.timeout_ms        = 300;
+  xWsCallbacks callbacks = {};
+  callbacks.on_open      = client_on_open;
+  callbacks.on_close     = client_on_close;
+  ASSERT_EQ(xWsConnect(&conf, &callbacks, &client_ctx), xErrno_Ok);
+  run_until_count(loop, requests, 1, 2000);
+  ASSERT_EQ(requests.load(), 1);
+  run_until_count(loop, client_ctx.close_count, 1, 2000);
+  EXPECT_EQ(client_ctx.close_code, 1006);
+  xHttpServerDestroy(server);
+  server = nullptr;
+  run_for(loop, 10);
+  EXPECT_EQ(client_ctx.open_count.load(), 0);
+  EXPECT_EQ(client_ctx.close_count.load(), 1);
+}
+
+TEST_F(WsConnectTest, LoopDestructionCancelsAnOutstandingUpgradeWithoutCallbacks) {
+  std::atomic<int> requests{0};
+  route(
+    "GET /silent", [](xHttpCtx *, void *arg) { ++*static_cast<std::atomic<int> *>(arg); },
+    &requests);
+  listen_and_pump();
+  char url[128];
+  std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u/silent", port);
+  xWsConnectConf conf    = {};
+  conf.url               = url;
+  xWsCallbacks callbacks = {};
+  callbacks.on_open      = client_on_open;
+  callbacks.on_close     = client_on_close;
+  xWsConnectOp op        = nullptr;
+  ASSERT_EQ(xWsConnectStart(&conf, &callbacks, &client_ctx, &op), xErrno_Ok);
+  run_until_count(loop, requests, 1, 2000);
+  ASSERT_EQ(requests.load(), 1);
+  // Do not pump the client after closing the server. Loop teardown must
+  // reclaim the connection through its active Upgrade timer.
+  xHttpServerDestroy(server);
+  server = nullptr;
+  xEventLoopDestroy(loop);
+  loop = nullptr;
+  EXPECT_EQ(client_ctx.open_count.load(), 0);
+  EXPECT_EQ(client_ctx.close_count.load(), 0);
+}
+
+TEST_F(WsConnectTest, SegmentedUpgradeEndsInSameWriteAsFirstFrame) {
+  // Hold the final header terminator until the client has read the prefix.
+  struct Reply {
+    std::atomic<bool> started{false};
+    int               fd = -1;
+  } reply;
+  route(
+    "GET /split",
+    [](xHttpCtx *ctx, void *arg) {
+      auto &out = *static_cast<Reply *>(arg);
+      out.fd    = xSocketFd(static_cast<xHttpStream_ *>(ctx->internal_)->conn->sock);
+      EXPECT_NE(std::strstr(ctx->headers, "X-Temporary: value\r\n"), nullptr);
+      const char *key = std::strstr(ctx->headers, "Sec-WebSocket-Key: ");
+      ASSERT_NE(key, nullptr);
+      key += std::strlen("Sec-WebSocket-Key: ");
+      char token[64];
+      int  count =
+        std::snprintf(token, sizeof(token), "%.24s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+      ASSERT_EQ(count, 60);
+      unsigned char digest[XWS_SHA1_DIGEST_SIZE];
+      xWsSHA1(reinterpret_cast<const unsigned char *>(token), 60, digest);
+      char accept[64];
+      ASSERT_GT(xWsBase64Encode(digest, sizeof(digest), accept, sizeof(accept)), 0);
+      char prefix[256];
+      int  len = std::snprintf(prefix, sizeof(prefix),
+                               "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                                "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n",
+                               accept);
+      ASSERT_EQ(send(out.fd, prefix, static_cast<size_t>(len), 0), len);
+      out.started = true;
+    },
+    &reply);
+  listen_and_pump();
+  char url[128];
+  std::snprintf(url, sizeof(url), "ws://127.0.0.1:%u/split", port);
+  char           extra[] = "X-Temporary: value\r\n";
+  xWsConnectConf conf    = {};
+  conf.url               = url;
+  conf.headers           = extra;
+  xWsCallbacks callbacks = {};
+  callbacks.on_open      = client_on_open;
+  callbacks.on_message   = client_on_message;
+  callbacks.on_close     = client_on_close;
+  ASSERT_EQ(xWsConnect(&conf, &callbacks, &client_ctx), xErrno_Ok);
+  std::memset(extra, 0, sizeof(extra));
+  run_until(loop, reply.started, 2000);
+  ASSERT_TRUE(reply.started.load());
+  EXPECT_EQ(client_ctx.open_count.load(), 0);
+  const char end[] = "\r\n\x81\x05"
+                     "first";
+  ASSERT_EQ(send(reply.fd, end, sizeof(end) - 1, 0), static_cast<ssize_t>(sizeof(end) - 1));
+  run_until_count(loop, client_ctx.message_count, 1, 2000);
+  EXPECT_EQ(client_ctx.open_count.load(), 1);
+  EXPECT_EQ(client_ctx.message_count.load(), 1);
+  EXPECT_EQ(client_ctx.last_message, "first");
+  if (client_ctx.conn && client_ctx.close_count == 0) xWsAbort(client_ctx.conn);
+  EXPECT_EQ(client_ctx.close_count.load(), 1);
 }
