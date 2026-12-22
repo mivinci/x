@@ -165,6 +165,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [Filesystem](fs.md) — Async file I/O (`File`, `stat`, `exists`, `create_dir`, `rename`)
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
 - [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
+- [QUIC streams](quic.md) — Open and accept bidirectional and unidirectional byte streams on a shared UDP socket
 - [HTTP](http/) — Serve a router on a bound TCP listener, stream bodies and send client requests
   - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages
   - [Server-sent events](http/sse.md) — Stream events, reconnect and resume from a committed ID

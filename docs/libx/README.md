@@ -1,6 +1,6 @@
 # LibX
 
-libx is organized into nine libraries, layered from low-level core primitives up to high-level async networking, filesystem I/O, crypto, and DNS.
+libx groups core primitives, async networking, filesystem I/O, crypto and DNS into libraries that can be linked individually.
 
 ```text
 ┌─────────────────────────────────────────────────────────┐
@@ -29,6 +29,7 @@ libx is organized into nine libraries, layered from low-level core primitives up
 | **[xbuf](buf/)** | Buffer primitives — linear, ring, and block-chain I/O buffers |
 | **[xcrypto](crypto/)** | Cryptographic primitives — SHA-1, SHA-256 (OpenSSL / mbedTLS / builtin), MD5, CRC-32, HMAC, UUID (v4/v5/v7) |
 | **[xnet](net/)** | Networking primitives — URL parser, async DNS resolution, TCP, shared TLS configuration types |
+| **[xquic](quic.md)** | Optional QUIC v1 transport with TLS 1.3, multiplexed streams and flow control |
 | **[xlog](log/)** | Async logging — MPSC queue, timer/pipe flush, log rotation |
 | **[xhttp](http/)** | Async HTTP client & server — libcurl multi-socket client with SSE streaming, HTTP/1.1 & HTTP/2 async server with TLS, WebSocket server & client |
 | **[xdns](dns/)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |

@@ -54,8 +54,8 @@ See [Waiting for a promise](docs/libxpp/promise/await.md) and [Executors and tas
 
 | Library | Language | Description |
 |---------|----------|-------------|
-| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, channels, I/O, HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
-| **libx** | C99 | Event loop, async I/O, HTTP/2, WebSocket, WebRTC, P2P, DNS, filesystem |
+| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, channels, I/O, [QUIC streams](docs/libxpp/quic.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
+| **libx** | C99 | Event loop, async I/O, [QUIC v1](docs/libx/quic.md), HTTP/2, WebSocket, WebRTC, P2P, DNS, filesystem |
 
 ## Quick Start
 
@@ -78,6 +78,7 @@ cd build && ctest
 |--------|---------|-------------|
 | `X_BUILD_STATIC` | `OFF` | Build static libraries |
 | `X_BUILD_TESTS` | `ON` | Build tests |
+| `X_QUIC` | `OFF` | Build [standalone QUIC](docs/libx/quic.md#build) with OpenSSL 3.5+ and ngtcp2 1.24+ on Linux and macOS |
 | `X_TLS_BACKEND` | `auto` | TLS backend: `auto`, `openssl`, `mbedtls`, `none` |
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |
