@@ -8,15 +8,17 @@
 
 #include "turn_client.h"
 
-#include "ice_private.h"
 #include "stun_attr.h"
 #include "stun_msg.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include <x/base/log.h>
+#include <x/base/random.h>
 #include <x/crypto/md5.h>
+
+/* Renew at 80% of the fixed 300 second permission lifetime (RFC 5766 §8). */
+#define XTURN_PERMISSION_REFRESH_MS (300u * XTURN_REFRESH_RATIO * 10u)
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -26,126 +28,166 @@ static size_t sockaddr_size(const struct sockaddr *addr) {
   return 0;
 }
 
-/**
- * Compute the long-term credential key:
- *   key = MD5(username ":" realm ":" password)
- * per RFC 5389 §15.4.
- */
-static void turn_compute_key(const xTurnClient *tc, uint8_t *key, size_t *key_len) {
-  const char *user  = tc->config.username;
-  const char *realm = tc->realm;
-  const char *pass  = tc->config.password;
-  size_t      ulen  = strlen(user);
-  size_t      rlen  = strlen(realm);
-  size_t      plen  = strlen(pass);
-
-  if (rlen == 0) {
-    /* No realm yet (first request) — use password directly */
-    memcpy(key, pass, plen);
-    *key_len = plen;
-    return;
+static bool sockaddr_ip_equal(const struct sockaddr *a, const struct sockaddr *b) {
+  if (a->sa_family != b->sa_family) return false;
+  if (a->sa_family == AF_INET) {
+    return ((const struct sockaddr_in *)a)->sin_addr.s_addr ==
+           ((const struct sockaddr_in *)b)->sin_addr.s_addr;
   }
+  return memcmp(&((const struct sockaddr_in6 *)a)->sin6_addr,
+                &((const struct sockaddr_in6 *)b)->sin6_addr, sizeof(struct in6_addr)) == 0;
+}
 
-  /* Concatenate "username:realm:password" */
-  size_t   total = ulen + 1 + rlen + 1 + plen;
-  uint8_t *buf   = (uint8_t *)malloc(total);
-  if (!buf) {
-    memcpy(key, pass, plen);
-    *key_len = plen;
-    return;
+static int parse_error_code(const xStunMsg *msg) {
+  int           code = 0;
+  xStunAttrIter iter;
+  xStunAttr     attr;
+  xStunAttrIterInit(&iter, msg);
+  while (xStunAttrIterNext(&iter, &attr)) {
+    if (attr.type == xStunAttrType_ErrorCode) xStunAttrDecodeErrorCode(&attr, &code, NULL, NULL);
   }
-  memcpy(buf, user, ulen);
-  buf[ulen] = ':';
-  memcpy(buf + ulen + 1, realm, rlen);
-  buf[ulen + 1 + rlen] = ':';
-  memcpy(buf + ulen + 1 + rlen + 1, pass, plen);
+  return code;
+}
 
-  xMd5(buf, total, key);
-  *key_len = XCRYPTO_MD5_DIGEST_SIZE;
-  free(buf);
+/* Store the realm and nonce of a 401 or 438 response. A truncated value could
+ * never authenticate, so reject the challenge and keep the previous one. */
+static bool update_challenge(xTurnClient *tc, const xStunMsg *msg) {
+  xStunAttr     realm = {0}, nonce = {0}, attr;
+  xStunAttrIter iter;
+  xStunAttrIterInit(&iter, msg);
+  while (xStunAttrIterNext(&iter, &attr)) {
+    if (attr.type == xStunAttrType_Realm) realm = attr;
+    if (attr.type == xStunAttrType_Nonce) nonce = attr;
+  }
+  if (!realm.length || realm.length >= sizeof(tc->realm) || !nonce.length ||
+      nonce.length >= sizeof(tc->nonce))
+    return false;
+  memcpy(tc->realm, realm.value, realm.length);
+  tc->realm[realm.length] = '\0';
+  memcpy(tc->nonce, nonce.value, nonce.length);
+  tc->nonce[nonce.length] = '\0';
+  return true;
+}
+
+/* ───────────────────── Requests ───────────────────── */
+
+typedef struct {
+  uint8_t         buf[XSTUN_MAX_MSG_SIZE];
+  uint8_t         txn_id[XSTUN_TXN_ID_SIZE];
+  xStunAttrWriter attrs;
+} TurnRequest;
+
+static xErrno request_init(TurnRequest *req, xStunMsgType type) {
+  xErrno err = xRandomBytes(req->txn_id, sizeof(req->txn_id));
+  if (err != xErrno_Ok) return err;
+  xStunMsg msg;
+  xStunMsgInit(&msg, type, req->txn_id);
+  if (xStunMsgEncode(&msg, req->buf, sizeof(req->buf)) < 0) return xErrno_NoMemory;
+  xStunAttrWriterInit(&req->attrs, req->buf + XSTUN_HEADER_SIZE,
+                      sizeof(req->buf) - XSTUN_HEADER_SIZE);
+  return xErrno_Ok;
+}
+
+/* Sign with key = MD5(username ":" realm ":" password), RFC 5389 §15.4. */
+static xErrno authenticate(const xTurnClient *tc, TurnRequest *req) {
+  const char *parts[] = {tc->config.username, ":", tc->realm, ":", tc->config.password};
+  uint8_t     key[XCRYPTO_MD5_DIGEST_SIZE];
+  xMd5Ctx     md5;
+  xErrno      err = xMd5Init(&md5);
+  for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]) && err == xErrno_Ok; ++i)
+    err = xMd5Update(&md5, (const uint8_t *)parts[i], strlen(parts[i]));
+  if (err == xErrno_Ok) err = xMd5Final(&md5, key);
+  if (err == xErrno_Ok) err = xStunAttrWriteUsername(&req->attrs, tc->config.username, NULL);
+  if (err == xErrno_Ok) err = xStunAttrWriteRealm(&req->attrs, tc->realm);
+  if (err == xErrno_Ok) err = xStunAttrWriteNonce(&req->attrs, tc->nonce);
+  if (err == xErrno_Ok)
+    err = xStunAttrWriteMessageIntegrity(&req->attrs, req->buf, key, sizeof(key));
+  return err;
+}
+
+static xErrno request_send(xTurnClient *tc, TurnRequest *req, xStunTxnFunc done, void *arg) {
+  if (tc->has_credentials) {
+    xErrno err = authenticate(tc, req);
+    if (err != xErrno_Ok) return err;
+  }
+  xWriteU16BE(req->buf + 2, (uint16_t)req->attrs.pos);
+  return xStunTxnMgrSendRaw(&tc->txn_mgr, req->buf, XSTUN_HEADER_SIZE + req->attrs.pos,
+                            (const struct sockaddr *)&tc->config.server, tc->config.send_fn,
+                            tc->config.send_arg, done, arg);
 }
 
 /* ───────────────────── Init / Destroy ───────────────────── */
 
 void xTurnClientInit(xTurnClient *tc, const xTurnConfig *config) {
   memset(tc, 0, sizeof(*tc));
-  tc->config       = *config;
-  tc->loop         = xEventLoopCurrent();
-  tc->state        = xTurnState_Idle;
-  tc->next_channel = XTURN_CHANNEL_MIN;
+  tc->config                = *config;
+  tc->loop                  = xEventLoopCurrent();
+  tc->state                 = xTurnState_Idle;
+  tc->next_channel          = XTURN_CHANNEL_MIN;
+  tc->permission_refresh_ms = XTURN_PERMISSION_REFRESH_MS;
   xStunTxnMgrInit(&tc->txn_mgr);
 }
 
-void xTurnClientDestroy(xTurnClient *tc) {
-  if (tc->refresh_timer) {
-    xTimerStop(tc->refresh_timer);
-    tc->refresh_timer = NULL;
+/* Leave the active state first. Cancelling a transaction runs its callback,
+ * which must not send again or start a timer. */
+static void deactivate(xTurnClient *tc, xTurnState state) {
+  tc->state = state;
+  if (tc->refresh_timer) xTimerStop(tc->refresh_timer);
+  tc->refresh_timer = NULL;
+  for (int i = 0; i < tc->permission_count; i++) {
+    xTurnPermission *perm = &tc->permissions[i];
+    if (perm->timer) xTimerStop(perm->timer);
+    perm->timer = NULL;
   }
-  xStunTxnMgrDestroy(&tc->txn_mgr);
-  tc->state = xTurnState_Idle;
+  xStunTxnMgrCancelAll(&tc->txn_mgr);
+}
+
+void xTurnClientDestroy(xTurnClient *tc) {
+  if (tc) deactivate(tc, xTurnState_Idle);
+}
+
+static void fail(xTurnClient *tc, xErrno err) {
+  deactivate(tc, xTurnState_Failed);
+  if (tc->config.on_failed) tc->config.on_failed(err, tc->config.ctx);
 }
 
 /* ───────────────────── Refresh ───────────────────── */
 
-static void on_refresh_response(const xStunMsg        *msg,
-                                const struct sockaddr *from __attribute__((unused)), void *arg);
 static void schedule_refresh(xTurnClient *tc);
 
+static void on_refresh_response(const xStunMsg *msg, const struct sockaddr *from, void *arg);
+
+static xErrno send_refresh(xTurnClient *tc) {
+  TurnRequest req;
+  xErrno      err = request_init(&req, xStunMsgType_RefreshRequest);
+  if (err == xErrno_Ok) err = xStunAttrWriteLifetime(&req.attrs, tc->lifetime);
+  if (err == xErrno_Ok) err = request_send(tc, &req, on_refresh_response, tc);
+  return err;
+}
+
 static void refresh_timer_cb(void *arg) {
-  xTurnClient *tc   = (xTurnClient *)arg;
-  tc->refresh_timer = NULL;
-
-  if (tc->state != xTurnState_Allocated) return;
-
-  /* Send Refresh Request */
-  uint8_t msg_buf[512];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
-
-  xStunMsg msg;
-  xStunMsgInit(&msg, xStunMsgType_RefreshRequest, txn_id);
-  xStunMsgEncode(&msg, msg_buf, sizeof(msg_buf));
-
-  xStunAttrWriter w;
-  xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
-
-  /* Request same lifetime */
-  xStunAttrWriteLifetime(&w, tc->lifetime);
-
-  if (tc->has_credentials) {
-    xStunAttrWriteUsername(&w, tc->config.username, "");
-    xStunAttrWriteRealm(&w, tc->realm);
-    xStunAttrWriteNonce(&w, tc->nonce);
-
-    uint8_t key[128];
-    size_t  key_len;
-    turn_compute_key(tc, key, &key_len);
-    xStunAttrWriteMessageIntegrity(&w, msg_buf, key, key_len);
-  }
-
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  xStunTxnMgrSendRaw(&tc->txn_mgr, msg_buf, total, (struct sockaddr *)&tc->config.server,
-                     tc->config.send_fn, tc->config.send_arg, on_refresh_response, tc);
+  xTurnClient *tc     = arg;
+  tc->refresh_timer   = NULL;
+  tc->refresh_retried = false;
+  /* A local send can fail while the network changes. Use the time left. */
+  if (send_refresh(tc) != xErrno_Ok)
+    tc->refresh_timer = xTimerStart(refresh_timer_cb, tc, NULL, 1000, 0);
 }
 
 static void on_refresh_response(const xStunMsg        *msg,
                                 const struct sockaddr *from __attribute__((unused)), void *arg) {
-  xTurnClient *tc = (xTurnClient *)arg;
-
-  if (!msg || xStunMsgIsErrorResponse(msg->type)) {
-    /* Refresh failed — allocation lost */
-    tc->state = xTurnState_Failed;
-    if (tc->config.on_failed) {
-      tc->config.on_failed(msg ? xErrno_SysError : xErrno_Timeout, tc->config.ctx);
+  xTurnClient *tc = arg;
+  if (tc->state != xTurnState_Allocated) return;
+  if (!msg) {
+    fail(tc, xErrno_Timeout);
+    return;
+  }
+  if (xStunMsgIsErrorResponse(msg->type)) {
+    if (parse_error_code(msg) == 438 && update_challenge(tc, msg) && !tc->refresh_retried) {
+      tc->refresh_retried = true;
+      if (send_refresh(tc) == xErrno_Ok) return;
     }
+    fail(tc, xErrno_SysError);
     return;
   }
 
@@ -158,115 +200,42 @@ static void on_refresh_response(const xStunMsg        *msg,
       tc->lifetime = xReadU32BE(attr.value);
     }
   }
-
-  /* Schedule next refresh */
   schedule_refresh(tc);
 }
 
 static void schedule_refresh(xTurnClient *tc) {
-  if (tc->refresh_timer) {
-    xTimerStop(tc->refresh_timer);
-    tc->refresh_timer = NULL;
-  }
   if (tc->lifetime == 0) return;
-
-  /* Refresh at 80% of lifetime */
-  uint32_t refresh_ms = (tc->lifetime * XTURN_REFRESH_RATIO / 100) * 1000;
-  if (refresh_ms == 0) refresh_ms = 1000;
-
-  tc->refresh_timer = xTimerStart(refresh_timer_cb, tc, NULL, refresh_ms, 0);
+  uint64_t refresh_ms = (uint64_t)tc->lifetime * XTURN_REFRESH_RATIO * 10;
+  tc->refresh_timer   = xTimerStart(refresh_timer_cb, tc, NULL, refresh_ms, 0);
 }
 
 /* ───────────────────── Allocate ───────────────────── */
 
 static void on_allocate_response(const xStunMsg *msg, const struct sockaddr *from, void *arg);
 
-static xErrno send_allocate(xTurnClient *tc, bool with_credentials) {
-  uint8_t msg_buf[512];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
-
-  xStunMsg msg;
-  xStunMsgInit(&msg, xStunMsgType_AllocateRequest, txn_id);
-
-  /* Write header */
-  xStunMsgEncode(&msg, msg_buf, sizeof(msg_buf));
-
-  /* Write attributes */
-  xStunAttrWriter w;
-  xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
-
-  xStunAttrWriteRequestedTransport(&w, XTURN_TRANSPORT_UDP);
-
-  if (with_credentials && tc->has_credentials) {
-    xStunAttrWriteUsername(&w, tc->config.username, "");
-    xStunAttrWriteRealm(&w, tc->realm);
-    xStunAttrWriteNonce(&w, tc->nonce);
-
-    uint8_t key[128];
-    size_t  key_len;
-    turn_compute_key(tc, key, &key_len);
-    xStunAttrWriteMessageIntegrity(&w, msg_buf, key, key_len);
-  }
-
-  /* Update length */
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  return xStunTxnMgrSendRaw(&tc->txn_mgr, msg_buf, total, (struct sockaddr *)&tc->config.server,
-                            tc->config.send_fn, tc->config.send_arg, on_allocate_response, tc);
+static xErrno send_allocate(xTurnClient *tc) {
+  TurnRequest req;
+  xErrno      err = request_init(&req, xStunMsgType_AllocateRequest);
+  if (err == xErrno_Ok) err = xStunAttrWriteRequestedTransport(&req.attrs, XTURN_TRANSPORT_UDP);
+  if (err == xErrno_Ok) err = request_send(tc, &req, on_allocate_response, tc);
+  return err;
 }
 
 static void on_allocate_response(const xStunMsg        *msg,
                                  const struct sockaddr *from __attribute__((unused)), void *arg) {
-  xTurnClient *tc = (xTurnClient *)arg;
-
+  xTurnClient *tc = arg;
+  if (tc->state != xTurnState_Allocating) return;
   if (!msg) {
-    /* Timeout */
-    tc->state = xTurnState_Failed;
-    if (tc->config.on_failed) {
-      tc->config.on_failed(xErrno_Timeout, tc->config.ctx);
-    }
+    fail(tc, xErrno_Timeout);
     return;
   }
-
   if (xStunMsgIsErrorResponse(msg->type)) {
-    /* Check for 401 Unauthorized — need credentials */
-    xStunAttrIter iter;
-    xStunAttrIterInit(&iter, msg);
-    xStunAttr attr;
-
-    int error_code = 0;
-    while (xStunAttrIterNext(&iter, &attr)) {
-      if (attr.type == xStunAttrType_ErrorCode) {
-        xStunAttrDecodeErrorCode(&attr, &error_code, NULL, NULL);
-      } else if (attr.type == xStunAttrType_Realm) {
-        size_t len = attr.length < sizeof(tc->realm) - 1 ? attr.length : sizeof(tc->realm) - 1;
-        memcpy(tc->realm, attr.value, len);
-        tc->realm[len] = '\0';
-      } else if (attr.type == xStunAttrType_Nonce) {
-        size_t len = attr.length < sizeof(tc->nonce) - 1 ? attr.length : sizeof(tc->nonce) - 1;
-        memcpy(tc->nonce, attr.value, len);
-        tc->nonce[len] = '\0';
-      }
-    }
-
-    if (error_code == 401 && !tc->has_credentials) {
+    /* The first request carries no credentials and expects a challenge. */
+    if (parse_error_code(msg) == 401 && !tc->has_credentials && update_challenge(tc, msg)) {
       tc->has_credentials = true;
-      send_allocate(tc, true);
-      return;
+      if (send_allocate(tc) == xErrno_Ok) return;
     }
-
-    tc->state = xTurnState_Failed;
-    if (tc->config.on_failed) {
-      tc->config.on_failed(xErrno_SysError, tc->config.ctx);
-    }
+    fail(tc, xErrno_SysError);
     return;
   }
 
@@ -280,31 +249,22 @@ static void on_allocate_response(const xStunMsg        *msg,
 
   while (xStunAttrIterNext(&iter, &attr)) {
     if (attr.type == xStunAttrType_XorRelayedAddress) {
-      xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id,
-                                      (struct sockaddr_storage *)&tc->relayed_addr);
-      got_relayed = true;
+      got_relayed =
+        xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id, &tc->relayed_addr) == xErrno_Ok;
     } else if (attr.type == xStunAttrType_XorMappedAddress) {
-      xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id,
-                                      (struct sockaddr_storage *)&tc->mapped_addr);
-      got_mapped = true;
-    } else if (attr.type == xStunAttrType_Lifetime) {
-      if (attr.length >= 4) {
-        tc->lifetime = xReadU32BE(attr.value);
-      }
+      got_mapped =
+        xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id, &tc->mapped_addr) == xErrno_Ok;
+    } else if (attr.type == xStunAttrType_Lifetime && attr.length >= 4) {
+      tc->lifetime = xReadU32BE(attr.value);
     }
   }
 
   if (!got_relayed) {
-    tc->state = xTurnState_Failed;
-    if (tc->config.on_failed) {
-      tc->config.on_failed(xErrno_InvalidArg, tc->config.ctx);
-    }
+    fail(tc, xErrno_InvalidArg);
     return;
   }
 
   tc->state = xTurnState_Allocated;
-
-  /* Schedule refresh at 80% of lifetime */
   schedule_refresh(tc);
 
   if (tc->config.on_allocated) {
@@ -316,161 +276,109 @@ static void on_allocate_response(const xStunMsg        *msg,
 
 xErrno xTurnClientAllocate(xTurnClient *tc) {
   if (tc->state != xTurnState_Idle) return xErrno_InvalidArg;
-  tc->state = xTurnState_Allocating;
-  return send_allocate(tc, false);
+  tc->state  = xTurnState_Allocating;
+  xErrno err = send_allocate(tc);
+  if (err != xErrno_Ok) tc->state = xTurnState_Failed;
+  return err;
 }
 
 /* ───────────────────── CreatePermission ───────────────────── */
 
+static void on_permission_response(const xStunMsg *msg, const struct sockaddr *from, void *arg);
+
+static xErrno send_permission(xTurnPermission *perm) {
+  TurnRequest req;
+  xErrno      err = request_init(&req, xStunMsgType_CreatePermissionRequest);
+  if (err == xErrno_Ok)
+    err =
+      xStunAttrWriteXorPeerAddress(&req.attrs, (const struct sockaddr *)&perm->peer, req.txn_id);
+  if (err == xErrno_Ok) err = request_send(perm->client, &req, on_permission_response, perm);
+  perm->pending = err == xErrno_Ok;
+  return err;
+}
+
 static void on_permission_response(const xStunMsg        *msg,
                                    const struct sockaddr *from __attribute__((unused)), void *arg) {
-  (void)arg;
-  if (!msg) {
-    XDEBUG("[turn] CreatePermission timed out");
-    return;
+  xTurnPermission *perm = arg;
+  xTurnClient     *tc   = perm->client;
+  perm->pending         = false;
+  if (tc->state != xTurnState_Allocated) return;
+  if (msg && !xStunMsgIsErrorResponse(msg->type)) return;
+
+  /* Retry a stale nonce once. The timer covers every other failure, so a
+   * server that keeps rejecting us sees one renewal per interval. */
+  int code = msg ? parse_error_code(msg) : 0;
+  if (code == 438 && update_challenge(tc, msg) && !perm->retried) {
+    perm->retried = true;
+    if (send_permission(perm) == xErrno_Ok) return;
   }
-  if (xStunMsgIsErrorResponse(msg->type)) {
-    int           error_code = 0;
-    xStunAttrIter iter;
-    xStunAttrIterInit(&iter, msg);
-    xStunAttr attr;
-    while (xStunAttrIterNext(&iter, &attr)) {
-      if (attr.type == xStunAttrType_ErrorCode) {
-        xStunAttrDecodeErrorCode(&attr, &error_code, NULL, NULL);
-      }
-    }
-    XDEBUG("[turn] CreatePermission failed, error=%d", error_code);
-    return;
-  }
-  XDEBUG("[turn] CreatePermission succeeded");
+  XDEBUG("[turn] CreatePermission failed, error=%d", code);
+}
+
+static void permission_timer_cb(void *arg) {
+  xTurnPermission *perm = arg;
+  if (perm->pending) return;
+  perm->retried = false;
+  if (send_permission(perm) != xErrno_Ok) XDEBUG("[turn] cannot renew a permission");
 }
 
 xErrno xTurnClientCreatePermission(xTurnClient *tc, const struct sockaddr *peer) {
   if (tc->state != xTurnState_Allocated) return xErrno_InvalidArg;
+  size_t len = peer ? sockaddr_size(peer) : 0;
+  if (len == 0) return xErrno_InvalidArg;
+  for (int i = 0; i < tc->permission_count; i++) {
+    if (sockaddr_ip_equal((const struct sockaddr *)&tc->permissions[i].peer, peer))
+      return xErrno_Ok;
+  }
   if (tc->permission_count >= XTURN_MAX_PERMISSIONS) return xErrno_NoMemory;
 
-  uint8_t msg_buf[512];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
-
-  xStunMsg msg;
-  xStunMsgInit(&msg, xStunMsgType_CreatePermissionRequest, txn_id);
-  xStunMsgEncode(&msg, msg_buf, sizeof(msg_buf));
-
-  xStunAttrWriter w;
-  xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
-
-  xStunAttrWriteXorPeerAddress(&w, peer, txn_id);
-
-  if (tc->has_credentials) {
-    xStunAttrWriteUsername(&w, tc->config.username, "");
-    xStunAttrWriteRealm(&w, tc->realm);
-    xStunAttrWriteNonce(&w, tc->nonce);
-
-    uint8_t key[128];
-    size_t  key_len;
-    turn_compute_key(tc, key, &key_len);
-    xStunAttrWriteMessageIntegrity(&w, msg_buf, key, key_len);
+  xTurnPermission *perm = &tc->permissions[tc->permission_count];
+  memset(perm, 0, sizeof(*perm));
+  perm->client = tc;
+  memcpy(&perm->peer, peer, len);
+  const uint32_t interval = tc->permission_refresh_ms;
+  perm->timer             = xTimerStart(permission_timer_cb, perm, NULL, interval, interval);
+  if (!perm->timer) return xErrno_NoMemory;
+  xErrno err = send_permission(perm);
+  if (err != xErrno_Ok) {
+    xTimerStop(perm->timer);
+    perm->timer = NULL;
+    return err;
   }
-
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  /* Store permission */
-  size_t sz = sockaddr_size(peer);
-  if (sz > 0) {
-    memcpy(&tc->permissions[tc->permission_count], peer, sz);
-    tc->permission_count++;
-  }
-
-  return xStunTxnMgrSendRaw(&tc->txn_mgr, msg_buf, total, (struct sockaddr *)&tc->config.server,
-                            tc->config.send_fn, tc->config.send_arg, on_permission_response, tc);
+  tc->permission_count++;
+  return xErrno_Ok;
 }
 
 /* ───────────────────── ChannelBind ───────────────────── */
 
 static void on_channel_bind_response(const xStunMsg        *msg,
                                      const struct sockaddr *from __attribute__((unused)),
-                                     void                  *arg) {
-  (void)arg;
-  if (!msg) {
-    XDEBUG("[turn] ChannelBind timed out");
-    return;
-  }
-  if (xStunMsgIsErrorResponse(msg->type)) {
-    int           error_code = 0;
-    xStunAttrIter iter;
-    xStunAttrIterInit(&iter, msg);
-    xStunAttr attr;
-    while (xStunAttrIterNext(&iter, &attr)) {
-      if (attr.type == xStunAttrType_ErrorCode) {
-        xStunAttrDecodeErrorCode(&attr, &error_code, NULL, NULL);
-      }
-    }
-    XDEBUG("[turn] ChannelBind failed, error=%d", error_code);
-    return;
-  }
-  XDEBUG("[turn] ChannelBind succeeded");
+                                     void                  *arg __attribute__((unused))) {
+  if (!msg || xStunMsgIsErrorResponse(msg->type))
+    XDEBUG("[turn] ChannelBind failed, error=%d", msg ? parse_error_code(msg) : 0);
 }
 
 int xTurnClientChannelBind(xTurnClient *tc, const struct sockaddr *peer) {
   if (tc->state != xTurnState_Allocated) return -1;
   if (tc->channel_count >= XTURN_MAX_CHANNELS) return -1;
   if (tc->next_channel > XTURN_CHANNEL_MAX) return -1;
+  size_t len = peer ? sockaddr_size(peer) : 0;
+  if (len == 0) return -1;
 
-  uint16_t ch = tc->next_channel++;
+  const uint16_t number = tc->next_channel;
+  TurnRequest    req;
+  xErrno         err = request_init(&req, xStunMsgType_ChannelBindRequest);
+  if (err == xErrno_Ok) err = xStunAttrWriteChannelNumber(&req.attrs, number);
+  if (err == xErrno_Ok) err = xStunAttrWriteXorPeerAddress(&req.attrs, peer, req.txn_id);
+  if (err == xErrno_Ok) err = request_send(tc, &req, on_channel_bind_response, tc);
+  if (err != xErrno_Ok) return -1;
 
-  uint8_t msg_buf[512];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
-
-  xStunMsg msg;
-  xStunMsgInit(&msg, xStunMsgType_ChannelBindRequest, txn_id);
-  xStunMsgEncode(&msg, msg_buf, sizeof(msg_buf));
-
-  xStunAttrWriter w;
-  xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
-
-  xStunAttrWriteChannelNumber(&w, ch);
-  xStunAttrWriteXorPeerAddress(&w, peer, txn_id);
-
-  if (tc->has_credentials) {
-    xStunAttrWriteUsername(&w, tc->config.username, "");
-    xStunAttrWriteRealm(&w, tc->realm);
-    xStunAttrWriteNonce(&w, tc->nonce);
-
-    uint8_t key[128];
-    size_t  key_len;
-    turn_compute_key(tc, key, &key_len);
-    xStunAttrWriteMessageIntegrity(&w, msg_buf, key, key_len);
-  }
-
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  /* Store channel binding */
+  tc->next_channel++;
   xTurnChannel *binding = &tc->channels[tc->channel_count++];
-  binding->number       = ch;
-  size_t sz             = sockaddr_size(peer);
-  if (sz > 0) memcpy(&binding->peer, peer, sz);
+  binding->number       = number;
+  memcpy(&binding->peer, peer, len);
   binding->bound = true;
-
-  xStunTxnMgrSendRaw(&tc->txn_mgr, msg_buf, total, (struct sockaddr *)&tc->config.server,
-                     tc->config.send_fn, tc->config.send_arg, on_channel_bind_response, tc);
-
-  return (int)ch;
+  return (int)number;
 }
 
 /* ───────────────────── Send Data ───────────────────── */
@@ -502,6 +410,7 @@ static int find_channel_for_peer(xTurnClient *tc, const struct sockaddr *peer) {
 xErrno xTurnClientSendData(xTurnClient *tc, const struct sockaddr *peer, const uint8_t *data,
                            size_t len) {
   if (tc->state != xTurnState_Allocated) return xErrno_InvalidArg;
+  if (len > XSTUN_MAX_MSG_SIZE) return xErrno_NoMemory;
 
   int ch = find_channel_for_peer(tc, peer);
   if (ch >= 0) {
@@ -514,24 +423,16 @@ xErrno xTurnClientSendData(xTurnClient *tc, const struct sockaddr *peer, const u
   }
 
   /* Fallback: Send Indication */
-  uint8_t msg_buf[XSTUN_MAX_MSG_SIZE];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-  memset(txn_id, 0, XSTUN_TXN_ID_SIZE);
+  TurnRequest req;
+  xErrno      err = request_init(&req, xStunMsgType_SendIndication);
+  if (err == xErrno_Ok) err = xStunAttrWriteXorPeerAddress(&req.attrs, peer, req.txn_id);
+  if (err == xErrno_Ok) err = xStunAttrWriteData(&req.attrs, data, len);
+  if (err != xErrno_Ok) return err;
 
-  xStunMsg msg;
-  xStunMsgInit(&msg, xStunMsgType_SendIndication, txn_id);
-  xStunMsgEncode(&msg, msg_buf, sizeof(msg_buf));
+  xWriteU16BE(req.buf + 2, (uint16_t)req.attrs.pos);
+  size_t total = XSTUN_HEADER_SIZE + req.attrs.pos;
 
-  xStunAttrWriter w;
-  xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
-
-  xStunAttrWriteXorPeerAddress(&w, peer, txn_id);
-  xStunAttrWriteData(&w, data, len);
-
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  return tc->config.send_fn(msg_buf, total, (struct sockaddr *)&tc->config.server,
+  return tc->config.send_fn(req.buf, total, (struct sockaddr *)&tc->config.server,
                             tc->config.send_arg);
 }
 
@@ -557,8 +458,7 @@ bool xTurnClientOnMessage(xTurnClient *tc, const xStunMsg *msg, const uint8_t *r
 
     while (xStunAttrIterNext(&iter, &attr)) {
       if (attr.type == xStunAttrType_XorPeerAddress) {
-        xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id, &peer_addr);
-        got_peer = true;
+        got_peer = xStunAttrDecodeXorMappedAddress(&attr, msg->txn_id, &peer_addr) == xErrno_Ok;
       } else if (attr.type == xStunAttrType_Data) {
         ind_data     = attr.value;
         ind_data_len = attr.length;

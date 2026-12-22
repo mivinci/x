@@ -30,6 +30,9 @@
 /** Maximum number of SCTP streams. */
 #define XSCTP_MAX_STREAMS 256
 
+/** Largest user message accepted by the local SCTP transport. */
+#define XSCTP_MAX_MESSAGE 65536
+
 /* ───────────────────── SCTP PPID Values (RFC 8831) ───────────────────── */
 
 /** PPID for WebRTC DataChannel Control (DCEP). */
@@ -77,7 +80,7 @@ typedef void (*xSctpOnData)(xSctpTransport transport, uint16_t stream_id, uint32
 typedef void (*xSctpOnStreamOpen)(xSctpTransport transport, uint16_t stream_id, void *arg);
 
 /**
- * @brief Called when an SCTP stream is closed.
+ * @brief Called once both directions of a DataChannel stream have reset.
  */
 typedef void (*xSctpOnStreamClose)(xSctpTransport transport, uint16_t stream_id, void *arg);
 
@@ -94,7 +97,7 @@ typedef void (*xSctpOnBufferedAmountLow)(xSctpTransport transport, void *arg);
 XDEF_STRUCT(xSctpTransportConf) {
   xEventLoop     loop;        /**< Event loop for timers.                  */
   xDtlsTransport dtls;        /**< DTLS transport for encrypted I/O.      */
-  bool           is_client;   /**< true = initiate SCTP, false = accept.   */
+  bool           is_client;   /**< DTLS role. Both sides initiate SCTP. */
   uint16_t       local_port;  /**< Local SCTP port (0 = default 5000).  */
   uint16_t       remote_port; /**< Remote SCTP port (0 = default 5000). */
 
@@ -108,6 +111,9 @@ XDEF_STRUCT(xSctpTransportConf) {
 
   /** Association timeout in milliseconds (0 = default 10000ms). */
   uint32_t assoc_timeout_ms;
+
+  /** Peer receive limit for user messages (0 = local transport limit). */
+  size_t max_message_size;
 };
 
 /* ───────────────────── Lifecycle ───────────────────── */
@@ -131,7 +137,7 @@ XCAPI(void) xSctpTransportDestroy(xSctpTransport transport);
 /**
  * @brief Start the SCTP association.
  *
- * For client: sends INIT. For server: listens for INIT.
+ * Both peers actively connect over the established DTLS association.
  * Should be called after DTLS handshake completes.
  *
  * @param transport  Transport handle.
@@ -155,6 +161,11 @@ XCAPI(xErrno) xSctpTransportStart(xSctpTransport transport);
 XCAPI(xErrno) xSctpTransportSend(xSctpTransport transport, uint16_t stream_id, uint32_t ppid,
                                  const uint8_t *data, size_t len, bool ordered);
 
+/** Select at most one partial-reliability policy. Both zero means reliable. */
+XCAPI(xErrno) xSctpTransportSendEx(xSctpTransport transport, uint16_t stream_id, uint32_t ppid,
+                                   const uint8_t *data, size_t len, bool ordered,
+                                   uint16_t max_retransmits, uint16_t max_packet_life_time);
+
 /**
  * @brief Feed decrypted SCTP data from DTLS into usrsctp.
  *
@@ -168,7 +179,7 @@ XCAPI(xErrno) xSctpTransportSend(xSctpTransport transport, uint16_t stream_id, u
 XCAPI(xErrno) xSctpTransportFeedInput(xSctpTransport transport, const uint8_t *data, size_t len);
 
 /**
- * @brief Close an SCTP stream (reset).
+ * @brief Reset the outgoing stream. The matching incoming reset completes the close.
  *
  * @param transport  Transport handle.
  * @param stream_id  Stream to close.
@@ -179,8 +190,7 @@ XCAPI(xErrno) xSctpTransportCloseStream(xSctpTransport transport, uint16_t strea
 /**
  * @brief Get the amount of data buffered in the SCTP send queue.
  *
- * Queries the usrsctp socket for the current send-buffer usage.
- * Useful for implementing backpressure / flow control.
+ * Tracks accepted bytes until the association reports an empty send queue.
  *
  * @param transport  Transport handle.
  * @return           Bytes currently buffered, or 0 on error.

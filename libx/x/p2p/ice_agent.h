@@ -60,7 +60,8 @@ typedef void (*xIceOnStateChange)(xIceAgent agent, xIceState state, void *arg);
  * When @p candidate_sdp is NULL, gathering is complete.
  *
  * @param agent          The agent handle.
- * @param candidate_sdp  SDP candidate line (e.g. "candidate:..."), or NULL.
+ * @param candidate_sdp  Borrowed "a=candidate:...\r\n" line, or NULL. Copy it
+ *                       before returning to keep it beyond the callback.
  * @param arg            User-provided argument.
  */
 typedef void (*xIceOnCandidate)(xIceAgent agent, const char *candidate_sdp, void *arg);
@@ -111,9 +112,10 @@ XDEF_STRUCT(xIceConf) {
 /**
  * @brief Create a new P2P agent.
  *
- * Generates random ice-ufrag and ice-pwd. Initial state is New.
+ * Uses the current event loop and generates ice-ufrag and ice-pwd.
+ * Copies server settings and credentials. The TURN username and password may
+ * each contain up to XTURN_MAX_CREDENTIAL_LEN bytes. The caller owns the callback context.
  *
- * @param loop  Event loop (required, must not be NULL).
  * @param conf  Configuration (must not be NULL).
  * @return      Agent handle, or NULL on failure.
  */
@@ -141,6 +143,22 @@ XCAPI(void) xIceAgentDestroy(xIceAgent agent);
  * @return       xErrno_Ok on success.
  */
 XCAPI(xErrno) xIceAgentGather(xIceAgent agent);
+
+/**
+ * @brief Restrict this agent to TURN relay candidates.
+ *
+ * Must be called before xIceAgentGather(). When enabled, host and
+ * server-reflexive candidates are neither advertised nor paired, and all
+ * connectivity checks and application data use the selected relay path.
+ * The local UDP socket used to communicate with the TURN server remains
+ * private to the agent. By default, direct candidates have their normal
+ * higher ICE priority and relay is used only as a fallback.
+ *
+ * @param agent    Agent handle.
+ * @param enabled  True to force relay-only operation; false for normal ICE.
+ * @return         xErrno_Ok on success, xErrno_InvalidState after gathering.
+ */
+XCAPI(xErrno) xIceAgentSetRelayOnly(xIceAgent agent, bool enabled);
 
 /* ───────────────────── SDP ───────────────────── */
 

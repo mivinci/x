@@ -12,8 +12,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -61,6 +63,7 @@ template <class Pred> static bool pump_until(xEventLoop loop, Pred pred, int tot
 struct AgentState {
   std::atomic<xIceState> state{xIceState_New};
   std::string            last_candidate;
+  std::vector<std::string> candidates;
   bool                   gathering_done = false;
   std::vector<uint8_t>   received_data;
   bool                   data_received = false;
@@ -75,6 +78,7 @@ static void on_candidate(xIceAgent, const char *candidate_sdp, void *arg) {
   auto *s = reinterpret_cast<AgentState *>(arg);
   if (candidate_sdp) {
     s->last_candidate = candidate_sdp;
+    s->candidates.emplace_back(candidate_sdp);
   } else {
     s->gathering_done = true;
   }
@@ -467,6 +471,205 @@ TEST(IceAgentTest, TrickleIceAddCandidate) {
   EXPECT_NE(state, xIceState_Gathering);
 
   xIceAgentDestroy(agent);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(IceAgentTest, TrickleSdpWithoutCandidatesWaitsForRemoteCandidate) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  AgentState as;
+  xIceConf   config;
+  memset(&config, 0, sizeof(config));
+  config.role            = xIceRole_Controlling;
+  config.on_state_change = on_state_change;
+  config.on_candidate    = on_candidate;
+  config.on_data         = on_data;
+  config.ctx             = &as;
+
+  xIceAgent agent = xIceAgentCreate(&config);
+  ASSERT_NE(agent, nullptr);
+
+  EXPECT_EQ(xIceAgentGather(agent), xErrno_Ok);
+  EXPECT_TRUE(pump_until(loop, [&] { return as.gathering_done; }, 6000));
+
+  const char *remote_sdp = "v=0\r\n"
+                           "o=- 0 0 IN IP4 0.0.0.0\r\n"
+                           "s=-\r\n"
+                           "t=0 0\r\n"
+                           "m=application 9 UDP/ICE 0\r\n"
+                           "a=ice-ufrag:waitufrag\r\n"
+                           "a=ice-pwd:waitpassword1234567890ab\r\n"
+                           "a=ice-options:trickle\r\n";
+
+  EXPECT_EQ(xIceAgentSetRemoteDescription(agent, remote_sdp), xErrno_Ok);
+  EXPECT_EQ(as.state.load(), xIceState_Checking);
+  run_for(loop, 200);
+  EXPECT_EQ(as.state.load(), xIceState_Checking);
+
+  EXPECT_EQ(
+    xIceAgentAddRemoteCandidate(agent, "candidate:1 1 UDP 2130706431 127.0.0.1 9999 typ host"),
+    xErrno_Ok);
+  EXPECT_EQ(as.state.load(), xIceState_Checking);
+
+  xIceAgentDestroy(agent);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(IceAgentTest, SetRelayOnlyMustBeCalledBeforeGather) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  AgentState as;
+  xIceConf   config;
+  memset(&config, 0, sizeof(config));
+  config.role            = xIceRole_Controlling;
+  config.on_state_change = on_state_change;
+  config.on_candidate    = on_candidate;
+  config.ctx             = &as;
+
+  xIceAgent agent = xIceAgentCreate(&config);
+  ASSERT_NE(agent, nullptr);
+
+  EXPECT_EQ(xIceAgentSetRelayOnly(agent, true), xErrno_Ok);
+  EXPECT_EQ(xIceAgentSetRelayOnly(agent, false), xErrno_Ok);
+  EXPECT_EQ(xIceAgentGather(agent), xErrno_Ok);
+  EXPECT_EQ(xIceAgentSetRelayOnly(agent, true), xErrno_InvalidState);
+
+  xIceAgentDestroy(agent);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(IceAgentTest, RelayOnlyGatherWithoutTurnConfigFails) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  AgentState as;
+  xIceConf   config;
+  memset(&config, 0, sizeof(config));
+  config.role            = xIceRole_Controlling;
+  config.on_state_change = on_state_change;
+  config.on_candidate    = on_candidate;
+  config.ctx             = &as;
+
+  xIceAgent agent = xIceAgentCreate(&config);
+  ASSERT_NE(agent, nullptr);
+
+  EXPECT_EQ(xIceAgentSetRelayOnly(agent, true), xErrno_Ok);
+  EXPECT_EQ(xIceAgentGather(agent), xErrno_InvalidArg);
+  EXPECT_EQ(as.state.load(), xIceState_Failed);
+  EXPECT_TRUE(as.candidates.empty());
+
+  xIceAgentDestroy(agent);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(IceAgentTest, DestroyWhileGatheringCancelsLookupsAndTransactions) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  for (int wait_ms : {0, 50}) {
+    AgentState state;
+    xIceConf   config      = {};
+    config.stun_server     = "127.0.0.1:1,127.0.0.1:2";
+    config.turn_server     = "127.0.0.1:3";
+    config.turn_username   = "test";
+    config.turn_password   = "test";
+    config.on_state_change = on_state_change;
+    config.on_candidate    = on_candidate;
+    config.ctx             = &state;
+    xIceAgent agent        = xIceAgentCreate(&config);
+    ASSERT_NE(agent, nullptr);
+    ASSERT_EQ(xIceAgentGather(agent), xErrno_Ok);
+    if (wait_ms) run_for(loop, wait_ms);
+    EXPECT_FALSE(state.gathering_done);
+    xIceAgentDestroy(agent);
+    run_for(loop, 10);
+    EXPECT_EQ(state.state.load(), xIceState_Closed);
+    EXPECT_FALSE(state.gathering_done);
+  }
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(IceAgentTest, RelayOnlyGatherInLoopbackTurn) {
+  const char *turn_server = std::getenv("XICE_TEST_TURN_SERVER");
+  const char *turn_user   = std::getenv("XICE_TEST_TURN_USERNAME");
+  const char *turn_pass   = std::getenv("XICE_TEST_TURN_PASSWORD");
+  if (!turn_server || !turn_user || !turn_pass) {
+    GTEST_SKIP() << "Set XICE_TEST_TURN_* to run the local coturn relay-only check";
+  }
+
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+
+  AgentState states[2];
+  xIceAgent  agents[2]   = {};
+  xIceConf   config      = {};
+  config.on_state_change = on_state_change;
+  config.on_candidate    = on_candidate;
+  config.on_data         = on_data;
+  for (int i = 0; i < 2; ++i) {
+    // The agent must own all three strings by the time create returns.
+    std::string server(turn_server), username(turn_user), password(turn_pass);
+    config.role          = i == 0 ? xIceRole_Controlling : xIceRole_Controlled;
+    config.ctx           = &states[i];
+    config.turn_server   = server.c_str();
+    config.turn_username = username.c_str();
+    config.turn_password = password.c_str();
+    agents[i]            = xIceAgentCreate(&config);
+    ASSERT_NE(agents[i], nullptr);
+  }
+
+  for (auto agent : agents) {
+    ASSERT_EQ(xIceAgentSetRelayOnly(agent, true), xErrno_Ok);
+    ASSERT_EQ(xIceAgentGather(agent), xErrno_Ok);
+  }
+  ASSERT_TRUE(
+    pump_until(loop, [&] { return states[0].gathering_done && states[1].gathering_done; }, 6000));
+  for (const auto &state : states) {
+    ASSERT_FALSE(state.candidates.empty());
+    for (const auto &candidate : state.candidates) {
+      EXPECT_NE(candidate.find("typ relay"), std::string::npos);
+      EXPECT_EQ(candidate.find("typ host"), std::string::npos);
+      EXPECT_EQ(candidate.find("typ srflx"), std::string::npos);
+    }
+  }
+  for (int i = 0; i < 2; ++i) {
+    char *sdp = i == 0 ? xIceAgentCreateOffer(agents[i]) : xIceAgentCreateAnswer(agents[i]);
+    ASSERT_NE(sdp, nullptr);
+    EXPECT_NE(std::strstr(sdp, "typ relay"), nullptr);
+    EXPECT_EQ(std::strstr(sdp, "typ host"), nullptr);
+    EXPECT_EQ(std::strstr(sdp, "typ srflx"), nullptr);
+    const auto result = xIceAgentSetRemoteDescription(agents[1 - i], sdp);
+    std::free(sdp);
+    ASSERT_EQ(result, xErrno_Ok);
+  }
+  ASSERT_TRUE(pump_until(
+    loop,
+    [&] {
+      return states[0].state == xIceState_Connected && states[1].state == xIceState_Connected;
+    },
+    6000));
+  const uint8_t left[]  = {0x55, 0, 0xfe};
+  const uint8_t right[] = {0xff, 0x63, 0};
+  ASSERT_EQ(xIceAgentSend(agents[0], left, sizeof(left)), xErrno_Ok);
+  ASSERT_EQ(xIceAgentSend(agents[1], right, sizeof(right)), xErrno_Ok);
+  ASSERT_TRUE(
+    pump_until(loop, [&] { return states[0].data_received && states[1].data_received; }, 3000));
+  EXPECT_EQ(states[0].received_data, std::vector<uint8_t>(right, right + sizeof(right)));
+  EXPECT_EQ(states[1].received_data, std::vector<uint8_t>(left, left + sizeof(left)));
+  for (auto agent : agents)
+    xIceAgentDestroy(agent);
   xEventLoopLeave();
   xEventLoopDestroy(loop);
 }

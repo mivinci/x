@@ -13,6 +13,8 @@
 
 #include <gtest/gtest.h>
 
+#include <x/base/test_helper.h>
+
 /* ───────────────────── Test Helpers ───────────────────── */
 
 struct SendRecord {
@@ -173,6 +175,27 @@ TEST_F(StunTxnTest, CancelAllCleansUp) {
 
   xStunTxnMgrCancelAll(&mgr);
   EXPECT_EQ(mgr.count, 0);
+}
+
+TEST_F(StunTxnTest, TimeoutRetiresTheTransactionBeforeCompletionAndIgnoresLateReplies) {
+  auto complete = [](const xStunMsg *msg, const struct sockaddr *from, void *arg) {
+    EXPECT_FALSE(g_complete.called);
+    EXPECT_EQ(static_cast<xStunTxnMgr *>(arg)->count, 0);
+    mock_on_complete(msg, from, nullptr);
+  };
+  auto *server = reinterpret_cast<struct sockaddr *>(&dest);
+  ASSERT_EQ(xStunTxnMgrSend(&mgr, xStunMsgType_BindingRequest, nullptr, 0, server, mock_send,
+                            nullptr, complete, &mgr),
+            xErrno_Ok);
+  xStunMsg reply;
+  xStunMsgInit(&reply, xStunMsgType_BindingResponse, mgr.txns[0]->txn_id);
+  // Let the first retransmit timer take the final timeout path.
+  mgr.txns[0]->retransmit_count = XSTUN_MAX_RETRANSMITS;
+  run_for(loop, XSTUN_INITIAL_RTO_MS + 50);
+  ASSERT_TRUE(g_complete.called);
+  EXPECT_TRUE(g_complete.timed_out);
+  EXPECT_EQ(mgr.count, 0);
+  EXPECT_FALSE(xStunTxnMgrOnResponse(&mgr, &reply, nullptr, 0, server));
 }
 
 TEST_F(StunTxnTest, SendFailReturnsError) {

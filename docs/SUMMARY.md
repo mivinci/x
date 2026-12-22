@@ -77,6 +77,7 @@
     - [Body](libxpp/http/body.md)
     - [WebSockets](libxpp/http/websocket.md)
     - [Server-sent events](libxpp/http/sse.md)
+  - [WebRTC DataChannels](libxpp/p2p.md)
 
 - [libx](libx/README.md)
   - [base — Core Primitives](libx/base/README.md)

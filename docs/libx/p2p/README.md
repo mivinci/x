@@ -2,21 +2,21 @@
 
 ## Introduction
 
-**xp2p** is libx's peer-to-peer connectivity module, providing a lightweight **WebRTC DataChannel** stack in pure C99. It implements the full protocol pipeline — **ICE** (NAT traversal) → **DTLS** (encryption) → **SCTP** (reliable/unreliable transport) → **DataChannel** (messaging) — orchestrated by a top-level `xPeerConnection` API that mirrors the browser `RTCPeerConnection`.
+**xp2p** connects a C99 application to a browser or another native peer over WebRTC DataChannels. Use `xPeerConnection` for text and binary messages or `xIceAgent` for raw UDP datagrams. The application exchanges descriptions and ICE candidates over a signaling channel of its choice.
 
-At the lower level, xp2p includes a complete STUN/TURN client stack, SDP encoding/decoding, and an event-driven ICE agent that handles candidate gathering, connectivity checks, and nomination. At the higher level, `xPeerConnection` manages SDP offer/answer negotiation, DTLS 1.2 handshake with self-signed ECDSA certificates, user-space SCTP association (via usrsctp), and the DataChannel Establishment Protocol (DCEP, RFC 8832).
+## How a connection works
 
-## Design Philosophy
+1. ICE gathers local addresses, queries configured STUN or TURN servers and selects a working candidate pair.
+2. DTLS authenticates the remote certificate against its SDP fingerprint. Select OpenSSL or mbedTLS at build time.
+3. Both peers start SCTP over DTLS. Each DataChannel pairs an incoming and outgoing SCTP stream and negotiates ordering and reliability with DCEP.
 
-1. **Single-Threaded, Event-Driven** — The entire stack (ICE, DTLS, SCTP, DataChannel) runs on the libx event loop. All callbacks are invoked on the event loop thread, keeping the async programming model consistent with the rest of libx.
+Create, drive and release each peer on its event loop thread. The SCTP transport queues work from usrsctp's timer thread and dispatches application callbacks on the owning loop.
 
-2. **RFC Compliance** — Implements ICE (RFC 8445), STUN (RFC 5389), TURN (RFC 5766), DTLS 1.2 (RFC 6347), SCTP (RFC 4960), and DataChannel (DCEP, RFC 8832) with proper message integrity, fingerprint, and retransmission.
+## Upgrading C applications
 
-3. **Pluggable DTLS Backend** — The DTLS layer supports both **OpenSSL** and **mbedTLS** at compile time, making xp2p suitable for both server and embedded environments. The ICE layer's built-in crypto (MD5, SHA-1, HMAC-SHA1, CRC-32) requires no external libraries.
+Rebuild applications and libraries that use `xIceSdp`, `xSctpTransportConf`, `xStunTxn` or `xTurnClient` together with xp2p. Their layouts changed. Zero-initialize configuration structs before setting fields. For ordered delivery, set `xDataChannelConf.ordered` to `true`.
 
-4. **Layered Architecture** — The module is cleanly layered: STUN message codec → STUN transaction manager → TURN client → ICE agent → DTLS transport → SCTP transport → DataChannel. Each layer can be used independently, or composed via `xPeerConnection` for the full WebRTC experience.
-
-5. **Minimal Footprint** — Unlike full WebRTC implementations (libwebrtc ~50 MiB), xp2p focuses exclusively on DataChannel connectivity with a shared library size of ~200 KiB.
+Raw ICE descriptions can omit `a=sctp-port`. The decoder reports zero for an absent port. A WebRTC DataChannel description requires a valid SCTP port.
 
 ## Architecture
 
@@ -83,7 +83,7 @@ graph TD
         MSG["xStunMsg<br/>Message Codec<br/>stun_msg.h"]
         ATTR["xStunAttrWriter / xStunAttrIter<br/>Attribute Codec<br/>stun_attr.h"]
         CAND["xIceCandidate / xIcePair<br/>Candidate & Pair<br/>ice_candidate.h / ice_pair.h"]
-        CRYPTO["xIceHmacSHA1 / xIceCrc32<br/>Crypto Helpers<br/>ice_crypto.h"]
+        CRYPTO["xcrypto<br/>HMAC-SHA1 / CRC-32 / MD5"]
     end
 
     subgraph "xbase / xnet"
@@ -99,7 +99,8 @@ graph TD
     TURN --> CHAN
     TXN --> MSG
     TXN --> ATTR
-    MSG --> CRYPTO
+    TURN --> CRYPTO
+    CAND --> CRYPTO
     ATTR --> CRYPTO
     ICE --> EV
     ICE --> SOCK
@@ -130,140 +131,57 @@ graph TD
 | `stun_txn.h` | `xStunTxnMgr` | STUN transaction manager with exponential-backoff retransmission | — |
 | `turn_client.h` | `xTurnClient` | TURN allocation, permissions, channel bindings, and relay data (RFC 5766) | — |
 | `turn_channel.h` | `xTurnChannel` | TURN ChannelData framing (RFC 5766 §11) | — |
-| `ice_crypto.h` | `xIceHmacSHA1` / `xIceCrc32` | Built-in HMAC-SHA1, SHA-1, MD5, CRC-32 | — |
 
 ## Quick Start
 
-### PeerConnection (Recommended)
+### PeerConnection
 
-The `xPeerConnection` API is the recommended entry point for most applications. It orchestrates the full ICE → DTLS → SCTP → DataChannel pipeline:
-
-```c
-#include <x/base/event.h>
-#include <x/p2p/peer_connection.h>
-
-#include <stdio.h>
-#include <string.h>
-
-static void on_state(xPeerConnection pc, xPeerConnectionState state, void *arg) {
-    printf("PeerConnection state: %d\n", state);
-}
-
-static void on_dc_open(xDataChannel channel, void *arg) {
-    printf("DataChannel open: %s\n", xDataChannelGetLabel(channel));
-    const char *msg = "Hello DataChannel!";
-    xDataChannelSendString(channel, msg, strlen(msg));
-}
-
-static void on_dc_message(xDataChannel channel, xDataChannelMsgType type,
-                          const uint8_t *data, size_t len, void *arg) {
-    printf("Received: %.*s\n", (int)len, (const char *)data);
-}
-
-int main(void) {
-    xEventLoop loop = xEventLoopCreate();
-
-    xEventLoopEnter(loop);
-
-    xPeerConnectionConf conf = {0};
-    conf.stun_server     = "stun.l.google.com:19302";
-    conf.on_state_change = on_state;
-    conf.on_dc_open      = on_dc_open;
-    conf.on_dc_message   = on_dc_message;
-
-    xPeerConnection pc = xPeerConnectionCreate(&conf);
-
-    /* Create a DataChannel */
-    xDataChannelConf dc_conf = {0};
-    strncpy(dc_conf.label, "chat", sizeof(dc_conf.label) - 1);
-    dc_conf.ordered = true;
-    xPeerConnectionCreateDataChannel(pc, &dc_conf);
-
-    /* Generate offer, exchange via signaling, then: */
-    // char *offer = xPeerConnectionCreateOffer(pc);
-    // xPeerConnectionSetLocalDescription(pc, offer);
-    // ... send offer to remote, receive answer ...
-    // xPeerConnectionSetRemoteDescription(pc, remote_answer);
-
-    xEventLoopRun(loop);
-
-    xPeerConnectionDestroy(pc);
-    xEventLoopDestroy(loop);
-    return 0;
-}
-```
-
-See [pc.md](pc.md) for the full PeerConnection API reference, DataChannel API, connection lifecycle, and examples.
+For a complete C program, run the [two-peer echo example](pc.md#example--loopback-echo). It creates two peers, exchanges their SDP, opens an ordered channel and waits for a round trip with a deadline. The [C++ DataChannel API](../../libxpp/p2p.md) uses the same stack and includes a file sharing example with browser signaling.
 
 ### ICE Agent (Low-Level)
 
-For raw ICE connectivity without DTLS/SCTP/DataChannel, use the ICE agent directly:
+This program counts local host candidates and exits. With host candidates alone, `xIceAgentGather` delivers every candidate and the final `NULL` callback before returning. With STUN or TURN configured, drive the event loop until gathering completes.
 
 ```c
+#include <stdio.h>
+
 #include <x/base/event.h>
 #include <x/p2p/ice_agent.h>
 
-#include <stdio.h>
-#include <string.h>
-
-static void on_state(xIceAgent agent, xIceState state, void *arg) {
-    printf("ICE state: %d\n", state);
-    if (state == xIceState_Connected) {
-        const char *msg = "Hello P2P!";
-        xIceAgentSend(agent, (const uint8_t *)msg, strlen(msg));
-    }
-}
-
 static void on_candidate(xIceAgent agent, const char *sdp, void *arg) {
-    if (sdp) {
-        printf("candidate: %s\n", sdp);
-    } else {
-        printf("gathering complete\n");
-        // Exchange SDP with remote peer here
-    }
-}
-
-static void on_data(xIceAgent agent, const uint8_t *data,
-                    size_t len, void *arg) {
-    printf("received: %.*s\n", (int)len, (const char *)data);
+    (void)agent;
+    int *count = arg;
+    if (sdp) ++*count;
+    else printf("Gathered %d host candidates\n", *count);
 }
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
-
+    if (!loop) return 1;
     xEventLoopEnter(loop);
 
+    int count = 0;
     xIceConf conf = {0};
-    conf.role            = xIceRole_Controlling;
-    conf.stun_server     = "stun.l.google.com:19302";
-    conf.enable_ipv6     = false;
-    conf.on_state_change = on_state;
-    conf.on_candidate    = on_candidate;
-    conf.on_data         = on_data;
-
+    conf.role = xIceRole_Controlling;
+    conf.on_candidate = on_candidate;
+    conf.ctx = &count;
     xIceAgent agent = xIceAgentCreate(&conf);
-    xIceAgentGather(agent);
-
-    // After gathering, exchange SDP with remote peer:
-    //   char *offer = xIceAgentCreateOffer(agent);
-    //   // send offer to remote, receive answer
-    //   xIceAgentSetRemoteDescription(agent, remote_answer);
-
-    xEventLoopRun(loop);
+    int success = agent && xIceAgentGather(agent) == xErrno_Ok && count > 0;
 
     xIceAgentDestroy(agent);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return success ? 0 : 1;
 }
 ```
 
-See [ice.md](ice.md) for the full ICE agent API reference.
+See the [ICE agent API](ice.md) for signaling and [local verification](ice.md#local-verification) for a two-agent exchange.
 
 ## Relationship with Other Modules
 
 - **xbase** — Uses [`xEventLoop`](../base/event.md) for I/O multiplexing, [`xSocket`](../base/socket.md) for non-blocking UDP socket management, and timers for ICE connectivity checks and DTLS retransmission.
-- **xbuf** — Uses [`xBuffer`](../buf/buf.md) for SDP string assembly and [`xIOBuffer`](../buf/io.md) for DTLS read/write buffering between the ICE and SCTP layers.
-- **xnet** — Links against xnet for shared networking types.
+- **xnet** — Resolves STUN and TURN server addresses with [asynchronous DNS](../net/dns.md).
+- **xcrypto** — Provides [HMAC-SHA1, CRC-32 and MD5](../crypto/) for STUN attributes, ICE foundations and TURN credentials.
 - **usrsctp** — External dependency. Provides user-space SCTP (RFC 4960) for reliable/unreliable message delivery over the DTLS tunnel.
 - **OpenSSL / mbedTLS** — External dependency (DTLS backend, compile-time selection). Provides DTLS 1.2 handshake, encryption, self-signed certificate generation, and SHA-256 fingerprint computation for SDP.
 - **Application** — The `xPeerConnection` API exposes a callback-driven interface. Applications create a PeerConnection, exchange SDP offer/answer via a signaling channel, and send/receive messages over DataChannels once connected. For lower-level use, the ICE agent can be used directly.

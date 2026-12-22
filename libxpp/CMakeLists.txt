@@ -11,7 +11,7 @@
 add_subdirectory(xpp)
 
 # Build an example explicitly with --target xpp_<name>.
-foreach(example chat file_transfer framed_echo http_batch http_download stream_proxy)
+foreach(example chat drop file_transfer framed_echo http_batch http_download stream_proxy)
   add_executable(xpp_${example} EXCLUDE_FROM_ALL examples/${example}.cpp)
   target_link_libraries(xpp_${example} PRIVATE xpp)
 endforeach()

@@ -82,9 +82,11 @@ xDataChannelMgrDestroy
 xDataChannelMgrOnBufferedAmountLow
 xDataChannelMgrOnData
 xDataChannelMgrOnStreamClose
+xDataChannelMgrSetRole
 xDataChannelSendBinary
 xDataChannelSendString
 xDataChannelSetBufferedAmountLowThreshold
+xDataChannelSetCallbacks
 xDnsCancel
 xDnsClientCreate
 xDnsClientDestroy
@@ -111,6 +113,7 @@ xDtlsTransportGetFingerprintStr
 xDtlsTransportGetRole
 xDtlsTransportGetState
 xDtlsTransportSend
+xDtlsTransportSetRemoteFingerprint
 xDtlsTransportSetRole
 xDtlsTransportStart
 xEventAdd
@@ -252,6 +255,7 @@ xIceAgentGetPwd
 xIceAgentGetUfrag
 xIceAgentSend
 xIceAgentSetDtlsInputCallback
+xIceAgentSetRelayOnly
 xIceAgentSetRemoteDescription
 xIceAgentSetRole
 xIceCandidateFoundation
@@ -356,6 +360,7 @@ xPeerConnectionDestroy
 xPeerConnectionGetDataChannelMgr
 xPeerConnectionGetDtlsTransport
 xPeerConnectionGetIceAgent
+xPeerConnectionGetMaxMessageSize
 xPeerConnectionGetSctpTransport
 xPeerConnectionGetState
 xPeerConnectionSetLocalDescription
@@ -395,6 +400,7 @@ xSctpTransportFeedInput
 xSctpTransportGetBufferedAmount
 xSctpTransportIsConnected
 xSctpTransportSend
+xSctpTransportSendEx
 xSctpTransportStart
 xSeek
 xSha1

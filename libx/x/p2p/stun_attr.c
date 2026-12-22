@@ -118,9 +118,13 @@ xErrno xStunAttrWriteXorPeerAddress(xStunAttrWriter *w, const struct sockaddr *a
 
 xErrno xStunAttrWriteUsername(xStunAttrWriter *w, const char *remote_ufrag,
                               const char *local_ufrag) {
-  if (!remote_ufrag || !local_ufrag) return xErrno_InvalidArg;
+  if (!remote_ufrag) return xErrno_InvalidArg;
 
-  size_t rlen  = strlen(remote_ufrag);
+  size_t rlen = strlen(remote_ufrag);
+  if (!local_ufrag)
+    return rlen > UINT16_MAX ? xErrno_InvalidArg
+                             : attr_write_raw(w, xStunAttrType_Username,
+                                              (const uint8_t *)remote_ufrag, (uint16_t)rlen);
   size_t llen  = strlen(local_ufrag);
   size_t total = rlen + 1 + llen; /* "remote:local" */
 

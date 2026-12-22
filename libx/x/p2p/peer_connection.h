@@ -86,7 +86,7 @@ XDEF_STRUCT(xPeerConnectionConf) {
   xPeerConnectionOnIceCandidate on_ice_candidate;
   xPeerConnectionOnDataChannel  on_datachannel;
 
-  /** Default callbacks for remotely-opened DataChannels. */
+  /** Defaults for remote channels and local channels without any callbacks. */
   xDataChannelOnOpen    on_dc_open;
   xDataChannelOnMessage on_dc_message;
   xDataChannelOnClose   on_dc_close;
@@ -98,10 +98,10 @@ XDEF_STRUCT(xPeerConnectionConf) {
 /**
  * @brief Create a new PeerConnection.
  *
- * Internally creates an ICE agent and a DTLS transport (with a
- * self-signed certificate). Does NOT start gathering or handshake.
+ * Creates an ICE agent on the current event loop and copies all server
+ * addresses and credentials. The caller owns the callback context. The first local
+ * description creates the DTLS certificate and starts gathering.
  *
- * @param loop  Event loop (required).
  * @param conf  Configuration (required).
  * @return      PeerConnection handle, or NULL on failure.
  */
@@ -180,15 +180,22 @@ XCAPI(xErrno) xPeerConnectionAddIceCandidate(xPeerConnection pc, const char *can
  * @brief Create a new DataChannel.
  *
  * The channel will be opened once the SCTP association is established.
+ * A channel that supplies any callback uses its own callbacks and context
+ * as a set. Otherwise the peer's defaults and context apply.
  *
  * @param pc    PeerConnection handle.
  * @param conf  DataChannel configuration.
- * @return      DataChannel handle, or NULL on failure.
+ * @return      Channel handle on an established association. Before that
+ *              the configuration is queued and NULL is returned. The
+ *              open callback receives the handle when the peer accepts.
  */
 XCAPI(xDataChannel) xPeerConnectionCreateDataChannel(xPeerConnection         pc,
                                                      const xDataChannelConf *conf);
 
 /* ───────────────────── Accessors ───────────────────── */
+
+/** Maximum outgoing message, limited by the remote SDP and local transport. */
+XCAPI(uint64_t) xPeerConnectionGetMaxMessageSize(xPeerConnection pc);
 
 /**
  * @brief Get the current connection state.
