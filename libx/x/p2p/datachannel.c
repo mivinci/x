@@ -18,21 +18,46 @@
 
 XDEF_STRUCT(xDataChannel_) {
   uint16_t          stream_id;
+  int               slot;
+  uint64_t          generation;
   xDataChannelState state;
   xDataChannelConf  conf;
   xDataChannelMgr   mgr;                           /* Back-pointer to owning manager */
   size_t            buffered_amount;               /**< Tracked send-buffer usage. */
   size_t            buffered_amount_low_threshold; /**< Low-water mark.            */
+  bool              blocked;                       /**< Send failed with xErrno_Again. */
 };
 
 XDEF_STRUCT(xDataChannelMgr_) {
   xDataChannelMgrConf conf;
   xDataChannel_      *channels[XDC_MAX_CHANNELS];
-  int                 channel_count;
-  uint16_t            next_stream_id; /* Next stream ID for locally-created channels */
+  uint64_t            next_generation;
+  unsigned            refs;      /* Owner and active callback dispatches on this loop. */
+  bool                is_client; /**< DTLS client uses even IDs. */
 };
 
 /* ───────────────────── DCEP Encoding ───────────────────── */
+
+static xDataChannel_ *find_channel(xDataChannelMgr_ *mgr, uint16_t stream_id);
+
+static uint16_t find_free_local_stream_id(xDataChannelMgr_ *mgr) {
+  for (uint16_t candidate = mgr->is_client ? 0 : 1; candidate < XSCTP_MAX_STREAMS;
+       candidate          = (uint16_t)(candidate + 2)) {
+    if (!find_channel(mgr, candidate)) return candidate;
+  }
+  return XSCTP_MAX_STREAMS;
+}
+
+static bool stream_id_owned_by_remote_peer(const xDataChannelMgr_ *mgr, uint16_t stream_id) {
+  return (stream_id & 1u) != (mgr->is_client ? 0u : 1u);
+}
+
+static size_t bounded_string_len(const char *str, size_t cap) {
+  size_t len = 0;
+  while (len < cap && str[len] != '\0')
+    len++;
+  return len;
+}
 
 /**
  * @brief Encode a DATA_CHANNEL_OPEN message (RFC 8832 §5.1).
@@ -57,11 +82,13 @@ XDEF_STRUCT(xDataChannelMgr_) {
  *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
  */
 static int dcep_encode_open(const xDataChannelConf *conf, uint8_t *buf, size_t cap) {
-  size_t label_len    = strlen(conf->label);
-  size_t protocol_len = strlen(conf->protocol);
+  size_t label_len    = bounded_string_len(conf->label, XDC_MAX_LABEL_LEN);
+  size_t protocol_len = bounded_string_len(conf->protocol, XDC_MAX_PROTOCOL_LEN);
   size_t total        = 12 + label_len + protocol_len;
 
+  if (label_len >= XDC_MAX_LABEL_LEN || protocol_len >= XDC_MAX_PROTOCOL_LEN) return -1;
   if (total > cap) return -1;
+  if (conf->max_retransmits > 0 && conf->max_packet_life_time > 0) return -1;
 
   /* Message Type */
   buf[0] = XDCEP_DATA_CHANNEL_OPEN;
@@ -126,6 +153,8 @@ static xErrno dcep_decode_open(const uint8_t *data, size_t len, xDataChannelConf
   memset(out, 0, sizeof(*out));
 
   uint8_t channel_type = data[1];
+  uint8_t base_type    = channel_type & 0x7F;
+  if (base_type > 0x02) return xErrno_InvalidArg;
 
   /* Decode ordered flag */
   out->ordered = !(channel_type & 0x80);
@@ -134,7 +163,7 @@ static xErrno dcep_decode_open(const uint8_t *data, size_t len, xDataChannelConf
   uint32_t reliability = ((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) |
                          ((uint32_t)data[6] << 8) | (uint32_t)data[7];
 
-  uint8_t base_type = channel_type & 0x7F;
+  if (base_type && reliability > UINT16_MAX) return xErrno_InvalidArg;
   if (base_type == 0x01) {
     out->max_retransmits = (uint16_t)reliability;
   } else if (base_type == 0x02) {
@@ -145,28 +174,21 @@ static xErrno dcep_decode_open(const uint8_t *data, size_t len, xDataChannelConf
   uint16_t label_len = (uint16_t)((data[8] << 8) | data[9]);
   uint16_t proto_len = (uint16_t)((data[10] << 8) | data[11]);
 
-  if ((size_t)12 + label_len + proto_len > len) return xErrno_InvalidArg;
+  if ((size_t)12 + label_len + proto_len != len) return xErrno_InvalidArg;
+  if (label_len >= XDC_MAX_LABEL_LEN || proto_len >= XDC_MAX_PROTOCOL_LEN) return xErrno_InvalidArg;
+  if (memchr(data + 12, 0, label_len + proto_len)) return xErrno_InvalidArg;
 
-  if (label_len > 0 && label_len < XDC_MAX_LABEL_LEN) {
+  if (label_len > 0) {
     memcpy(out->label, data + 12, label_len);
     out->label[label_len] = '\0';
   }
 
-  if (proto_len > 0 && proto_len < XDC_MAX_PROTOCOL_LEN) {
+  if (proto_len > 0) {
     memcpy(out->protocol, data + 12 + label_len, proto_len);
     out->protocol[proto_len] = '\0';
   }
 
   return xErrno_Ok;
-}
-
-/**
- * @brief Encode a DATA_CHANNEL_ACK message (just 1 byte).
- */
-static int dcep_encode_ack(uint8_t *buf, size_t cap) {
-  if (cap < 1) return -1;
-  buf[0] = XDCEP_DATA_CHANNEL_ACK;
-  return 1;
 }
 
 /* ───────────────────── Manager API ───────────────────── */
@@ -177,101 +199,136 @@ xDataChannelMgr xDataChannelMgrCreate(const xDataChannelMgrConf *conf) {
   xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)calloc(1, sizeof(xDataChannelMgr_));
   if (!mgr) return NULL;
 
-  mgr->conf = *conf;
-  /* Local channels use even stream IDs (DTLS client) or odd (DTLS server).
-   * For simplicity, start at 0 and increment by 2. */
-  mgr->next_stream_id = 0;
+  mgr->conf      = *conf;
+  mgr->refs      = 1;
+  mgr->is_client = true;
 
   return (xDataChannelMgr)mgr;
+}
+
+void xDataChannelMgrSetRole(xDataChannelMgr mgr_handle, bool is_client) {
+  if (!mgr_handle) return;
+  xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)mgr_handle;
+  mgr->is_client        = is_client;
+}
+
+static void release_manager(xDataChannelMgr_ *mgr) {
+  if (--mgr->refs == 0) free(mgr);
 }
 
 void xDataChannelMgrDestroy(xDataChannelMgr mgr_handle) {
   if (!mgr_handle) return;
   xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)mgr_handle;
 
-  for (int i = 0; i < mgr->channel_count; i++) {
-    if (mgr->channels[i]) {
-      free(mgr->channels[i]);
-    }
+  for (int i = 0; i < XDC_MAX_CHANNELS; i++) {
+    free(mgr->channels[i]);
+    mgr->channels[i] = NULL;
   }
-  free(mgr);
+  release_manager(mgr);
 }
 
 static xDataChannel_ *find_channel(xDataChannelMgr_ *mgr, uint16_t stream_id) {
-  for (int i = 0; i < mgr->channel_count; i++) {
-    if (mgr->channels[i] && mgr->channels[i]->stream_id == stream_id) {
-      return mgr->channels[i];
-    }
+  for (int i = 0; i < XDC_MAX_CHANNELS; i++) {
+    if (mgr->channels[i] && mgr->channels[i]->stream_id == stream_id) return mgr->channels[i];
   }
   return NULL;
 }
 
 static xDataChannel_ *add_channel(xDataChannelMgr_ *mgr, uint16_t stream_id,
                                   const xDataChannelConf *conf) {
-  if (mgr->channel_count >= XDC_MAX_CHANNELS) return NULL;
+  if (stream_id >= XSCTP_MAX_STREAMS || find_channel(mgr, stream_id)) return NULL;
+
+  int slot = -1;
+  for (int i = 0; i < XDC_MAX_CHANNELS; i++) {
+    if (!mgr->channels[i]) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) return NULL;
 
   xDataChannel_ *ch = (xDataChannel_ *)calloc(1, sizeof(xDataChannel_));
   if (!ch) return NULL;
 
-  ch->stream_id = stream_id;
-  ch->state     = xDataChannelState_Connecting;
-  ch->conf      = *conf;
-  ch->mgr       = (xDataChannelMgr)mgr;
+  ch->stream_id  = stream_id;
+  ch->slot       = slot;
+  ch->generation = ++mgr->next_generation;
+  ch->state      = xDataChannelState_Connecting;
+  ch->conf       = *conf;
+  ch->mgr        = (xDataChannelMgr)mgr;
 
-  mgr->channels[mgr->channel_count++] = ch;
+  mgr->channels[slot] = ch;
   return ch;
+}
+
+static void discard_channel(xDataChannelMgr_ *mgr, xDataChannel_ *ch) {
+  mgr->channels[ch->slot] = NULL;
+  free(ch);
+}
+
+static void notify_closed_and_release(xDataChannelMgr_ *mgr, xDataChannel_ *ch) {
+  mgr->channels[ch->slot] = NULL;
+  ch->state               = xDataChannelState_Closed;
+  if (ch->conf.on_close) ch->conf.on_close((xDataChannel)ch, ch->conf.ctx);
+  free(ch);
+}
+
+static void accept_channel(xDataChannelMgr_ *mgr, uint16_t stream_id, const uint8_t *data,
+                           size_t len) {
+  if (stream_id >= XSCTP_MAX_STREAMS || find_channel(mgr, stream_id)) return;
+
+  /* A refused OPEN has no DCEP negative acknowledgement. Reset the unused
+   * stream so its creator can finish waiting and reclaim the slot. */
+  xDataChannelConf conf;
+  if (!stream_id_owned_by_remote_peer(mgr, stream_id) ||
+      dcep_decode_open(data, len, &conf) != xErrno_Ok) {
+    xSctpTransportCloseStream(mgr->conf.sctp, stream_id);
+    return;
+  }
+  conf.on_open    = mgr->conf.on_open;
+  conf.on_message = mgr->conf.on_message;
+  conf.on_close   = mgr->conf.on_close;
+  conf.on_error   = mgr->conf.on_error;
+  conf.ctx        = mgr->conf.ctx;
+
+  xDataChannel_ *ch  = add_channel(mgr, stream_id, &conf);
+  const uint8_t  ack = XDCEP_DATA_CHANNEL_ACK;
+  if (!ch ||
+      xSctpTransportSend(mgr->conf.sctp, stream_id, XSCTP_PPID_DCEP, &ack, 1, true) != xErrno_Ok) {
+    if (ch) discard_channel(mgr, ch);
+    xSctpTransportCloseStream(mgr->conf.sctp, stream_id);
+    return;
+  }
+
+  ch->state = xDataChannelState_Open;
+  if (mgr->conf.on_remote_open) {
+    /* The callback may replace callbacks, close this channel, or destroy
+     * the manager. Recheck the original slot before reporting Open. */
+    const int      slot       = ch->slot;
+    const uint64_t generation = ch->generation;
+    ++mgr->refs;
+    mgr->conf.on_remote_open(mgr, ch, mgr->conf.ctx);
+    ch = mgr->channels[slot];
+    release_manager(mgr);
+    if (!ch || ch->generation != generation || ch->state != xDataChannelState_Open) return;
+  }
+  if (ch->conf.on_open) ch->conf.on_open(ch, ch->conf.ctx);
 }
 
 void xDataChannelMgrOnData(xDataChannelMgr mgr_handle, uint16_t stream_id, uint32_t ppid,
                            const uint8_t *data, size_t len) {
-  if (!mgr_handle || !data) return;
-  xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)mgr_handle;
+  if (!mgr_handle || (!data && len > 0)) return;
+  xDataChannelMgr_ *mgr = mgr_handle;
 
   if (ppid == XSCTP_PPID_DCEP) {
-    /* DCEP control message */
-    if (len < 1) return;
-
+    if (!len) return;
     if (data[0] == XDCEP_DATA_CHANNEL_OPEN) {
-      /* Remote peer is opening a DataChannel */
-      xDataChannelConf conf;
-      if (dcep_decode_open(data, len, &conf) != xErrno_Ok) return;
-
-      /* Use manager's default callbacks */
-      conf.on_open    = mgr->conf.on_open;
-      conf.on_message = mgr->conf.on_message;
-      conf.on_close   = mgr->conf.on_close;
-      conf.on_error   = mgr->conf.on_error;
-      conf.ctx        = mgr->conf.ctx;
-
-      xDataChannel_ *ch = add_channel(mgr, stream_id, &conf);
-      if (!ch) return;
-
-      /* Send ACK */
-      uint8_t ack_buf[1];
-      int     ack_len = dcep_encode_ack(ack_buf, sizeof(ack_buf));
-      if (ack_len > 0) {
-        xSctpTransportSend(mgr->conf.sctp, stream_id, XSCTP_PPID_DCEP, ack_buf, (size_t)ack_len,
-                           true);
-      }
-
-      ch->state = xDataChannelState_Open;
-
-      /* Notify application */
-      if (mgr->conf.on_remote_open) {
-        mgr->conf.on_remote_open(mgr_handle, (xDataChannel)ch, mgr->conf.ctx);
-      }
-      if (ch->conf.on_open) {
-        ch->conf.on_open((xDataChannel)ch, ch->conf.ctx);
-      }
-
-    } else if (data[0] == XDCEP_DATA_CHANNEL_ACK) {
-      /* ACK for a channel we opened */
+      accept_channel(mgr, stream_id, data, len);
+    } else if (data[0] == XDCEP_DATA_CHANNEL_ACK && len == 1) {
       xDataChannel_ *ch = find_channel(mgr, stream_id);
       if (ch && ch->state == xDataChannelState_Connecting) {
         ch->state = xDataChannelState_Open;
-        if (ch->conf.on_open) {
-          ch->conf.on_open((xDataChannel)ch, ch->conf.ctx);
-        }
+        if (ch->conf.on_open) ch->conf.on_open(ch, ch->conf.ctx);
       }
     }
     return;
@@ -279,7 +336,10 @@ void xDataChannelMgrOnData(xDataChannelMgr mgr_handle, uint16_t stream_id, uint3
 
   /* Application data */
   xDataChannel_ *ch = find_channel(mgr, stream_id);
-  if (!ch || ch->state != xDataChannelState_Open) return;
+  /* Closing resets only our outgoing direction. The other peer may still
+   * have ordered messages in flight before its own reset. */
+  if (!ch || (ch->state != xDataChannelState_Open && ch->state != xDataChannelState_Closing))
+    return;
 
   xDataChannelMsgType msg_type;
   if (ppid == XSCTP_PPID_STRING || ppid == XSCTP_PPID_STRING_EMPTY) {
@@ -289,7 +349,13 @@ void xDataChannelMgrOnData(xDataChannelMgr mgr_handle, uint16_t stream_id, uint3
   }
 
   if (ch->conf.on_message) {
-    ch->conf.on_message((xDataChannel)ch, msg_type, data, len, ch->conf.ctx);
+    xDataChannelOnMessage cb      = ch->conf.on_message;
+    void                 *ctx     = ch->conf.ctx;
+    size_t                msg_len = len;
+    if (ppid == XSCTP_PPID_STRING_EMPTY || ppid == XSCTP_PPID_BINARY_EMPTY) {
+      msg_len = 0;
+    }
+    cb((xDataChannel)ch, msg_type, data, msg_len, ctx);
   }
 }
 
@@ -300,10 +366,7 @@ void xDataChannelMgrOnStreamClose(xDataChannelMgr mgr_handle, uint16_t stream_id
   xDataChannel_ *ch = find_channel(mgr, stream_id);
   if (!ch) return;
 
-  ch->state = xDataChannelState_Closed;
-  if (ch->conf.on_close) {
-    ch->conf.on_close((xDataChannel)ch, ch->conf.ctx);
-  }
+  notify_closed_and_release(mgr, ch);
 }
 
 /* ───────────────────── Channel API ───────────────────── */
@@ -312,58 +375,93 @@ xDataChannel xDataChannelCreate(xDataChannelMgr mgr_handle, const xDataChannelCo
   if (!mgr_handle || !conf) return NULL;
   xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)mgr_handle;
 
-  uint16_t stream_id = mgr->next_stream_id;
-  mgr->next_stream_id += 2; /* Even IDs for local channels */
+  if (conf->max_retransmits > 0 && conf->max_packet_life_time > 0) return NULL;
+
+  uint16_t stream_id = find_free_local_stream_id(mgr);
+  if (stream_id >= XSCTP_MAX_STREAMS) return NULL;
 
   xDataChannel_ *ch = add_channel(mgr, stream_id, conf);
   if (!ch) return NULL;
 
   /* Send DATA_CHANNEL_OPEN */
-  uint8_t open_buf[512];
+  uint8_t open_buf[12 + XDC_MAX_LABEL_LEN + XDC_MAX_PROTOCOL_LEN];
   int     open_len = dcep_encode_open(conf, open_buf, sizeof(open_buf));
   if (open_len < 0) {
     /* Remove channel on failure */
-    mgr->channel_count--;
-    free(ch);
+    discard_channel(mgr, ch);
     return NULL;
   }
 
   xErrno err = xSctpTransportSend(mgr->conf.sctp, stream_id, XSCTP_PPID_DCEP, open_buf,
                                   (size_t)open_len, true);
   if (err != xErrno_Ok) {
-    mgr->channel_count--;
-    free(ch);
+    discard_channel(mgr, ch);
     return NULL;
   }
 
   return (xDataChannel)ch;
 }
 
-xErrno xDataChannelSendString(xDataChannel channel, const char *str, size_t len) {
-  if (!channel || !str) return xErrno_InvalidArg;
-  xDataChannel_    *ch  = (xDataChannel_ *)channel;
-  xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)ch->mgr;
+void xDataChannelSetCallbacks(xDataChannel channel, const xDataChannelConf *conf) {
+  if (!channel) return;
+  xDataChannel_ *ch = (xDataChannel_ *)channel;
+  if (!conf) {
+    ch->conf.on_open                = NULL;
+    ch->conf.on_message             = NULL;
+    ch->conf.on_close               = NULL;
+    ch->conf.on_error               = NULL;
+    ch->conf.on_buffered_amount_low = NULL;
+    ch->conf.ctx                    = NULL;
+    return;
+  }
+  ch->conf.on_open                = conf->on_open;
+  ch->conf.on_message             = conf->on_message;
+  ch->conf.on_close               = conf->on_close;
+  ch->conf.on_error               = conf->on_error;
+  ch->conf.on_buffered_amount_low = conf->on_buffered_amount_low;
+  ch->conf.ctx                    = conf->ctx;
+}
 
+static xErrno send_payload(xDataChannel_ *ch, uint32_t ppid, const uint8_t *data, size_t len) {
+  xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)ch->mgr;
   if (ch->state != xDataChannelState_Open) return xErrno_InvalidArg;
+  if (ch->conf.max_retransmits && ch->conf.max_packet_life_time) return xErrno_InvalidArg;
+
+  /* Empty messages must still occupy one SCTP user-data byte (RFC 8831), while
+   * the DataChannel callback always receives length zero. */
+  static const uint8_t placeholder = 0;
+  const uint8_t       *wire        = data;
+  size_t               wire_len    = len;
+  if (len == 0) {
+    wire     = &placeholder;
+    wire_len = 1;
+  }
+
+  xErrno err =
+    xSctpTransportSendEx(mgr->conf.sctp, ch->stream_id, ppid, wire, wire_len, ch->conf.ordered,
+                         ch->conf.max_retransmits, ch->conf.max_packet_life_time);
+  if (err == xErrno_Ok) {
+    ch->buffered_amount += len;
+  } else if (err == xErrno_Again) {
+    ch->blocked = true;
+  }
+  return err;
+}
+
+xErrno xDataChannelSendString(xDataChannel channel, const char *str, size_t len) {
+  if (!channel || (!str && len > 0)) return xErrno_InvalidArg;
+  xDataChannel_ *ch = (xDataChannel_ *)channel;
 
   uint32_t ppid = (len == 0) ? XSCTP_PPID_STRING_EMPTY : XSCTP_PPID_STRING;
-  return xSctpTransportSend(mgr->conf.sctp, ch->stream_id, ppid, (const uint8_t *)str, len,
-                            ch->conf.ordered);
+  return send_payload(ch, ppid, (const uint8_t *)str, len);
 }
 
 xErrno xDataChannelSendBinary(xDataChannel channel, const uint8_t *data, size_t len) {
-  if (!channel || !data) return xErrno_InvalidArg;
-  xDataChannel_    *ch  = (xDataChannel_ *)channel;
-  xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)ch->mgr;
-
-  if (ch->state != xDataChannelState_Open) return xErrno_InvalidArg;
+  if (!channel || (!data && len > 0)) return xErrno_InvalidArg;
+  xDataChannel_ *ch = (xDataChannel_ *)channel;
 
   uint32_t ppid = (len == 0) ? XSCTP_PPID_BINARY_EMPTY : XSCTP_PPID_BINARY;
-  xErrno err = xSctpTransportSend(mgr->conf.sctp, ch->stream_id, ppid, data, len, ch->conf.ordered);
-  if (err == xErrno_Ok) {
-    ch->buffered_amount += len;
-  }
-  return err;
+  return send_payload(ch, ppid, data, len);
 }
 
 void xDataChannelClose(xDataChannel channel) {
@@ -371,10 +469,12 @@ void xDataChannelClose(xDataChannel channel) {
   xDataChannel_    *ch  = (xDataChannel_ *)channel;
   xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)ch->mgr;
 
-  if (ch->state == xDataChannelState_Closed) return;
+  if (ch->state == xDataChannelState_Closing || ch->state == xDataChannelState_Closed) return;
 
   ch->state = xDataChannelState_Closing;
-  xSctpTransportCloseStream(mgr->conf.sctp, ch->stream_id);
+  if (xSctpTransportCloseStream(mgr->conf.sctp, ch->stream_id) != xErrno_Ok) {
+    notify_closed_and_release(mgr, ch);
+  }
 }
 
 const char *xDataChannelGetLabel(xDataChannel channel) {
@@ -411,15 +511,22 @@ void xDataChannelMgrOnBufferedAmountLow(xDataChannelMgr mgr_handle) {
   if (!mgr_handle) return;
   xDataChannelMgr_ *mgr = (xDataChannelMgr_ *)mgr_handle;
 
-  for (int i = 0; i < mgr->channel_count; i++) {
+  uint64_t eligible[XDC_MAX_CHANNELS] = {0};
+  for (int i = 0; i < XDC_MAX_CHANNELS; ++i) {
     xDataChannel_ *ch = mgr->channels[i];
-    if (!ch || ch->state != xDataChannelState_Open) continue;
-
-    /* Reset buffered amount since SCTP has drained. */
+    if (!ch) continue;
+    if (ch->state == xDataChannelState_Open &&
+        (ch->buffered_amount > ch->buffered_amount_low_threshold || ch->blocked))
+      eligible[i] = ch->generation;
     ch->buffered_amount = 0;
-
-    if (ch->conf.on_buffered_amount_low) {
-      ch->conf.on_buffered_amount_low((xDataChannel)ch, ch->conf.ctx);
-    }
+    ch->blocked         = false;
   }
+
+  ++mgr->refs;
+  for (int i = 0; i < XDC_MAX_CHANNELS; ++i) {
+    xDataChannel_ *ch = mgr->channels[i];
+    if (!ch || ch->generation != eligible[i] || ch->state != xDataChannelState_Open) continue;
+    if (ch->conf.on_buffered_amount_low) ch->conf.on_buffered_amount_low(ch, ch->conf.ctx);
+  }
+  release_manager(mgr);
 }

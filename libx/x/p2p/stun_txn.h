@@ -65,7 +65,7 @@ XDEF_STRUCT(xStunTxn) {
 
   int      retransmit_count; /**< Current retransmit count.   */
   uint32_t rto_ms;           /**< Current RTO in milliseconds. */
-  bool     cancelled;        /**< Transaction was cancelled.  */
+  struct xStunTxnMgr *manager;          /**< Owns this transaction until completion. */
 };
 
 /* ───────────────────── Transaction Manager ───────────────────── */
@@ -86,7 +86,6 @@ XDEF_STRUCT(xStunTxnMgr) {
  * @brief Initialize a transaction manager.
  *
  * @param mgr   Manager to initialize.
- * @param loop  Event loop for timers.
  */
 XCAPI(void) xStunTxnMgrInit(xStunTxnMgr *mgr);
 

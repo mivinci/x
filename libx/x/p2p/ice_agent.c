@@ -8,10 +8,10 @@
 
 #include "ice_agent.h"
 
+#include "ice_agent_private.h"
 #include "ice_candidate.h"
 #include "ice_pair.h"
 #include "ice_private.h"
-#include "sdp.h"
 #include "stun_attr.h"
 #include "stun_msg.h"
 #include "stun_txn.h"
@@ -26,9 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 
 #include <x/base/log.h>
+#include <x/base/random.h>
 #include <x/net/dns.h>
 
 /* Maximum number of STUN servers for port prediction */
@@ -48,6 +48,8 @@ XDEF_STRUCT(xIceAgent_) {
 
   xIceAgentState state;
   xIceAgentRole  role;
+  uint64_t       tie_breaker;
+  bool           relay_only;
 
   char ice_ufrag[XICE_UFRAG_MAX_LEN];
   char ice_pwd[XICE_PWD_MAX_LEN];
@@ -77,6 +79,7 @@ XDEF_STRUCT(xIceAgent_) {
 
   /* TURN client (optional) */
   xTurnClient *turn_client;
+  xSocket      turn_socket; /* Private TURN transport in relay-only mode. */
 
   /* Timers */
   xTimer check_timer;   /* Pacing timer for connectivity checks */
@@ -97,9 +100,7 @@ XDEF_STRUCT(xIceAgent_) {
   int pending_gather; /* Number of pending gather requests */
 
   /* Async DNS queries for STUN/TURN server resolution */
-  xDnsQuery stun_dns_query;
   xDnsQuery turn_dns_query;
-  uint16_t  stun_port; /* Parsed port for STUN server */
   uint16_t  turn_port; /* Parsed port for TURN server */
 
   /* Multi-STUN server support for port prediction */
@@ -108,7 +109,6 @@ XDEF_STRUCT(xIceAgent_) {
   int                     stun_dns_pending; /* Pending DNS resolutions */
   xDnsQuery               stun_dns_queries[XICE_STUN_SERVER_COUNT_MAX];
   uint16_t                stun_ports[XICE_STUN_SERVER_COUNT_MAX];  /* Parsed ports */
-  bool                    stun_dns_ok[XICE_STUN_SERVER_COUNT_MAX]; /* DNS resolved? */
 
   /*
    * Per-host srflx response collection for delta computation.
@@ -144,23 +144,14 @@ XDEF_STRUCT(xIceAgent_) {
 
 /* ───────────────────── Helpers ───────────────────── */
 
-static void generate_random_string(char *buf, size_t len) {
+static bool generate_random_string(char *buf, size_t len) {
   static const char charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+  if (xRandomBytes(buf, len) != xErrno_Ok) return false;
   for (size_t i = 0; i < len; i++) {
-    buf[i] = charset[arc4random_uniform(sizeof(charset) - 1)];
+    buf[i] = charset[(uint8_t)buf[i] % (sizeof(charset) - 1)];
   }
-#else
-  static int seeded = 0;
-  if (!seeded) {
-    srand((unsigned)time(NULL));
-    seeded = 1;
-  }
-  for (size_t i = 0; i < len; i++) {
-    buf[i] = charset[rand() % (sizeof(charset) - 1)];
-  }
-#endif
   buf[len] = '\0';
+  return true;
 }
 
 #if X_DEBUG_LEVEL >= 1
@@ -186,10 +177,25 @@ static const char *state_name(xIceAgentState s) {
 }
 #endif
 
+static void stop_timer(xTimer *timer) {
+  if (!*timer) return;
+  xTimerStop(*timer);
+  *timer = NULL;
+}
+
 static void set_state(xIceAgent_ *a, xIceAgentState new_state) {
   if (a->state == new_state) return;
   XDEBUGL1("[ice] state: %s -> %s", state_name(a->state), state_name(new_state));
+  const bool checking = a->state == xIceAgentState_Checking;
   a->state = new_state;
+  if (checking) {
+    /* A later trickled candidate may start a fresh checklist. Retire the
+     * old callbacks before their pair slots can be reused. */
+    stop_timer(&a->check_timer);
+    stop_timer(&a->check_timeout);
+    stop_timer(&a->aggressive_timer);
+    xStunTxnMgrCancelAll(&a->txn_mgr);
+  }
 
   /* Map internal state to public state */
   xIceState pub;
@@ -246,6 +252,7 @@ static bool sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b) {
   return false;
 }
 
+#if X_DEBUG_LEVEL >= 1
 /** Format a sockaddr into "ip:port" string, writes into buf (size >= 64). */
 static void sockaddr_to_str(const struct sockaddr *addr, char *buf, size_t len) {
   if (addr->sa_family == AF_INET) {
@@ -262,6 +269,8 @@ static void sockaddr_to_str(const struct sockaddr *addr, char *buf, size_t len) 
     snprintf(buf, len, "(unknown)");
   }
 }
+
+#endif
 
 /* Forward declaration — defined later in the Gathering section */
 static void sockaddr_set_port(struct sockaddr_storage *addr, uint16_t port);
@@ -283,6 +292,23 @@ static xErrno udp_sendto(xSocket sock, const uint8_t *data, size_t len,
   return (n >= 0) ? xErrno_Ok : xErrno_SysError;
 }
 
+static void free_conf_strings(xIceConf *conf) {
+  free((char *)conf->stun_server);
+  free((char *)conf->turn_server);
+  free((char *)conf->turn_username);
+  free((char *)conf->turn_password);
+}
+
+static bool copy_conf(xIceConf *dst, const xIceConf *src) {
+  *dst               = *src;
+  dst->stun_server   = src->stun_server ? strdup(src->stun_server) : NULL;
+  dst->turn_server   = src->turn_server ? strdup(src->turn_server) : NULL;
+  dst->turn_username = src->turn_username ? strdup(src->turn_username) : NULL;
+  dst->turn_password = src->turn_password ? strdup(src->turn_password) : NULL;
+  return (!src->stun_server || dst->stun_server) && (!src->turn_server || dst->turn_server) &&
+         (!src->turn_username || dst->turn_username) && (!src->turn_password || dst->turn_password);
+}
+
 /* ───────────────────── Send Callback for STUN Txn ───────────────────── */
 
 /**
@@ -296,6 +322,76 @@ static xSocket find_host_sock(xIceAgent_ *a, sa_family_t family) {
     }
   }
   return NULL;
+}
+
+static xIceCandidate *find_direct_candidate_for_sock(xIceAgent_ *a, xSocket sock,
+                                                     const struct sockaddr *from) {
+  xIceCandidate *fallback = NULL;
+  for (int i = 0; i < a->local_count; i++) {
+    xIceCandidate *cand = &a->local_candidates[i];
+    if (cand->sock != sock) continue;
+    if (a->relay_only || cand->type == xIceCandidateType_Relay) continue;
+    if (from && cand->addr.ss_family == from->sa_family) return cand;
+    if (!fallback) fallback = cand;
+  }
+  return fallback;
+}
+
+static xIceCandidate *find_relay_candidate_for_from(xIceAgent_ *a, const struct sockaddr *from) {
+  xIceCandidate *fallback = NULL;
+  for (int i = 0; i < a->local_count; i++) {
+    xIceCandidate *cand = &a->local_candidates[i];
+    if (cand->type != xIceCandidateType_Relay) continue;
+    if (from && cand->addr.ss_family == from->sa_family) return cand;
+    if (!fallback) fallback = cand;
+  }
+  return fallback;
+}
+
+static int relay_candidate_count(const xIceAgent_ *a) {
+  int count = 0;
+  for (int i = 0; i < a->local_count; i++) {
+    if (a->local_candidates[i].type == xIceCandidateType_Relay) count++;
+  }
+  return count;
+}
+
+static xIcePair *append_pair(xIceAgent_ *a, xIceCandidate *local, xIceCandidate *remote) {
+  if (!a || !local || !remote || a->pair_count >= XICE_MAX_PAIRS) return NULL;
+
+  xIcePair *pair  = &a->pairs[a->pair_count];
+  pair->local     = local;
+  pair->remote    = remote;
+  pair->state     = xIcePairState_Frozen;
+  pair->nominated = false;
+
+  uint32_t g_prio, d_prio;
+  if (a->role == xIceAgentRole_Controlling) {
+    g_prio = local->priority;
+    d_prio = remote->priority;
+  } else {
+    g_prio = remote->priority;
+    d_prio = local->priority;
+  }
+  pair->priority = xIcePairPriority(g_prio, d_prio);
+  a->pair_count++;
+  return pair;
+}
+
+static void schedule_next_check(xIceAgent_ *a);
+
+static void append_pairs_for_remote(xIceAgent_ *a, xIceCandidate *remote) {
+  const int before = a->pair_count;
+  for (int l = 0; l < a->local_count && a->pair_count < XICE_MAX_PAIRS; l++) {
+    xIceCandidate *local = &a->local_candidates[l];
+    if (a->relay_only && local->type != xIceCandidateType_Relay) continue;
+    if (local->component_id != remote->component_id) continue;
+    if (local->addr.ss_family != remote->addr.ss_family) continue;
+    append_pair(a, local, remote);
+  }
+  /* An empty trickle description has no pacing timer. The previous
+   * checklist may also have drained before this candidate arrived. */
+  if (a->pair_count > before && !a->check_timer) schedule_next_check(a);
 }
 
 /* ───────────────────── Pair Generation ───────────────────── */
@@ -344,6 +440,7 @@ static void generate_pairs(xIceAgent_ *a) {
   a->pair_count = 0;
 
   for (int l = 0; l < a->local_count && a->pair_count < XICE_MAX_PAIRS; l++) {
+    if (a->relay_only && a->local_candidates[l].type != xIceCandidateType_Relay) continue;
     for (int r = 0; r < a->remote_count && a->pair_count < XICE_MAX_PAIRS; r++) {
       /* Only pair candidates with same component */
       if (a->local_candidates[l].component_id != a->remote_candidates[r].component_id) {
@@ -355,23 +452,7 @@ static void generate_pairs(xIceAgent_ *a) {
         continue;
       }
 
-      xIcePair *pair  = &a->pairs[a->pair_count];
-      pair->local     = &a->local_candidates[l];
-      pair->remote    = &a->remote_candidates[r];
-      pair->state     = xIcePairState_Frozen;
-      pair->nominated = false;
-
-      uint32_t g_prio, d_prio;
-      if (a->role == xIceAgentRole_Controlling) {
-        g_prio = pair->local->priority;
-        d_prio = pair->remote->priority;
-      } else {
-        g_prio = pair->remote->priority;
-        d_prio = pair->local->priority;
-      }
-      pair->priority = xIcePairPriority(g_prio, d_prio);
-
-      a->pair_count++;
+      append_pair(a, &a->local_candidates[l], &a->remote_candidates[r]);
     }
   }
 
@@ -417,6 +498,33 @@ static xErrno sock_stun_send(const uint8_t *data, size_t len, const struct socka
   return udp_sendto(sock, data, len, addr);
 }
 
+static xErrno relay_stun_send(const uint8_t *data, size_t len, const struct sockaddr *addr,
+                              void *arg) {
+  xIceAgent_ *a = (xIceAgent_ *)arg;
+  if (!a) return xErrno_InvalidState;
+  if (!a->turn_client || a->turn_client->state != xTurnState_Allocated) {
+    return xErrno_InvalidState;
+  }
+  return xTurnClientSendData(a->turn_client, addr, data, len);
+}
+
+static void create_turn_permission(xIceAgent_ *a, const struct sockaddr *peer) {
+  if (!a->turn_client || a->turn_client->state != xTurnState_Allocated) return;
+  xErrno err = xTurnClientCreatePermission(a->turn_client, peer);
+  if (err != xErrno_Ok) {
+    XDEBUGL0("[ice] failed to create TURN permission");
+  }
+}
+
+/* Browsers use the trailing FINGERPRINT to distinguish STUN from DTLS on
+ * the shared transport, including for periodic consent requests. */
+static size_t finish_binding(xStunAttrWriter *w, uint8_t *buf, const char *pwd) {
+  xStunAttrWriteMessageIntegrity(w, buf, (const uint8_t *)pwd, strlen(pwd));
+  xStunAttrWriteFingerprint(w, buf);
+  xWriteU16BE(buf + 2, (uint16_t)w->pos);
+  return XSTUN_HEADER_SIZE + w->pos;
+}
+
 static xErrno send_check(xIceAgent_ *a, xIcePair *pair, bool log) {
 #if X_DEBUG_LEVEL >= 1
   if (log) {
@@ -433,12 +541,7 @@ static xErrno send_check(xIceAgent_ *a, xIcePair *pair, bool log) {
   uint8_t msg_buf[512];
   uint8_t txn_id[XSTUN_TXN_ID_SIZE];
 
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
+  if (xRandomBytes(txn_id, sizeof(txn_id)) != xErrno_Ok) return xErrno_SysError;
 
   xStunMsg msg;
   xStunMsgInit(&msg, xStunMsgType_BindingRequest, txn_id);
@@ -454,27 +557,15 @@ static xErrno send_check(xIceAgent_ *a, xIcePair *pair, bool log) {
   xStunAttrWritePriority(&w, pair->local->priority);
 
   /* ICE-CONTROLLING or ICE-CONTROLLED */
-  uint64_t tie_breaker = 0;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(&tie_breaker, sizeof(tie_breaker));
-#endif
   if (a->role == xIceAgentRole_Controlling) {
-    xStunAttrWriteIceControlling(&w, tie_breaker);
+    xStunAttrWriteIceControlling(&w, a->tie_breaker);
     /* USE-CANDIDATE for aggressive nomination */
     xStunAttrWriteUseCandidate(&w);
   } else {
-    xStunAttrWriteIceControlled(&w, tie_breaker);
+    xStunAttrWriteIceControlled(&w, a->tie_breaker);
   }
 
-  /* MESSAGE-INTEGRITY using remote password */
-  xStunAttrWriteMessageIntegrity(&w, msg_buf, (const uint8_t *)a->remote_pwd,
-                                 strlen(a->remote_pwd));
-
-  /* FINGERPRINT */
-  xStunAttrWriteFingerprint(&w, msg_buf);
-
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
+  size_t total = finish_binding(&w, msg_buf, a->remote_pwd);
 
   pair->state = xIcePairState_InProgress;
 
@@ -485,15 +576,20 @@ static xErrno send_check(xIceAgent_ *a, xIcePair *pair, bool log) {
   ctx->pair  = pair;
 
   xErrno err;
-  if (pair->local->type == xIceCandidateType_Relay && a->turn_client) {
-    /* Relay pair: send connectivity check through TURN server */
-    err = xTurnClientSendData(a->turn_client, (const struct sockaddr *)&pair->remote->addr, msg_buf,
-                              total);
-    if (err == xErrno_Ok) {
-      /* Register the transaction so we can match the response */
-      err = xStunTxnMgrSendRaw(&a->txn_mgr, msg_buf, total, (struct sockaddr *)&pair->remote->addr,
-                               sock_stun_send, pair->local->sock, on_check_response, ctx);
+  if (pair->local->type == xIceCandidateType_Relay) {
+    if (!a->turn_client || a->turn_client->state != xTurnState_Allocated) {
+      free(ctx);
+      return xErrno_InvalidState;
     }
+    err =
+      xStunTxnMgrSendRaw(&a->txn_mgr, msg_buf, total, (const struct sockaddr *)&pair->remote->addr,
+                         relay_stun_send, a, on_check_response, ctx);
+  } else if (a->relay_only) {
+    free(ctx);
+    return xErrno_InvalidState;
+  } else if (!pair->local->sock) {
+    free(ctx);
+    return xErrno_InvalidState;
   } else {
     err = xStunTxnMgrSendRaw(&a->txn_mgr, msg_buf, total, (struct sockaddr *)&pair->remote->addr,
                              sock_stun_send, pair->local->sock, on_check_response, ctx);
@@ -602,40 +698,30 @@ static void try_nominate(xIceAgent_ *a) {
       a->nominated    = best;
       best->nominated = true;
 
-#if X_DEBUG_LEVEL >= 0
+#if X_DEBUG_LEVEL >= 1
       char lstr[64], rstr[64];
       sockaddr_to_str((const struct sockaddr *)&best->local->addr, lstr, sizeof(lstr));
       sockaddr_to_str((const struct sockaddr *)&best->remote->addr, rstr, sizeof(rstr));
-      XDEBUGL0("[ice] nominated pair: %s -> %s", lstr, rstr);
+      XDEBUGL1("[ice] nominated pair: %s -> %s", lstr, rstr);
 #endif
 
-      set_state(a, xIceAgentState_Connected);
       start_consent(a);
-
-      /* Cancel the check timeout — no longer needed */
-      if (a->check_timeout) {
-        xTimerStop(a->check_timeout);
-        a->check_timeout = NULL;
-      }
-      /* Cancel aggressive spray timer if running */
-      if (a->aggressive_timer) {
-        xTimerStop(a->aggressive_timer);
-        a->aggressive_timer = NULL;
-      }
+      set_state(a, xIceAgentState_Connected);
     }
     return;
   }
 
   /* All pairs finished (none in progress) and none succeeded — check if
    * we should start aggressive port-spray before giving up. */
-  if (!any_in_progress && !any_succeeded) {
+  if (!any_in_progress && !any_succeeded && a->check_index >= a->pair_count) {
+    if (a->pair_count == 0) return;
     /* If we are Cone NAT and haven't tried aggressive spray yet, try it.
      * When all checks fail and we are Cone, the remote is very likely behind
      * a symmetric NAT (detect_remote_nat_type may miss this when the remote's
      * srflx ports from different host bases happen to be close together).
      * We only need the remote to have at least one srflx candidate to spray
      * around. */
-    if (!a->local_is_symmetric && !a->aggressive_mode) {
+    if (!a->relay_only && !a->local_is_symmetric && !a->aggressive_mode) {
       bool has_remote_srflx = false;
       for (int i = 0; i < a->remote_count; i++) {
         if (a->remote_candidates[i].type == xIceCandidateType_Srflx) {
@@ -658,6 +744,7 @@ static void on_check_response(const xStunMsg        *msg,
   xIceAgent_ *agent = ctx->agent;
   xIcePair   *pair  = ctx->pair;
   free(ctx);
+  if (agent->state != xIceAgentState_Checking) return;
 
 #if X_DEBUG_LEVEL >= 1
   char lstr[64], rstr[64];
@@ -734,6 +821,7 @@ static void check_timeout_cb(void *arg) {
   if (best) {
     a->nominated    = best;
     best->nominated = true;
+    start_consent(a);
     set_state(a, xIceAgentState_Connected);
     return;
   }
@@ -741,7 +829,7 @@ static void check_timeout_cb(void *arg) {
   /* If we are Cone NAT and haven't tried aggressive spray yet, try it
    * before giving up.  All normal checks timed out, so the remote is very
    * likely behind a symmetric NAT. */
-  if (!a->local_is_symmetric && !a->aggressive_mode) {
+  if (!a->relay_only && !a->local_is_symmetric && !a->aggressive_mode) {
     bool has_remote_srflx = false;
     for (int i = 0; i < a->remote_count; i++) {
       if (a->remote_candidates[i].type == xIceCandidateType_Srflx) {
@@ -759,7 +847,7 @@ static void check_timeout_cb(void *arg) {
   /* If we are Symmetric NAT and haven't started keepalive yet, start it.
    * The remote Cone peer may be spraying us — keep our pinholes alive so
    * their spray packets can reach us and trigger a check. */
-  if (a->local_is_symmetric && !a->aggressive_mode) {
+  if (!a->relay_only && a->local_is_symmetric && !a->aggressive_mode) {
     bool has_remote_srflx = false;
     for (int i = 0; i < a->remote_count; i++) {
       if (a->remote_candidates[i].type == xIceCandidateType_Srflx) {
@@ -773,18 +861,25 @@ static void check_timeout_cb(void *arg) {
     }
   }
 
-  /* Cancel aggressive spray timer if running */
-  if (a->aggressive_timer) {
-    xTimerStop(a->aggressive_timer);
-    a->aggressive_timer = NULL;
-  }
-
   set_state(a, xIceAgentState_Failed);
 }
 
 static void start_checks(xIceAgent_ *a) {
   XDEBUGL1("[ice] start_checks: %d pairs", a->pair_count);
   if (a->pair_count == 0) {
+    /* Trickle ICE: an SDP description may legitimately contain no remote
+     * candidates yet. Enter Checking and wait for AddRemoteCandidate or an
+     * inbound Binding Request until the normal check timeout. */
+    if (a->remote_count == 0 && (a->trickle || !a->remote_gathering_done)) {
+      XDEBUGL1("[ice] start_checks: no pairs, waiting for trickled candidates");
+      set_state(a, xIceAgentState_Checking);
+      if (a->check_timeout) {
+        xTimerStop(a->check_timeout);
+        a->check_timeout = NULL;
+      }
+      a->check_timeout = xTimerStart(check_timeout_cb, a, NULL, XICE_CHECK_TIMEOUT_MS, 0);
+      return;
+    }
     XDEBUGL1("[ice] start_checks: no pairs, failing");
     set_state(a, xIceAgentState_Failed);
     return;
@@ -815,6 +910,7 @@ static void symmetric_keepalive_cb(void *arg) {
   xIceAgent_ *a       = (xIceAgent_ *)arg;
   a->aggressive_timer = NULL;
 
+  if (a->relay_only) return;
   if (a->state != xIceAgentState_Checking) return;
   if (a->nominated) return;
 
@@ -842,6 +938,7 @@ static void symmetric_keepalive_cb(void *arg) {
  * connectivity.
  */
 static void start_symmetric_keepalive(xIceAgent_ *a) {
+  if (a->relay_only) return;
   if (a->aggressive_mode) return;
   a->aggressive_mode = true;
 
@@ -872,6 +969,7 @@ static void aggressive_pacing_cb(void *arg) {
   xIceAgent_ *a       = (xIceAgent_ *)arg;
   a->aggressive_timer = NULL;
 
+  if (a->relay_only) return;
   if (a->state != xIceAgentState_Checking) return;
   if (a->nominated) return;
 
@@ -912,6 +1010,7 @@ static void aggressive_pacing_cb(void *arg) {
  * With M=256 and N=256, this gives ~63% success probability.
  */
 static void start_aggressive_spray(xIceAgent_ *a) {
+  if (a->relay_only) return;
   if (a->aggressive_mode) return;
   a->aggressive_mode = true;
 
@@ -1046,12 +1145,10 @@ static void consent_cb(void *arg) {
   /* Send a Binding Request on the nominated pair */
   uint8_t msg_buf[256];
   uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
+  if (xRandomBytes(txn_id, sizeof(txn_id)) != xErrno_Ok) {
+    set_state(a, xIceAgentState_Failed);
+    return;
+  }
 
   xStunMsg msg;
   xStunMsgInit(&msg, xStunMsgType_BindingRequest, txn_id);
@@ -1060,19 +1157,19 @@ static void consent_cb(void *arg) {
   xStunAttrWriter w;
   xStunAttrWriterInit(&w, msg_buf + XSTUN_HEADER_SIZE, sizeof(msg_buf) - XSTUN_HEADER_SIZE);
   xStunAttrWriteUsername(&w, a->remote_ufrag, a->ice_ufrag);
-  xStunAttrWriteMessageIntegrity(&w, msg_buf, (const uint8_t *)a->remote_pwd,
-                                 strlen(a->remote_pwd));
-  xWriteU16BE(msg_buf + 2, (uint16_t)w.pos);
-
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
+  size_t total = finish_binding(&w, msg_buf, a->remote_pwd);
 
   /* Send consent check via TURN relay if nominated pair is relay type */
-  if (a->nominated->local->type == xIceCandidateType_Relay && a->turn_client) {
-    xTurnClientSendData(a->turn_client, (const struct sockaddr *)&a->nominated->remote->addr,
-                        msg_buf, total);
-  } else {
+  if (a->nominated->local->type == xIceCandidateType_Relay) {
+    if (a->turn_client && a->turn_client->state == xTurnState_Allocated) {
+      xTurnClientSendData(a->turn_client, (const struct sockaddr *)&a->nominated->remote->addr,
+                          msg_buf, total);
+    }
+  } else if (a->nominated->local->sock) {
     udp_sendto(a->nominated->local->sock, msg_buf, total,
-               (struct sockaddr *)&a->nominated->remote->addr);
+               (const struct sockaddr *)&a->nominated->remote->addr);
+  } else {
+    return;
   }
 
   /* Schedule next consent check */
@@ -1104,8 +1201,13 @@ static bool parse_host_port(const char *host_port, char *host_out, size_t host_o
   memcpy(host_out, host_port, host_len);
   host_out[host_len] = '\0';
 
-  int port = atoi(colon + 1);
-  if (port <= 0 || port > 65535) return false;
+  unsigned port = 0;
+  for (const char *digit = colon + 1; *digit; ++digit) {
+    if (*digit < '0' || *digit > '9') return false;
+    port = 10 * port + (unsigned)(*digit - '0');
+    if (port > UINT16_MAX) return false;
+  }
+  if (!port) return false;
   *port_out = (uint16_t)port;
   return true;
 }
@@ -1132,6 +1234,11 @@ typedef struct {
   xIceAgent_ *agent;
   int         server_index; /* Which STUN server this DNS query is for */
 } StunDnsCtx;
+
+static void on_stun_dns_cancel(void *arg) {
+  StunDnsCtx *ctx = (StunDnsCtx *)arg;
+  free(ctx);
+}
 
 /**
  * Check if all STUN DNS resolutions are done. If so, send binding
@@ -1165,6 +1272,10 @@ static void on_stun_dns_done(xDnsResult *result, void *arg) {
   free(ctx);
 
   a->stun_dns_queries[si] = NULL;
+  if (a->gathering_done) {
+    xDnsResultFree(result);
+    return;
+  }
 
   if (result->error == xErrno_Ok && result->addrs) {
     struct sockaddr_storage addr;
@@ -1184,7 +1295,6 @@ static void on_stun_dns_done(xDnsResult *result, void *arg) {
     if (!dup && a->stun_count < XICE_STUN_SERVER_COUNT_MAX) {
       /* Store at the next available slot, preserving order */
       memcpy(&a->stun_addrs[a->stun_count], &addr, sizeof(addr));
-      a->stun_dns_ok[si] = true;
       a->stun_count++;
       XDEBUGL1("[ice] STUN server[%d] resolved, total=%d", si, a->stun_count);
     } else if (dup) {
@@ -1205,6 +1315,10 @@ static void on_stun_dns_done(xDnsResult *result, void *arg) {
 static void on_turn_dns_done(xDnsResult *result, void *arg) {
   xIceAgent_ *a     = (xIceAgent_ *)arg;
   a->turn_dns_query = NULL;
+  if (a->gathering_done) {
+    xDnsResultFree(result);
+    return;
+  }
 
   if (result->error == xErrno_Ok && result->addrs) {
     struct sockaddr_storage turn_addr;
@@ -1344,6 +1458,7 @@ static void on_srflx_response(const xStunMsg        *msg,
   int         hi  = ctx->host_index;
   int         si  = ctx->server_index;
   free(ctx);
+  if (a->state == xIceAgentState_Closed || a->gathering_done) return;
 
   XDEBUGL1("[ice] srflx response for host[%d] server[%d]: %s", hi, si,
            (msg && xStunMsgIsSuccessResponse(msg->type)) ? "success" : "fail/timeout");
@@ -1391,11 +1506,12 @@ static void on_turn_allocated(const struct sockaddr *relayed_addr,
                               uint32_t lifetime __attribute__((unused)), void *arg) {
   xIceAgent_ *a = (xIceAgent_ *)arg;
 
-  /* Use the first host candidate as the base for TURN-derived candidates */
-  xIceCandidate *base_host = (a->host_count > 0) ? &a->local_candidates[0] : NULL;
+  if (a->gathering_done || a->state == xIceAgentState_Closed) return;
+  xIceCandidate *base_host = find_direct_candidate_for_sock(
+    a, a->turn_client->config.send_arg, (const struct sockaddr *)&a->turn_client->config.server);
 
   /* Create srflx candidate from mapped_addr if available */
-  if (mapped_addr && a->local_count < XICE_MAX_CANDIDATES) {
+  if (!a->relay_only && mapped_addr && a->local_count < XICE_MAX_CANDIDATES) {
     xIceCandidate *cand = &a->local_candidates[a->local_count];
     memset(cand, 0, sizeof(*cand));
     cand->type         = xIceCandidateType_Srflx;
@@ -1404,10 +1520,10 @@ static void on_turn_allocated(const struct sockaddr *relayed_addr,
     cand->priority     = xIceCandidatePriority(xIceCandidateType_Srflx, 65534, 1);
     memcpy(&cand->addr, mapped_addr, sockaddr_len(mapped_addr));
     if (base_host) {
-      memcpy(&cand->base_addr, &base_host->addr, sizeof(cand->base_addr));
+      cand->base_addr = base_host->addr;
+      cand->rel_addr  = base_host->addr;
     }
-    memcpy(&cand->rel_addr, mapped_addr, sockaddr_len(mapped_addr));
-    cand->sock = base_host ? base_host->sock : NULL;
+    cand->sock = base_host ? base_host->sock : a->turn_socket;
     xIceCandidateFoundation(cand, NULL);
     a->local_count++;
 
@@ -1429,10 +1545,10 @@ static void on_turn_allocated(const struct sockaddr *relayed_addr,
     cand->priority     = xIceCandidatePriority(xIceCandidateType_Relay, 65535, 1);
     memcpy(&cand->addr, relayed_addr, sockaddr_len(relayed_addr));
     if (base_host) {
-      memcpy(&cand->base_addr, &base_host->addr, sizeof(cand->base_addr));
+      cand->base_addr = base_host->addr;
+      cand->rel_addr  = base_host->addr;
     }
-    memcpy(&cand->rel_addr, relayed_addr, sockaddr_len(relayed_addr));
-    cand->sock = base_host ? base_host->sock : NULL;
+    cand->sock = base_host ? base_host->sock : a->turn_socket;
     xIceCandidateFoundation(cand, NULL);
     a->local_count++;
 
@@ -1445,28 +1561,34 @@ static void on_turn_allocated(const struct sockaddr *relayed_addr,
   }
 
   a->pending_gather--;
-  gather_check_done(a);
-
   /* Create permissions for any remote candidates already known */
   turn_create_permissions_for_remotes(a);
+  gather_check_done(a);
 }
 
 static void on_turn_failed(xErrno err __attribute__((unused)), void *arg) {
-  xIceAgent_ *a = (xIceAgent_ *)arg;
+  xIceAgent_ *a = arg;
+  if (a->state == xIceAgentState_Closed) return;
+  if (a->gathering_done) {
+    if (a->relay_only || (a->nominated && a->nominated->local->type == xIceCandidateType_Relay))
+      set_state(a, xIceAgentState_Failed);
+    return;
+  }
   a->pending_gather--;
   gather_check_done(a);
 }
 
+static void dispatch_incoming_payload(xIceAgent_ *a, const uint8_t *data, size_t len,
+                                      const struct sockaddr *from, xIceCandidate *local);
+
 /**
- * @brief Callback for TURN relay data — forwards to DTLS input hook.
+ * @brief Callback for TURN relay data — dispatches STUN, DTLS, or app data.
  */
 static void on_turn_data(const uint8_t *data, size_t len, const struct sockaddr *from, void *arg) {
-  xIceAgent_ *a = (xIceAgent_ *)arg;
-  XDEBUGL0("[ice] TURN relay data %zu bytes", len);
-  if (a->dtls_input_fn) {
-    a->dtls_input_fn(data, len, from, a->dtls_input_arg);
-  }
-  /* else: no DTLS consumer attached, silently discard */
+  xIceAgent_    *a     = (xIceAgent_ *)arg;
+  xIceCandidate *local = find_relay_candidate_for_from(a, from);
+  XDEBUGL2("[ice] TURN relay data %zu bytes", len);
+  dispatch_incoming_payload(a, data, len, from, local);
 }
 
 /**
@@ -1489,33 +1611,22 @@ static void turn_create_permissions_for_remotes(xIceAgent_ *a) {
  * Send a STUN Binding Request from a specific host candidate to a
  * specific STUN server (identified by server_index).
  */
-static void send_stun_binding_for_host(xIceAgent_ *a, const struct sockaddr_storage *stun_addr,
+static bool send_stun_binding_for_host(xIceAgent_ *a, const struct sockaddr_storage *stun_addr,
                                        int host_index, int server_index) {
-  uint8_t msg_buf[256];
-  uint8_t txn_id[XSTUN_TXN_ID_SIZE];
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++)
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-#endif
-  xStunMsg stun_msg;
-  xStunMsgInit(&stun_msg, xStunMsgType_BindingRequest, txn_id);
-  xStunMsgEncode(&stun_msg, msg_buf, sizeof(msg_buf));
-  xWriteU16BE(msg_buf + 2, 0); /* No attributes */
-
   SrflxCtx *ctx = (SrflxCtx *)malloc(sizeof(SrflxCtx));
-  if (!ctx) {
-    a->pending_gather--;
-    gather_check_done(a);
-    return;
-  }
+  if (!ctx) return false;
   ctx->agent        = a;
   ctx->host_index   = host_index;
   ctx->server_index = server_index;
 
-  xStunTxnMgrSendRaw(&a->txn_mgr, msg_buf, XSTUN_HEADER_SIZE, (struct sockaddr *)stun_addr,
-                     sock_stun_send, a->local_candidates[host_index].sock, on_srflx_response, ctx);
+  xErrno err = xStunTxnMgrSend(&a->txn_mgr, xStunMsgType_BindingRequest, NULL, 0,
+                               (const struct sockaddr *)stun_addr, sock_stun_send,
+                               a->local_candidates[host_index].sock, on_srflx_response, ctx);
+  if (err != xErrno_Ok) {
+    free(ctx);
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -1529,11 +1640,10 @@ static void send_stun_bindings_all(xIceAgent_ *a) {
     int sent = 0;
     for (int si = 0; si < a->stun_count; si++) {
       if (a->local_candidates[hi].addr.ss_family != a->stun_addrs[si].ss_family) continue;
-      a->pending_gather++;
-      send_stun_binding_for_host(a, &a->stun_addrs[si], hi, si);
-      sent++;
+      if (send_stun_binding_for_host(a, &a->stun_addrs[si], hi, si)) sent++;
     }
     a->srflx_expected[hi] = sent;
+    a->pending_gather += sent;
   }
 }
 
@@ -1555,38 +1665,62 @@ static void start_turn_allocate(xIceAgent_ *a, const struct sockaddr_storage *tu
   strncpy(tc_conf.username, a->conf.turn_username, sizeof(tc_conf.username) - 1);
   strncpy(tc_conf.password, a->conf.turn_password, sizeof(tc_conf.password) - 1);
   tc_conf.send_fn      = sock_stun_send;
-  tc_conf.send_arg     = find_host_sock(a, turn_addr->ss_family);
+  tc_conf.send_arg     = a->relay_only ? a->turn_socket : find_host_sock(a, turn_addr->ss_family);
   tc_conf.on_allocated = on_turn_allocated;
   tc_conf.on_failed    = on_turn_failed;
   tc_conf.on_data      = on_turn_data;
   tc_conf.ctx          = a;
 
   xTurnClientInit(a->turn_client, &tc_conf);
-  xTurnClientAllocate(a->turn_client);
+  if (xTurnClientAllocate(a->turn_client) != xErrno_Ok) {
+    a->pending_gather--;
+    gather_check_done(a);
+  }
 }
 
-/**
- * Check if all pending gather requests have completed.
- * If so, cancel the gather timer and finish gathering immediately.
- */
-static void gather_check_done(xIceAgent_ *a) {
-  XDEBUGL1("[ice] gather_check_done: pending=%d, state=%s, done=%d", a->pending_gather,
-           state_name(a->state), a->gathering_done);
-  if (a->pending_gather > 0) return;
-  if (a->state != xIceAgentState_Gathering) return;
-  if (a->gathering_done) return;
-
-  /* Cancel the gather timeout — we finished early */
-  if (a->gather_timer) {
-    xTimerStop(a->gather_timer);
-    a->gather_timer = NULL;
+static void cancel_lookups(xIceAgent_ *a) {
+  /* Cancel pending DNS queries */
+  for (int i = 0; i < XICE_STUN_SERVER_COUNT_MAX; i++) {
+    if (a->stun_dns_queries[i]) {
+      xDnsCancel(a->stun_dns_queries[i]);
+      a->stun_dns_queries[i] = NULL;
+    }
   }
+  if (a->turn_dns_query) {
+    xDnsCancel(a->turn_dns_query);
+    a->turn_dns_query = NULL;
+  }
+}
 
+static void destroy_turn_client(xIceAgent_ *a) {
+  if (a->turn_client) {
+    xTurnClientDestroy(a->turn_client);
+    free(a->turn_client);
+    a->turn_client = NULL;
+  }
+}
+
+static void finish_gathering(xIceAgent_ *a) {
+  /* Cancellation can synchronously finish a server transaction. Mark
+   * gathering complete before it can emit another candidate or EOF. */
   a->gathering_done = true;
+  stop_timer(&a->gather_timer);
+  if (a->pending_gather) {
+    a->pending_gather = 0;
+    cancel_lookups(a);
+    xStunTxnMgrCancelAll(&a->txn_mgr);
+    if (a->turn_client && a->turn_client->state == xTurnState_Allocating) destroy_turn_client(a);
+  }
+  if (a->conf.on_candidate) a->conf.on_candidate((xIceAgent)a, NULL, a->conf.ctx);
+}
 
-  /* Notify end of candidates */
-  if (a->conf.on_candidate) {
-    a->conf.on_candidate((xIceAgent)a, NULL, a->conf.ctx);
+static void gather_complete(xIceAgent_ *a) {
+  if (a->state != xIceAgentState_Gathering || a->gathering_done) return;
+  finish_gathering(a);
+
+  if (a->relay_only && relay_candidate_count(a) == 0) {
+    set_state(a, xIceAgentState_Failed);
+    return;
   }
 
   /* If remote is set, start checks */
@@ -1600,34 +1734,70 @@ static void gather_check_done(xIceAgent_ *a) {
   }
 }
 
+static void gather_check_done(xIceAgent_ *a) {
+  if (a->pending_gather == 0) gather_complete(a);
+}
+
 static void gather_timeout_cb(void *arg) {
   xIceAgent_ *a   = (xIceAgent_ *)arg;
   a->gather_timer = NULL;
 
   XDEBUGL1("[ice] gather timeout");
 
-  if (a->state != xIceAgentState_Gathering) return;
-
-  a->gathering_done = true;
-
-  /* Notify end of candidates */
-  if (a->conf.on_candidate) {
-    a->conf.on_candidate((xIceAgent)a, NULL, a->conf.ctx);
-  }
-
-  /* If remote is set, start checks */
-  if (a->remote_set) {
-    detect_remote_nat_type(a);
-    generate_pairs(a);
-    start_checks(a);
-  }
+  gather_complete(a);
 }
 
 /* ───────────────────── Incoming STUN Handler ───────────────────── */
 
 static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
                                             const uint8_t *raw_buf, size_t raw_len,
-                                            const struct sockaddr *from, xSocket sock) {
+                                            const struct sockaddr *from, xIceCandidate *local);
+
+static bool is_binding_request(const xStunMsg *msg) {
+  return msg && xStunMsgIsRequest(msg->type) && XSTUN_MSG_METHOD(msg->type) == 0x001;
+}
+
+static void dispatch_incoming_payload(xIceAgent_ *a, const uint8_t *data, size_t len,
+                                      const struct sockaddr *from, xIceCandidate *local) {
+  if (!a || !data || len == 0) return;
+
+  if (xStunMsgIsStun(data, len)) {
+    xStunMsg msg;
+    if (xStunMsgDecode(&msg, data, len) != xErrno_Ok) return;
+
+    if (is_binding_request(&msg)) {
+      handle_incoming_binding_request(a, &msg, data, len, from, local);
+      return;
+    }
+    if (xStunMsgIsSuccessResponse(msg.type) || xStunMsgIsErrorResponse(msg.type)) {
+      xStunTxnMgrOnResponse(&a->txn_mgr, &msg, data, len, from);
+      return;
+    }
+    return;
+  }
+
+  /* This runs on decapsulated TURN payloads: STUN messages were already
+   * handled above (including their magic-cookie validation), DTLS occupies
+   * [20, 63], and every other byte belongs to the application layer. */
+  if (data[0] >= 20 && data[0] <= 63) {
+    if (a->dtls_input_fn) {
+      a->dtls_input_fn(data, len, from, a->dtls_input_arg);
+    }
+    return;
+  }
+  if (data[0] >= 128 && data[0] <= 191) {
+    return;
+  }
+  if (a->conf.on_data) {
+    a->conf.on_data((xIceAgent)a, data, len, a->conf.ctx);
+  }
+}
+
+static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
+                                            const uint8_t *raw_buf, size_t raw_len,
+                                            const struct sockaddr *from, xIceCandidate *local) {
+  if (!local || (a->relay_only && local->type != xIceCandidateType_Relay)) return;
+
   /* Validate USERNAME and MESSAGE-INTEGRITY (RFC 8445 §7.2.1.1) */
   bool             has_username  = false;
   bool             has_integrity = false;
@@ -1678,13 +1848,14 @@ static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
   xStunAttrWriterInit(&w, resp_buf + XSTUN_HEADER_SIZE, sizeof(resp_buf) - XSTUN_HEADER_SIZE);
 
   xStunAttrWriteXorMappedAddress(&w, from, msg->txn_id);
-  xStunAttrWriteMessageIntegrity(&w, resp_buf, (const uint8_t *)a->ice_pwd, strlen(a->ice_pwd));
-  xStunAttrWriteFingerprint(&w, resp_buf);
+  size_t total = finish_binding(&w, resp_buf, a->ice_pwd);
 
-  xWriteU16BE(resp_buf + 2, (uint16_t)w.pos);
-  size_t total = XSTUN_HEADER_SIZE + w.pos;
-
-  udp_sendto(sock, resp_buf, total, from);
+  if (local && local->type == xIceCandidateType_Relay) {
+    if (!a->turn_client || a->turn_client->state != xTurnState_Allocated) return;
+    xTurnClientSendData(a->turn_client, from, resp_buf, total);
+  } else if (local && local->sock) {
+    udp_sendto(local->sock, resp_buf, total, from);
+  }
 
   /* Check for USE-CANDIDATE */
   bool          use_candidate = false;
@@ -1724,31 +1895,16 @@ static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
      * generate_pairs() here would reset all pair states and corrupt
      * outstanding connectivity-check transactions. */
     if (a->state == xIceAgentState_Checking) {
-      for (int l = 0; l < a->local_count && a->pair_count < XICE_MAX_PAIRS; l++) {
-        if (a->local_candidates[l].component_id != prflx->component_id) continue;
-        if (a->local_candidates[l].addr.ss_family != prflx->addr.ss_family) continue;
-
-        xIcePair *pair  = &a->pairs[a->pair_count];
-        pair->local     = &a->local_candidates[l];
-        pair->remote    = prflx;
-        pair->state     = xIcePairState_Frozen;
-        pair->nominated = false;
-
-        uint32_t g_prio, d_prio;
-        if (a->role == xIceAgentRole_Controlling) {
-          g_prio = pair->local->priority;
-          d_prio = pair->remote->priority;
-        } else {
-          g_prio = pair->remote->priority;
-          d_prio = pair->local->priority;
-        }
-        pair->priority = xIcePairPriority(g_prio, d_prio);
-        a->pair_count++;
-      }
+      append_pairs_for_remote(a, prflx);
       /* Note: we do NOT re-sort or reset check_index here.  The new
        * pairs are appended and will be picked up by the pacing timer
        * when check_index advances to them. */
     }
+  }
+
+  /* Ensure TURN can forward our triggered checks to a newly learned peer. */
+  if (!known) {
+    create_turn_permission(a, from);
   }
 
   /* Triggered check (RFC 8445 §7.2.5.1)
@@ -1764,13 +1920,13 @@ static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
   if (a->state == xIceAgentState_Checking) {
     for (int i = 0; i < a->pair_count; i++) {
       xIcePair *pair = &a->pairs[i];
-      if (pair->local->sock != sock) continue;
+      if (pair->local != local) continue;
       const struct sockaddr *raddr = (const struct sockaddr *)&pair->remote->addr;
       if (!sockaddr_equal(from, raddr)) continue;
 
       if (pair->state == xIcePairState_Frozen || pair->state == xIcePairState_Waiting ||
           pair->state == xIcePairState_Failed) {
-        XDEBUGL0("[ice] triggered check for pair %d", i);
+        XDEBUGL1("[ice] triggered check for pair %d", i);
         send_check(a, pair, true);
       }
       break;
@@ -1779,25 +1935,40 @@ static void handle_incoming_binding_request(xIceAgent_ *a, const xStunMsg *msg,
 
   /* Handle nomination (Controlled side) */
   if (use_candidate && a->role == xIceAgentRole_Controlled && !a->nominated) {
-    /* Find the pair for this remote address */
+    /* Find or create the pair for this remote address. */
+    xIcePair *nominated_pair = NULL;
     for (int i = 0; i < a->pair_count; i++) {
+      if (a->pairs[i].local != local) continue;
       const struct sockaddr *raddr = (const struct sockaddr *)&a->pairs[i].remote->addr;
       if (sockaddr_equal(from, raddr)) {
-        a->nominated          = &a->pairs[i];
-        a->pairs[i].nominated = true;
-        a->pairs[i].state     = xIcePairState_Succeeded;
-
-#if X_DEBUG_LEVEL >= 0
-        char lstr[64], rstr[64];
-        sockaddr_to_str((const struct sockaddr *)&a->pairs[i].local->addr, lstr, sizeof(lstr));
-        sockaddr_to_str((const struct sockaddr *)&a->pairs[i].remote->addr, rstr, sizeof(rstr));
-        XDEBUGL0("[ice] nominated pair: %s -> %s", lstr, rstr);
-#endif
-
-        set_state(a, xIceAgentState_Connected);
-        start_consent(a);
+        nominated_pair = &a->pairs[i];
         break;
       }
+    }
+    if (!nominated_pair) {
+      for (int i = a->remote_count - 1; i >= 0; i--) {
+        if (sockaddr_equal(from, (const struct sockaddr *)&a->remote_candidates[i].addr)) {
+          nominated_pair = append_pair(a, local, &a->remote_candidates[i]);
+          break;
+        }
+      }
+    }
+    if (nominated_pair) {
+      a->nominated              = nominated_pair;
+      nominated_pair->nominated = true;
+      nominated_pair->state     = xIcePairState_Succeeded;
+#if X_DEBUG_LEVEL >= 1
+      char lstr[64], rstr[64];
+      sockaddr_to_str((const struct sockaddr *)&nominated_pair->local->addr, lstr, sizeof(lstr));
+      sockaddr_to_str((const struct sockaddr *)&nominated_pair->remote->addr, rstr, sizeof(rstr));
+      XDEBUGL1("[ice] nominated pair: %s -> %s", lstr, rstr);
+#endif
+      /* The controlling peer can nominate a host pair while our STUN
+       * or TURN server is still pending. Complete the candidate stream
+       * without regenerating or re-sorting the selected pair. */
+      if (!a->gathering_done) finish_gathering(a);
+      start_consent(a);
+      set_state(a, xIceAgentState_Connected);
     }
   }
 }
@@ -1836,6 +2007,11 @@ static void on_udp_recv(xSocket sock, xEventMask mask, void *arg) {
     XDEBUGL2("[ice] on_udp_recv: %zu bytes from %s (first_byte=0x%02x)", len, fstr, buf[0]);
 #endif
 
+    const bool from_turn =
+      a->turn_client &&
+      sockaddr_equal(from, (const struct sockaddr *)&a->turn_client->config.server);
+    if (a->relay_only && !from_turn) continue;
+
     /*
      * RFC 7983 first-byte demultiplexing:
      *   [0,   3]   → STUN
@@ -1850,30 +2026,34 @@ static void on_udp_recv(xSocket sock, xEventMask mask, void *arg) {
     case XICE_DEMUX_STUN: {
       /* STUN message */
       if (!xStunMsgIsStun(buf, len)) {
-        /* Looks like STUN range but fails validation — discard */
-        continue;
+        /* Looks like STUN range but is not STUN: route as application data. */
+        if (a->conf.on_data) {
+          a->conf.on_data((xIceAgent)a, buf, len, a->conf.ctx);
+        }
+        break;
       }
       xStunMsg msg;
       if (xStunMsgDecode(&msg, buf, len) != xErrno_Ok) continue;
 
       uint8_t msg_class = XSTUN_MSG_CLASS(msg.type);
 
-      if (xStunMsgIsRequest(msg.type)) {
+      if (is_binding_request(&msg)) {
 #if X_DEBUG_LEVEL >= 1
         char fstr[64];
         sockaddr_to_str(from, fstr, sizeof(fstr));
         XDEBUGL1("[ice] recv STUN request from %s", fstr);
 #endif
-        handle_incoming_binding_request(a, &msg, buf, len, from, sock);
+        xIceCandidate *local = find_direct_candidate_for_sock(a, sock, from);
+        handle_incoming_binding_request(a, &msg, buf, len, from, local);
       } else if (msg_class == XSTUN_CLASS_INDICATION) {
         /* Indication (e.g. DataIndication) — route to TURN client */
-        if (a->turn_client) {
+        if (from_turn) {
           xTurnClientOnMessage(a->turn_client, &msg, buf, len, from);
         }
         /* No TURN client or not handled — silently discard */
       } else if (xStunMsgIsSuccessResponse(msg.type) || xStunMsgIsErrorResponse(msg.type)) {
         /* Try TURN client first */
-        if (a->turn_client) {
+        if (from_turn) {
           if (xTurnClientOnMessage(a->turn_client, &msg, buf, len, from)) {
             continue;
           }
@@ -1894,11 +2074,16 @@ static void on_udp_recv(xSocket sock, xEventMask mask, void *arg) {
       break;
 
     case XICE_DEMUX_TURN_CHANNEL:
-      /* TURN ChannelData — only if we have a TURN client */
-      if (a->turn_client) {
-        xTurnClientOnChannelData(a->turn_client, buf, len);
+      /* TURN ChannelData is decapsulated by the TURN client and returns to
+       * dispatch_incoming_payload before reaching the application layer. */
+      if (from_turn && a->turn_client->state == xTurnState_Allocated) {
+        if (xTurnClientOnChannelData(a->turn_client, buf, len)) {
+          break;
+        }
       }
-      /* No TURN client — discard (per RFC 7983, this range is TURN only) */
+      if (a->conf.on_data) {
+        a->conf.on_data((xIceAgent)a, buf, len, a->conf.ctx);
+      }
       break;
 
     case XICE_DEMUX_RTP:
@@ -1906,7 +2091,9 @@ static void on_udp_recv(xSocket sock, xEventMask mask, void *arg) {
       break;
 
     default:
-      /* Unknown range — silently discard */
+      if (a->conf.on_data) {
+        a->conf.on_data((xIceAgent)a, buf, len, a->conf.ctx);
+      }
       break;
     }
   }
@@ -1917,11 +2104,20 @@ static void on_udp_recv(xSocket sock, xEventMask mask, void *arg) {
 xIceAgent xIceAgentCreate(const xIceConf *conf) {
   xEventLoop loop = xEventLoopCurrent();
   if (!loop || !conf) return NULL;
+  if ((conf->turn_username && strlen(conf->turn_username) > XTURN_MAX_CREDENTIAL_LEN) ||
+      (conf->turn_password && strlen(conf->turn_password) > XTURN_MAX_CREDENTIAL_LEN))
+    return NULL;
 
   xIceAgent_ *a = (xIceAgent_ *)calloc(1, sizeof(xIceAgent_));
   if (!a) return NULL;
 
-  a->conf  = *conf;
+  if (!copy_conf(&a->conf, conf) || !generate_random_string(a->ice_ufrag, XICE_UFRAG_LEN) ||
+      !generate_random_string(a->ice_pwd, XICE_PWD_LEN) ||
+      xRandomBytes(&a->tie_breaker, sizeof(a->tie_breaker)) != xErrno_Ok) {
+    free_conf_strings(&a->conf);
+    free(a);
+    return NULL;
+  }
   a->loop  = loop;
   a->state = xIceAgentState_New;
   a->role =
@@ -1933,10 +2129,6 @@ xIceAgent xIceAgentCreate(const xIceConf *conf) {
   else
     a->port_predict_count = XICE_PORT_PREDICT_COUNT_DEFAULT;
 
-  /* Generate random ufrag (4+ chars) and pwd (22+ chars) */
-  generate_random_string(a->ice_ufrag, XICE_UFRAG_LEN);
-  generate_random_string(a->ice_pwd, XICE_PWD_LEN);
-
   xStunTxnMgrInit(&a->txn_mgr);
 
   return (xIceAgent)a;
@@ -1946,52 +2138,22 @@ void xIceAgentDestroy(xIceAgent agent) {
   if (!agent) return;
   xIceAgent_ *a = (xIceAgent_ *)agent;
 
-  /* Cancel all timers */
-  if (a->check_timer) {
-    xTimerStop(a->check_timer);
-  }
-  if (a->gather_timer) {
-    xTimerStop(a->gather_timer);
-  }
-  if (a->check_timeout) {
-    xTimerStop(a->check_timeout);
-  }
-  if (a->consent_timer) {
-    xTimerStop(a->consent_timer);
-  }
-  if (a->aggressive_timer) {
-    xTimerStop(a->aggressive_timer);
-  }
+  /* Cancelling STUN and TURN transactions runs their completion callbacks.
+   * Retire the checklist before those callbacks can start new timers. */
+  if (a->state == xIceAgentState_Closed) return;
+  set_state(a, xIceAgentState_Closed);
 
-  /* Cancel pending DNS queries */
-  for (int i = 0; i < XICE_STUN_SERVER_COUNT_MAX; i++) {
-    if (a->stun_dns_queries[i]) {
-      xDnsCancel(a->stun_dns_queries[i]);
-      a->stun_dns_queries[i] = NULL;
-    }
-  }
-  if (a->stun_dns_query) {
-    xDnsCancel(a->stun_dns_query);
-    a->stun_dns_query = NULL;
-  }
-  if (a->turn_dns_query) {
-    xDnsCancel(a->turn_dns_query);
-    a->turn_dns_query = NULL;
-  }
-
-  /* Destroy TURN client */
-  if (a->turn_client) {
-    xTurnClientDestroy(a->turn_client);
-    free(a->turn_client);
-    a->turn_client = NULL;
+  stop_timer(&a->gather_timer);
+  stop_timer(&a->consent_timer);
+  cancel_lookups(a);
+  destroy_turn_client(a);
+  if (a->turn_socket) {
+    xSocketDestroy(a->turn_socket);
+    a->turn_socket = NULL;
   }
 
   /* Destroy transaction manager */
   xStunTxnMgrDestroy(&a->txn_mgr);
-
-  /* Notify Closed state before tearing down sockets, so the callback
-   * still sees a consistent agent. */
-  set_state(a, xIceAgentState_Closed);
 
   /* Close sockets — only host candidates own their sockets.
    * srflx / relay candidates share the host socket, so we must not
@@ -2008,6 +2170,7 @@ void xIceAgentDestroy(xIceAgent agent) {
     a->local_candidates[i].sock = NULL;
   }
 
+  free_conf_strings(&a->conf);
   free(a);
 }
 
@@ -2019,18 +2182,44 @@ xErrno xIceAgentGather(xIceAgent agent) {
 
   set_state(a, xIceAgentState_Gathering);
 
+  if (a->relay_only) {
+    if (!a->conf.turn_server || !a->conf.turn_username || !a->conf.turn_password) {
+      set_state(a, xIceAgentState_Failed);
+      return xErrno_InvalidArg;
+    }
+
+    a->turn_socket = xSocketCreate(AF_INET, SOCK_DGRAM, 0, xEvent_Read, on_udp_recv, a);
+    if (!a->turn_socket) {
+      set_state(a, xIceAgentState_Failed);
+      return xErrno_SysError;
+    }
+
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family      = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind_addr.sin_port        = 0;
+    int fd                    = xSocketFd(a->turn_socket);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+      xSocketDestroy(a->turn_socket);
+      a->turn_socket = NULL;
+      set_state(a, xIceAgentState_Failed);
+      return xErrno_SysError;
+    }
+  }
+
   /*
    * Enumerate network interfaces and create a host candidate for each
    * UP, non-loopback interface (RFC 8445 §5.1.1).
    */
   struct ifaddrs *ifaddr = NULL;
-  if (getifaddrs(&ifaddr) < 0) {
+  if (!a->relay_only && getifaddrs(&ifaddr) < 0) {
     set_state(a, xIceAgentState_Failed);
     return xErrno_SysError;
   }
 
   int iface_index = 0;
-  for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+  for (struct ifaddrs *ifa = ifaddr; !a->relay_only && ifa; ifa = ifa->ifa_next) {
     if (!ifa->ifa_addr) continue;
     if (!(ifa->ifa_flags & IFF_UP)) continue;
     if (ifa->ifa_flags & IFF_LOOPBACK) continue;
@@ -2111,18 +2300,18 @@ xErrno xIceAgentGather(xIceAgent agent) {
     }
   }
 
-  freeifaddrs(ifaddr);
+  if (ifaddr) freeifaddrs(ifaddr);
 
   a->host_count = a->local_count;
 
-  if (a->host_count == 0) {
+  if (!a->relay_only && a->host_count == 0) {
     set_state(a, xIceAgentState_Failed);
     return xErrno_SysError;
   }
 
   /* ── Gather srflx candidates via STUN server(s) ── */
   /* stun_server supports comma-separated list: "server1:port,server2:port" */
-  if (a->conf.stun_server) {
+  if (!a->relay_only && a->conf.stun_server) {
     /* Initialize multi-STUN state */
     memset(a->srflx_mapped, 0, sizeof(a->srflx_mapped));
     memset(a->srflx_received, 0, sizeof(a->srflx_received));
@@ -2159,7 +2348,7 @@ xErrno xIceAgentGather(xIceAgent agent) {
           dns_ctx->server_index = server_count;
           a->stun_dns_pending++;
           a->stun_dns_queries[server_count] =
-            xDnsResolve(host, NULL, &hints, on_stun_dns_done, dns_ctx);
+            xDnsResolveManaged(host, NULL, &hints, on_stun_dns_done, on_stun_dns_cancel, dns_ctx);
           if (!a->stun_dns_queries[server_count]) {
             a->stun_dns_pending--;
             free(dns_ctx);
@@ -2168,11 +2357,6 @@ xErrno xIceAgentGather(xIceAgent agent) {
         server_count++;
       }
       token = strtok_r(NULL, ",", &saveptr);
-    }
-
-    /* Also keep stun_port for backward compat (first server) */
-    if (server_count > 0) {
-      a->stun_port = a->stun_ports[0];
     }
 
     if (a->stun_dns_pending > 0) {
@@ -2197,6 +2381,9 @@ xErrno xIceAgentGather(xIceAgent agent) {
       if (!a->turn_dns_query) {
         a->pending_gather--;
       }
+    } else if (a->relay_only) {
+      set_state(a, xIceAgentState_Failed);
+      return xErrno_InvalidArg;
     }
   }
 
@@ -2208,6 +2395,7 @@ xErrno xIceAgentGather(xIceAgent agent) {
 
   /* Start gathering timeout (fallback for slow servers) */
   a->gather_timer = xTimerStart(gather_timeout_cb, a, NULL, XICE_GATHER_TIMEOUT_MS, 0);
+  if (!a->gather_timer) gather_complete(a);
 
   return xErrno_Ok;
 }
@@ -2236,33 +2424,38 @@ char *xIceAgentCreateAnswer(xIceAgent agent) {
 
 xErrno xIceAgentSetRemoteDescription(xIceAgent agent, const char *sdp) {
   if (!agent || !sdp) return xErrno_InvalidArg;
-  xIceAgent_ *a = (xIceAgent_ *)agent;
+  xIceSdp *parsed = malloc(sizeof(*parsed));
+  if (!parsed) return xErrno_NoMemory;
 
-  xIceSdp parsed;
-  xErrno  err = xIceSdpDecode(sdp, strlen(sdp), &parsed);
-  if (err != xErrno_Ok) return err;
+  xErrno err = xIceSdpDecode(sdp, strlen(sdp), parsed);
+  if (err == xErrno_Ok) xIceAgentApplyRemoteDescription(agent, parsed);
+  free(parsed);
+  return err;
+}
 
-  strncpy(a->remote_ufrag, parsed.ice_ufrag, XICE_UFRAG_MAX_LEN - 1);
-  strncpy(a->remote_pwd, parsed.ice_pwd, XICE_PWD_MAX_LEN - 1);
-  a->trickle               = parsed.trickle;
-  a->remote_gathering_done = parsed.end_of_candidates;
+void xIceAgentApplyRemoteDescription(xIceAgent agent, const xIceSdp *parsed) {
+  xIceAgent_ *a = agent;
+  strncpy(a->remote_ufrag, parsed->ice_ufrag, XICE_UFRAG_MAX_LEN - 1);
+  strncpy(a->remote_pwd, parsed->ice_pwd, XICE_PWD_MAX_LEN - 1);
+  a->trickle               = parsed->trickle;
+  a->remote_gathering_done = parsed->end_of_candidates;
   a->remote_set            = true;
 
   XDEBUGL1("[ice] set remote: ufrag=%s, %d candidates, gathering_done=%d", a->remote_ufrag,
-           parsed.candidate_count, a->gathering_done);
+           parsed->candidate_count, a->gathering_done);
 
   /* Add remote candidates (with de-duplication) */
-  for (int i = 0; i < parsed.candidate_count && a->remote_count < XICE_MAX_CANDIDATES; i++) {
+  for (int i = 0; i < parsed->candidate_count && a->remote_count < XICE_MAX_CANDIDATES; i++) {
     bool dup = false;
     for (int j = 0; j < a->remote_count; j++) {
       if (sockaddr_equal((const struct sockaddr *)&a->remote_candidates[j].addr,
-                         (const struct sockaddr *)&parsed.candidates[i].addr)) {
+                         (const struct sockaddr *)&parsed->candidates[i].addr)) {
         dup = true;
         break;
       }
     }
     if (!dup) {
-      a->remote_candidates[a->remote_count++] = parsed.candidates[i];
+      a->remote_candidates[a->remote_count++] = parsed->candidates[i];
     }
   }
 
@@ -2276,10 +2469,9 @@ xErrno xIceAgentSetRemoteDescription(xIceAgent agent, const char *sdp) {
     generate_pairs(a);
     start_checks(a);
   } else {
-    XDEBUGL1("[ice] remote set, gather not done yet (state=%s)", state_name(a->state));
+    XDEBUGL1("[ice] remote set, %d candidates, gather not done yet (state=%s)",
+             parsed->candidate_count, state_name(a->state));
   }
-
-  return xErrno_Ok;
 }
 
 xErrno xIceAgentAddRemoteCandidate(xIceAgent agent, const char *candidate_sdp) {
@@ -2306,41 +2498,14 @@ xErrno xIceAgentAddRemoteCandidate(xIceAgent agent, const char *candidate_sdp) {
   int new_remote_idx                      = a->remote_count;
   a->remote_candidates[a->remote_count++] = cand;
 
-  /* Create TURN permission for the new remote candidate */
-  if (a->turn_client && a->turn_client->state == xTurnState_Allocated) {
-    xErrno perm_err =
-      xTurnClientCreatePermission(a->turn_client, (const struct sockaddr *)&cand.addr);
-    if (perm_err != xErrno_Ok) {
-      XDEBUGL0("[ice] failed to create TURN permission for new remote candidate");
-    }
-  }
+  create_turn_permission(a, (const struct sockaddr *)&cand.addr);
 
   /* If already checking, incrementally add new pairs for this candidate
    * without destroying existing pairs (which may be InProgress with
    * outstanding STUN transactions). */
   if (a->state == xIceAgentState_Checking) {
     xIceCandidate *remote = &a->remote_candidates[new_remote_idx];
-    for (int l = 0; l < a->local_count && a->pair_count < XICE_MAX_PAIRS; l++) {
-      if (a->local_candidates[l].component_id != remote->component_id) continue;
-      if (a->local_candidates[l].addr.ss_family != remote->addr.ss_family) continue;
-
-      xIcePair *pair  = &a->pairs[a->pair_count];
-      pair->local     = &a->local_candidates[l];
-      pair->remote    = remote;
-      pair->state     = xIcePairState_Frozen;
-      pair->nominated = false;
-
-      uint32_t g_prio, d_prio;
-      if (a->role == xIceAgentRole_Controlling) {
-        g_prio = pair->local->priority;
-        d_prio = pair->remote->priority;
-      } else {
-        g_prio = pair->remote->priority;
-        d_prio = pair->local->priority;
-      }
-      pair->priority = xIcePairPriority(g_prio, d_prio);
-      a->pair_count++;
-    }
+    append_pairs_for_remote(a, remote);
 
     XDEBUGL1("[ice] trickle: added pairs for new remote, total=%d", a->pair_count);
 
@@ -2377,16 +2542,20 @@ xErrno xIceAgentSend(xIceAgent agent, const uint8_t *data, size_t len) {
     return xErrno_InvalidArg;
   }
 
-  if (!a->nominated || !a->nominated->local->sock) {
+  if (!a->nominated) {
     return xErrno_InvalidArg;
   }
 
   /* Send via TURN relay if nominated pair's local candidate is relay type */
   if (a->nominated->local->type == xIceCandidateType_Relay) {
-    if (!a->turn_client) return xErrno_SysError;
+    if (!a->turn_client || a->turn_client->state != xTurnState_Allocated) {
+      return xErrno_InvalidState;
+    }
     return xTurnClientSendData(a->turn_client, (const struct sockaddr *)&a->nominated->remote->addr,
                                data, len);
   }
+
+  if (!a->nominated->local->sock) return xErrno_InvalidArg;
 
   return udp_sendto(a->nominated->local->sock, data, len,
                     (const struct sockaddr *)&a->nominated->remote->addr);
@@ -2433,4 +2602,16 @@ void xIceAgentSetRole(xIceAgent agent, xIceRole role) {
   if (!agent) return;
   xIceAgent_ *a = (xIceAgent_ *)agent;
   a->role = (role == xIceRole_Controlling) ? xIceAgentRole_Controlling : xIceAgentRole_Controlled;
+}
+
+xErrno xIceAgentSetRelayOnly(xIceAgent agent, bool enabled) {
+  if (!agent) return xErrno_InvalidArg;
+  xIceAgent_ *a = (xIceAgent_ *)agent;
+
+  if (a->state != xIceAgentState_New || a->gathering_done || a->local_count > 0) {
+    return xErrno_InvalidState;
+  }
+
+  a->relay_only = enabled;
+  return xErrno_Ok;
 }

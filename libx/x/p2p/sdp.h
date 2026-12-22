@@ -12,6 +12,8 @@
 #include "ice_candidate.h"
 #include "ice_private.h"
 
+#include <stdint.h>
+
 #include <x/base/base.h>
 
 /** Maximum SDP string length. */
@@ -24,7 +26,7 @@
 #define XSDP_MAX_SETUP_LEN 16
 
 /** Maximum mid string length. */
-#define XSDP_MAX_MID_LEN 32
+#define XSDP_MAX_MID_LEN 64
 
 /* ───────────────────── SDP Setup Role ───────────────────── */
 
@@ -52,7 +54,8 @@ XDEF_STRUCT(xIceSdp) {
     fingerprint[XSDP_MAX_FINGERPRINT_LEN]; /**< a=fingerprint value (e.g. "sha-256 AA:BB:..."). */
   xIceSdpSetup setup;                      /**< a=setup role.                           */
   char         mid[XSDP_MAX_MID_LEN];      /**< a=mid value.                  */
-  uint16_t     sctp_port;                  /**< a=sctp-port value (default 5000).       */
+  uint16_t     sctp_port;                  /**< a=sctp-port value (0 if absent).        */
+  uint64_t     max_message_size; /**< a=max-message-size (65536 if absent, 0 = unlimited). */
 };
 
 /**
@@ -103,7 +106,8 @@ XCAPI(xErrno) xIceSdpDecodeCandidate(const char *line, xIceCandidate *cand);
  * @brief Encode a WebRTC-compatible SDP (with DTLS/SCTP/DataChannel).
  *
  * Generates SDP with m=application 9 UDP/DTLS/SCTP webrtc-datachannel,
- * a=fingerprint, a=setup, a=mid, a=group:BUNDLE, a=sctp-port.
+ * a=group:BUNDLE, a=mid, a=ice-ufrag, a=ice-pwd, a=fingerprint, a=setup,
+ * a=sctp-port, a=max-message-size:65536, and optional a=ice-options:trickle.
  *
  * @param ufrag        Local ice-ufrag.
  * @param pwd          Local ice-pwd.

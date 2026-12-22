@@ -10,7 +10,8 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+#include <x/base/random.h>
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -20,20 +21,19 @@ static size_t sockaddr_len(const struct sockaddr *addr) {
   return 0;
 }
 
-static void generate_txn_id(uint8_t txn_id[XSTUN_TXN_ID_SIZE]) {
-  /* Use arc4random if available (macOS/BSD), otherwise fallback */
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(txn_id, XSTUN_TXN_ID_SIZE);
-#else
-  static int seeded = 0;
-  if (!seeded) {
-    srand((unsigned)time(NULL));
-    seeded = 1;
-  }
-  for (int i = 0; i < XSTUN_TXN_ID_SIZE; i++) {
-    txn_id[i] = (uint8_t)(rand() & 0xFF);
-  }
-#endif
+/* Remove the transaction before calling out. A timeout, a response and
+ * cancellation all compete for the same callback context. */
+static void txn_finish(xStunTxnMgr *mgr, int index, const xStunMsg *msg,
+                       const struct sockaddr *from) {
+  xStunTxn *txn = mgr->txns[index];
+  if (txn->timer) xTimerStop(txn->timer);
+  mgr->count--;
+  mgr->txns[index]      = mgr->txns[mgr->count];
+  mgr->txns[mgr->count] = NULL;
+  xStunTxnFunc cb       = txn->on_complete;
+  void        *ctx      = txn->ctx;
+  free(txn);
+  if (cb) cb(msg, from, ctx);
 }
 
 /* ───────────────────── Timer Callback ───────────────────── */
@@ -48,22 +48,23 @@ static void txn_retransmit(void *arg) {
   xStunTxn *txn = (xStunTxn *)arg;
   txn->timer    = NULL;
 
-  if (txn->cancelled) return;
-
-  if (txn->retransmit_count >= XSTUN_MAX_RETRANSMITS) {
-    /* Timeout — invoke callback with NULL */
-    xStunTxnFunc cb     = txn->on_complete;
-    void        *cb_arg = txn->ctx;
-    txn->cancelled      = true;
-    if (cb) cb(NULL, NULL, cb_arg);
-    return;
+  if (txn->retransmit_count < XSTUN_MAX_RETRANSMITS) {
+    txn->retransmit_count++;
+    txn->rto_ms *= 2;
+    txn_schedule_retransmit(txn);
+    if (txn->timer) {
+      txn->send_fn(txn->msg_buf, txn->msg_len, (const struct sockaddr *)&txn->dest, txn->send_arg);
+      return;
+    }
   }
 
-  /* Retransmit */
-  txn->send_fn(txn->msg_buf, txn->msg_len, (const struct sockaddr *)&txn->dest, txn->send_arg);
-  txn->retransmit_count++;
-  txn->rto_ms *= 2; /* Exponential backoff */
-  txn_schedule_retransmit(txn);
+  xStunTxnMgr *mgr = txn->manager;
+  for (int i = 0; i < mgr->count; ++i) {
+    if (mgr->txns[i] == txn) {
+      txn_finish(mgr, i, NULL, NULL);
+      return;
+    }
+  }
 }
 
 /* ───────────────────── Manager ───────────────────── */
@@ -73,34 +74,13 @@ void xStunTxnMgrInit(xStunTxnMgr *mgr) {
   mgr->loop = xEventLoopCurrent();
 }
 
-static void txn_free(xStunTxnMgr *mgr, int index) {
-  xStunTxn *txn = mgr->txns[index];
-  if (txn->timer) {
-    xTimerStop(txn->timer);
-    txn->timer = NULL;
-  }
-  /* Notify callback so it can release cb_arg (e.g. CheckCtx).
-   * Pass NULL msg to signal cancellation/timeout. */
-  if (!txn->cancelled && txn->on_complete) {
-    txn->cancelled = true;
-    txn->on_complete(NULL, NULL, txn->ctx);
-  }
-  /* Compact array */
-  mgr->count--;
-  if (index < mgr->count) {
-    mgr->txns[index] = mgr->txns[mgr->count];
-  }
-  mgr->txns[mgr->count] = NULL;
-  free(txn);
-}
-
 void xStunTxnMgrDestroy(xStunTxnMgr *mgr) {
   xStunTxnMgrCancelAll(mgr);
 }
 
 void xStunTxnMgrCancelAll(xStunTxnMgr *mgr) {
   while (mgr->count > 0) {
-    txn_free(mgr, 0);
+    txn_finish(mgr, 0, NULL, NULL);
   }
 }
 
@@ -118,56 +98,19 @@ static int txn_find(xStunTxnMgr *mgr, const uint8_t txn_id[XSTUN_TXN_ID_SIZE]) {
 xErrno xStunTxnMgrSend(xStunTxnMgr *mgr, xStunMsgType msg_type, const uint8_t *attrs,
                        uint16_t attrs_len, const struct sockaddr *dest, xStunTxnSendFunc send_fn,
                        void *send_arg, xStunTxnFunc on_complete, void *cb_arg) {
-  if (!mgr || !dest || !send_fn) return xErrno_InvalidArg;
-  if (mgr->count >= XSTUN_TXN_MAX) return xErrno_NoMemory;
+  if (!mgr || !dest || !send_fn || (attrs_len && !attrs)) return xErrno_InvalidArg;
+  uint8_t id[XSTUN_TXN_ID_SIZE];
+  if (xRandomBytes(id, sizeof(id)) != xErrno_Ok) return xErrno_SysError;
 
-  xStunTxn *txn = (xStunTxn *)calloc(1, sizeof(xStunTxn));
-  if (!txn) return xErrno_NoMemory;
-
-  generate_txn_id(txn->txn_id);
-
-  /* Build the STUN message */
   xStunMsg msg;
-  xStunMsgInit(&msg, msg_type, txn->txn_id);
+  xStunMsgInit(&msg, msg_type, id);
   msg.attrs     = attrs;
   msg.attrs_len = attrs_len;
-
-  int encoded = xStunMsgEncode(&msg, txn->msg_buf, sizeof(txn->msg_buf));
-  if (encoded < 0) {
-    free(txn);
-    return xErrno_NoMemory;
-  }
-  txn->msg_len = (size_t)encoded;
-
-  /* Store destination */
-  size_t addr_len = sockaddr_len(dest);
-  if (addr_len == 0) {
-    free(txn);
-    return xErrno_InvalidArg;
-  }
-  memcpy(&txn->dest, dest, addr_len);
-
-  txn->on_complete      = on_complete;
-  txn->ctx              = cb_arg;
-  txn->send_fn          = send_fn;
-  txn->send_arg         = send_arg;
-  txn->loop             = mgr->loop;
-  txn->retransmit_count = 0;
-  txn->rto_ms           = XSTUN_INITIAL_RTO_MS;
-  txn->cancelled        = false;
-
-  /* Send the first request */
-  xErrno err = send_fn(txn->msg_buf, txn->msg_len, dest, send_arg);
-  if (err != xErrno_Ok) {
-    free(txn);
-    return err;
-  }
-
-  /* Start retransmission timer */
-  txn_schedule_retransmit(txn);
-
-  mgr->txns[mgr->count++] = txn;
-  return xErrno_Ok;
+  uint8_t buf[XSTUN_MAX_MSG_SIZE];
+  int     encoded = xStunMsgEncode(&msg, buf, sizeof(buf));
+  if (encoded < 0) return xErrno_NoMemory;
+  return xStunTxnMgrSendRaw(mgr, buf, (size_t)encoded, dest, send_fn, send_arg, on_complete,
+                            cb_arg);
 }
 
 xErrno xStunTxnMgrSendRaw(xStunTxnMgr *mgr, const uint8_t *msg_buf, size_t msg_len,
@@ -199,17 +142,22 @@ xErrno xStunTxnMgrSendRaw(xStunTxnMgr *mgr, const uint8_t *msg_buf, size_t msg_l
   txn->send_fn          = send_fn;
   txn->send_arg         = send_arg;
   txn->loop             = mgr->loop;
+  txn->manager          = mgr;
   txn->retransmit_count = 0;
   txn->rto_ms           = XSTUN_INITIAL_RTO_MS;
-  txn->cancelled        = false;
 
+  txn_schedule_retransmit(txn);
+  if (!txn->timer) {
+    free(txn);
+    return xErrno_NoMemory;
+  }
   xErrno err = send_fn(txn->msg_buf, txn->msg_len, dest, send_arg);
   if (err != xErrno_Ok) {
+    xTimerStop(txn->timer);
     free(txn);
     return err;
   }
 
-  txn_schedule_retransmit(txn);
   mgr->txns[mgr->count++] = txn;
   return xErrno_Ok;
 }
@@ -224,22 +172,6 @@ bool xStunTxnMgrOnResponse(xStunTxnMgr *mgr, const xStunMsg *msg,
   int idx = txn_find(mgr, msg->txn_id);
   if (idx < 0) return false; /* No matching transaction — silently discard */
 
-  xStunTxn *txn = mgr->txns[idx];
-
-  /* Cancel retransmission timer */
-  if (txn->timer) {
-    xTimerStop(txn->timer);
-    txn->timer = NULL;
-  }
-
-  /* Invoke callback */
-  xStunTxnFunc cb     = txn->on_complete;
-  void        *cb_arg = txn->ctx;
-  txn->cancelled      = true;
-
-  /* Remove from manager before callback (callback may re-enter) */
-  txn_free(mgr, idx);
-
-  if (cb) cb(msg, from, cb_arg);
+  txn_finish(mgr, idx, msg, from);
   return true;
 }

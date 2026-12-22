@@ -184,6 +184,9 @@ XCAPI(xDtlsRole) xDtlsTransportGetRole(xDtlsTransport transport);
  */
 XCAPI(xErrno) xDtlsTransportSetRole(xDtlsTransport transport, xDtlsRole role);
 
+/** Bind a previously created transport to the peer's SDP before starting DTLS. */
+XCAPI(xErrno) xDtlsTransportSetRemoteFingerprint(xDtlsTransport transport, const uint8_t *digest);
+
 /* ───────────────────── Utility ───────────────────── */
 
 /**

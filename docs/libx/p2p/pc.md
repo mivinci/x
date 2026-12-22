@@ -81,7 +81,7 @@ New → Connecting → Connected → Closed
 | `xPeerConnectionState_New` | 0 | Initial state, no activity yet. |
 | `xPeerConnectionState_Connecting` | 1 | ICE/DTLS/SCTP handshake in progress. |
 | `xPeerConnectionState_Connected` | 2 | DataChannel ready for use. |
-| `xPeerConnectionState_Disconnected` | 3 | Connectivity lost (may recover). |
+| `xPeerConnectionState_Disconnected` | 3 | An established connection lost connectivity. Start a new peer for a fresh negotiation. |
 | `xPeerConnectionState_Failed` | 4 | Unrecoverable failure. |
 | `xPeerConnectionState_Closed` | 5 | Explicitly closed by the application. |
 
@@ -104,7 +104,7 @@ struct xPeerConnectionConf {
     xPeerConnectionOnIceCandidate on_ice_candidate;
     xPeerConnectionOnDataChannel  on_datachannel;
 
-    /* Default callbacks for remotely-opened DataChannels. */
+    /* Defaults for remote channels and local channels without callbacks. */
     xDataChannelOnOpen    on_dc_open;
     xDataChannelOnMessage on_dc_message;
     xDataChannelOnClose   on_dc_close;
@@ -132,7 +132,7 @@ typedef void (*xPeerConnectionOnIceCandidate)(xPeerConnection pc,
                                               void *arg);
 ```
 
-Called when a new local ICE candidate is gathered. When `candidate_sdp` is `NULL`, gathering is complete (end-of-candidates signal). Send each candidate to the remote peer via your signaling channel for Trickle ICE.
+Gathering can call this function synchronously during description creation. Copy the temporary `a=candidate:…\r\n` line before returning. Forward new candidates after the description and omit the `a=` prefix and line ending for a browser's `RTCIceCandidate.candidate` field. A `NULL` line signals the end of gathering.
 
 ### xPeerConnectionOnDataChannel
 
@@ -142,7 +142,7 @@ typedef void (*xPeerConnectionOnDataChannel)(xPeerConnection pc,
                                              void *arg);
 ```
 
-Called when the remote peer opens a DataChannel. The `channel` handle is ready for sending/receiving messages.
+Called when the remote peer opens a DataChannel. The handle is open. Use `xDataChannelSetCallbacks` here to select a context and callbacks for this channel before its `on_open` runs.
 
 ## API Reference
 
@@ -150,30 +150,31 @@ Called when the remote peer opens a DataChannel. The `channel` handle is ready f
 
 | Function | Description |
 | --- | --- |
-| `xPeerConnectionCreate(conf)` | Create a new PeerConnection. Internally creates an ICE agent and DTLS transport with a self-signed certificate. Returns `NULL` on failure. |
+| `xPeerConnectionCreate(conf)` | Create a peer and its ICE agent on the current loop. Server strings are copied. Keep the callback context alive through destruction. Returns `NULL` on failure. |
 | `xPeerConnectionDestroy(pc)` | Destroy the PeerConnection and all owned resources (DataChannel, SCTP, DTLS, ICE). Safe to call with `NULL`. |
 
 ### SDP Negotiation
 
 | Function | Description |
 | --- | --- |
-| `xPeerConnectionCreateOffer(pc)` | Generate a WebRTC SDP offer. Starts ICE gathering if not already started. Caller must `free()` the result. |
-| `xPeerConnectionCreateAnswer(pc)` | Generate a WebRTC SDP answer. Should be called after `SetRemoteDescription` with the offer. Caller must `free()` the result. |
-| `xPeerConnectionSetLocalDescription(pc, sdp)` | Set the local SDP description. Starts ICE gathering if not already started. |
-| `xPeerConnectionSetRemoteDescription(pc, sdp)` | Parse remote SDP (ICE credentials, DTLS fingerprint, SCTP port) and add remote ICE candidates. |
+| `xPeerConnectionCreateOffer(pc)` | Start gathering and create an offer with `setup:actpass` and available ICE candidates. Free the returned string with `free()`. |
+| `xPeerConnectionCreateAnswer(pc)` | After applying the offer, start gathering and create an answer with the negotiated role and media ID. Free the string with `free()`. |
+| `xPeerConnectionSetLocalDescription(pc, sdp)` | Compatibility call that starts gathering if needed. Creating an offer or answer already starts it. |
+| `xPeerConnectionSetRemoteDescription(pc, sdp)` | Apply one remote description, including ICE credentials, DTLS role and SHA-256 fingerprint, SCTP port, message limit and remote candidates. A second successful negotiation requires a new peer. |
 | `xPeerConnectionAddIceCandidate(pc, sdp)` | Add a single remote ICE candidate (Trickle ICE). |
 
 ### DataChannel
 
 | Function | Description |
 | --- | --- |
-| `xPeerConnectionCreateDataChannel(pc, conf)` | Create a new DataChannel. The channel opens once the SCTP association is established. Returns `NULL` on failure. |
+| `xPeerConnectionCreateDataChannel(pc, conf)` | With SCTP connected, returns a connecting channel or `NULL` on failure. Before connection it queues the configuration and returns `NULL`. Obtain the handle in `on_open`. |
 
 ### Accessors
 
 | Function | Description |
 | --- | --- |
 | `xPeerConnectionGetState(pc)` | Get the current connection state. |
+| `xPeerConnectionGetMaxMessageSize(pc)` | Get the outgoing limit in bytes. A missing or zero remote limit uses the local ceiling of 65,536 bytes. |
 | `xPeerConnectionGetIceAgent(pc)` | Get the underlying ICE agent handle. |
 | `xPeerConnectionGetDtlsTransport(pc)` | Get the DTLS transport handle. |
 | `xPeerConnectionGetSctpTransport(pc)` | Get the SCTP transport handle. |
@@ -189,15 +190,16 @@ Once a DataChannel is obtained (via `xPeerConnectionCreateDataChannel` or the `o
 struct xDataChannelConf {
     char     label[256];          /* Channel label.                       */
     char     protocol[256];       /* Sub-protocol (optional).             */
-    bool     ordered;             /* Ordered delivery (default: true).    */
+    bool     ordered;             /* Set true for ordered delivery.       */
     uint16_t max_retransmits;     /* Max retransmits (0 = reliable).      */
     uint16_t max_packet_life_time; /* Max lifetime ms (0 = reliable).     */
 
-    /* Per-channel callbacks (override PeerConnection defaults). */
+    /* Per-channel callbacks and context form one set. */
     xDataChannelOnOpen    on_open;
     xDataChannelOnMessage on_message;
     xDataChannelOnClose   on_close;
     xDataChannelOnError   on_error;
+    xDataChannelOnBufferedAmountLow on_buffered_amount_low;
     void                 *ctx;
 };
 ```
@@ -208,10 +210,17 @@ struct xDataChannelConf {
 | --- | --- |
 | `xDataChannelSendString(channel, str, len)` | Send a UTF-8 string message. |
 | `xDataChannelSendBinary(channel, data, len)` | Send a binary message. |
-| `xDataChannelClose(channel)` | Close the DataChannel. |
+| `xDataChannelClose(channel)` | Stop sending and request a stream reset. In-flight incoming messages can still reach `on_message`. |
+| `xDataChannelSetCallbacks(channel, conf)` | Replace the callbacks and context together. Passing `NULL` clears them. |
+| `xDataChannelGetBufferedAmount(channel)` | Payload bytes accepted since the last SCTP drain notification. |
+| `xDataChannelSetBufferedAmountLowThreshold(channel, n)` | Set the per-channel low-water mark in bytes. |
 | `xDataChannelGetLabel(channel)` | Get the channel label. |
 | `xDataChannelGetState(channel)` | Get the current channel state (`Connecting`, `Open`, `Closing`, `Closed`). |
 | `xDataChannelGetStreamId(channel)` | Get the underlying SCTP stream ID. |
+
+The association allows 64 simultaneous channels. The DTLS client opens even stream IDs and the server opens odd ones. Use NUL-terminated labels and protocols of at most 255 bytes each. Set at most one partial reliability bound. A send accepts a complete message or returns an error. Retry `xErrno_Again` after `on_buffered_amount_low`. Zero-length text and binary messages are distinct from stream closure.
+
+The manager owns channel handles. A channel remains valid through `on_close` and is released as the callback returns. If the stream reset cannot be submitted, closing may complete synchronously. Clear callbacks before releasing their context early.
 
 ### DataChannel States
 
@@ -227,163 +236,109 @@ struct xDataChannelConf {
 ```mermaid
 sequenceDiagram
     participant App as Application
-    participant PC_A as PeerConnection A<br/>(Offerer)
-    participant PC_B as PeerConnection B<br/>(Answerer)
-    participant STUN as STUN Server
+    participant A as Offerer
+    participant B as Answerer
 
-    Note over App,PC_B: 1. Create PeerConnections
-    App->>PC_A: xPeerConnectionCreate(conf)
-    App->>PC_B: xPeerConnectionCreate(conf)
-
-    Note over App,PC_B: 2. Create DataChannel (offerer side)
-    App->>PC_A: xPeerConnectionCreateDataChannel(pc, &dc_conf)
-
-    Note over App,STUN: 3. Gather ICE candidates
-    App->>PC_A: xIceAgentGather(xPeerConnectionGetIceAgent(pc))
-    App->>PC_B: xIceAgentGather(xPeerConnectionGetIceAgent(pc))
-    PC_A->>STUN: STUN Binding Request
-    PC_B->>STUN: STUN Binding Request
-    STUN-->>PC_A: Binding Response
-    STUN-->>PC_B: Binding Response
-    PC_A-->>App: on_ice_candidate(candidate)
-    PC_A-->>App: on_ice_candidate(NULL) — gathering done
-    PC_B-->>App: on_ice_candidate(NULL) — gathering done
-
-    Note over App,PC_B: 4. Exchange SDP
-    App->>PC_A: offer = xPeerConnectionCreateOffer()
-    App->>PC_A: xPeerConnectionSetLocalDescription(offer)
-    App->>PC_B: xPeerConnectionSetRemoteDescription(offer)
-    App->>PC_B: answer = xPeerConnectionCreateAnswer()
-    App->>PC_B: xPeerConnectionSetLocalDescription(answer)
-    App->>PC_A: xPeerConnectionSetRemoteDescription(answer)
-
-    Note over PC_A,PC_B: 5. ICE → DTLS → SCTP handshake
-    PC_A->>PC_B: ICE connectivity checks
-    PC_A-->>App: on_state_change(Connecting)
-    PC_A->>PC_B: DTLS handshake (ClientHello / ServerHello)
-    PC_A->>PC_B: SCTP INIT / INIT-ACK / COOKIE
-    PC_A-->>App: on_state_change(Connected)
-    PC_B-->>App: on_state_change(Connected)
-
-    Note over PC_A,PC_B: 6. DataChannel open
-    PC_A->>PC_B: DCEP DATA_CHANNEL_OPEN
-    PC_B-->>PC_A: DCEP DATA_CHANNEL_ACK
-    PC_A-->>App: on_dc_open(channel)
-    PC_B-->>App: on_datachannel(channel)
-
-    Note over PC_A,PC_B: 7. Exchange messages
-    App->>PC_A: xDataChannelSendString(channel, "Hello!")
-    PC_A->>PC_B: SCTP data
-    PC_B-->>App: on_dc_message("Hello!")
+    App->>A: xPeerConnectionCreateOffer()
+    A-->>App: SDP with current candidates
+    App->>B: xPeerConnectionSetRemoteDescription(offer)
+    App->>B: xPeerConnectionCreateAnswer()
+    B-->>App: SDP with current candidates
+    App->>A: xPeerConnectionSetRemoteDescription(answer)
+    Note over A,B: Forward later candidates through signaling
+    A->>B: ICE connectivity checks
+    B->>A: DTLS handshake
+    Note over A,B: Verify both SDP fingerprints
+    A->>B: SCTP association
+    A-->>App: Connected
+    B-->>App: Connected
+    App->>A: xPeerConnectionCreateDataChannel()
+    A->>B: DCEP OPEN
+    B-->>A: DCEP ACK
+    B-->>App: on_datachannel(channel)
+    A-->>App: on_dc_open(channel)
+    App->>A: xDataChannelSendString()
+    A->>B: SCTP user message
+    B-->>App: on_dc_message()
 ```
 
 ## Example — Loopback Echo
 
-The `examples/pc_echo.c` demo creates two PeerConnections in the same process, exchanges SDP between them, and echoes a DataChannel message:
+These peers share a loop and exchange their host candidates in memory. The offerer queues its channel before connecting. The answerer echoes one text message. The program returns success only after receiving the echo.
 
 ```c
-#include <x/base/event.h>
-#include <x/p2p/peer_connection.h>
-
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static xEventLoop      g_loop;
-static xPeerConnection g_pc_a; /* Offerer  */
-static xPeerConnection g_pc_b; /* Answerer */
+#include <x/base/event.h>
+#include <x/p2p/peer_connection.h>
 
-static void on_state_change(xPeerConnection pc, xPeerConnectionState state,
-                            void *ctx) {
-    const char *name = (const char *)ctx;
-    printf("[%s] State: %d\n", name, state);
+static void send_ping(xDataChannel channel, void *arg) {
+    (void)arg;
+    xDataChannelSendString(channel, "ping", 4);
 }
 
-static void on_dc_open(xDataChannel channel, void *ctx) {
-    const char *name = (const char *)ctx;
-    printf("[%s] DataChannel open: %s\n", name, xDataChannelGetLabel(channel));
-
-    if (strcmp(name, "PC-A") == 0) {
-        const char *msg = "Hello DataChannel!";
-        xDataChannelSendString(channel, msg, strlen(msg));
-    }
-}
-
-static void on_dc_message(xDataChannel channel, xDataChannelMsgType type,
-                          const uint8_t *data, size_t len, void *ctx) {
-    const char *name = (const char *)ctx;
-    printf("[%s] Received: %.*s\n", name, (int)len, (const char *)data);
-
-    if (strcmp(name, "PC-B") == 0) {
-        /* Echo back */
+static void echo(xDataChannel channel, xDataChannelMsgType type,
+                 const uint8_t *data, size_t len, void *arg) {
+    (void)arg;
+    if (type == xDataChannelMsgType_String)
         xDataChannelSendString(channel, (const char *)data, len);
-    } else {
-        printf("Echo successful!\n");
-        xEventLoopStop(g_loop);
-    }
+}
+
+static void receive(xDataChannel channel, xDataChannelMsgType type,
+                    const uint8_t *data, size_t len, void *arg) {
+    (void)channel;
+    bool *received = arg;
+    *received = type == xDataChannelMsgType_String && len == 4 && !memcmp(data, "ping", 4);
+}
+
+static void expire(void *arg) {
+    *(bool *)arg = true;
 }
 
 int main(void) {
-    g_loop = xEventLoopCreate();
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
 
-    xEventLoopEnter(g_loop);
+    bool received = false, expired = false;
+    xPeerConnectionConf left = {0}, right = {0};
+    left.on_dc_open = send_ping;
+    left.on_dc_message = receive;
+    left.ctx = &received;
+    right.on_dc_message = echo;
+    xPeerConnection a = xPeerConnectionCreate(&left);
+    xPeerConnection b = xPeerConnectionCreate(&right);
+    char *offer = NULL, *answer = NULL;
+    if (!a || !b) goto cleanup;
 
-    /* Create offerer */
-    xPeerConnectionConf conf_a = {0};
-    conf_a.stun_server     = "stun.l.google.com:19302";
-    conf_a.on_state_change = on_state_change;
-    conf_a.on_dc_open      = on_dc_open;
-    conf_a.on_dc_message   = on_dc_message;
-    conf_a.ctx             = (void *)"PC-A";
-    g_pc_a = xPeerConnectionCreate(&conf_a);
+    xDataChannelConf channel = {0};
+    strcpy(channel.label, "echo");
+    channel.ordered = true;
+    xPeerConnectionCreateDataChannel(a, &channel);
 
-    /* Create answerer */
-    xPeerConnectionConf conf_b = {0};
-    conf_b.stun_server     = "stun.l.google.com:19302";
-    conf_b.on_state_change = on_state_change;
-    conf_b.on_dc_open      = on_dc_open;
-    conf_b.on_dc_message   = on_dc_message;
-    conf_b.ctx             = (void *)"PC-B";
-    g_pc_b = xPeerConnectionCreate(&conf_b);
+    offer = xPeerConnectionCreateOffer(a);
+    if (!offer || xPeerConnectionSetRemoteDescription(b, offer) != xErrno_Ok) goto cleanup;
+    answer = xPeerConnectionCreateAnswer(b);
+    if (!answer || xPeerConnectionSetRemoteDescription(a, answer) != xErrno_Ok) goto cleanup;
 
-    /* Create DataChannel on offerer */
-    xDataChannelConf dc_conf = {0};
-    strncpy(dc_conf.label, "echo", XDC_MAX_LABEL_LEN - 1);
-    dc_conf.ordered = true;
-    xPeerConnectionCreateDataChannel(g_pc_a, &dc_conf);
+    xTimer deadline = xTimerStart(expire, &expired, NULL, 10000, 0);
+    if (!deadline) goto cleanup;
+    while (!received && !expired) xEventLoopRun(loop, X_RUN_ONCE);
+    if (!expired) xTimerStop(deadline);
 
-    /* Start gathering */
-    xIceAgentGather(xPeerConnectionGetIceAgent(g_pc_a));
-    xIceAgentGather(xPeerConnectionGetIceAgent(g_pc_b));
-
-    /* After both sides finish gathering, exchange SDP:
-     *   offer  = xPeerConnectionCreateOffer(g_pc_a);
-     *   xPeerConnectionSetLocalDescription(g_pc_a, offer);
-     *   xPeerConnectionSetRemoteDescription(g_pc_b, offer);
-     *   answer = xPeerConnectionCreateAnswer(g_pc_b);
-     *   xPeerConnectionSetLocalDescription(g_pc_b, answer);
-     *   xPeerConnectionSetRemoteDescription(g_pc_a, answer);
-     */
-
-    xEventLoopRun(g_loop);
-
-    xPeerConnectionDestroy(g_pc_a);
-    xPeerConnectionDestroy(g_pc_b);
-    xEventLoopDestroy(g_loop);
-    return 0;
+cleanup:
+    free(offer);
+    free(answer);
+    xPeerConnectionDestroy(a);
+    xPeerConnectionDestroy(b);
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return received ? 0 : 1;
 }
 ```
 
-```bash
-# Build and run
-./build/pc_echo
-
-# With custom STUN server
-./build/pc_echo -s stun.l.google.com:19302
-
-# Enable IPv6
-./build/pc_echo -6
-```
+Link this program with the `xp2p` CMake target. For a browser and WebSocket signaling, see [the C++ file sharing example](../../libxpp/p2p.md#share-files-with-a-browser).
 
 ## DTLS Backend
 
@@ -394,7 +349,7 @@ The DTLS layer supports two TLS backends, selected at compile time:
 | OpenSSL | `-DX_TLS_BACKEND=openssl` (default) | Uses OpenSSL for DTLS 1.2 handshake and encryption. |
 | mbedTLS | `-DX_TLS_BACKEND=mbedtls` | Uses mbedTLS for DTLS 1.2 handshake and encryption. |
 
-Both backends generate a self-signed ECDSA P-256 certificate at `xPeerConnectionCreate` time and compute a SHA-256 fingerprint for SDP `a=fingerprint`.
+The first local description generates a self-signed certificate. The same certificate supplies the SDP SHA-256 fingerprint and the DTLS handshake. The transport verifies the certificate received during the handshake against the remote description. A mismatch fails the connection before SCTP starts. Authenticate the signaling exchange to protect the fingerprints.
 
 ## Thread Safety
 
@@ -416,16 +371,16 @@ Both backends generate a self-signed ECDSA P-256 certificate at `xPeerConnection
 | DTLS handshake failure | `on_state_change` reports `Failed` |
 | SCTP association failure | `on_state_change` reports `Failed` |
 | Invalid remote SDP | `SetRemoteDescription` returns error `xErrno` |
-| Send on closed DataChannel | Returns `xErrno` error |
+| Send while the channel is closing | Returns `xErrno` error |
 | `xPeerConnectionDestroy(NULL)` | No-op (safe) |
 
-## Best Practices
+## Lifetime and signaling
 
-- **Exchange SDP after gathering completes** — Wait for the `on_ice_candidate(NULL)` signal before calling `CreateOffer` / `CreateAnswer` to include all candidates in the SDP. Alternatively, use Trickle ICE with `AddIceCandidate` for faster setup.
-- **Set callbacks in conf before Create** — All callbacks must be configured in `xPeerConnectionConf` before calling `xPeerConnectionCreate`. They cannot be changed after creation.
-- **Use per-channel callbacks for complex apps** — Set `on_open` / `on_message` / `on_close` in `xDataChannelConf` to override the PeerConnection-level defaults for individual channels.
-- **Destroy in order** — Call `xPeerConnectionDestroy` which tears down DataChannel → SCTP → DTLS → ICE in the correct order. Do not destroy sub-components individually.
-- **One event loop thread** — All PeerConnection operations and callbacks run on the event loop thread. Do not call PeerConnection APIs from other threads.
+Use the peer on the loop that created it. Set the peer callbacks before creation. Local channels that specify any callback use their own callback set and context. Each channel can then replace its callbacks with `xDataChannelSetCallbacks`. Copy message bytes inside the callback if they need to outlive it.
+
+For trickle ICE, send the description first and forward new candidates as they arrive. For relay-only gathering, call `xIceAgentSetRelayOnly(xPeerConnectionGetIceAgent(pc), true)` before creating the local description. See [ICE gathering](ice.md#gathering) for TURN settings.
+
+The peer owns the handles returned by its ICE, DTLS, SCTP and channel-manager accessors. Call `xPeerConnectionDestroy` once on the owning loop after returning from callbacks.
 
 ## Comparison with Other Libraries
 
@@ -439,15 +394,16 @@ Both backends generate a self-signed ECDSA P-256 certificate at `xPeerConnection
 | **DataChannel** | DCEP (RFC 8832) | DCEP (RFC 8832) | DCEP (RFC 8832) | DCEP (RFC 8832) | Datagrams / Streams |
 | **Audio/Video** | Not supported (data-only) | Optional (via libSRTP) | Full media stack | Full media stack | Not applicable |
 | **Binary Size** | ~200 KiB (shared lib) | ~1 MiB | ~10 MiB (static) | ~50 MiB | ~5 MiB |
-| **Dependencies** | xbase, usrsctp, OpenSSL or mbedTLS | usrsctp, GnuTLS/OpenSSL | Pure Go (zero CGo) | Many (build system) | Pure Go |
+| **Dependencies** | xbase, xnet, xcrypto, usrsctp, OpenSSL or mbedTLS | usrsctp, GnuTLS/OpenSSL | Pure Go (zero CGo) | Many (build system) | Pure Go |
 | **Thread Model** | Single event loop thread | Internal thread pool | Per-connection goroutines | Complex multi-threaded | Per-connection goroutines |
 | **API Style** | C function pointers (callbacks) | C++ lambdas / callbacks | Go interfaces / channels | C++ observers | Go interfaces |
 
-**Key Differentiator:** xp2p provides a lightweight, data-only WebRTC stack in pure C99 with a single-threaded event-driven architecture. Unlike libwebrtc (which bundles a full media engine at ~50 MiB), xp2p focuses exclusively on DataChannel connectivity with minimal footprint (~200 KiB). The pluggable DTLS backend (OpenSSL or mbedTLS) makes it suitable for both server and embedded environments. Compared to libdatachannel (the closest C/C++ alternative), xp2p integrates directly with xbase's event loop — no internal thread pool — giving the application full control over scheduling and avoiding synchronization overhead.
+The SCTP transport queues packets and notifications from usrsctp for the owning event loop. A pending delivery identifies its transport by a unique token, so the loop can discard it if the peer has already been destroyed.
 
 ## Relationship with Other Modules
 
 - **xbase** — Uses [`xEventLoop`](../base/event.md) for I/O multiplexing, [`xSocket`](../base/socket.md) for non-blocking UDP socket management, and timers for ICE connectivity checks and DTLS retransmission.
-- **xbuf** — Uses [`xBuffer`](../buf/buf.md) for SDP string assembly and [`xIOBuffer`](../buf/io.md) for DTLS read/write buffering between the ICE and SCTP layers.
+- **xnet** — Resolves STUN and TURN server names through [asynchronous DNS](../net/dns.md).
+- **xcrypto** — Supplies [HMAC-SHA1, CRC-32 and MD5](../crypto/) for ICE, STUN and TURN.
 - **usrsctp** — External dependency. Provides user-space SCTP (RFC 4960) for reliable/unreliable message delivery over the DTLS tunnel. Runs its own timer thread for retransmission.
 - **OpenSSL / mbedTLS** — External dependency (DTLS backend, compile-time selection via `X_TLS_BACKEND`). Provides DTLS 1.2 handshake, encryption, self-signed certificate generation, and SHA-256 fingerprint computation for SDP.

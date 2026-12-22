@@ -1,0 +1,162 @@
+/*
+ * Copyright 2026 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ */
+
+#ifndef XPP_EXAMPLES_DROP_TRANSFER_H
+#define XPP_EXAMPLES_DROP_TRANSFER_H
+
+#include "drop_files.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <utility>
+
+#include <xpp/arc.h>
+#include <xpp/p2p.h>
+#include <xpp/serde/json.h>
+#include <xpp/serde/macros.h>
+
+namespace example {
+
+struct DropInfo {
+  xpp::String name;
+  uint64_t    size    = 0;
+  bool        receive = false;
+};
+
+} // namespace example
+
+XPP_SERDE(example::DropInfo, (name), (size), (receive))
+
+namespace example {
+
+struct Share {
+  DropFiles files;
+  DropInfo  info;
+  bool      busy = false;
+};
+
+// One ordered channel, one request at a time. The browser retains the
+// download offset. Only the host knows how much of an upload reached disk.
+class Transfer {
+public:
+  Transfer(xpp::Arc<Share> share, xpp::p2p::DataChannel channel)
+      : share(std::move(share)), channel(std::move(channel)) {}
+
+  xpp::Promise<xpp::p2p::Result<void>> operator()(xpp::p2p::Result<xpp::p2p::Message> item) {
+    if (!item) return xpp::resolve(xpp::p2p::Result<void>(xpp::err, item.unwrap_err()));
+    const auto &message = item.unwrap();
+    if (!message.is_text()) {
+      if (!uploading || !message.data().size() || message.data().size() > chunk_size)
+        return reply("error Unexpected file data");
+      return share->files.append(message.data()).then(Acknowledge{channel});
+    }
+
+    auto frame = message.data().to_string();
+    if (!frame) return reply("error Invalid command");
+    const auto &command = frame.unwrap();
+    if (command == "cancel") {
+      uploading = false;
+      // The file may already be in place if its final confirmation was lost.
+      if (share->files.published()) return reply("done");
+      share->files.reset();
+      return reply("cancelled");
+    }
+    if (command == "finish" && uploading) {
+      uploading   = false;
+      auto output = channel;
+      return share->files.finish().then([output](xpp::io::Result<void> result) {
+        return output.send(xpp::p2p::Message::text(result ? "done" : "error Cannot save file"));
+      });
+    }
+
+    uint64_t offset = 0;
+    if (command.starts_with("get ") && number(command, 4, offset)) {
+      if (share->info.name.empty() || offset >= share->info.size)
+        return reply("error Invalid read offset");
+      const size_t length =
+        static_cast<size_t>(std::min<uint64_t>(chunk_size, share->info.size - offset));
+      auto output = channel;
+      return share->files.read(offset, length).then([output](xpp::io::Result<xpp::Bytes> result) {
+        if (!result) return output.send(xpp::p2p::Message::text("error Cannot read file"));
+        return output.send(xpp::p2p::Message::binary(std::move(result).unwrap()));
+      });
+    }
+    // Bind every upload to a random ID for this exact File object. Neither
+    // the command nor any data frame carries a destination path.
+    if (command.starts_with("put ") && share->info.receive && valid_id(command) &&
+        number(command, 37, offset)) {
+      auto start = share->files.begin(command.substr(4, 32), offset);
+      uploading  = start.is_ok();
+      if (!uploading) return reply("error Cannot start upload. Cancel to discard a partial file.");
+      return Acknowledge{channel}(std::move(start));
+    }
+    return reply("error Invalid command");
+  }
+
+  // JavaScript offsets must be exact integers.
+  static constexpr uint64_t max_size = 9007199254740991ULL;
+
+private:
+  enum : size_t {
+    chunk_size = 16 * 1024
+  };
+
+  struct Acknowledge {
+    xpp::p2p::DataChannel                output;
+    xpp::Promise<xpp::p2p::Result<void>> operator()(xpp::io::Result<uint64_t> offset) const {
+      if (!offset) return output.send(xpp::p2p::Message::text("error Cannot write file"));
+      char text[32];
+      std::snprintf(text, sizeof(text), "ack %llu",
+                    static_cast<unsigned long long>(offset.unwrap()));
+      return output.send(xpp::p2p::Message::text(text));
+    }
+  };
+
+  static bool number(const xpp::String &line, size_t first, uint64_t &value) {
+    if (line.len() <= first || line.len() - first > 16) return false;
+    auto bytes = line.as_bytes();
+    for (size_t i = first; i < bytes.size(); ++i) {
+      if (bytes[i] < '0' || bytes[i] > '9') return false;
+      value = value * 10 + bytes[i] - '0';
+    }
+    return value <= max_size;
+  }
+
+  static bool valid_id(const xpp::String &line) {
+    auto bytes = line.as_bytes();
+    if (bytes.size() < 38 || bytes[36] != ' ') return false;
+    for (size_t i = 4; i < 36; ++i) {
+      const auto c = bytes[i];
+      if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
+    }
+    return true;
+  }
+
+  xpp::Promise<xpp::p2p::Result<void>> reply(const char *text) const {
+    return channel.send(xpp::p2p::Message::text(text));
+  }
+
+  xpp::Arc<Share>       share;
+  xpp::p2p::DataChannel channel;
+  bool                  uploading = false;
+};
+
+inline xpp::Promise<void> transfer(xpp::Arc<Share> share, xpp::p2p::DataChannel channel) {
+  // A fresh tab should not offer another upload to an occupied path.
+  // A reconnect with the original upload ID may still need its final ack.
+  auto info = share->info;
+  if (share->files.published()) info.receive = false;
+  auto hello = xpp::serde::json::to_string(info);
+  if (!hello) return xpp::resolve();
+  return channel.send(xpp::p2p::Message::text(std::move(hello).unwrap()))
+    .and_then([share, channel]() { return channel.messages().for_each(Transfer(share, channel)); })
+    .discard();
+}
+
+} // namespace example
+
+#endif // XPP_EXAMPLES_DROP_TRANSFER_H

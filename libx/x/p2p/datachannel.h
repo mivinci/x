@@ -66,6 +66,23 @@ XDEF_ENUM(xDataChannelMsgType){
 
 XDEF_HANDLE(xDataChannel);
 
+/**
+ * @brief DataChannel handle lifetime.
+ *
+ * A channel handle is valid while its state is Connecting, Open, or Closing,
+ * including inside the close callback. It is released immediately after that
+ * callback returns; with no close callback, it is released as soon as close
+ * completes. Because xDataChannelMgrOnStreamClose completes a close
+ * synchronously, the handle is invalid before that function returns. If
+ * xDataChannelClose cannot submit the stream reset, close also completes
+ * synchronously and the handle is invalid before xDataChannelClose returns.
+ * Handles are invalid after xDataChannelMgrDestroy returns.
+ *
+ * Clear callbacks and context before initiating a close when that context may
+ * not survive until the SCTP stream reset completes (see
+ * xDataChannelSetCallbacks).
+ */
+
 /* ───────────────────── Callbacks ───────────────────── */
 
 /**
@@ -133,7 +150,7 @@ XDEF_STRUCT(xDataChannelMgrConf) {
 XDEF_STRUCT(xDataChannelConf) {
   char     label[XDC_MAX_LABEL_LEN];       /**< Channel label.          */
   char     protocol[XDC_MAX_PROTOCOL_LEN]; /**< Sub-protocol.           */
-  bool     ordered;                        /**< Ordered delivery (default true).      */
+  bool     ordered;                        /**< Set true for ordered delivery.        */
   uint16_t max_retransmits;                /**< Max retransmits (0 = reliable).       */
   uint16_t max_packet_life_time;           /**< Max lifetime ms (0 = reliable).   */
 
@@ -162,6 +179,19 @@ XCAPI(xDataChannelMgr) xDataChannelMgrCreate(const xDataChannelMgrConf *conf);
 XCAPI(void) xDataChannelMgrDestroy(xDataChannelMgr mgr);
 
 /**
+ * @brief Set which DTLS role owns even stream IDs.
+ *
+ * The DTLS client allocates even SCTP stream IDs; the DTLS server allocates odd
+ * IDs. Local channels allocate the lowest free stream ID for that role, so a
+ * stream ID is reusable as soon as its channel is released. Call this before
+ * creating channels.
+ *
+ * @param mgr        Manager handle.
+ * @param is_client  true when this side is the DTLS client.
+ */
+XCAPI(void) xDataChannelMgrSetRole(xDataChannelMgr mgr, bool is_client);
+
+/**
  * @brief Handle incoming SCTP data for DataChannel processing.
  *
  * Should be called from the SCTP transport's on_data callback.
@@ -179,6 +209,9 @@ XCAPI(void) xDataChannelMgrOnData(xDataChannelMgr mgr, uint16_t stream_id, uint3
 
 /**
  * @brief Handle SCTP stream close notification.
+ *
+ * Reports an already-completed SCTP stream close, releases the channel, and
+ * never sends a stream reset back to the peer.
  */
 XCAPI(void) xDataChannelMgrOnStreamClose(xDataChannelMgr mgr, uint16_t stream_id);
 
@@ -196,17 +229,42 @@ XCAPI(void) xDataChannelMgrOnStreamClose(xDataChannelMgr mgr, uint16_t stream_id
 XCAPI(xDataChannel) xDataChannelCreate(xDataChannelMgr mgr, const xDataChannelConf *conf);
 
 /**
+ * @brief Replace a channel's callbacks and context.
+ *
+ * Only callbacks and ctx are copied. Reliability, ordering, label, state, and
+ * stream identity are left unchanged. NULL callback fields clear those
+ * callbacks; a NULL conf clears all callbacks and ctx. This is useful for
+ * installing independent callbacks on a channel opened by the remote peer or
+ * detaching context before closing a channel.
+ *
+ * @param channel  DataChannel handle.
+ * @param conf     Callback/context source.
+ */
+XCAPI(void) xDataChannelSetCallbacks(xDataChannel channel, const xDataChannelConf *conf);
+
+/**
  * @brief Send a string message on a DataChannel.
+ *
+ * An empty message uses XSCTP_PPID_STRING_EMPTY and one placeholder byte on
+ * the wire; the receiving callback reports a length of zero.
  */
 XCAPI(xErrno) xDataChannelSendString(xDataChannel channel, const char *str, size_t len);
 
 /**
  * @brief Send a binary message on a DataChannel.
+ *
+ * An empty message uses XSCTP_PPID_BINARY_EMPTY and one placeholder byte on
+ * the wire; the receiving callback reports a length of zero.
  */
 XCAPI(xErrno) xDataChannelSendBinary(xDataChannel channel, const uint8_t *data, size_t len);
 
 /**
- * @brief Close a DataChannel.
+ * @brief Close a DataChannel by resetting its SCTP stream.
+ *
+ * Repeated calls while the channel is Closing are ignored. A successful call
+ * keeps the handle valid in Closing until the stream-reset completion callback
+ * returns. The handle is released synchronously if reset submission fails (see
+ * the DataChannel handle lifetime notes).
  */
 XCAPI(void) xDataChannelClose(xDataChannel channel);
 
@@ -236,8 +294,11 @@ XCAPI(size_t) xDataChannelGetBufferedAmount(xDataChannel channel);
 /**
  * @brief Set the low-water threshold for the buffered amount.
  *
- * When the buffered amount drops to or below this value, the
- * on_buffered_amount_low callback fires.
+ * When a drain moves the channel's tracked buffered amount from above this
+ * value to zero, the on_buffered_amount_low callback fires once. A channel
+ * whose send failed with xErrno_Again because the shared SCTP association was
+ * full also receives one notification on the next drain, even if its own
+ * buffered amount is zero.
  *
  * @param channel    DataChannel handle.
  * @param threshold  Threshold in bytes (default 0).
@@ -249,8 +310,10 @@ XCAPI(void) xDataChannelSetBufferedAmountLowThreshold(xDataChannel channel, size
  *        has been drained.
  *
  * Should be called from the SCTP transport's on_buffered_amount_low
- * callback. Resets per-channel buffered amounts and fires any
- * pending on_buffered_amount_low callbacks.
+ * callback. Resets per-channel buffered amounts and fires pending
+ * on_buffered_amount_low callbacks for channels that crossed their threshold,
+ * as well as channels whose last send failed with xErrno_Again because the
+ * shared SCTP association was full.
  *
  * @param mgr  Manager handle.
  */

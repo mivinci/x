@@ -9,6 +9,7 @@
 #ifndef XP2P_TURN_CLIENT_H
 #define XP2P_TURN_CLIENT_H
 
+#include "ice_private.h"
 #include "stun_txn.h"
 #include "turn_channel.h"
 
@@ -56,9 +57,9 @@ typedef void (*xTurnOnData)(const uint8_t *data, size_t len, const struct sockad
  * @brief TURN client configuration.
  */
 XDEF_STRUCT(xTurnConfig) {
-  struct sockaddr_storage server;        /**< TURN server address.          */
-  char                    username[128]; /**< Long-term credential username.*/
-  char                    password[128]; /**< Long-term credential password.*/
+  struct sockaddr_storage server;              /**< TURN server address.          */
+  char username[XTURN_MAX_CREDENTIAL_LEN + 1]; /**< Long-term credential username.*/
+  char password[XTURN_MAX_CREDENTIAL_LEN + 1]; /**< Long-term credential password.*/
 
   xStunTxnSendFunc send_fn;  /**< Send function.                */
   void            *send_arg; /**< Send function argument.       */
@@ -67,6 +68,20 @@ XDEF_STRUCT(xTurnConfig) {
   xTurnOnFailed    on_failed;    /**< Allocation failure callback.  */
   xTurnOnData      on_data;      /**< Data received callback.       */
   void            *ctx;          /**< User argument for callbacks.         */
+};
+
+/**
+ * @brief Permission for one peer IP address.
+ *
+ * Its slot stays in place for the lifetime of the client. The slot owns one
+ * renewal timer and at most one transaction, which both refer back to it.
+ */
+XDEF_STRUCT(xTurnPermission) {
+  struct xTurnClient     *client;
+  struct sockaddr_storage peer;
+  xTimer                  timer;   /**< Repeating renewal timer.            */
+  bool                    pending; /**< Waiting for a response.             */
+  bool                    retried; /**< Answered one 438 since the renewal. */
 };
 
 /**
@@ -89,10 +104,12 @@ XDEF_STRUCT(xTurnClient) {
   char realm[128];
   char nonce[256];
   bool has_credentials; /**< Got realm/nonce from 401.     */
+  bool refresh_retried; /**< Answered one 438 since the refresh. */
 
   /* Permissions */
-  struct sockaddr_storage permissions[XTURN_MAX_PERMISSIONS];
-  int                     permission_count;
+  xTurnPermission permissions[XTURN_MAX_PERMISSIONS];
+  int             permission_count;
+  uint32_t        permission_refresh_ms; /**< Interval for new permissions. */
 
   /* Channel bindings */
   xTurnChannel channels[XTURN_MAX_CHANNELS];
@@ -116,7 +133,10 @@ XCAPI(void) xTurnClientDestroy(xTurnClient *tc);
 XCAPI(xErrno) xTurnClientAllocate(xTurnClient *tc);
 
 /**
- * @brief Create a permission for a peer address.
+ * @brief Create a permission for a peer address and keep it renewed.
+ *
+ * TURN permissions cover every port of an IP address. A repeated address
+ * succeeds without another request.
  */
 XCAPI(xErrno) xTurnClientCreatePermission(xTurnClient *tc, const struct sockaddr *peer);
 

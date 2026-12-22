@@ -239,6 +239,9 @@ XDEF_ENUM(xIceAgentRole){
 /** TURN allocation refresh at 80% of lifetime. */
 #define XTURN_REFRESH_RATIO 80
 
+/** Maximum TURN username or password length in bytes, excluding the terminator. */
+#define XTURN_MAX_CREDENTIAL_LEN 127
+
 /* ───────────────────── ICE Credential Sizes ───────────────────── */
 
 /** Minimum ice-ufrag length (RFC 8445 §16.1). */

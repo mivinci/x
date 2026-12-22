@@ -332,6 +332,15 @@ xDtlsRole xDtlsTransportGetRole(xDtlsTransport transport) {
   return t->effective_role;
 }
 
+xErrno xDtlsTransportSetRemoteFingerprint(xDtlsTransport transport, const uint8_t *digest) {
+  xDtlsTransport_ *t = (xDtlsTransport_ *)transport;
+  if (!t || !digest) return xErrno_InvalidArg;
+  if (t->state != xDtlsState_New) return xErrno_InvalidState;
+  memcpy(t->conf.remote_fingerprint, digest, XDTLS_FINGERPRINT_SIZE);
+  t->conf.verify_fingerprint = true;
+  return xErrno_Ok;
+}
+
 xErrno xDtlsTransportSetRole(xDtlsTransport transport, xDtlsRole role) {
   if (!transport) return xErrno_InvalidArg;
   xDtlsTransport_ *t = (xDtlsTransport_ *)transport;

@@ -60,8 +60,8 @@ XCAPI(xErrno) xStunAttrWriteMappedAddress(xStunAttrWriter *w, const struct socka
  * @brief Write a USERNAME attribute.
  *
  * @param w           Attribute writer.
- * @param remote_ufrag Remote ice-ufrag.
- * @param local_ufrag  Local ice-ufrag.
+ * @param remote_ufrag Remote ice-ufrag, or a complete long-term username.
+ * @param local_ufrag  Local ice-ufrag, or NULL for a long-term username.
  * @return            xErrno_Ok on success.
  */
 XCAPI(xErrno) xStunAttrWriteUsername(xStunAttrWriter *w, const char *remote_ufrag,
