@@ -1,0 +1,455 @@
+/*
+ * Copyright 2026 The libx Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ */
+
+#include "quic_private.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <openssl/rand.h>
+
+static xErrno add_route(xQuicConn c, const ngtcp2_cid *cid) {
+  if (xMapGet(c->ep->routes, cid)) return xErrno_AlreadyExists;
+  QuicRoute *route = malloc(sizeof(*route));
+  if (!route) return xErrno_NoMemory;
+  route->cid = *cid;
+  xErrno err = xMapSet(c->ep->routes, &route->cid, c);
+  if (err) {
+    free(route);
+    return err;
+  }
+  route->next = c->routes;
+  c->routes   = route;
+  return xErrno_Ok;
+}
+
+static int remove_cid(ngtcp2_conn *quic, const ngtcp2_cid *cid, void *user) {
+  (void)quic;
+  xQuicConn   c    = user;
+  QuicRoute **link = &c->routes;
+  while (*link) {
+    QuicRoute *route = *link;
+    if (ngtcp2_cid_eq(&route->cid, cid)) {
+      *link = route->next;
+      xMapDel(c->ep->routes, cid);
+      free(route);
+      break;
+    }
+    link = &route->next;
+  }
+  return 0;
+}
+
+static bool random_cid(ngtcp2_cid *cid, size_t len) {
+  cid->datalen = len;
+  return RAND_bytes(cid->data, (int)len) == 1;
+}
+
+static int new_cid(ngtcp2_conn *quic, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token,
+                   size_t len, void *user) {
+  (void)quic;
+  if (!random_cid(cid, len) || RAND_bytes(token->data, sizeof(token->data)) != 1 ||
+      add_route(user, cid) != xErrno_Ok)
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  return 0;
+}
+
+static void random_bytes(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx) {
+  (void)ctx;
+  /* ngtcp2 uses this callback exclusively for non-cryptographic randomness. */
+  if (RAND_bytes(dest, (int)len) != 1) memset(dest, 0, len);
+}
+
+static int handshake_done(ngtcp2_conn *quic, void *user) {
+  xQuicConn            c = user;
+  const unsigned char *alpn;
+  unsigned             len;
+  SSL_get0_alpn_selected(c->ssl, &alpn, &len);
+  if (!len || len >= sizeof(c->alpn)) {
+    ngtcp2_conn_set_tls_alert(quic, SSL_AD_NO_APPLICATION_PROTOCOL);
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  memcpy(c->alpn, alpn, len);
+  c->alpn[len] = '\0';
+  c->connected = true;
+  if (c->pending) {
+    xListAddTail(&c->ep->incoming, &c->incoming);
+    quic_notify(c->ep, &c->ep->signal, xQuicEvent_Readable);
+  }
+  quic_notify(c->ep, &c->signal, xQuicEvent_Connected | xQuicEvent_Writable);
+  return 0;
+}
+
+static void callbacks_init(ngtcp2_callbacks *cb, bool server) {
+  if (server) {
+    cb->recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+  } else {
+    cb->client_initial = ngtcp2_crypto_client_initial_cb;
+    cb->recv_retry     = ngtcp2_crypto_recv_retry_cb;
+  }
+  cb->recv_crypto_data         = ngtcp2_crypto_recv_crypto_data_cb;
+  cb->encrypt                  = ngtcp2_crypto_encrypt_cb;
+  cb->decrypt                  = ngtcp2_crypto_decrypt_cb;
+  cb->hp_mask                  = ngtcp2_crypto_hp_mask_cb;
+  cb->update_key               = ngtcp2_crypto_update_key_cb;
+  cb->delete_crypto_aead_ctx   = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+  cb->delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+  cb->get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+  cb->version_negotiation      = ngtcp2_crypto_version_negotiation_cb;
+  cb->rand                     = random_bytes;
+  cb->get_new_connection_id2   = new_cid;
+  cb->remove_connection_id     = remove_cid;
+  cb->handshake_completed      = handshake_done;
+  quic_stream_callbacks(cb);
+}
+
+static xErrno session_init(xQuicConn c, const char *name, const ngtcp2_pkt_hd *initial) {
+  const xQuicOptions *o  = &c->ep->options;
+  ngtcp2_callbacks    cb = {0};
+  callbacks_init(&cb, c->ep->server);
+
+  ngtcp2_settings settings;
+  ngtcp2_settings_default(&settings);
+  settings.initial_ts              = xMonoNs();
+  settings.handshake_timeout       = o->handshake_timeout_ms * NGTCP2_MILLISECONDS;
+  settings.max_tx_udp_payload_size = sizeof(c->packet);
+  settings.no_pmtud                = 1;
+
+  ngtcp2_transport_params params;
+  ngtcp2_transport_params_default(&params);
+  params.initial_max_streams_bidi            = o->max_streams_bidi;
+  params.initial_max_streams_uni             = o->max_streams_uni;
+  params.initial_max_stream_data_bidi_local  = o->stream_receive_window;
+  params.initial_max_stream_data_bidi_remote = o->stream_receive_window;
+  params.initial_max_stream_data_uni         = o->stream_receive_window;
+  params.initial_max_data                    = o->receive_window;
+  params.max_idle_timeout                    = o->idle_timeout_ms * NGTCP2_MILLISECONDS;
+  params.active_connection_id_limit          = 4;
+  params.disable_active_migration            = 1;
+
+  ngtcp2_cid scid;
+  if (!random_cid(&scid, QUIC_CID_LEN)) return xErrno_SysError;
+  xErrno err = add_route(c, &scid);
+  if (err) return err;
+  int rv;
+  if (initial) {
+    /* Retransmitted Initials may still carry the client's original DCID. */
+    err = add_route(c, &initial->dcid);
+    if (err) return err;
+    params.original_dcid         = initial->dcid;
+    params.original_dcid_present = 1;
+    if (RAND_bytes(params.stateless_reset_token, sizeof(params.stateless_reset_token)) != 1)
+      return xErrno_SysError;
+    params.stateless_reset_token_present = 1;
+    rv = ngtcp2_conn_server_new(&c->quic, &initial->scid, &scid, &c->path.path, initial->version,
+                                &cb, &settings, &params, NULL, c);
+  } else {
+    ngtcp2_cid dcid;
+    if (!random_cid(&dcid, QUIC_CID_LEN)) return xErrno_SysError;
+    rv = ngtcp2_conn_client_new(&c->quic, &dcid, &scid, &c->path.path, NGTCP2_PROTO_VER_V1, &cb,
+                                &settings, &params, NULL, c);
+  }
+  if (rv) return rv == NGTCP2_ERR_NOMEM ? xErrno_NoMemory : xErrno_SysError;
+  return quic_tls_session(c, name);
+}
+
+static void release_protocol(xQuicConn c) {
+  if (c->quic) {
+    ngtcp2_conn_del(c->quic);
+    c->quic = NULL;
+  }
+  quic_tls_free(c);
+}
+
+/* An application may still own the error snapshot long after the last
+ * closing packet. Detach its routes and socket independently. */
+void quic_retire(xQuicConn c) {
+  release_protocol(c);
+  while (c->routes)
+    remove_cid(NULL, &c->routes->cid, c);
+  xListDel(&c->link);
+  --c->ep->count;
+  c->ep = NULL;
+  if (!c->owned && !c->users) free(c);
+}
+
+xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const char *name,
+                    const ngtcp2_pkt_hd *initial, xQuicConn *out) {
+  if (ep->active >= ep->options.max_connections ||
+      (initial && ep->pending >= ep->options.max_pending_connections))
+    return xErrno_Busy;
+  xQuicConn c = calloc(1, sizeof(*c));
+  if (!c) return xErrno_NoMemory;
+  c->ep = ep;
+  xListInit(&c->streams);
+  xListInit(&c->sending);
+  xListInit(&c->accepted[xQuicDirection_Bidi]);
+  xListInit(&c->accepted[xQuicDirection_Uni]);
+  xListAddTail(&ep->connections, &c->link);
+  ++ep->count;
+  ngtcp2_path_storage_init(&c->path, (const struct sockaddr *)&ep->local, ep->local_len, peer, len,
+                           NULL);
+  xErrno err = session_init(c, name, initial);
+  if (err) {
+    quic_retire(c);
+    return err;
+  }
+  ++ep->active;
+  if (initial) {
+    c->pending = true;
+    ++ep->pending;
+  } else {
+    c->owned = true;
+    quic_flush(c);
+  }
+  *out = c;
+  return xErrno_Ok;
+}
+
+void quic_flush(xQuicConn c) {
+  c->needs_send = true;
+  quic_schedule(c->ep);
+}
+
+void xQuicConnSetNotify(xQuicConn c, xQuicNotifyFunc fn, void *arg) {
+  if (c) quic_observe(&c->signal, fn, arg);
+}
+
+xErrno xQuicConnStatus(xQuicConn c) {
+  if (!c) return xErrno_InvalidArg;
+  if (c->error.status) return c->error.status;
+  xErrno status = quic_endpoint_status(c->ep);
+  if (status) return status;
+  return c->connected ? xErrno_Ok : xErrno_Again;
+}
+
+xQuicError xQuicConnError(xQuicConn c) {
+  if (c) return c->error;
+  return (xQuicError){.status = xErrno_InvalidArg, .kind = xQuicError_Local};
+}
+
+const char *xQuicConnAlpn(xQuicConn c) {
+  return c && c->connected ? c->alpn : NULL;
+}
+
+size_t xQuicConnBuffered(xQuicConn c) {
+  return c ? c->buffered : 0;
+}
+
+/* A short UDP write is never a partially delivered QUIC packet. Preserve
+ * the encoded datagram and selected path together across EAGAIN. */
+static xErrno send_datagram(xQuicConn c) {
+  const ngtcp2_addr *peer = &c->path.path.remote;
+  ssize_t            n;
+  do {
+    n = xSocketSendTo(c->ep->socket, c->packet, c->packet_len, peer->addr, peer->addrlen);
+  } while (n < 0 && errno == EINTR);
+  c->blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+  if (c->blocked) return xErrno_Again;
+  return n == (ssize_t)c->packet_len ? xErrno_Ok : xErrno_SysError;
+}
+
+static void end_connection(xQuicConn c, xErrno status, const ngtcp2_ccerr *close, bool remote) {
+  if (c->error.status) return;
+  --c->ep->active;
+  uint64_t now    = xMonoNs();
+  c->error.status = status;
+  c->error.kind   = xQuicError_Local;
+  c->needs_send   = false;
+  c->blocked      = false;
+  c->packet_len   = 0;
+  if (c->pending) {
+    if (c->connected) xListDel(&c->incoming);
+    c->pending = false;
+    --c->ep->pending;
+  }
+  if (close) {
+    c->error.remote = remote;
+    c->error.code   = close->error_code;
+    if (close->type == NGTCP2_CCERR_TYPE_APPLICATION)
+      c->error.kind = xQuicError_Application;
+    else if ((close->error_code & ~UINT64_C(255)) == NGTCP2_CRYPTO_ERROR)
+      c->error.kind = xQuicError_Tls;
+    else
+      c->error.kind = xQuicError_Transport;
+    size_t n = close->reasonlen;
+    if (n >= sizeof(c->error.reason)) n = sizeof(c->error.reason) - 1;
+    if (n) memcpy(c->error.reason, close->reason, n);
+    c->error.reason_len = n;
+
+    /* Keep only the route and final datagram through the closing period.
+     * Draining peers never send a response to a CONNECTION_CLOSE. */
+    uint64_t pto = ngtcp2_conn_get_pto2(c->quic);
+    c->retire_at = now + 3 * pto;
+    c->resend_at = now + pto;
+    if (!remote && c->ep->socket) {
+      ngtcp2_ssize written = ngtcp2_conn_write_connection_close(
+        c->quic, &c->path.path, NULL, c->packet, sizeof(c->packet), close, now);
+      if (written > 0) {
+        c->packet_len = (size_t)written;
+        send_datagram(c);
+      }
+    }
+  }
+  /* Destroy ngtcp2 before releasing the storage it may retransmit from. */
+  release_protocol(c);
+  quic_end_streams(c);
+  quic_notify(c->ep, &c->signal, xQuicEvent_Closed);
+  quic_schedule(c->ep);
+}
+
+void quic_shutdown(xQuicConn c, xErrno status) {
+  end_connection(c, status, NULL, false);
+  c->retire_at = 0;
+  c->blocked   = false;
+}
+
+void quic_fail(xQuicConn c, int rv) {
+  if (rv == NGTCP2_ERR_DRAINING) {
+    end_connection(c, xErrno_InvalidState, ngtcp2_conn_get_ccerr2(c->quic), true);
+    return;
+  }
+  if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
+    quic_shutdown(c, xErrno_Timeout);
+    return;
+  }
+  if (rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_RETRY || rv == NGTCP2_ERR_CLOSING) {
+    quic_shutdown(c, xErrno_InvalidState);
+    return;
+  }
+  ngtcp2_ccerr close;
+  ngtcp2_ccerr_default(&close);
+  uint8_t alert = ngtcp2_conn_get_tls_alert2(c->quic);
+  if (alert)
+    ngtcp2_ccerr_set_tls_alert(&close, alert, NULL, 0);
+  else
+    ngtcp2_ccerr_set_liberr(&close, rv, NULL, 0);
+  end_connection(c, rv == NGTCP2_ERR_NOMEM ? xErrno_NoMemory : xErrno_SysError, &close, false);
+}
+
+xErrno xQuicConnClose(xQuicConn c, uint64_t code, const char *reason) {
+  if (!c || code > NGTCP2_MAX_VARINT) return xErrno_InvalidArg;
+  if (c->error.status) return xErrno_Ok;
+  xErrno status = quic_endpoint_status(c->ep);
+  if (status) return status;
+  size_t len = reason ? strlen(reason) : 0;
+  if (len >= sizeof(c->error.reason)) return xErrno_InvalidArg;
+  ngtcp2_ccerr close;
+  ngtcp2_ccerr_default(&close);
+  ngtcp2_ccerr_set_application_error(&close, code, (const uint8_t *)reason, len);
+  end_connection(c, xErrno_InvalidState, &close, false);
+  return xErrno_Ok;
+}
+
+void quic_close_unused(xQuicConn c) {
+  if (c->owned || c->users || c->pending || c->error.status) return;
+  if (!c->connected) {
+    quic_shutdown(c, xErrno_Cancelled);
+    return;
+  }
+  /* Dropping a finished sender must not turn an accepted tail into a
+   * CONNECTION_CLOSE. The peer may still need to grant us credit. */
+  xList *item;
+  xListForEach(item, &c->streams) {
+    xQuicStream s = xContainerOf(item, struct xQuicStream_, link);
+    if (!s->pending && s->writable && !s->write_error.status) return;
+  }
+  xQuicConnClose(c, 0, NULL);
+}
+
+void quic_release(xQuicConn c) {
+  xQuicEndpoint ep = c->ep;
+  if (!ep) {
+    if (!c->owned && !c->users) free(c);
+    return;
+  }
+  quic_close_unused(c);
+  quic_collect(ep);
+}
+
+void xQuicConnDestroy(xQuicConn c) {
+  if (!c) return;
+  bool rebind = quic_enter(c->ep);
+  quic_observe(&c->signal, NULL, NULL);
+  c->owned = false;
+  quic_release(c);
+  if (rebind) xEventLoopLeave();
+}
+
+void quic_receive(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const uint8_t *data,
+                  size_t size) {
+  ngtcp2_version_cid header;
+  if (ngtcp2_pkt_decode_version_cid(&header, data, size, QUIC_CID_LEN) != 0 || !header.dcidlen ||
+      header.dcidlen > NGTCP2_MAX_CIDLEN)
+    return;
+  ngtcp2_cid dcid;
+  ngtcp2_cid_init(&dcid, header.dcid, header.dcidlen);
+  xQuicConn c = xMapGet(ep->routes, &dcid);
+  if (!c) {
+    if (!ep->owned || !ep->server || header.version != NGTCP2_PROTO_VER_V1 ||
+        size < NGTCP2_MAX_UDP_PAYLOAD_SIZE)
+      return;
+    ngtcp2_pkt_hd initial;
+    if (ngtcp2_accept(&initial, data, size) != 0 ||
+        quic_connect(ep, peer, len, NULL, &initial, &c) != xErrno_Ok)
+      return;
+  }
+  uint64_t now = xMonoNs();
+  if (c->error.status) {
+    if (c->packet_len && !c->blocked && now >= c->resend_at && now < c->retire_at) {
+      c->resend_at = now + 2 * (c->retire_at - now) / 3;
+      send_datagram(c);
+    }
+    return;
+  }
+  ngtcp2_path path = {
+    .local  = {(struct sockaddr *)&ep->local, ep->local_len},
+    .remote = {(struct sockaddr *)peer, len},
+  };
+  int rv = ngtcp2_conn_read_pkt(c->quic, &path, NULL, data, size, now);
+  if (rv)
+    quic_fail(c, rv);
+  else
+    c->needs_send = true;
+}
+
+void quic_send(xQuicConn c, unsigned *budget) {
+  if (c->blocked) {
+    --*budget;
+    xErrno status = send_datagram(c);
+    if (status == xErrno_Again) return;
+    if (status) {
+      quic_shutdown(c, status);
+      return;
+    }
+  }
+  if (!c->quic || !c->needs_send) return;
+  size_t quantum = ngtcp2_conn_get_send_quantum2(c->quic);
+  size_t sent    = 0;
+  while (*budget && sent < quantum) {
+    uint64_t     now = xMonoNs();
+    ngtcp2_ssize n   = quic_write_packet(c, now);
+    if (n < 0) {
+      quic_fail(c, (int)n);
+      return;
+    }
+    if (!n) {
+      c->needs_send = false;
+      break;
+    }
+    --*budget;
+    c->packet_len = (size_t)n;
+    sent += c->packet_len;
+    xErrno status = send_datagram(c);
+    if (status == xErrno_Again) break;
+    if (status) {
+      quic_shutdown(c, status);
+      return;
+    }
+  }
+  ngtcp2_conn_update_pkt_tx_time(c->quic, xMonoNs());
+}

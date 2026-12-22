@@ -1,0 +1,100 @@
+# QUIC v1
+
+The optional `xquic` target multiplexes ordered byte streams over a UDP socket. A connection authenticates its peer with TLS 1.3 and negotiates one application protocol with ALPN. Each direction of a bidirectional stream has independent flow control and termination. A unidirectional stream has a sender at its initiator and a receiver at its peer.
+
+## Build
+
+On Linux or macOS, install pkg-config, OpenSSL 3.5 or newer, and ngtcp2 1.24 or newer with its OpenSSL adapter. The pkg-config modules are `libngtcp2` and `libngtcp2_crypto_ossl`. For Homebrew, install `libngtcp2`, `openssl` and `pkgconf` in addition to the usual project dependencies.
+
+```sh
+cmake -S . -B build-quic -DX_QUIC=ON
+cmake --build build-quic --target xquic xquic_test
+ctest --test-dir build-quic -R '^xquic_test$' --output-on-failure
+```
+
+Include `<x/quic/quic.h>` and link `xquic`. The CMake target exports `X_HAS_QUIC`. It links the event loop, buffers, ngtcp2 and OpenSSL independently of the HTTP stack. `X_TLS_BACKEND` controls the ordinary TCP/TLS backend, so an application can use mbedTLS for TCP and OpenSSL for QUIC in the same build. The default `X_QUIC=OFF` skips QUIC dependency discovery.
+
+## Connect
+
+The client below connects to the [echo server](../libxpp/quic.md#run-the-echo-example). The numeric address selects the UDP destination. The DNS name supplies SNI and the expected certificate identity. Pass `NULL` for the name to verify the destination IP against the certificate's IP subject alternative names.
+
+```c
+#include <stdio.h>
+
+#include <x/base/event.h>
+#include <x/quic/quic.h>
+
+int main(void) {
+  xEventLoop loop = xEventLoopCreate();
+  if (!loop) return 1;
+  xEventLoopEnter(loop);
+
+  const char *alpn[] = {"xpp-echo", NULL};
+  xTlsConf tls = {0};
+  tls.ca = "cert.pem";
+  tls.alpn = alpn;
+  xQuicEndpoint endpoint = NULL;
+  xQuicConn conn = NULL;
+  xErrno status = xQuicEndpointBind("127.0.0.1", 0, xQuicRole_Client, &tls, NULL, &endpoint);
+  if (!status)
+    status = xQuicEndpointConnect(endpoint, "127.0.0.1", 4433, "localhost", &conn);
+  if (!status) {
+    while ((status = xQuicConnStatus(conn)) == xErrno_Again)
+      xEventLoopRun(loop, X_RUN_ONCE);
+    if (!status) puts(xQuicConnAlpn(conn));
+  }
+
+  xQuicConnDestroy(conn);
+  xQuicEndpointDestroy(endpoint);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  return status ? 1 : 0;
+}
+```
+
+Every endpoint binds a numeric IPv4 or IPv6 address on the current [event loop](base/event.md). Port zero assigns an ephemeral port. Read it with `xQuicEndpointPort`. All destinations must use the socket's address family. A client endpoint can make several connections. A server endpoint demultiplexes incoming packets by destination connection ID.
+
+`xQuicEndpointBind` consumes the [TLS configuration](net/tls.md) synchronously. Supply a NULL-terminated list of nonempty ALPN strings, each up to 255 bytes. The server selects the first protocol in its list that the client offers. A server requires a PEM certificate chain and key. An encrypted key uses `key_password`. Clients verify the server against the system trust roots or `ca` by default. Supplying a CA on a verifying server requires a trusted client certificate as well. Set `cert` and `key` on that client. Only fully authenticated sessions enter the server's accept queue.
+
+## Drive a connection
+
+Use and destroy handles on the loop's thread. Register one observer with `xQuicEndpointSetNotify`, `xQuicConnSetNotify` or `xQuicStreamSetNotify`. Try each operation immediately. When it returns `xErrno_Again`, wait for the relevant event and retry. Multiple notifications may arrive in one bitmask.
+
+| Handle | Event | Operation to retry |
+| --- | --- | --- |
+| Server endpoint | `xQuicEvent_Readable` | `xQuicEndpointAccept` |
+| Connecting session | `xQuicEvent_Connected` | `xQuicConnStatus` |
+| Connection | `xQuicEvent_Readable` | `xQuicConnAccept` for each direction |
+| Connection | `xQuicEvent_Writable` | `xQuicConnOpen` when peer stream credit increases |
+| Stream | `xQuicEvent_Readable` | `xQuicStreamRead` or `xQuicStreamPeek` |
+| Stream | `xQuicEvent_Writable` | `xQuicStreamWrite` or `xQuicStreamWriteRef` |
+| Stream | `xQuicEvent_Acked` | Query `xQuicStreamAcked` for the acknowledged offset |
+| Any | `xQuicEvent_Closed` | Retry every outstanding operation to obtain EOF or its error |
+
+Drain available work until `xErrno_Again` or arrange another turn if you stop early. Notifications run outside the protocol callbacks. They may close or destroy handles. Pass `NULL` as the observer to detach it before releasing its argument. The loop drives retransmissions and deadlines even when the application pauses a stream.
+
+## Transfer and release bytes
+
+Open or accept with `xQuicDirection_Bidi` or `xQuicDirection_Uni`. Opening allocates a local ID. The peer sees the stream once a frame advertises it, for example through a write or an empty FIN.
+
+- `xQuicStreamWrite` copies the accepted prefix. Advance by `nwritten`, which can be smaller than the request. `xQuicStreamWriteCapacity` reports the smaller of the stream and connection budgets. A write returning `xErrno_Again` registers interest in space becoming available.
+- `xQuicStreamWriteRef` borrows the accepted immutable prefix for possible retransmission. A positive `nwritten` transfers one release obligation. The finalizer runs exactly once after the bytes can be freed, including on shutdown. The finalizer may free storage and must avoid calling QUIC functions. Zero acceptance leaves ownership with the caller.
+- `xQuicStreamBuffered` and `xQuicConnBuffered` count queued and unacknowledged storage. Partial acknowledgement keeps a whole allocation charged until its last byte is safe to release. `xQuicStreamAcked` tracks confirmed payload bytes.
+- `xQuicStreamRead` copies and consumes bytes. For a nonempty read, success with zero bytes means FIN. `xQuicStreamPeek` borrows a contiguous prefix until the next read, consume, stop or loop step. Call `xQuicStreamConsume` with the actual number used. Reading or consuming returns receive credit.
+- `xQuicStreamFinish` queues FIN after accepted bytes. `xQuicStreamReset` aborts sending. `xQuicStreamStop` abandons reading and asks the peer to stop. Each operation affects one direction.
+
+## Limits and shutdown
+
+Pass `NULL` for default options. Zero fields in `xQuicOptions` select their defaults independently.
+
+| Fields | Default | Scope |
+| --- | --- | --- |
+| `max_connections`, `max_pending_connections` | 256, 64 | Active connections and server handshakes plus unaccepted sessions per endpoint |
+| `max_streams_bidi`, `max_streams_uni` | 64 each | Peer-initiated streams per connection, including streams awaiting acceptance |
+| `stream_receive_window`, `receive_window` | 64 KiB, 1 MiB | Receive windows for a stream and its connection |
+| `stream_send_buffer`, `send_buffer` | 64 KiB, 1 MiB | Retained payload per stream and connection |
+| `handshake_timeout_ms`, `idle_timeout_ms` | 10000, 30000 | Handshake deadline and advertised idle timeout in milliseconds |
+
+Destroy each returned handle once. Destroying a stream finishes its sender and stops an unread receiver. Streams retain their connection, and connections retain the endpoint socket. Destroying the endpoint handle stops new accepts. To close all sessions immediately, call `xQuicEndpointClose`. Use `xQuicConnClose` for one session, with a 62-bit application code and an optional UTF-8 reason of at most 255 bytes. Wait for any required reply or delivery acknowledgement before closing.
+
+`xQuicConnError`, `xQuicStreamReadError` and `xQuicStreamWriteError` return snapshots. Check `status` for the library error, `kind` and `code` for protocol details, and `remote` for the origin. A peer reason can contain embedded zeros. Read `reason_len` bytes. A normal peer application close with code zero preserves receive data already terminated by FIN. Destroying the owning loop cancels outstanding work with `xErrno_Cancelled`.

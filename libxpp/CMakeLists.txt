@@ -16,6 +16,14 @@ foreach(example chat drop file_transfer framed_echo http_batch http_download str
   target_link_libraries(xpp_${example} PRIVATE xpp)
 endforeach()
 
+if(TARGET xquic)
+  # Keep the standalone echo independent of xpp's aggregate HTTP/P2P dependencies.
+  add_executable(xpp_quic_echo EXCLUDE_FROM_ALL examples/quic_echo.cpp)
+  target_include_directories(xpp_quic_echo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(xpp_quic_echo PRIVATE cxx_std_11)
+  target_link_libraries(xpp_quic_echo PRIVATE xquic xbase)
+endif()
+
 # ── End-to-end benchmark servers/clients (wrk/ab/hey) ────────────────
 # Controlled by libx's X_BUILD_BENCHMARKS (defined in libx/CMakeLists.txt,
 # added before this subdirectory).

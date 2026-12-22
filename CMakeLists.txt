@@ -17,6 +17,7 @@ include(cmake/Functions.cmake)
 # ── Library-build toggles ─────────────────────────────────────────────
 option(X_BUILD_STATIC     "Build libx as static libraries"           OFF)
 option(X_BUILD_TESTS      "Build libx tests"                          ON)
+option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
 
 # X_BUILD_SHARED: When ON, enables symbol-visibility control (POSIX
 # -fvisibility=hidden) and Windows dllexport/dllimport machinery.
