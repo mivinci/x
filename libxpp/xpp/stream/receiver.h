@@ -27,7 +27,7 @@ public:
     auto item = m_pending->poll(cx);
     if (!item) return none;
     m_pending.reset();
-    if (item.unwrap().is_some()) budget.consumed();
+    if (item.unwrap().is_some()) budget.consumed(cx);
     return item;
   }
 
@@ -57,7 +57,7 @@ public:
     const Item &result = item.unwrap();
     if (result.is_err() && result.unwrap_err() == sync::broadcast::RecvError::Closed)
       return StreamStep<Item>(Option<Item>(none));
-    budget.consumed();
+    budget.consumed(cx);
     return StreamStep<Item>(std::move(item));
   }
 

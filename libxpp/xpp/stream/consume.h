@@ -31,8 +31,13 @@ public:
     RacePoll progress(cx);
     // Revisit every active operation before pulling. A child can fail
     // while an open source is waiting indefinitely for the next item.
-    size_t i = 0;
+    BranchScan scan(m_cursor, cx, m_limit);
+    size_t     i = scan.start;
     while (i < m_active.len() || (m_input && i < m_limit)) {
+      if (!scan.allow(i)) return progress.paused(scan);
+      // An immediately ready visitor completes the pull that admitted it.
+      // An older visitor completing in this turn spends its own credit.
+      unsigned before = cx.remaining_budget();
       if (i == m_active.len()) {
         // A self-wake yields to other tasks but can run again before
         // the event loop drains completed workers and their captures.
@@ -41,12 +46,12 @@ public:
           if (auto loop = xEventLoopCurrent()) m_refill = BatchRefill::post(loop);
         }
         if (m_refill) {
-          if (!progress.poll(m_refill)) return progress.pending();
+          if (!progress.poll(m_refill)) return progress.pending(scan);
           m_refill.reset();
         }
         auto item = progress.poll_branch(
           [&](const PromiseContext &ctx) { return m_input->poll_next(ctx, m_budget); });
-        if (!item) return progress.pending();
+        if (!item) return progress.pending(scan);
         if (!item.unwrap()) {
           m_input.reset();
           break;
@@ -60,6 +65,7 @@ public:
         ++i;
         continue;
       }
+      cx.completed(before);
       m_active.swap_remove(i);
       if (Step::failed(result.unwrap())) {
         if (m_input) m_input->detach();
@@ -70,7 +76,7 @@ public:
         return result;
       }
     }
-    if (!m_active.empty()) return progress.pending();
+    if (!m_active.empty()) return progress.pending(scan);
     m_fn = none;
     return Step::done();
   }
@@ -93,6 +99,7 @@ private:
   unsigned             m_started = 0;
   Option<Func>         m_fn;
   StreamBudget         m_budget;
+  ScanCursor           m_cursor;
   OwnPromiseNode<void> m_refill;
   Vec<OwnedSlot>       m_active;
 };

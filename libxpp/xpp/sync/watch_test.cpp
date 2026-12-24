@@ -132,7 +132,7 @@ TEST(WatchMtTest, WorkerSendLoopChanged) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  auto pending = xpp::spawn(rx.changed());
+  auto pending = xpp::spawn_local([&] { return rx.changed(); }).join();
   loop.run(xpp::RunMode::NoWait);
   std::thread worker([&tx] {
     tx.send(1);
@@ -158,8 +158,8 @@ TEST(WatchTest, DropWakesRegisteredChangeAndClose) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   auto [tx, rx] = channel(1);
-  auto changed  = xpp::spawn(rx.changed());
-  auto closed   = xpp::spawn(tx.closed());
+  auto changed  = xpp::spawn_local([&] { return rx.changed(); }).join();
+  auto closed   = xpp::spawn_local([&] { return tx.closed(); }).join();
   loop.run(xpp::RunMode::NoWait);
   { auto dropped = std::move(rx); }
   EXPECT_TRUE(changed.await().is_err());
@@ -178,7 +178,7 @@ TEST(WatchTest, ManyUnobservedUpdatesDoNotCreateStaleWakeups) {
   for (int i = 1; i <= 10000; ++i)
     tx.send(i);
   EXPECT_TRUE(rx.changed().await().is_ok());
-  auto pending = xpp::spawn(rx.changed());
+  auto pending = xpp::spawn_local([&] { return rx.changed(); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
   tx.send(10001);

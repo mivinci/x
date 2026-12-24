@@ -80,7 +80,7 @@ TEST(StreamCombineTest, AReadyBranchCannotReplenishItsFilteredSibling) {
     return false;
   });
   auto      merged    = stream::merge(std::move(filtered), sequence(1, 512));
-  auto      snapshot  = spawn([&] { return std::make_pair(rejected, delivered); });
+  auto      snapshot  = spawn_local([&] { return std::make_pair(rejected, delivered); }).join();
   std::move(merged)
     .for_each([&](int value) {
       ++delivered;

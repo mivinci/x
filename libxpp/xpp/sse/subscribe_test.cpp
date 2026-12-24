@@ -99,9 +99,9 @@ TEST_F(SseSubscriptionTest, BoundedRetryDelaySurvivesCancelledPullWithoutRepeati
   auto events            = subscribe(server.url(), options);
   EXPECT_EQ(pull(events).unwrap().unwrap().data, "first");
   // The next task must take over the running timer's wake registration.
-  EXPECT_FALSE(spawn(timeout(0, events.next())).await());
+  EXPECT_FALSE(spawn_local([&] { return timeout(0, events.next()); }).join().await());
   EXPECT_EQ(requests, 1);
-  auto resumed = spawn(timeout(2000, events.next_result())).await();
+  auto resumed = spawn_local([&] { return timeout(2000, events.next_result()); }).join().await();
   ASSERT_TRUE(resumed && resumed.unwrap() && resumed.unwrap().unwrap());
   EXPECT_EQ(resumed.unwrap().unwrap().unwrap().data, "second");
   EXPECT_FALSE(pull(events).unwrap());
@@ -144,10 +144,10 @@ TEST_F(SseSubscriptionTest, AnotherTaskResumesTheSameRequestAfterCancellingAPull
     return std::move(reply.first);
   });
   auto               events = subscribe(server.url());
-  auto               first  = spawn(timeout(0, events.next_result()));
+  auto               first  = spawn_local([&] { return timeout(0, events.next_result()); }).join();
   EXPECT_FALSE(first.await());
   ASSERT_TRUE(timeout(2000, std::move(entered.first)).await());
-  auto resumed = spawn(timeout(2000, events.next_result()));
+  auto resumed = spawn_local([&] { return timeout(2000, events.next_result()); }).join();
   reply.second.resolve(http::Result<http::Response>(ok, stream_response("data: resumed\n\n")));
   auto next = resumed.await();
   ASSERT_TRUE(next && next.unwrap() && next.unwrap().unwrap());

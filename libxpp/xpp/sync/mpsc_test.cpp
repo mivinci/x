@@ -142,7 +142,8 @@ TEST(MpscTest, DroppingReceiverWakesParkedSenders) {
   auto           channel = xpp::sync::mpsc::channel<int>(1);
   ASSERT_TRUE(channel.first.try_send(1).is_ok());
   bool finished = false;
-  auto task     = xpp::spawn(channel.first.send(2).then([&] { finished = true; }));
+  auto task =
+    xpp::spawn_local([&] { return channel.first.send(2).then([&] { finished = true; }); }).join();
   loop.run(xpp::RunMode::NoWait);
   ASSERT_FALSE(finished);
   { auto old_receiver = std::move(channel.second); }
@@ -190,7 +191,7 @@ template <class Channel> void check_receive_exclusion(Channel channel) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   auto          &rx    = channel.second;
-  auto           first = xpp::spawn(rx.recv());
+  auto           first = xpp::spawn_local([&] { return rx.recv(); }).join();
   loop.run(xpp::RunMode::NoWait);
 
   // A ready alternative bounds the test if the second poll ever suspends.
@@ -280,10 +281,12 @@ TEST(MpscMtTest, CloseWaitsForAnAdmittedUnboundedPushBeforeEndOfStream) {
   started.get_future().wait();
   channel.first.close();
   bool finished = false;
-  auto task     = xpp::spawn(channel.second.recv().then([&](xpp::Option<Message> value) {
-    finished = true;
-    return value.is_some();
-  }));
+  auto task     = xpp::spawn_local([&] {
+                return channel.second.recv().then([&](xpp::Option<Message> value) {
+                  finished = true;
+                  return value.is_some();
+                });
+              }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_FALSE(finished);
   release.set_value();
@@ -334,8 +337,10 @@ TEST(MpscMtTest, FailedEarlierReservationDoesNotHideTheNextMessage) {
   started.get_future().wait();
   EXPECT_TRUE(channel.first.try_send(Message()).is_ok());
   bool received = false;
-  auto task     = xpp::spawn(
-    channel.second.recv().then([&](xpp::Option<Message> value) { received = value.is_some(); }));
+  auto task     = xpp::spawn_local([&] {
+                return channel.second.recv().then(
+                  [&](xpp::Option<Message> value) { received = value.is_some(); });
+              }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_FALSE(received);
   release.set_value();
@@ -607,9 +612,9 @@ TEST(MpscMtTest, MultipleSuspendedSenders) {
   ASSERT_TRUE(tx.try_send(0).is_ok()); // fill the single slot
 
   // Three senders park on the full buffer, in FIFO order.
-  xpp::spawn(co_send_one(tx, 1));
-  xpp::spawn(co_send_one(tx, 2));
-  xpp::spawn(co_send_one(tx, 3));
+  xpp::spawn_local(co_send_one, tx, 1).detach();
+  xpp::spawn_local(co_send_one, tx, 2).detach();
+  xpp::spawn_local(co_send_one, tx, 3).detach();
 
   // Drain: values arrive 0,1,2,3 — one parked sender per pop.
   for (int expect = 0; expect < 4; ++expect) {

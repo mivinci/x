@@ -114,7 +114,7 @@ struct Subscription final : xpp::_::StreamSource<http::Result<Event>> {
       auto response = request->poll(cx);
       if (!response) return none;
       request.reset();
-      budget.consumed();
+      budget.consumed(cx);
       auto &result = response.unwrap();
       if (!result) return reconnect(cx, std::move(result).unwrap_err());
       auto &http_response = result.unwrap();

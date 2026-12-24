@@ -14,6 +14,8 @@
 
 #ifdef _WIN32
 
+#include <stdlib.h>
+
 void xMutexInit(xMutex *m) {
   InitializeCriticalSection(m);
 }
@@ -60,8 +62,25 @@ int xCondTimedWait(xCond *c, xMutex *m, unsigned timeout_ms) {
   return -1;
 }
 
+struct ThreadStart {
+  void *(*fn)(void *);
+  void *arg;
+};
+
+static DWORD WINAPI thread_start(LPVOID arg) {
+  struct ThreadStart start = *(struct ThreadStart *)arg;
+  free(arg);
+  start.fn(start.arg);
+  return 0;
+}
+
 int xThreadCreate(xThread *t, void *(*fn)(void *), void *arg) {
-  *t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)fn, arg, 0, NULL);
+  struct ThreadStart *start = malloc(sizeof(*start));
+  if (!start) return -1;
+  start->fn  = fn;
+  start->arg = arg;
+  *t         = CreateThread(NULL, 0, thread_start, start, 0, NULL);
+  if (!*t) free(start);
   return *t ? 0 : -1;
 }
 

@@ -16,10 +16,12 @@
  *   - Concurrent HTTPS requests
  */
 
+#include "server_private.h"
 #include "server_test_helper.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -420,10 +422,45 @@ TEST_F(HttpsIntegrationTest, GetWithSkipVerify) {
   EXPECT_EQ(ctx.body, "Hello HTTPS!");
 }
 
+static void expect_tls_nodelay(xHttpCtx *ctx) {
+  auto     *stream = static_cast<xHttpStream_ *>(ctx->internal_);
+  int       value  = 0;
+  socklen_t len    = sizeof(value);
+  ASSERT_EQ(getsockopt(xSocketFd(stream->conn->sock), IPPROTO_TCP, TCP_NODELAY, &value, &len), 0);
+  EXPECT_NE(value, 0);
+}
+
+TEST_F(HttpsIntegrationTest, MultiRecordResponseSendsTheShortTailWithoutNagle) {
+  route(
+    "GET /large",
+    [](xHttpCtx *ctx, void *) {
+      expect_tls_nodelay(ctx);
+      const std::string body(64 * 1024, 'x');
+      EXPECT_EQ(xHttpCtxSend(ctx, body.data(), body.size()), xErrno_Ok);
+    },
+    nullptr);
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
+  client_set_ca(ca_cert_path);
+
+  RespCtx          response{};
+  auto             target = url("/large");
+  xHttpRequestConf req    = {};
+  req.url                 = target.c_str();
+  req.on_data             = on_data_collect;
+  req.on_done             = on_resp;
+  ASSERT_EQ(xHttpClientGet(client, &req, &response), xErrno_Ok);
+  run_until(client_loop, response.done, 5000);
+  ASSERT_TRUE(response.done);
+  EXPECT_EQ(response.curl_code, 0);
+  EXPECT_EQ(response.status_code, 200);
+  EXPECT_EQ(response.body, std::string(64 * 1024, 'x'));
+}
+
 TEST_F(HttpsIntegrationTest, AdoptTlsListenerAndDrainFromRequestHandler) {
   route(
     "GET /finish",
     [](xHttpCtx *ctx, void *arg) {
+      expect_tls_nodelay(ctx);
       EXPECT_EQ(xHttpServerShutdown(static_cast<xHttpServer>(arg), nullptr, nullptr), xErrno_Ok);
       EXPECT_EQ(xHttpCtxSend(ctx, "finished", 8), xErrno_Ok);
     },

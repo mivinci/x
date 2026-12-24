@@ -49,6 +49,7 @@ struct BlockingAwaitError : std::logic_error {
 namespace _ {
 
 template <class Node> class LoopBoundNode;
+template <class T> class JoinWait;
 class RacePoll;
 class StreamBudget;
 
@@ -57,6 +58,10 @@ class StreamBudget;
 // another from waiting. A C callback may rebind the loop during dispatch.
 class AwaitGuard {
 public:
+  static void check_block_on() {
+    if (xEventLoopRunDepth() || active_wait()) throw BlockingAwaitError();
+  }
+
   AwaitGuard() : m_active(active_wait()) {
     if (m_active) throw BlockingAwaitError();
     m_active = true;
@@ -119,17 +124,39 @@ public:
 
   /** @brief The wake handle for this poll. Clone to store. */
   const PromiseWaker &waker() const {
-    if (!m_waker) m_waker = PromiseWaker::create();
+    if (!m_waker) m_waker = m_route ? m_route->install() : PromiseWaker::create();
     return m_waker;
   }
 
   /// Request another poll after the scheduler gets a turn. Call before
   /// returning Pending when a run of immediately ready work uses its budget.
   void reschedule() const {
-    if (m_blocking && xEventLoopCurrent())
-      m_reschedule = true;
-    else
-      waker().wake();
+    m_reschedule = true;
+    if (!m_blocking || !xEventLoopCurrent()) waker().wake();
+  }
+
+  /// Check before a side effect. Pending operations leave their credit
+  /// available for another branch in the same turn.
+  bool has_budget() const {
+    if (m_remaining) return true;
+    reschedule();
+    return false;
+  }
+
+  bool consume_budget() const {
+    if (!has_budget()) return false;
+    --m_remaining;
+    return true;
+  }
+
+  unsigned remaining_budget() const {
+    return m_remaining;
+  }
+
+  // Count a completed operation once, even if the underlying channel or
+  // transfer already consumed part of the turn.
+  void completed(unsigned before) const {
+    if (before && before == m_remaining) --m_remaining;
   }
 
   /** @brief Park until waker().wake() is called. */
@@ -148,7 +175,7 @@ public:
     }
 #endif
     // A task waker schedules its driver and cannot wake a blocking caller.
-    if (state.resume) throw BlockingAwaitError();
+    if (state.resume || (!state.loop && !state.waiter)) throw BlockingAwaitError();
     park_waiter();
   }
 
@@ -166,7 +193,7 @@ public:
   // An operation that still has to touch its loop (e.g. retry a syscall)
   // must check the binding even after its readiness promise has resolved.
   // A blocking caller can restore the scope and retry. A scheduled task
-  // stays on its executor and cannot make that transition.
+  // cannot choose the loop for its next poll, so fail on a mismatch.
   bool require_loop(xEventLoop owner) const {
     if (owner == xEventLoopCurrent()) return true;
     if (!m_blocking) throw std::logic_error("operation requires its owning event loop");
@@ -179,9 +206,23 @@ private:
   template <class T> friend class PromiseAwaiter;
   template <class T> friend class JoinSet;
   template <class Node> friend class _::LoopBoundNode;
+  template <class T> friend class _::JoinWait;
   friend class _::RacePoll;
   friend class _::StreamBudget;
+  friend struct _::WaitRelay;
+  template <class T, class Output> friend struct _::SpawnState;
   void park_waiter() const;
+
+  void pending_on(const _::LoopState &owner) const {
+    m_loop_pending = true;
+    if (owner.is_owner() && !owner.is_current_loop()) m_undriven = true;
+  }
+
+  struct Route {
+    virtual PromiseWaker install() = 0;
+  };
+  mutable Route   *m_route     = nullptr;
+  mutable unsigned m_remaining = 128;
 
   // Only a blocking await checks this flag. A task can yield to a caller
   // that drives several loops. A race needs just one runnable branch.
@@ -204,6 +245,7 @@ private:
 
 inline void PromiseContext::park_waiter() const {
   m_stream_turn = 0;
+  m_remaining   = 128;
   using State   = _::WakeState;
   auto *s       = waker().state();
 #if XPP_FIBER
@@ -214,10 +256,12 @@ inline void PromiseContext::park_waiter() const {
     while (m_reschedule ||
            s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified) {
       m_reschedule = false;
-      if (s->loop.as_deref()->stopping()) throw TaskCancelled();
+      if (s->aborted.load(std::memory_order_acquire) || s->loop.as_deref()->stopping())
+        throw TaskCancelled();
       s->parked = true;
       xFiberSwitch(s->resumer);
-      if (s->loop.as_deref()->stopping()) throw TaskCancelled();
+      if (s->aborted.load(std::memory_order_acquire) || s->loop.as_deref()->stopping())
+        throw TaskCancelled();
     }
     return;
   }
@@ -235,7 +279,7 @@ inline void PromiseContext::park_waiter() const {
     }
     // A loop-bound result needs a dispatch. Only give an independent
     // producer a short handoff when this loop has no work or deadline.
-    if (!m_loop_pending && xEventLoopNextTimeout(xEventLoopCurrent()) < 0) {
+    if (!m_loop_pending && !loop->shared() && xEventLoopNextTimeout(xEventLoopCurrent()) < 0) {
       constexpr int handoff_checks = 256;
       for (int i = 0; i < handoff_checks; ++i) {
         if (s->notification.load(std::memory_order_relaxed) == State::Notified) break;
@@ -252,6 +296,7 @@ inline void PromiseContext::park_waiter() const {
     }
     s->notification.exchange(State::Idle, std::memory_order_acq_rel);
   } else {
+    m_reschedule = false;
     sys::_::Lock lock(s->waiter->mutex);
     while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified)
       s->waiter->changed.wait(lock);

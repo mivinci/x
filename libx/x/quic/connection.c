@@ -237,7 +237,7 @@ const char *xQuicConnAlpn(xQuicConn c) {
 }
 
 size_t xQuicConnBuffered(xQuicConn c) {
-  return c ? c->buffered : 0;
+  return c ? xAtomicLoad(&c->buffered, xAtomicRelaxed) : 0;
 }
 
 /* A short UDP write is never a partially delivered QUIC packet. Preserve

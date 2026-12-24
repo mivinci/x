@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`command.h` provides an asynchronous command executor that spawns child processes over `xEventLoop` with stdout/stderr capture, streaming, or discard modes. It uses `fork()` + `execvp()` with independent process groups for clean timeout/cancellation via `killpg()`. Child exit detection is done through `SIGCHLD` delivered via `xEventLoopSignalWatch()`.
+`command.h` provides an asynchronous command executor that spawns child processes over `xEventLoop` with stdout/stderr capture, streaming, or discard modes. On POSIX it uses `fork()` and `execvp()` with independent process groups for timeout and cancellation. Each child's event loop watches for exit and collects the status with `waitpid()`.
 
 ## Design Philosophy
 
@@ -24,16 +24,17 @@ graph TD
     EXEC -->|"fork() + execvp()"| CHILD["Child Process"]
 
     subgraph "Event Loop"
-        EXEC -->|"SIGCHLD watch"| SIGCHLD["Signal Watch"]
+        EXEC -->|"child PID"| EXIT["Exit Watch"]
         EXEC -->|"stdout/stderr fd"| IOWATCH["I/O Watch"]
         EXEC -->|"timeout_ms"| TIMER["Timer Watch"]
     end
 
-    CHILD -->|"exit"| SIGCHLD
+    CHILD -->|"exit"| EXIT
     CHILD -->|"stdout/stderr data"| IOWATCH
     TIMER -->|"timeout fired"| EXEC
 
-    SIGCHLD -->|"on_done"| APP
+    EXIT -->|"exit status"| EXEC
+    EXEC -->|"on_done after output EOF"| APP
     IOWATCH -->|"on_stdout / on_stderr"| APP
 
     style APP fill:#4a90d9,color:#fff
@@ -88,13 +89,14 @@ graph TD
 
 | Function | Signature | Description | Thread Safety |
 | --- | --- | --- | --- |
-| `xCommandExecutorCreate` | `xCommandExecutor xCommandExecutorCreate(xEventLoop loop)` | Create a command executor bound to the given event loop. Registers a SIGCHLD watch. | Not thread-safe |
+| `xCommandExecutorCreate` | `xCommandExecutor xCommandExecutorCreate(xEventLoop loop)` | Create a command executor bound to the given event loop. | Not thread-safe |
 | `xCommandExecutorDestroy` | `void xCommandExecutorDestroy(xCommandExecutor exec)` | Destroy an executor. If running, kills the child process group (SIGKILL) and waits. NULL-safe. | Not thread-safe |
 | `xCommandExecutorSubmit` | `xErrno xCommandExecutorSubmit(xCommandExecutor exec, const xCommandConf *conf, xCommandExecutorOutputFunc on_stdout, xCommandExecutorOutputFunc on_stderr, xCommandExecutorDoneFunc on_done, void *ud)` | Submit a command for asynchronous execution. Returns `xErrno_Busy` if already running. | Not thread-safe (call from event loop thread) |
 | `xCommandExecutorCancel` | `xErrno xCommandExecutorCancel(xCommandExecutor exec)` | Cancel a running command (SIGTERM → SIGKILL after 5s). Returns `xErrno_InvalidState` if not running. | Not thread-safe |
-| `xCommandExecutorPid` | `int xCommandExecutorPid(xCommandExecutor exec)` | Return the PID of the running child, or -1 if idle. NULL-safe. | Thread-safe (atomic) |
-| `xCommandExecutorIsRunning` | `int xCommandExecutorIsRunning(xCommandExecutor exec)` | Return non-zero if a command is currently running. NULL-safe. | Thread-safe (atomic) |
-| `xCommandExecutorPtyFd` | `int xCommandExecutorPtyFd(xCommandExecutor exec)` | Return the PTY master fd, or -1 if not in PTY mode or not running. NULL-safe. | Thread-safe |
+| `xCommandExecutorPid` | `int xCommandExecutorPid(xCommandExecutor exec)` | Return the PID of the running child, or -1 if idle. NULL-safe. | Bound loop thread |
+| `xCommandExecutorIsRunning` | `int xCommandExecutorIsRunning(xCommandExecutor exec)` | Return non-zero if a command is currently running. NULL-safe. | Bound loop thread |
+| `xCommandExecutorPtyFd` | `int xCommandExecutorPtyFd(xCommandExecutor exec)` | Return the PTY master fd while a PTY command is running, otherwise -1. NULL-safe. | Bound loop thread |
+| `xCommandExecutorStdinFd` | `int xCommandExecutorStdinFd(xCommandExecutor exec)` | Borrow the pipe's write end or the PTY master, or receive -1 when unavailable. The executor closes the fd. | Bound loop thread |
 
 ## Usage Examples
 
@@ -115,21 +117,24 @@ static void on_done(xCommandExecutor exec, const xCommandResult *result, void *u
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     xCommandExecutor exec = xCommandExecutorCreate(loop);
 
     const char *argv[] = {"hello", "world", NULL};
-    xCommandConf conf = {};
+    xCommandConf conf = {0};
     conf.cmd          = "/bin/echo";
     conf.argv         = argv;
     conf.stdout_mode  = xCommandOutput_Capture;
     conf.stderr_mode  = xCommandOutput_Discard;
 
-    xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
-    xEventLoopRun(loop);
+    xErrno status = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
+    if (status == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xCommandExecutorDestroy(exec);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -151,21 +156,24 @@ static void on_done(xCommandExecutor exec, const xCommandResult *result, void *u
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     xCommandExecutor exec = xCommandExecutorCreate(loop);
 
     const char *argv[] = {"-c", "for i in 1 2 3; do echo line $i; done", NULL};
-    xCommandConf conf = {};
+    xCommandConf conf = {0};
     conf.cmd          = "/bin/sh";
     conf.argv         = argv;
     conf.stdout_mode  = xCommandOutput_Stream;
     conf.stderr_mode  = xCommandOutput_Discard;
 
-    xCommandExecutorSubmit(exec, &conf, on_stdout, NULL, on_done, loop);
-    xEventLoopRun(loop);
+    xErrno status = xCommandExecutorSubmit(exec, &conf, on_stdout, NULL, on_done, loop);
+    if (status == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xCommandExecutorDestroy(exec);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -187,22 +195,25 @@ static void on_done(xCommandExecutor exec, const xCommandResult *result, void *u
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     xCommandExecutor exec = xCommandExecutorCreate(loop);
 
     const char *argv[] = {"60", NULL};
-    xCommandConf conf = {};
+    xCommandConf conf = {0};
     conf.cmd          = "/bin/sleep";
     conf.argv         = argv;
     conf.timeout_ms   = 3000;  /* 3-second timeout */
     conf.stdout_mode  = xCommandOutput_Discard;
     conf.stderr_mode  = xCommandOutput_Discard;
 
-    xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
-    xEventLoopRun(loop);
+    xErrno status = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
+    if (status == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xCommandExecutorDestroy(exec);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -210,7 +221,6 @@ int main(void) {
 
 ```c
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 #include <x/base/command.h>
 #include <x/base/event.h>
@@ -230,29 +240,31 @@ static void on_stdout(xCommandExecutor exec, const char *data, size_t len, void 
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     xCommandExecutor exec = xCommandExecutorCreate(loop);
 
-    const char *argv[] = {NULL};
-    xCommandConf conf = {};
-    conf.cmd          = "/bin/cat";  /* cat echoes stdin to stdout */
+    const char *argv[] = {"-n", "1", NULL};
+    xCommandConf conf = {0};
+    conf.cmd          = "/usr/bin/head";  /* exit after one line */
     conf.argv         = argv;
     conf.stdout_mode  = xCommandOutput_Stream;
     conf.stderr_mode  = xCommandOutput_Discard;
     conf.input_mode   = xCommandInput_Pty;
+    conf.timeout_ms   = 3000;
 
-    xCommandExecutorSubmit(exec, &conf, on_stdout, NULL, on_done, loop);
+    xErrno status = xCommandExecutorSubmit(exec, &conf, on_stdout, NULL, on_done, loop);
 
     /* Write to the child's stdin via the PTY master fd */
     int pty_fd = xCommandExecutorPtyFd(exec);
-    if (pty_fd >= 0) {
-        write(pty_fd, "hello\n", 6);
-    }
+    if (pty_fd < 0 || write(pty_fd, "hello\n", 6) != 6) status = xErrno_SysError;
 
-    xEventLoopRun(loop);
+    if (status == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xCommandExecutorDestroy(exec);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -274,22 +286,25 @@ static void on_done(xCommandExecutor exec, const xCommandResult *result, void *u
 
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
     xCommandExecutor exec = xCommandExecutorCreate(loop);
 
     const char *envp[] = {"MY_VAR=42", NULL};
-    xCommandConf conf = {};
+    xCommandConf conf = {0};
     conf.cmd          = "/bin/pwd";
     conf.cwd          = "/tmp";
     conf.envp         = envp;
     conf.stdout_mode  = xCommandOutput_Capture;
     conf.stderr_mode  = xCommandOutput_Discard;
 
-    xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
-    xEventLoopRun(loop);
+    xErrno status = xCommandExecutorSubmit(exec, &conf, NULL, NULL, on_done, loop);
+    if (status == xErrno_Ok) xEventLoopRun(loop, X_RUN_DEFAULT);
 
     xCommandExecutorDestroy(exec);
+    xEventLoopLeave();
     xEventLoopDestroy(loop);
-    return 0;
+    return status == xErrno_Ok ? 0 : 1;
 }
 ```
 
@@ -309,15 +324,13 @@ int main(void) {
 
 - **Always set `on_done`.** The completion callback is the only way to know when a command finishes. It fires even on timeout or cancellation, so you can always clean up in one place.
 
-- **Reuse executors for sequential commands.** After `on_done` fires, the same `xCommandExecutor` can be used for the next command. There is no need to destroy and recreate it.
+- **Keep each executor on its loop.** To query or cancel a command from another worker, post the request to the owning loop with `xEventLoopPost()`. Keep the executor alive through the posted callback.
 
 - **Use `stdout_cap` / `stderr_cap` to limit memory.** Unbounded capture can exhaust memory if a command produces large output. Set a cap to prevent this.
 
 - **Use Discard mode when output is not needed.** This avoids the overhead of reading and buffering output entirely.
 
 - **Be aware of PTY line editing.** In PTY mode, the child's terminal driver may echo input and insert `\r` before `\n`. Strip `\r` if you need clean output.
-
-- **Don't call `xCommandExecutorSubmit()` from the `on_done` callback.** Although the executor is idle at that point, calling `xCommandExecutorSubmit()` inside `on_done` will start a new command immediately while the event loop is still processing I/O events from the previous one. Instead, use `xEventLoopPost()` to defer the next run.
 
 ## Comparison with Other Libraries
 
@@ -348,7 +361,7 @@ int main(void) {
 
 | Mode | Description |
 | --- | --- |
-| `xCommandInput_Pipe` | Default: stdin is inherited from the parent process (no PTY). stdout and stderr are captured/streamed separately via pipes. |
+| `xCommandInput_Pipe` | The default mode connects the child's stdin to a pipe. Use `xCommandExecutorStdinFd()` to write input. stdout and stderr have independent output modes. |
 | `xCommandInput_Pty` | Allocate a pseudo-terminal for the child. The child's stdin, stdout, and stderr are all connected to the PTY slave side. The parent reads from the PTY master fd. |
 
 **PTY mode implications:**
@@ -361,14 +374,25 @@ int main(void) {
 
 ### Process Lifecycle
 
+On POSIX, enter the executor's event loop before submitting a command. Submitting
+from outside the bound loop returns `xErrno_InvalidState`. Independent loops can
+run commands concurrently. Each loop stays active until it has collected the exit
+status and drained the output, even when both streams are discarded. The completion
+callback runs after submission returns, including for a child that exits during startup.
+
+The kqueue backend watches `EVFILT_PROC` with `NOTE_EXIT`. Linux uses a pidfd
+when available. If a watch cannot be installed, the loop checks the child's status
+on its next turn and every 10 ms thereafter. Applications retain control of
+`SIGCHLD` and should leave the executor's children for it to reap.
+
 ```mermaid
 flowchart TD
     SUBMIT["xCommandExecutorSubmit()"]
     FORK["fork() + execvp()"]
     SETPGID["setpgid() → own process group"]
     RUNNING["Command running"]
-    CHECK_SIGCHLD{"SIGCHLD received?"}
-    CHECK_EXIT{"Normal exit?"}
+    CHECK_CHILD{"Child exited?"}
+    CHECK_EXIT{"Output drained?"}
     DONE["on_done(result)"]
     TIMEOUT{"Timeout expired?"}
     CANCEL{"xCommandExecutorCancel()?"}
@@ -379,19 +403,19 @@ flowchart TD
     SUBMIT --> FORK
     FORK --> SETPGID
     SETPGID --> RUNNING
-    RUNNING --> CHECK_SIGCHLD
-    CHECK_SIGCHLD -->|Yes| CHECK_EXIT
+    RUNNING --> CHECK_CHILD
+    CHECK_CHILD -->|Yes| CHECK_EXIT
     CHECK_EXIT -->|Yes| DONE
     CHECK_EXIT -->|No| RUNNING
-    CHECK_SIGCHLD -->|No| TIMEOUT
+    CHECK_CHILD -->|No| TIMEOUT
     TIMEOUT -->|No| CANCEL
     CANCEL -->|No| RUNNING
     TIMEOUT -->|Yes| SIGTERM
     CANCEL -->|Yes| SIGTERM
     SIGTERM --> GRACE
-    GRACE --> CHECK_EXIT
+    GRACE -->|"exited"| CHECK_EXIT
     GRACE -->|"still alive"| SIGKILL
-    SIGKILL --> DONE
+    SIGKILL --> CHECK_CHILD
 
     style SUBMIT fill:#4a90d9,color:#fff
     style DONE fill:#50b86c,color:#fff
@@ -400,4 +424,7 @@ flowchart TD
 
 ### Sequential Execution
 
-An `xCommandExecutor` can only run one command at a time. Calling `xCommandExecutorSubmit()` while a command is running returns `xErrno_Busy`. After `on_done` fires, the executor can be reused for a new command — there is no need to destroy and recreate it.
+Calling `xCommandExecutorSubmit()` while a command is running returns `xErrno_Busy`.
+The executor enters the idle state before invoking `on_done`. The callback may
+submit the next command or destroy the executor. Copy any captured output you
+need first. Reusing or destroying the executor releases the previous buffers.

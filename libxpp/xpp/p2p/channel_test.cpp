@@ -19,6 +19,7 @@
 #include <xpp/promise_node.h>
 #include <xpp/result.h>
 #include <xpp/stream.h>
+#include <xpp/timer.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -132,6 +133,15 @@ class ChannelTest : public testing::Test {
 protected:
   EventLoop loop;
   WaitScope scope{loop};
+
+  bool wait_for_inbox_close(const DataChannel &receiver) {
+    // send() only confirms local SCTP admission. Reading before the receiver
+    // handles the last message can free the very slot being tested.
+    Timer deadline(10000, 0, [] {});
+    while (receiver.is_open() && deadline.is_active())
+      loop.run(RunMode::Once);
+    return !receiver.is_open();
+  }
 };
 
 TEST_F(ChannelTest, ZeroTimeoutCancellationPreservesNextMessage) {
@@ -217,6 +227,7 @@ TEST_F(ChannelTest, SlowConsumerDrainsBoundedInboxBeforeQueueFullAndEof) {
   ASSERT_TRUE(finish(pair.local().send(Message::text("one"))));
   ASSERT_TRUE(finish(pair.local().send(Message::text("two"))));
   ASSERT_TRUE(finish(pair.local().send(Message::text("three"))));
+  ASSERT_TRUE(wait_for_inbox_close(pair.remote()));
 
   EXPECT_EQ(expect_ok_message(messages).data().to_string().unwrap(), "one");
   EXPECT_EQ(expect_ok_message(messages).data().to_string().unwrap(), "two");
@@ -233,6 +244,7 @@ TEST_F(ChannelTest, ByteBoundedInboxDrainsAcceptedMessageBeforeOverload) {
 
   ASSERT_TRUE(finish(pair.local().send(Message::binary(Bytes::from("abc")))));
   ASSERT_TRUE(finish(pair.local().send(Message::binary(Bytes::from("def")))));
+  ASSERT_TRUE(wait_for_inbox_close(pair.remote()));
   EXPECT_EQ(expect_ok_message(messages).data(), Bytes::from("abc"));
   EXPECT_EQ(expect_error(messages), Error::QueueFull);
   expect_eof(messages);

@@ -50,7 +50,9 @@ Promise<void> exercise_shutdown() {
     return std::move(reply.first);
   });
 
-  auto    done = spawn(http::serve(std::move(listener), std::move(router), std::move(stop.first)));
+  auto    done = spawn_local([&] {
+                return http::serve(std::move(listener), std::move(router), std::move(stop.first));
+              }).join();
   Options options;
   options.max_reconnects = 0;
   auto events            = subscribe(http::test::url_for(port, "/events"), options);

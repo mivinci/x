@@ -40,6 +40,7 @@
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/promise_allocator.h>
+#include <xpp/task/state.h>
 
 #if XPP_FIBER
 #include <x/base/event.h>
@@ -56,13 +57,20 @@ namespace _ {
 namespace fiber {
 
 struct Context : LoopTask {
-  explicit Context(const LoopRef &loop) : waker(Arc<WakeState>::make(loop, &on_wake, this)) {
+  explicit Context(const LoopRef &loop)
+      : waker(Arc<WakeState>::make(loop, &on_wake, this)), bindings(TaskContext::snapshot()) {
     cancel = &on_cancel;
+  }
+
+  ~Context() {
+    if (task) task.as_deref()->release_fiber(entry);
   }
 
   // Always switch back to the actual resumer. A nested fiber's creator
   // may have parked, or even finished, since the previous switch.
   void resume() {
+    auto        snapshot = bindings;
+    TaskContext context(task.as_deref(), snapshot);
     auto *previous  = current_waker();
     current_waker() = &waker;
     waker->resumer  = xFiberCurrent() ? xFiberCurrent() : xFiberMain();
@@ -96,6 +104,9 @@ struct Context : LoopTask {
 
   void (*destroy)(Context *);
   Arc<WakeState> waker;
+  Bindings        bindings;
+  Option<TaskRef> task;
+  FiberEntry      entry;
 };
 
 } // namespace fiber
@@ -126,7 +137,7 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
 
   const auto &loop = _::LoopState::get(EventLoop::current());
   auto        pair = _::manual_promise<T>(&loop);
-  if (loop->stopping()) {
+  if (loop->closed()) {
     pair.second.reject(std::make_exception_ptr(ExecutorClosed()));
     return std::move(pair.first);
   }
@@ -155,10 +166,21 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
 
   Own<State, _::PromiseNodeAllocator> state(
     _::promise::allocate<State>(nullptr, loop, std::forward<Func>(func), std::move(pair.second)));
+  // Materializing a standalone parent's task tree can allocate. Do this
+  // before taking ownership of the native stack.
+  auto *parent        = _::TaskContext::task();
   state->waker->fiber = xFiberCreate(stack_size, &State::trampoline, state.get());
   if (!state->waker->fiber) {
     state->resolver.reject(std::make_exception_ptr(std::runtime_error("xFiberCreate failed")));
     return std::move(pair.first);
+  }
+  if (parent) {
+    if (!parent->track_fiber(state->entry, state->waker)) {
+      xFiberDestroy(state->waker->fiber);
+      state->resolver.reject(std::make_exception_ptr(_::CancelledJoin()));
+      return std::move(pair.first);
+    }
+    state->task = parent->ref();
   }
   loop->track_fiber(state.get());
   state.release()->resume();

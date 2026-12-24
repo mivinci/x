@@ -187,7 +187,7 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
     if (!src || src->deleted) continue;
 
     xEventMask mask = 0;
-    if (kevents[i].filter == EVFILT_READ) mask |= xEvent_Read;
+    if (kevents[i].filter == EVFILT_READ || kevents[i].filter == EVFILT_PROC) mask |= xEvent_Read;
     if (kevents[i].filter == EVFILT_WRITE) mask |= xEvent_Write;
 
     XDEBUGL1("kq: fd=%d %s%s src=%p", src->fd, (mask & xEvent_Read) ? "R" : "",
@@ -215,6 +215,20 @@ static int kq_fd(struct xEventLoop_ *loop) {
   return ((struct xEventLoopKqueue_ *)loop)->kqfd;
 }
 
+xEventSource kq_watch_child(xEventLoop handle, int pid, xEventFunc fn, void *arg) {
+  struct xEventLoopKqueue_ *loop = handle;
+  if (loop_closing(&loop->base)) return NULL;
+  struct xEventSource_ *src = source_array_add(&loop->base.sources, -1, xEvent_Read, fn, arg);
+  if (!src) return NULL;
+  src->process_id = pid;
+  if (kq_change(loop->kqfd, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, src) < 0) {
+    source_array_remove(&loop->base.sources, src);
+    return NULL;
+  }
+  loop->base.active_handles++;
+  return src;
+}
+
 static xErrno kq_add(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
 
@@ -238,9 +252,12 @@ static xErrno kq_mod(struct xEventLoop_ *loop, struct xEventSource_ *src, xEvent
 static xErrno kq_del(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
 
-  /* Remove all filters */
-  kq_change(kl->kqfd, src->fd, EVFILT_READ, EV_DELETE, 0, NULL);
-  kq_change(kl->kqfd, src->fd, EVFILT_WRITE, EV_DELETE, 0, NULL);
+  if (src->process_id) {
+    kq_change(kl->kqfd, src->process_id, EVFILT_PROC, EV_DELETE, 0, NULL);
+  } else {
+    kq_change(kl->kqfd, src->fd, EVFILT_READ, EV_DELETE, 0, NULL);
+    kq_change(kl->kqfd, src->fd, EVFILT_WRITE, EV_DELETE, 0, NULL);
+  }
 
   source_array_remove(&loop->sources, src);
   return xErrno_Ok;

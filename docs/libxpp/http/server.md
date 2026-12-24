@@ -2,13 +2,13 @@
 
 [← HTTP](./)
 
-`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and a `Router`. It returns a single `xpp::Promise<xpp::http::Result<void>>` for the service lifetime. Both HTTP/1.1 and cleartext HTTP/2 use the listener's event loop. The snippets use `#include <xpp/http/server.h>` and `#include <utility>`.
+`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and returns one `xpp::Promise<xpp::http::Result<void>>` for the service lifetime. Pass a `Router` to serve HTTP/1.1 and cleartext HTTP/2 on the listener's loop. Pass a router factory to use [all runtime workers](#running-on-a-runtime), or supply a set of executors to [choose the workers](#one-port-on-several-workers). The snippets use `#include <xpp/http/server.h>` and `#include <utility>`.
 
 ## Starting a service
 
 Bind on the loop that will run the server. The C++ listener serves plain TCP over IPv4. An IPv4 literal binds immediately. A hostname requires a lookup first. Port zero asks the kernel to choose a port, which you can read from `listener.local_addr().unwrap().port()` before moving the listener. The kernel can queue connections while the listener is paused.
 
-For HTTPS and secure WebSockets, use [`ServerBuilder::tls`](#server-handle-api). A router can serve ordinary HTTP requests, [WebSocket upgrades](websocket.md) and [server-sent events](sse.md) on the same port.
+For HTTPS and secure WebSockets, use `ServeOptions::tls` with the worker overload or [`ServerBuilder::tls`](#server-handle-api) with the handle API. A router can serve ordinary HTTP requests, [WebSocket upgrades](websocket.md) and [server-sent events](sse.md) on the same port.
 
 The following functions serve one route until cancellation. They convert a bind failure from `io::Error` to `xpp::http::Error` at the boundary so callers have one result type.
 
@@ -65,34 +65,82 @@ Dropping the service promise directly closes its listener and connections. This 
 
 ## Running on a Runtime
 
-With `#include <xpp/executor.h>`, submit the **factory** to an executor. This runs both versions of `run_server` on the selected loop. The following C++11 example takes an application-owned stop signal, such as the first half of `xpp::async<void>()`. It uses the three-argument overload to drain the service.
+Use `runtime.block_on` to bind and serve on the same loop. Passing a router factory selects the workers of the runtime driving the listener. Each worker calls the factory once and owns its router. In this C++11 example another thread holds a copy of the cancellation token and can call `stop.cancel()` to drain the server.
 
 ```cpp
-xpp::http::Result<void> run_until_stopped(xpp::Promise<void> stop) {
+#include <utility>
+#include <xpp/http/server.h>
+
+xpp::http::Result<void> run_until_stopped(xpp::sync::CancellationToken stop) {
     xpp::Runtime runtime(2);
-    auto owner = runtime.executor();
-    auto task = owner.spawn([&stop]() -> xpp::Promise<xpp::http::Result<void>> {
+    return runtime.block_on([stop] {
         return xpp::net::TcpListener::bind("127.0.0.1:8080").then(
-            [&stop](xpp::io::Result<xpp::net::TcpListener> bound)
+            [stop](xpp::io::Result<xpp::net::TcpListener> bound)
                 -> xpp::Promise<xpp::http::Result<void>> {
                 if (bound.is_err()) {
                     auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
                     return xpp::resolve(xpp::http::Result<void>(
                         xpp::err, xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg))));
                 }
-                auto app = xpp::http::Router().route("/", [](xpp::http::Request) {
-                    return xpp::http::Response::ok("ready");
-                });
-                return xpp::http::serve(std::move(bound).unwrap(), std::move(app), std::move(stop));
+                xpp::http::ServeOptions options;
+                options.shutdown = stop.cancelled();
+                return xpp::http::serve(std::move(bound).unwrap(), [] {
+                    return xpp::http::Router().route("/", [](xpp::http::Request) {
+                        return xpp::http::Response::ok("ready");
+                    });
+                }, std::move(options));
             });
     });
-    return task.join().await();
 }
 ```
 
-Call this function from a synchronous thread and resolve the signal from another thread. Each listener, its connections and its handlers stay on one loop. A handler can submit independent work to another executor and return its `join()` promise. Keep borrowed buffers and loop-bound resources on their owner.
+On a caller-driven runtime or standalone event loop the factory runs once. Passing a constructed `Router` keeps the listener, connections and handlers on the listener's loop. To control a service from a handle, use `owner.spawn(run_server)` on a selected executor. Calling `abort()` requests termination and `join()` waits for cleanup. An independent service keeps running when you drop its handle.
 
-Dropping the result of `xpp::spawn` or a `JoinHandle` detaches its task. Keep the handle from `owner.spawn(run_server)` to request cancellation with `abort()`. Aborting a pending service or shutting down its runtime reports `xpp::TaskCancelled` to a waiting joiner. This includes a runtime stop after the listener has bound but before `serve` is first polled. See [Executors and tasks](../promise/executor.md).
+## One port on several workers
+
+This C++11 function runs on a synchronous thread. It accepts connections on one loop and gives each new socket to one of four workers. The worker registers the socket, performs the TLS handshake and runs the router. Each keep-alive connection, including all its HTTP/2 streams, stays on the chosen worker. The factory builds a separate router on each worker, so a handler may own loop-local state.
+
+```cpp
+#include <cstdio>
+#include <utility>
+
+#include <xpp/event.h>
+#include <xpp/executor.h>
+#include <xpp/http/server.h>
+
+int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
+    xpp::EventLoop loop;
+    if (!loop) return 1;
+    xpp::WaitScope scope(loop);
+    auto bound = xpp::net::TcpListener::bind("127.0.0.1:0").await();
+    if (bound.is_err()) return 1;
+    auto listener = std::move(bound).unwrap();
+    auto port = listener.local_addr().unwrap().port();
+
+    xpp::Runtime runtime(4);
+    xpp::http::ServeOptions options;
+    options.tls = xpp::net::TlsConfig::server(cert, key).with_skip_verify(true);
+    options.shutdown = std::move(stop);
+    options.on_ready = [port] {
+        std::printf("Listening on https://127.0.0.1:%u\n", static_cast<unsigned>(port));
+        std::fflush(stdout);
+    };
+    auto service = xpp::http::serve(std::move(listener), runtime.executors(), [] {
+        return xpp::http::Router().route("/", [](xpp::http::Request) {
+            return xpp::http::Response::ok("ready");
+        });
+    }, std::move(options));
+    return service.await().is_ok() ? 0 : 1;
+}
+```
+
+The server above accepts clients without client certificates. Clients still verify the server certificate. For mutual TLS configure a client CA and keep verification enabled. Omit `options.tls` for cleartext HTTP. For QUIC over UDP use the [HTTP/3 handle API](#http3).
+
+The explicit executor list can select a subset of workers or a separate pool. Bind and poll the service on the same loop, which can itself be a selected worker. The service invokes the factory copies concurrently. Protect shared mutable captures or exchange messages over a channel.
+
+The listener reserves space in a worker queue before accepting a connection. It rotates among available workers and pauses when every queue is full. The first free slot lets it resume accepting from the kernel backlog. `queue_capacity` defaults to 64 pending sockets per worker and must be positive. Established connections and HTTP/2 streams use separate resources. `idle_timeout_ms` defaults to 60,000 and must fit in an `int`. Zero selects the underlying server default.
+
+The optional `on_ready` callback runs once on the listener loop after every worker has initialized its router and TLS context. A shutdown signal ready on the first poll skips startup. A worker setup failure or an exception from the factory or callback closes the listener and joins the workers before reporting the error. Resolving `shutdown` releases the port, lets workers take queued sockets and [drains admitted requests](#graceful-shutdown). Aborting a service task also waits for request cleanup when you join it. Other services sharing the runtime can continue running.
 
 ## Routes and path parameters
 
@@ -153,12 +201,12 @@ Dropping the reader after an early reply lets the server discard the remaining u
 
 ## Streaming responses
 
-Return a response containing a channel-backed body. The [two producer examples](body.md#streaming-response-bodies) define `make_stream()` for C++11 and C++20. Register either with the same route.
+Return a response containing a channel-backed body. The [two producer examples](body.md#streaming-response-bodies) define `make_stream(group)` for C++11 and C++20. Register either with the same route.
 
 ```cpp
 xpp::http::Router router;
-router.route("GET /stream", [](xpp::http::Request) {
-    return xpp::http::Response::ok(make_stream());
+router.route("GET /stream", [](xpp::http::Request request) {
+    return xpp::http::Response::ok(make_stream(request.scope()));
 });
 ```
 
@@ -226,13 +274,19 @@ Register the layer with `app.layer(count_ok(count))` before dispatching. A neste
 
 ## Handler execution
 
-Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Handlers run as independent `xpp::spawn` tasks. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
+Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Each request gets its own [task group](../promise/structured.md#joining-a-subtree) on the server loop. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
 
-The server answers 500 if a handler returns `Err` or if a handler or middleware throws before producing a response. This includes exceptions raised after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
+Call `request.scope()` in the server handler to obtain the request's `xpp::task::Scope`. Submit owned computation with `group.spawn(fn, input)` and loop-bound work with `group.spawn_local(fn, input)`. Capture the group by value for later submissions by children. A client-built request or an unrelated task calling `request.scope()` raises `std::logic_error`.
+
+With `http::serve`, a disconnect cancels the request subtree. A [Server handle](#server-handle-api) lets a started handler finish and discards its reply after a disconnect. An independent `xpp::spawn` has its own lifetime. Dropping a scoped child's handle or calling `detach()` keeps it in the request group.
+
+The server waits for a handler's children before sending a buffered response. A streaming response can send chunks while its producer runs. An unhandled child exception stops that request's group. Before the first write the server can answer 500. After it, the server aborts that HTTP/1 connection or the affected HTTP/2 or HTTP/3 stream. Other request groups keep running.
+
+A handler returning `Err` or a handler or middleware throwing before producing a response also leads to a 500 response. This includes exceptions raised after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
 
 ## Server handle API
 
-Use `xpp::http::Server::builder()` for an explicit server handle or a custom idle timeout. Create it under an active `xpp::WaitScope`.
+Use `xpp::http::Server::builder()` for an explicit server handle. Create it under an active `xpp::WaitScope`.
 
 ```cpp
 auto server = xpp::http::Server::builder()

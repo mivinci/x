@@ -7,8 +7,8 @@
  *
  * Spawns child processes with stdout/stderr capture, streaming, or
  * discard modes. Uses fork() + execvp() with independent process groups
- * for clean timeout/cancellation via killpg(). Child exit detection is
- * done through SIGCHLD delivered via xSignal().
+ * for clean timeout/cancellation via killpg(). Each child has an
+ * independent exit watch on the executor's event loop.
  *
  * ── Output modes ──────────────────────────────────────────────────
  *
@@ -18,7 +18,7 @@
  *
  * ── Input modes ───────────────────────────────────────────────────
  *
- *   xCommandInput_Pipe  — default: stdin is inherited from parent
+ *   xCommandInput_Pipe  — write to the child's stdin via xCommandExecutorStdinFd()
  *   xCommandInput_Pty   — allocate a pseudo-terminal for the child;
  *                      stdout/stderr are merged into the PTY master,
  *                      and the child gets a proper terminal. This is
@@ -62,7 +62,7 @@ XDEF_ENUM(xCommandOutputMode){
 /* ───────────────────── Input mode ───────────────────── */
 
 XDEF_ENUM(xCommandInputMode){
-  xCommandInput_Pipe, /**< Default: inherit parent stdin (no PTY)   */
+  xCommandInput_Pipe, /**< Connect the child's stdin to a pipe (default) */
   xCommandInput_Pty,  /**< Allocate a pseudo-terminal for the child */
 };
 
@@ -121,6 +121,9 @@ typedef void (*xCommandExecutorOutputFunc)(xCommandExecutor exec, const char *da
 /**
  * @brief Completion callback.
  *
+ * The executor is idle when this callback starts. Copy any captured output
+ * you need before submitting another command or destroying the executor.
+ *
  * @param exec   The executor handle.
  * @param result Pointer to the result (valid only inside this callback).
  * @param ud     User-provided argument.
@@ -133,7 +136,8 @@ typedef void (*xCommandExecutorDoneFunc)(xCommandExecutor exec, const xCommandRe
 /**
  * @brief Create a command executor bound to the given event loop.
  *
- * Registers a SIGCHLD watch on the event loop for child exit detection.
+ * Use the executor on its loop thread, including queries and cancellation.
+ * Independent loops can drive separate executors concurrently.
  *
  * @param loop  Event loop (must not be NULL).
  * @return      A new executor, or NULL on failure.
@@ -156,10 +160,14 @@ XCAPI(void) xCommandExecutorDestroy(xCommandExecutor exec);
  * @brief Submit a command for asynchronous execution.
  *
  * Spawns the child process and returns immediately. The result is
- * delivered via the @p on_done callback on the event loop thread.
+ * delivered via the @p on_done callback on the event loop thread after
+ * submission returns.
  *
  * An executor can only run one command at a time. Call this again
  * only after the previous on_done has fired.
+ *
+ * On POSIX, submit on the bound loop. The application retains control of
+ * its SIGCHLD handler and leaves this child's exit status to the executor.
  *
  * @param exec      Executor handle (must not be NULL).
  * @param conf      Command configuration (must not be NULL, cmd must be set).

@@ -31,6 +31,7 @@
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/dns.h>
+#include <xpp/net/socket.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
@@ -56,8 +57,9 @@ namespace net {
 /**
  * @brief RAII async TCP connection.
  *
- * Wraps xTcpConn. I/O via AsyncFd (non-blocking, event-driven).
- * Destructor closes the connection.
+ * The connection can move between workers. One loop owns the registration
+ * and TLS driver. Each direction permits one pending operation. The caller
+ * keeps its buffer alive until completion or cancellation.
  */
 class TcpStream {
 public:
@@ -87,130 +89,113 @@ public:
 
   /** @brief Read from the active transport, waiting for readiness on EAGAIN. */
   Promise<io::Result<size_t>> read(void *buf, size_t len) {
-    auto conn = connection();
-    return m_async.perform(xEvent_Read, buf, len, [conn](int, void *data, size_t size) {
-      return io::_::fd_result(xTcpConnRecv(conn, data, size));
-    });
+    return m_async.tcp_io(xEvent_Read, buf, nullptr, len);
   }
 
-  /** @brief Write through the active transport, waiting for readiness on EAGAIN. */
+  /** @brief Write a prefix and report the bytes accepted by the transport. */
   Promise<io::Result<size_t>> write(const void *buf, size_t len) {
-    auto conn = connection();
-    return m_async.perform(xEvent_Write, buf, len, [conn](int, const void *data, size_t size) {
-      return io::_::fd_result(xTcpConnSend(conn, static_cast<const char *>(data), size));
-    });
+    return m_async.tcp_io(xEvent_Write, nullptr, buf, len);
   }
 
-  /** @brief Synchronous non-blocking read. Returns -1 with errno=EAGAIN if no data. */
+  /** @brief Direct nonblocking read. TLS requires the owner loop. */
   ssize_t try_read(void *buf, size_t len) {
-    auto conn = connection();
-    if (!conn) {
-      errno = EBADF;
-      return -1;
-    }
-    return xTcpConnRecv(conn, buf, len);
+    return m_async.try_tcp(xEvent_Read, buf, nullptr, len);
   }
 
-  /** @brief Synchronous non-blocking write. Returns -1 with errno=EAGAIN if buffer full. */
+  /** @brief Direct nonblocking write. TLS requires the owner loop. */
   ssize_t try_write(const void *buf, size_t len) {
-    auto conn = connection();
-    if (!conn) {
-      errno = EBADF;
-      return -1;
-    }
-    return xTcpConnSend(conn, static_cast<const char *>(buf), len);
+    return m_async.try_tcp(xEvent_Write, nullptr, buf, len);
   }
 
-  /** @brief Wait for readability (forward to AsyncFd). */
+  /** @brief Wait for readability. */
   Promise<io::Result<void>> readable() {
     return m_async.readable();
   }
 
-  /** @brief Wait for writability (forward to AsyncFd). */
+  /** @brief Wait for writability. */
   Promise<io::Result<void>> writable() {
     return m_async.writable();
   }
 
   /** @brief Peek at plain TCP bytes. TLS transports have no peek operation. */
   Promise<io::Result<size_t>> peek(void *buf, size_t len) {
-    auto conn = connection();
-    return m_async.perform(xEvent_Read, buf, len, [conn](int fd, void *data, size_t size) {
-      auto *transport = xTcpConnTransport(conn);
-      if (transport && transport->handshake)
-        return io::Result<size_t>(err, io::Error::from_errno(EOPNOTSUPP));
+    bool encrypted = state() && state()->tls;
+    return m_async.perform(xEvent_Read, buf, len, [encrypted](int fd, void *data, size_t size) {
+      if (encrypted) return io::Result<size_t>(err, io::Error::from_errno(EOPNOTSUPP));
       return io::_::fd_result(::recv(fd, data, size, MSG_PEEK));
     });
   }
 
   /** @brief Get and clear the pending socket error (SO_ERROR). Returns 0 if no error. */
   int take_error() {
-    if (m_async.is_closed()) return -1;
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return -1;
     int       err = 0;
     socklen_t len = sizeof(err);
-    getsockopt(m_async.fd(), SOL_SOCKET, SO_ERROR, &err, &len);
+    getsockopt(lease.fd(), SOL_SOCKET, SO_ERROR, &err, &len);
     return err;
   }
 
   /** @brief Get TCP_NODELAY. */
   io::Result<bool> nodelay() const {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int       val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(m_async.fd(), IPPROTO_TCP, TCP_NODELAY, &val, &len) != 0)
+    if (getsockopt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, &len) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, val != 0);
   }
 
   /** @brief Set TCP_NODELAY. Returns Ok(true) on success. */
   io::Result<bool> set_nodelay(bool enable) {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int val = enable ? 1 : 0;
-    if (setsockopt(m_async.fd(), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) != 0)
+    if (setsockopt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
 
   /** @brief Get IP_TTL. */
   io::Result<uint32_t> ttl() const {
-    if (m_async.is_closed())
-      return io::Result<uint32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<uint32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     uint32_t  val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(m_async.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
+    if (getsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
       return io::Result<uint32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<uint32_t>(xpp::ok, val);
   }
 
   /** @brief Set IP_TTL. Returns Ok(true) on success. */
   io::Result<bool> set_ttl(uint32_t ttl) {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
-    if (setsockopt(m_async.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    if (setsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
 
   /** @brief Get SO_LINGER seconds, or -1 if disabled. */
   io::Result<int32_t> linger() const {
-    if (m_async.is_closed())
-      return io::Result<int32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<int32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     struct linger lng = {};
     socklen_t     len = sizeof(lng);
-    if (getsockopt(m_async.fd(), SOL_SOCKET, SO_LINGER, &lng, &len) != 0)
+    if (getsockopt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, &len) != 0)
       return io::Result<int32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<int32_t>(xpp::ok, lng.l_onoff ? lng.l_linger : -1);
   }
 
   /** @brief Set SO_LINGER seconds. Pass -1 to disable. */
   io::Result<bool> set_linger(int32_t seconds) {
-    if (m_async.is_closed())
-      return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     struct linger lng;
     lng.l_onoff  = seconds >= 0 ? 1 : 0;
     lng.l_linger = seconds >= 0 ? seconds : 0;
-    if (setsockopt(m_async.fd(), SOL_SOCKET, SO_LINGER, &lng, sizeof(lng)) != 0)
+    if (setsockopt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, sizeof(lng)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -229,28 +214,26 @@ public:
 
   /** @brief Get peer address. */
   Option<SocketAddr> peer_addr() const {
-    if (!is_open()) return none;
-    return peername(m_async.fd());
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return none;
+    return peername(lease.fd());
   }
 
   /** @brief Get local address. */
   Option<SocketAddr> local_addr() const {
-    if (!is_open()) return none;
-    return sockname(m_async.fd());
+    _::OwnedSocket::Lease lease(m_async);
+    if (!lease) return none;
+    return sockname(lease.fd());
   }
 
 private:
   friend class TcpListener;
   friend struct io::_::LengthDelimited;
 
-  io::AsyncFd m_async{-1};
+  _::OwnedSocket m_async;
 
-  io::_::AsyncFdState *state() const {
-    return m_async.m_state ? m_async.m_state.get() : nullptr;
-  }
-
-  xTcpConn connection() const {
-    return is_open() ? state()->resource() : nullptr;
+  _::SocketState *state() const {
+    return m_async.state();
   }
 
   static Promise<io::Result<TcpStream>> connect_host(const char *host, uint16_t port,
@@ -258,13 +241,12 @@ private:
 
   static io::Result<TcpStream> adopt(xTcpConn conn) {
     TcpStream stream(conn);
-    auto      rc = stream.m_async.m_state->registration_error;
+    auto      rc = stream.state()->registration_error;
     if (rc != xErrno_Ok) return err(io::Error::from_xerrno(rc));
     return ok(std::move(stream));
   }
 
-  explicit TcpStream(xTcpConn conn)
-      : m_async(xTcpConnSocket(conn), io::_::AsyncFdState::SocketOwner(conn, {xTcpConnClose})) {}
+  explicit TcpStream(xTcpConn conn) : m_async(conn) {}
 };
 
 /* ── TcpListener ──────────────────────────────────────────────────── */
@@ -508,7 +490,7 @@ inline Stream<io::Result<std::pair<TcpStream, SocketAddr>>> incoming(TcpListener
       auto result = pending->poll(cx);
       if (!result) return none;
       pending.reset();
-      budget.consumed();
+      budget.consumed(cx);
       if (result.unwrap().is_err()) {
         listener = TcpListener();
         finished = true;

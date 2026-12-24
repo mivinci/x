@@ -205,10 +205,8 @@ XDEF_STRUCT(xHttpServer_) {
   xHttpDrainedFunc on_drained;
   void            *drain_arg;
 
-  /* TLS listening socket (separate port) */
-  xSocket tls_listen_sock; /**< TLS listening socket              */
-  int     tls_listen_fd;   /**< TLS listening socket fd (raw)     */
-  xTlsCtx tls_ctx;         /**< TLS context from xTlsCtxCreate()  */
+  xTcpListener tls_listener; /**< Optional HTTPS port alongside plain HTTP. */
+  xTlsCtx      tls_ctx;      /**< Owned by this loop, including handed-off connections. */
 #ifdef X_HAS_HTTP3
   xQuicEndpoint h3_endpoint;
   char          alt_svc[sizeof("h3=\":65535\"")];

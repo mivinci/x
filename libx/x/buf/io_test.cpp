@@ -8,7 +8,9 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -258,6 +260,58 @@ TEST(xIOBuffer, BlockPoolWarmupDrain) {
   xIOBufferDeinit(&io);
 
   /* Drain should not crash. */
+  xIOBlockPoolDrain();
+}
+
+TEST(xIOBuffer, ConcurrentBlockReuse) {
+  constexpr int    count = 4;
+  std::atomic<int> ready{0};
+  std::thread      workers[count];
+  ASSERT_EQ(xIOBlockPoolWarmup(count), xErrno_Ok);
+  for (int i = 0; i < count; ++i) {
+    workers[i] = std::thread([&ready, i] {
+      ++ready;
+      while (ready.load() != count)
+        std::this_thread::yield();
+      for (int n = 0; n < 2048; ++n) {
+        auto *block = xIOBlockAcquire();
+        ASSERT_NE(block, nullptr);
+        ASSERT_EQ(block->refs, 1u);
+        ASSERT_EQ(block->size, 0u);
+        block->data[0] = static_cast<char>(i);
+        block->size    = 1;
+        xIOBlockRetain(block);
+        xIOBlockRelease(block);
+        ASSERT_EQ(block->data[0], i);
+        xIOBlockRelease(block);
+      }
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+  xIOBlockPoolDrain();
+}
+
+TEST(xIOBuffer, ReleasedBlocksRemainAvailableAfterThreadExit) {
+  xIOBlockPoolDrain();
+  auto *block = xIOBlockAcquire();
+  ASSERT_NE(block, nullptr);
+  block->data[0] = 'x';
+  block->size    = 1;
+  xIOBlockRetain(block);
+  std::thread first([block] { xIOBlockRelease(block); });
+  first.join();
+  xIOBlockPoolDrain();
+  ASSERT_EQ(block->refs, 1u);
+  ASSERT_EQ(block->data[0], 'x');
+
+  std::thread last([block] { xIOBlockRelease(block); });
+  last.join();
+  auto *reused = xIOBlockAcquire();
+  ASSERT_EQ(reused, block);
+  EXPECT_EQ(reused->size, 0u);
+  EXPECT_EQ(reused->refs, 1u);
+  xIOBlockRelease(reused);
   xIOBlockPoolDrain();
 }
 

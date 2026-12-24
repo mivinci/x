@@ -62,7 +62,9 @@ sequenceDiagram
     EL->>L: xEvent_Read (new connection)
     L->>L: accept()
 
-    alt Plain TCP
+    alt Descriptor callback
+        L->>App: fd_callback(listener, fd, addr, len, arg)
+    else Plain TCP
         L->>App: callback(listener, conn, addr)
     else TLS
         L->>PC: create PendingConn
@@ -158,7 +160,9 @@ On success, `conn` is valid and `err` is `xErrno_Ok`. On failure, `conn` is `NUL
 | Function | Signature | Description |
 | --- | --- | --- |
 | `xTcpListenerCreate` | `xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListenerConf *conf, xTcpListenerFunc callback, void *arg)` | Create and start a TCP listener |
+| `xTcpListenerCreateFd` | `xTcpListener xTcpListenerCreateFd(const char *host, uint16_t port, const xTcpListenerConf *conf, xTcpListenerFdFunc callback, void *arg)` | Deliver connected descriptors before event registration |
 | `xTcpListenerSetCallback` | `xErrno xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg)` | Replace a callback on the owner loop, or pause plain TCP accepts |
+| `xTcpListenerSetFdCallback` | `xErrno xTcpListenerSetFdCallback(xTcpListener listener, xTcpListenerFdFunc callback, void *arg)` | Switch a plain listener to descriptor delivery, or pause it with `NULL` |
 | `xTcpListenerSocket` | `xSocket xTcpListenerSocket(xTcpListener listener)` | Borrow the registered listening socket |
 | `xTcpListenerDestroy` | `void xTcpListenerDestroy(xTcpListener listener)` | Stop listening and free resources |
 
@@ -183,6 +187,20 @@ The callback owns each delivered `conn`. It may call `xTcpListenerDestroy(listen
 On the listener's event loop, `xTcpListenerSetCallback(listener, NULL, NULL)` pauses a plain TCP listener even inside its current callback. Queued connections stay in the kernel backlog. Installing a callback resumes acceptance. TLS listeners require a callback because a handshake may already be in progress. A failed replacement preserves the previous callback and argument.
 
 [`xHttpServerListenOn`](../http/server.md#lifecycle) takes over a listener on success. The HTTP server then owns the listener and receives subsequent connections, including pending TLS handshakes.
+
+#### xTcpListenerFdFunc
+
+```c
+typedef void (*xTcpListenerFdFunc)(xTcpListener listener, int fd,
+                                   const struct sockaddr *addr, socklen_t addrlen,
+                                   void *arg);
+```
+
+Use a plain listener with `conf->tls_ctx` set to `NULL` for handoff between event loops. The callback owns the connected descriptor, including fd zero. The descriptor has `FD_CLOEXEC` set. The peer address is borrowed for the duration of the callback. Copy the address if another loop needs it.
+
+Transfer the descriptor to one destination or close it if the transfer fails. On the destination loop, `xSocketCreateFromFd` sets nonblocking mode and registers the socket. The caller closes the descriptor if registration fails. For an [HTTP worker](../http/server.md#lifecycle), `xHttpServerAcceptFd` takes ownership even on failure.
+
+Either callback setter can pause or resume a plain listener. To bound outstanding handoffs, reserve a queue slot before accepting and pause inside the callback when the last slot fills. Resume on the listener loop when a destination has space.
 
 ## Usage Examples
 

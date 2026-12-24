@@ -34,7 +34,7 @@
 
 /* ───────────────── Thread-local event loop ───────────────── */
 
-#ifdef _WIN32
+#ifdef _MSC_VER
 static __declspec(thread) xEventLoop tl_loop;
 static __declspec(thread) unsigned   tl_run_depth;
 #else
@@ -56,7 +56,7 @@ struct LoopBinding {
   struct LoopBinding *previous;
 };
 
-#ifdef _WIN32
+#ifdef _MSC_VER
 static __declspec(thread) xEventLoop          tl_loop_stack[X_LOOP_INLINE_DEPTH];
 static __declspec(thread) int                 tl_loop_depth;
 static __declspec(thread) struct LoopBinding *tl_overflow;
@@ -177,6 +177,7 @@ void xEventLoopDestroy(xEventLoop loop_) {
    * teardown after the original WaitScope has already been left. */
   loop_push_binding(loop_);
   ++tl_run_depth;
+  if (loop->worker) scheduler_destroy_worker(loop->worker);
   if (loop->scheduler.destroy) {
     loop->scheduler.destroy(loop->scheduler.context);
     memset(&loop->scheduler, 0, sizeof(loop->scheduler));
@@ -221,10 +222,19 @@ static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched)
   return (wait > INT_MAX) ? INT_MAX : (int)wait;
 }
 
-static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms) {
+static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int mode) {
   struct xPollEvent_ events[X_EVENT_IO_BATCH_MAX];
   if (!loop->events_left) {
+    bool waiting = false;
+    if (loop->worker && timeout_ms != 0) {
+      bool may_spin = mode == X_RUN_WAIT && timeout_ms < 0 && loop->run_depth == 1 &&
+                      !loop->scheduler.external_poll &&
+                      !xAtomicLoad(&loop->stopped, xAtomicAcquire);
+      waiting = scheduler_prepare_wait(loop->worker, may_spin);
+      if (!waiting) timeout_ms = 0;
+    }
     int count = loop->backend->poll(loop, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
+    if (waiting) scheduler_end_wait(loop->worker);
     if (count < 0) return;
     loop->next_event  = events;
     loop->events_left = count;
@@ -243,6 +253,7 @@ static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms) {
     case X_POLL_SIGNAL: {
       int signo = event.fd;
       if (signo > 0 && signo < X_SIGNAL_MAX && loop->signal_watches[signo].fn) {
+        if (loop->worker) xSchedulerRelay(loop->worker);
         loop->signal_watches[signo].fn(signo, loop->signal_watches[signo].arg);
       }
       break;
@@ -250,6 +261,7 @@ static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms) {
     case X_POLL_FD: {
       struct xEventSource_ *src = event.user_data;
       if (src && !src->deleted) {
+        if (loop->worker) xSchedulerRelay(loop->worker);
         /* Strip LevelTriggered — it's a registration flag, not an event. */
         src->fn(src->fd, event.mask & ~xEvent_LevelTriggered, src->arg);
         /* Only the callback can drain a readable fd. A modification made
@@ -274,7 +286,10 @@ int xEventLoopFd(xEventLoop loop_) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop || loop_closing(loop)) return -1;
   int fd = loop->backend->fd(loop);
-  if (fd >= 0) loop->scheduler.external_poll = true;
+  if (fd >= 0 && !loop->scheduler.external_poll) {
+    loop->scheduler.external_poll = true;
+    if (loop->worker) scheduler_external_poll(loop->worker);
+  }
   return fd;
 }
 
@@ -297,6 +312,17 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
 /* ───────────────── xEventLoopRun ───────────────── */
 
 #define EVENT_READY_BATCH_MAX 16
+#define EVENT_READY_BATCH_NEAR_TIMER 4
+
+static int loop_ready_budget(struct xEventLoop_ *loop) {
+  if (!loop->worker) return EVENT_READY_BATCH_MAX;
+  /* The loop clock rounds down to milliseconds. A timer one tick away
+   * can become due during this batch, even after a short poll. */
+  struct xTimer_ *top = xHeapPeek(loop->timer_heap);
+  if (!xListEmpty(&loop->ready_timers) || (top && top->deadline <= loop->time + 1))
+    return EVENT_READY_BATCH_NEAR_TIMER;
+  return EVENT_READY_BATCH_MAX;
+}
 
 unsigned xEventLoopRunDepth(void) {
   return tl_run_depth;
@@ -347,9 +373,9 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   while (force || (alive && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
     int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
     if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) {
-      dispatched += loop->scheduler.run(loop->scheduler.context, EVENT_READY_BATCH_MAX);
+      dispatched += loop->scheduler.run(loop->scheduler.context, loop_ready_budget(loop));
     }
-    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched || ran_ready));
+    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched || ran_ready), mode);
     loop->ready_steps = 0;
     loop_run_done(loop, EVENT_DONE_BATCH_MAX);
 

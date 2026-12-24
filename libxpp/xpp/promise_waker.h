@@ -4,7 +4,7 @@
  * found in the LICENSE file.
  *
  * promise_waker.h - Thread-safe notification for blocking waiters, fibers
- * and poll-driven tasks. Only the loop owner resumes a scheduled task.
+ * and poll-driven tasks. A shared task forwards notifications to libx.
  */
 
 #ifndef XPP_PROMISE_WAKER_H
@@ -37,6 +37,8 @@ class PromiseContext; // forward — friend declaration
 namespace _ {
 
 template <class T, class Output> struct SpawnState;
+class TaskState;
+struct WaitRelay;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
@@ -63,6 +65,27 @@ struct WakeState : ReadyTask {
   std::atomic<bool>      queued{false};
   Option<Arc<WakeState>> queued_ref;
   std::atomic<bool>      aborted{false};
+
+  // Protected by the owning loop's gate. Pinned roots can start
+  // without a tree. Their handle can signal them before the first poll.
+  std::atomic<bool>      stop_requested{false};
+  bool                   local_abort = false;
+  TaskState             *local_root  = nullptr;
+  std::atomic<xRunnable> runnable{nullptr};
+
+  // A shared submission may start before its submitter returns. Either
+  // side can install the same handle, exactly one reference survives.
+  WakeState() = default;
+
+  void bind(xRunnable task) {
+    if (runnable.load(std::memory_order_acquire)) return;
+    xRunnable empty = nullptr;
+    xRunnableRetain(task);
+    if (!runnable.compare_exchange_strong(empty, task)) xRunnableRelease(task);
+    // Publish before checking abort, paired with abort_task's exchange
+    // and load. Both sides cannot miss each other during submission.
+    if (aborted.load()) xRunnableAbort(task);
+  }
 
   explicit WakeState(xEventLoop handle) {
     if (handle)
@@ -101,6 +124,7 @@ struct WakeState : ReadyTask {
   void *wake_arg               = nullptr;
 
   ~WakeState() {
+    if (auto task = runnable.load(std::memory_order_relaxed)) xRunnableRelease(task);
     if (wake_release) wake_release(wake_arg);
   }
 
@@ -178,8 +202,8 @@ public:
   }
 
   /**
-   * @brief Construct a PromiseWaker bound to the current event loop
-   *        (and, in fiber mode, the current fiber).
+   * @brief Create a wake handle for the current fiber, event loop or
+   *        blocking thread, in that order.
    *
    * In fiber mode, reuses the per-fiber Arc if called from inside a
    * fiber created by xpp::fiber().  Otherwise allocates a fresh Arc.
@@ -224,7 +248,11 @@ private:
 
   void abort_task() const {
     auto *s = state();
-    if (s && !s->aborted.exchange(true, std::memory_order_acq_rel)) wake();
+    if (!s || s->aborted.exchange(true)) return;
+    if (s->resume)
+      wake();
+    else if (auto task = s->runnable.load())
+      xRunnableAbort(task);
   }
 
   // Option retains Arc's one-word layout and supports copying a reset handle.
@@ -232,6 +260,8 @@ private:
   mutable Option<Arc<_::WakeState>> m_state;
 
   template <class T, class Output> friend struct _::SpawnState;
+  friend class _::TaskState;
+  friend struct _::WaitRelay;
   template <class T> friend class JoinHandle;
   template <class T> friend class JoinSet;
 
@@ -278,10 +308,14 @@ inline void PromiseWaker::wake() const {
     } else if (previous == _::WakeState::Armed) {
       loop->wake();
     }
-  } else {
+  } else if (s->waiter) {
     sys::_::Lock lock(s->waiter->mutex);
     s->notification.store(_::WakeState::Notified, std::memory_order_release);
     s->waiter->changed.notify_one();
+  } else if (s->wake_cb) {
+    s->wake_cb(s->wake_arg);
+  } else if (auto task = s->runnable.load(std::memory_order_acquire)) {
+    xRunnableWake(task);
   }
 }
 

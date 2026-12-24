@@ -153,6 +153,8 @@ XDEF_STRUCT(xHttpRouteInfo) {
 | `xHttpServerCreate` | `xHttpServer xHttpServerCreate(const xHttpServerConf *conf)` | Create a server. `conf` may be NULL for defaults (no resolver → 404). |
 | `xHttpServerListen` | `xErrno xHttpServerListen(xHttpServer server, const char *host, uint16_t port)` | Start listening for HTTP (cleartext). |
 | `xHttpServerListenOn` | `xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener)` | Adopt a bound listener on the same event loop. |
+| `xHttpServerSetTls` | `xErrno xHttpServerSetTls(xHttpServer server, const xTlsConf *config)` | Create the TLS context for handed-off sockets on this server's loop. |
+| `xHttpServerAcceptFd` | `xErrno xHttpServerAcceptFd(xHttpServer server, int fd)` | Consume a connected TCP descriptor, register it and start serving it. |
 | `xHttpServerPort` | `uint16_t xHttpServerPort(xHttpServer server)` | Return the primary port, the HTTPS port if it is the only port, or zero after admission stops. |
 | `xHttpServerShutdown` | `xErrno xHttpServerShutdown(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Stop admission and drain existing HTTP requests. |
 | `xHttpServerShutdownAll` | `xErrno xHttpServerShutdownAll(xHttpServer server, xHttpDrainedFunc on_drained, void *arg)` | Drain HTTP requests and close upgraded WebSockets. |
@@ -162,6 +164,10 @@ XDEF_STRUCT(xHttpRouteInfo) {
 | `xHttpServerDestroy` | `void xHttpServerDestroy(xHttpServer server)` | Destroy server, close all connections. Safe to call with NULL. |
 
 Call the listen and shutdown functions on the server loop. `xHttpServerListenOn` replaces the [TCP listener](../net/tcp.md)'s callback and takes ownership on success, including any pending TLS handshakes. On failure the caller keeps ownership. Choose one of `Listen` and `ListenOn` for the primary port. A separate `ListenTls` port can coexist with it.
+
+The server enables `TCP_NODELAY` on HTTPS connections so a short final TLS record can be sent while earlier records still await acknowledgement. This also applies to TLS listeners passed to `xHttpServerListenOn` and TLS sockets handed to `xHttpServerAcceptFd`.
+
+To share a TCP port across event loops, create an HTTP server on each destination loop. Configure HTTPS once per destination with `xHttpServerSetTls` before accepting any sockets. Omit that step for cleartext. Use [`xTcpListenerCreateFd`](../net/tcp.md#xtcplistenerfdfunc) on the listening loop and transfer each unregistered descriptor to one destination. Call `xHttpServerAcceptFd` on that loop. It takes ownership even if the server is draining, the loop is wrong or registration fails. Each connection stays on its destination through the handshake, HTTP/2 multiplexing, upgrades and shutdown. Read the port from the listener socket when the HTTP workers have no listeners of their own.
 
 `xHttpServerShutdown` stops admitting connections on every listener. HTTP/1.1 closes idle connections and finishes the admitted request with connection reuse disabled. HTTP/2 and HTTP/3 send GOAWAY and drain admitted streams. The optional callback runs once after the remaining HTTP connections close and can run synchronously if the server is idle. It may destroy the server. A second shutdown or a new listen attempt returns `xErrno_InvalidState`. Destruction during the drain closes active connections and cancels the callback. Upgraded WebSockets live until they close or the server is destroyed.
 

@@ -96,7 +96,7 @@ TEST(NotifyMtTest, ConcurrentWaitersShareOnePendingPermit) {
     worker.join();
   size_t count = 0;
   for (auto &p : pending)
-    xpp::spawn(p.then([&] { ++count; }));
+    xpp::spawn_local([&p, &count] { return p.then([&] { ++count; }); }).detach();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_EQ(count, 1u);
   n.notify_waiters();

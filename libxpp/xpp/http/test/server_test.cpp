@@ -33,7 +33,7 @@ TEST(TestServerTest, CloseFromAsyncTask) {
   EventLoop    loop;
   WaitScope    scope(loop);
   test::Server server([](Request) { return Response::ok("hello"); });
-  EXPECT_NO_THROW(xpp::spawn([&] { server.close(); }).await());
+  EXPECT_NO_THROW(xpp::spawn_local([&] { server.close(); }).join().await());
   EXPECT_EQ(server.port(), 0);
 }
 

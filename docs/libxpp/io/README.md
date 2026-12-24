@@ -75,8 +75,8 @@ int main() {
     xpp::io::BufReader<xpp::io::SimplexReader> reader(std::move(pipe.first));
     xpp::io::BufWriter<xpp::io::SimplexWriter> writer(std::move(pipe.second));
 
-    auto consumer = xpp::spawn([&] { return xpp::io::read_all(reader); });
-    auto producer = xpp::spawn([&] {
+    auto consumer = xpp::spawn_local([&] { return xpp::io::read_all(reader); });
+    auto producer = xpp::spawn_local([&] {
         return xpp::io::write_all(writer, message, length)
             .and_then([&] { return writer.flush(); })
             .then([&](xpp::io::Result<void> result) {
@@ -85,8 +85,8 @@ int main() {
             });
     });
 
-    auto sent = producer.await();
-    auto bytes = consumer.await();
+    auto sent = producer.join().await();
+    auto bytes = consumer.join().await();
     if (!sent || !bytes || bytes->len() != length) return 1;
     return std::memcmp(bytes->data(), message, length) == 0 ? 0 : 2;
 }

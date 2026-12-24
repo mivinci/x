@@ -38,7 +38,7 @@ int main() {
 
 ## `xpp::race(Promise<T> first, Promise<Rest>...)`
 
-Each poll checks inputs in argument order and returns the first ready result. When several branches are ready on the same poll, the earliest argument wins even if a later argument finished first. The node releases losing branches before invoking a continuation.
+Each scan checks inputs in argument order and returns the first ready result. If a scan exhausts its turn, the next poll resumes at the first unvisited input. When several branches are ready on the same poll, the earliest argument wins even if a later argument finished first. The node releases losing branches before invoking a continuation.
 
 All inputs must have the same value type, which can be `void`. Here the second producer publishes first, but both results are ready when the caller polls.
 
@@ -58,6 +58,57 @@ int main() {
     assert(value == 10);
 }
 ```
+
+## Select a branch
+
+Include `<xpp/select.h>`. Use `XPP_SELECT` to handle different input types. Each pair contains a promise and a handler. A handler for a void input takes no argument. All handlers return the same result type, directly or wrapped in a promise. Only the winner's handler runs, after the losing promises have been released.
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/select.h>
+#include <xpp/sync/cancellation_token.h>
+
+int main() {
+    xpp::sync::CancellationToken stop;
+    stop.cancel();
+    auto choice = XPP_SELECT(
+        (xpp::resolve(7), [](int value) { return value; }),
+        (xpp::priority(stop.cancelled()), [] { return xpp::resolve(-1); }));
+    int result = choice.await();
+    assert(result == -1);
+}
+```
+
+Priority inputs run first in declaration order. Each selection draws a fresh random order for ordinary inputs and keeps it across suspensions. Prefer `race` when all inputs have the same type and argument order should break ties. The function form accepts `xpp::select(std::make_pair(input, handler), ...)`. Move named promises into their pairs. Input expressions are evaluated when constructing the selection, so use `xpp::lazy` to defer side effects until polling.
+
+## Resume an operation
+
+Use `std::move(promise).into_operation()` when losing a selection or reaching a timeout should release only the wait. Each `op.wait()` produces a new promise. The first poll claims exclusive access. A dropped pending wait releases that claim and keeps the operation's progress, including any held resource or buffer.
+
+```cpp
+#include <cassert>
+
+#include <xpp/io/simplex.h>
+#include <xpp/io/utils.h>
+#include <xpp/operation.h>
+#include <xpp/promise_combinators.h>
+
+int main() {
+    auto pipe = xpp::io::simplex(2);
+    char data[2] = {};
+    auto read = xpp::io::read_exact(pipe.first, data, sizeof(data)).into_operation();
+    pipe.second.write("A", 1).await().unwrap();
+    auto pending = xpp::timeout(0, read.wait()).await();
+    assert(!pending && data[0] == 'A');
+    pipe.second.write("B", 1).await().unwrap();
+    auto complete = read.wait().await();
+    assert(complete && data[0] == 'A' && data[1] == 'B');
+}
+```
+
+Keep borrowed buffers and handles alive for the entire operation. An outstanding wait retains the operation even if its handle is dropped. A second concurrent wait and any wait after the value or exception has been consumed raise `std::logic_error`. Releasing the last owner drops the underlying promise. Effects already committed, such as bytes written, remain visible.
 
 ## `xpp::timeout(ms, operation)`
 
@@ -133,7 +184,7 @@ To collect a report for every item, handle each result in the step and return `P
 
 ## How waker sharing works
 
-Each combinator passes the same `PromiseContext` to its children. A wake from any child asks the consumer to poll the parent again. `all` skips completed children. `race` and `timeout` stop polling as soon as they find a winner.
+Children share the parent's scheduling budget. A wake from any child asks the consumer to poll the parent again. A large group can split a scan across turns and remember a wake from an earlier part of the scan. `all` skips completed children. `race` and `timeout` stop polling as soon as they find a winner.
 
 ## Waiting for a winner
 
@@ -148,7 +199,7 @@ On an entered loop's main stack, `.await()` drives `X_RUN_WAIT` and checks its n
 | `TimerAdapter` | Requests a stop for the original timer ID |
 | `WorkAdapter` | Requests cancellation if the work handle is still live. Running work can finish |
 | `AdapterPromiseNode` | Releases its result state. A late resolver checks the weak reference |
-| Task join | Detaches the task. Keep the handle to request cancellation explicitly |
+| `handle.join()` | Releases the pending wait. The task continues and the handle can issue a fresh wait |
 | `JoinSet::join_next()` | Releases the wait. The set keeps all unconsumed results and running tasks |
 | `Semaphore::acquire()` | Removes a queued waiter or returns its reserved permit |
 | `Semaphore::with_permit(fn)` | Drops the guarded operation and returns any held permit |

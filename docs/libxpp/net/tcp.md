@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`xpp::net::TcpStream` and `xpp::net::TcpListener` are move-only, header-only C++11 wrappers over libx's `xTcpConn` and `xTcpListener`. Both are Promise-based and require an entered `xpp::EventLoop`.
+`xpp::net::TcpStream` and `xpp::net::TcpListener` are move-only, header-only C++11 wrappers over libx's `xTcpConn` and `xTcpListener`. Bind and connect on an entered `xpp::EventLoop`. A connected stream supports [worker migration](./#ownership-and-migration).
 
 ## Result unwrapping
 
@@ -14,7 +14,7 @@ All asynchronous TCP methods return `Promise<io::Result<T>>`. Awaiting yields `x
 
 ## TcpStream
 
-`TcpStream` wraps an `xTcpConn` and a non-blocking `io::AsyncFd` that adopts the connection's existing socket registration.
+`TcpStream` owns an `xTcpConn` and adopts the connection's existing socket registration.
 
 | Method | Returns | Description |
 | --- | --- | --- |
@@ -34,23 +34,25 @@ All asynchronous TCP methods return `Promise<io::Result<T>>`. Awaiting yields `x
 | `close()` | `void` | Release the connection and deregister its socket. |
 | `fd()` / `is_open()` | `int` / `bool` | Raw descriptor, or `-1` after close/move; whether this wrapper still owns a connection. |
 
-### I/O and `AsyncFd` retries
+### I/O and readiness retries
 
-`read()`, `write()` and `peek()` return `InvalidInput` for a null buffer with a nonzero length. For valid buffers, `read()` and `write()` call `xTcpConnRecv()` and `xTcpConnSend()` immediately. They retry `EINTR` in place. On `EAGAIN` or `EWOULDBLOCK`, [AsyncFd](../io/async_fd.md) arms the corresponding direction and retries the same transport after notification. Keep the buffer valid until the operation completes or you drop the promise.
+`read()`, `write()` and `peek()` return `InvalidInput` for a null buffer with a nonzero length. Plain TCP calls `xTcpConnRecv()` and `xTcpConnSend()` immediately and retries `EINTR` in place. On `EAGAIN` or `EWOULDBLOCK`, the owner loop arms the corresponding direction. The next worker to poll the task retries the syscall after notification. Keep the buffer valid until the operation completes or you drop the promise.
 
 A syscall failure carries its original code in `unwrap_err().raw_os_error()`. Use that saved code after awaiting. The synchronous `try_read` and `try_write` methods return POSIX counts. Check `errno` immediately when they return `-1`. A closed stream sets `errno` to `EBADF`.
 
 Explicit close settles pending and future transfers with `EBADF` and readiness waits with `Ok`. A completed transfer keeps its result. Destroying the owning loop rejects pending operations with `xpp::TaskCancelled`, including a transfer awaiting its retry after notification.
 
-Each direction permits one pending wait or transfer. A second call in that direction or a call on another loop rejects with `std::logic_error`. Dropping a pending operation releases its slot. A read and a write can run concurrently.
+Each direction permits one pending wait or transfer. A second pending operation in that direction rejects with `std::logic_error`. A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending operation releases its slot. A read and a write can run concurrently.
 
-Passing a `TlsContext` enables encryption and decryption through the libx transport. A TLS `peek()` returns `Err` with `raw_os_error() == EOPNOTSUPP`. The TLS transport maps both `SSL_ERROR_WANT_READ` and `SSL_ERROR_WANT_WRITE` to `EAGAIN`. Each operation waits on its own direction, even if TLS needs the other direction to make progress.
+Passing a `TlsContext` enables encryption and decryption through the libx transport. A TLS `peek()` returns `Err` with `raw_os_error() == EOPNOTSUPP`. The owner loop follows the TLS backend's readiness request. A read may need a writable socket and a write may need a readable one. Asynchronous operations can run from other workers. Synchronous `try_read()` and `try_write()` on a TLS connection report `EOPNOTSUPP` away from the owner loop.
+
+TLS keeps up to 16 KiB per direction in connection-owned buffers. After a cancelled read, the next reader can collect any decrypted bytes. A write that has reached the TLS engine can still complete after its promise is dropped. If `try_write()` reports `EAGAIN`, retry with the same prefix. A different prefix reports `EBUSY`.
 
 ### Connection and lifetime
 
 `TcpStream::connect()` passes the original hostname or the IP from a `SocketAddr` to `xTcpConnectManaged()`. The C connector handles resolution, tries candidate addresses and keeps the original host for TLS verification. Synchronous validation and submission failures resolve the `Promise<io::Result<TcpStream>>` with `Err`. Loop shutdown rejects an outstanding connect with `TaskCancelled`. Dropping the promise releases its consumer. The connector retains its resolver through completion, shutdown or the default 10-second timeout.
 
-`TcpStream` is move-only. The shared registration follows the move, a moved-from stream is closed (`is_open() == false`, `fd() == -1`), and a pending peek/read remains associated with the original socket. Destroying or explicitly closing a stream releases its socket; destroying its owning event loop also closes streams and rejects pending operations. Construct, use, and destroy stream operations on the owner loop's thread.
+`TcpStream` is move-only. The shared registration follows the move, a moved-from stream is closed (`is_open() == false`, `fd() == -1`), and a pending peek/read remains associated with the original socket. Closing the stream schedules deregistration on its owner loop. See [ownership and migration](./#ownership-and-migration) for when the descriptor is released.
 
 If the OS reports a connection failure, `raw_os_error()` preserves its code through asynchronous completion. For example, `ECONNREFUSED` maps to `ConnectionRefused`. Binding a second listener to the same address can return `AddrInUse` with `EADDRINUSE`. Inspect `raw_xerrno()` for failures reported directly by libx, including DNS or timeout errors.
 
@@ -112,8 +114,8 @@ stop admission and drain active sessions separately.
 ### Length-prefixed frames
 
 `xpp::io::length_delimited(std::move(socket), max_frame_bytes)` in
-`<xpp/io/length_delimited.h>` takes ownership of an idle `TcpStream` on its
-loop. It returns `xpp::Stream<xpp::io::Result<xpp::Bytes>>`. Each four-byte
+`<xpp/io/length_delimited.h>` takes ownership of an idle `TcpStream`.
+It returns `xpp::Stream<xpp::io::Result<xpp::Bytes>>`. Each four-byte
 unsigned big-endian header counts payload bytes. The limit excludes the
 header. A zero limit accepts only empty frames.
 

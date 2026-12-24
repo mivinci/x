@@ -36,6 +36,8 @@
 
 namespace xpp {
 
+template <class T> class Operation;
+
 /* ── Forward declarations ────────────────────────────────────────── */
 
 namespace _ {
@@ -99,6 +101,10 @@ public:
   }
   Promise(const Promise &)            = delete;
   Promise &operator=(const Promise &) = delete;
+
+  /// Keep this operation's progress across cancelled waits, including a
+  /// losing race or timeout. The operation still has a single consumer.
+  Operation<T> into_operation() &&;
 
   /**
    * @brief Consume this promise and chain a transformation on its value.
@@ -357,5 +363,7 @@ template <class T> std::pair<Promise<T>, PromiseResolver<T>> async() {
 #if XPP_HAS_COROUTINES
 #include <xpp/promise_coroutine.h>
 #endif
+
+#include <xpp/operation.h>
 
 #endif // XPP_PROMISE_H

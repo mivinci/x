@@ -6,7 +6,9 @@
  * tls_test.cpp — Tests for xpp::net::TlsConfig and TlsContext.
  */
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -18,6 +20,24 @@ using xpp::String;
 using xpp::Vec;
 using xpp::net::TlsConfig;
 using xpp::net::TlsContext;
+
+// Run first so the workers exercise TLS initialization in a fresh process.
+TEST(TlsContextTest, ConcurrentFirstUse) {
+  constexpr unsigned    count = 4;
+  std::atomic<unsigned> ready{0};
+  std::thread           workers[count];
+  for (auto &worker : workers) {
+    worker = std::thread([&ready] {
+      ++ready;
+      while (ready.load() != count)
+        std::this_thread::yield();
+      TlsContext context(TlsConfig::client());
+      EXPECT_TRUE(context.is_valid());
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+}
 
 TEST(TlsContextTest, ClientContextIsValid) {
   // Client config (system CA, no cert) should construct successfully.

@@ -477,11 +477,11 @@ TEST(ServerTest, StreamingResponseBody) {
                            auto channel = sync::mpsc::channel<Bytes>(4);
                            auto tx      = std::move(channel.first);
                            // Producer: push chunks (waker-driven), then close.
-                           xpp::spawn([tx]() mutable -> Promise<void> {
+                           xpp::spawn_local([tx]() mutable -> Promise<void> {
                              return tx.send(Bytes::copy("chunk1", 6))
                                .then([tx]() mutable { return tx.send(Bytes::copy("-chunk2", 7)); })
                                .then([tx]() mutable { tx.close(); });
-                           });
+                           }).detach();
                            Body b = Body::from_channel(std::move(channel.second));
                            return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })
@@ -545,7 +545,7 @@ TEST(ServerTest, ClosingServerReleasesAParkedResponseReader) {
     running.await();
   }
   // Run the writer's close notification before checking the producer.
-  xpp::spawn([] {}).await();
+  xpp::spawn_local([] {}).join().await();
   auto r = channel.first.try_send(Bytes::from("late"));
   ASSERT_TRUE(r.is_err());
   EXPECT_EQ(r.unwrap_err().kind, sync::mpsc::TrySendError<Bytes>::Closed);
@@ -566,11 +566,11 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
                          [big](Request req) -> http::Result<Response> {
                            auto channel = sync::mpsc::channel<Bytes>(4);
                            auto tx      = std::move(channel.first);
-                           xpp::spawn([tx, big]() mutable -> Promise<void> {
+                           xpp::spawn_local([tx, big]() mutable -> Promise<void> {
                              return tx.send(big)
                                .then([tx, big]() mutable { return tx.send(big); })
                                .then([tx]() mutable { tx.close(); });
-                           });
+                           }).detach();
                            Body b = Body::from_channel(std::move(channel.second));
                            return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })
@@ -601,14 +601,13 @@ TEST(ServerTest, StreamingResponseBodyLarge) {
  *  streams out.
  *
  *  Two safe ways to spawn a coroutine producer from a handler:
- *  - pass a lambda directly to spawn(): the lazy node copies the
+ *  - pass a lambda directly to spawn_local(): the lazy node owns the
  *    closure to the heap for the chain's lifetime (first test);
  *  - use a named coroutine function: its arguments are copied into
  *    the coroutine frame (second test).
- *  Unsafe: `auto make = [&tx]{...}; spawn(make());` — the lambda
- *  coroutine frame stores the closure *pointer*, and a closure on the
- *  handler's dying stack frame dangles when the chain is polled later
- *  (see issues/coro-nested-spawn-capture-lambda-crash.md).
+ *  A coroutine lambda stores a pointer to its closure. Keeping the
+ *  callable in the task prevents a dangling pointer when the handler
+ *  returns (see issues/coro-nested-spawn-capture-lambda-crash.md).
  * ─────────────────────────────────────────────────────────────────── */
 
 static Promise<void> co_stream_producer(sync::mpsc::Sender<Bytes> tx, const char *a,
@@ -628,15 +627,15 @@ TEST(ServerTest, CoroutineStreamingProducer) {
                          [](Request req) -> http::Result<Response> {
                            auto [tx, rx] = sync::mpsc::channel<Bytes>(4);
                            // Coroutine producer lambda passed directly to
-                           // spawn(): closure (tx by value) is copied into
+                           // spawn_local(): closure (tx by value) is moved into
                            // the lazy node on the heap — safe even though
                            // this handler's stack frame dies right after.
-                           xpp::spawn([tx = std::move(tx)]() mutable -> Promise<void> {
+                           xpp::spawn_local([tx = std::move(tx)]() mutable -> Promise<void> {
                              co_await tx.send(Bytes::copy("alpha", strlen("alpha")));
                              co_await tx.send(Bytes::copy("-beta", strlen("-beta")));
                              tx.close();
                              co_return;
-                           });
+                           }).detach();
                            Body b = Body::from_channel(std::move(rx));
                            return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })
@@ -673,7 +672,7 @@ TEST(ServerTest, CoroutineHandlerStreamingResponse) {
                            // Simulate async processing before responding.
                            co_await xpp::after(10);
                            auto [tx, rx] = sync::mpsc::channel<Bytes>(4);
-                           xpp::spawn(co_stream_producer(tx, "one", "-two"));
+                           xpp::spawn_local(co_stream_producer, tx, "one", "-two").detach();
                            Body b = Body::from_channel(std::move(rx));
                            co_return http::Result<Response>(xpp::ok, Response::ok(std::move(b)));
                          })

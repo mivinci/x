@@ -19,6 +19,7 @@
 #include <x/base/heap.h>
 #include <x/base/list.h>
 #include <x/base/mpsc.h>
+#include <x/base/scheduler.h>
 #include <x/base/task.h>
 #include <x/base/thread.h>
 
@@ -48,7 +49,14 @@ struct xEventSource_ {
   int        deleted;         /* marked for deferred removal */
   int        level_triggered; /* 1 = LT mode, 0 = ET mode (default) */
   xEventMask rearm_mask;      /* poll/WSAPoll interests suspended during dispatch */
+#ifdef X_HAS_KQUEUE
+  int process_id; /* EVFILT_PROC watches use the same deferred removal as fds. */
+#endif
 };
+
+#ifdef X_HAS_KQUEUE
+XCAPI_LOCAL(xEventSource) kq_watch_child(xEventLoop loop, int pid, xEventFunc fn, void *arg);
+#endif
 
 /* ───────────────────── Source list (simple dynamic array) ───────────────── */
 
@@ -242,11 +250,18 @@ struct xEventLoop_ {
   int run_depth;
 
   xEventLoopScheduler scheduler;
+  xSchedulerWorker    worker;      /* optional shared scheduler, separate from the public hook */
   int                 ready_steps; /* consecutive fast waits since the last I/O poll */
 
   /* Signal watches (indexed by signal number) */
   struct xSignalWatch_ signal_watches[X_SIGNAL_MAX];
 };
+
+/* Scheduler registration and backend sleep form a single wake protocol. */
+XCAPI_LOCAL(bool) scheduler_prepare_wait(xSchedulerWorker worker, bool may_spin);
+XCAPI_LOCAL(void) scheduler_end_wait(xSchedulerWorker worker);
+XCAPI_LOCAL(void) scheduler_external_poll(xSchedulerWorker worker);
+XCAPI_LOCAL(void) scheduler_destroy_worker(xSchedulerWorker worker);
 
 static inline bool loop_closing(struct xEventLoop_ *loop) {
   return xAtomicLoad(&loop->closing, xAtomicAcquire) != 0;

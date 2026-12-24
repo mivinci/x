@@ -250,7 +250,7 @@ struct Messages final : xpp::_::StreamSource<Result<Message>> {
     if (!state->ready(cx) || !budget.allow(cx)) return none;
     detach();
     if (state->inbox) {
-      budget.consumed();
+      budget.consumed(cx);
       auto msg = state->inbox.take();
       if (xWsIsOpen(state->handle) && xWsResume(state->handle) != xErrno_Ok)
         xWsAbort(state->handle);
@@ -262,7 +262,7 @@ struct Messages final : xpp::_::StreamSource<Result<Message>> {
     }
     if (state->clean() || state->terminal_delivered) return Option<Result<Message>>(none);
     state->terminal_delivered = true;
-    budget.consumed();
+    budget.consumed(cx);
     return Option<Result<Message>>(Result<Message>(err, state->error()));
   }
 

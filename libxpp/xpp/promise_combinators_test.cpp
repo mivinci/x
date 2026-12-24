@@ -302,11 +302,11 @@ TEST(RepeatWhileTest, ReadyStepsShareATurnAndYieldToOtherTasks) {
   int       calls     = 0;
   auto      operation = repeat_while([&] { return resolve(++calls < 32769); });
   EXPECT_EQ(calls, 0);
-  auto task  = spawn(std::move(operation));
-  auto other = spawn([&] {
-    EXPECT_GT(calls, 0);
-    EXPECT_LT(calls, 32769);
-  });
+  auto task  = spawn_local([&] { return std::move(operation); }).join();
+  auto other = spawn_local([&] {
+                 EXPECT_GT(calls, 0);
+                 EXPECT_LT(calls, 32769);
+               }).join();
   all(std::move(task), std::move(other)).await();
   EXPECT_EQ(calls, 32769);
 }
@@ -337,7 +337,7 @@ TEST(RepeatWhileTest, DirectWaitDispatchesAReadyTimerWithoutConsumingLoopStop) {
   EXPECT_LT(calls, 4096);
 
   bool ran     = false;
-  auto pending = spawn([&] { ran = true; });
+  auto pending = spawn_local([&] { ran = true; }).join();
   loop.run(RunMode::NoWait);
   EXPECT_FALSE(ran);
   pending.await();

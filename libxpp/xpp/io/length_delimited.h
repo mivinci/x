@@ -35,9 +35,9 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
   static net::TcpStream take_reader(net::TcpStream &reader) {
     if (reader.is_open()) {
       auto *state = reader.state();
-      if (!state->is_current_loop())
+      if (!state->usable_here())
         throw std::logic_error("length_delimited requires the connection's event loop");
-      if (state->slot(xEvent_Read).busy() || state->slot(xEvent_Write).busy())
+      if (!state->idle())
         throw std::logic_error("finish outstanding I/O before calling length_delimited");
     }
     return std::move(reader);
@@ -54,7 +54,6 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
                                      xpp::_::StreamBudget &budget) override {
     if (stopped) return Option<Item>(none);
     if (auto *state = input.state()) {
-      if (state->cancelled) throw TaskCancelled();
       if (!state->can_retry(cx)) return none;
     }
     while (budget.allow(cx)) {
@@ -65,7 +64,7 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
       auto ready = pending->poll(cx);
       if (!ready) return none;
       pending.reset();
-      budget.consumed();
+      budget.consumed(cx);
       auto result = std::move(ready).unwrap();
       if (result.is_err()) return fail(std::move(result).unwrap_err());
       const size_t count = result.unwrap();
@@ -112,7 +111,7 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
 
 /** @brief Read four-byte big-endian length-prefixed frames from a TCP stream.
  *
- * Move an idle connection on its owning loop. Reads start at the first
+ * Move an idle connection into the stream. Reads start at the first
  * poll. A clean EOF is valid only between frames. Truncated
  * frames produce UnexpectedEof, and a length above @p max_frame_bytes produces
  * LimitExceeded. Any read or framing error is delivered once, followed by EOF.

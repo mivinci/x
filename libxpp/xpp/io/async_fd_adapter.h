@@ -18,11 +18,10 @@
 #include <thread>
 #include <utility>
 
-#include <xpp/handle.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
 
-#include <x/base/socket.h>
+#include <x/base/event.h>
 
 namespace xpp {
 namespace io {
@@ -38,17 +37,7 @@ template <class T> Promise<Result<T>> fd_logic_error(const char *message) {
 // across moves of the public wrapper, and pending operations keep the
 // registration alive while observing close before any retry.
 struct AsyncFdState final : xpp::_::LoopTask {
-  struct SocketCloser {
-    void (*close)(void *);
-
-    void deallocate(void *resource, Layout) const noexcept {
-      close(resource);
-    }
-  };
-  using SocketOwner = OwnedHandle<SocketCloser>;
-
-  AsyncFdState(int descriptor, bool own, xSocket existing = nullptr, SocketOwner owner = {})
-      : fd(descriptor), owns_fd(own), socket(existing), socket_owner(std::move(owner)) {
+  AsyncFdState(int descriptor, bool own) : fd(descriptor), owns_fd(own) {
     cancel       = [](LoopTask *task) { static_cast<AsyncFdState *>(task)->close(true); };
     auto current = xEventLoopCurrent();
     if (fd < 0 || !current) return;
@@ -58,25 +47,12 @@ struct AsyncFdState final : xpp::_::LoopTask {
       return;
     }
 
-    // Register one edge-triggered source with an idle mask of 0. TCP already
-    // has an xSocket registered with the backend; registering the same
-    // descriptor twice fails on epoll and replaces kqueue filters, so reuse it.
-    if (socket) {
-      registration_error = xSocketSetMask(socket, 0);
-      if (registration_error != xErrno_Ok) return;
-      registration_error = xSocketSetCallback(
-        socket,
-        [](xSocket, xEventMask mask, void *arg) { static_cast<AsyncFdState *>(arg)->notify(mask); },
-        this);
-      if (registration_error != xErrno_Ok) return;
-    } else {
-      source = xEventAdd(
-        fd, 0,
-        [](int, xEventMask mask, void *arg) { static_cast<AsyncFdState *>(arg)->notify(mask); },
-        this);
-      registration_error = source ? xErrno_Ok : xErrno_SysError;
-      if (!source) return;
-    }
+    source = xEventAdd(
+      fd, 0,
+      [](int, xEventMask mask, void *arg) { static_cast<AsyncFdState *>(arg)->notify(mask); },
+      this);
+    registration_error = source ? xErrno_Ok : xErrno_SysError;
+    if (!source) return;
     loop = current;
     scheduler->track(this);
   }
@@ -143,16 +119,12 @@ struct AsyncFdState final : xpp::_::LoopTask {
     cancelled = shutdown;
     // Invalidate fd before settling so a retry sees the closed state rather
     // than a descriptor number that may already have been reused. Explicit
-    // close resolves waits; loop shutdown cancels them. Only own == true
-    // closes the raw fd; an adopted socket is released through socket_owner.
+    // close resolves waits and loop shutdown cancels them.
     const bool rebind = loop && loop != xEventLoopCurrent();
     if (rebind) xEventLoopEnter(loop);
     if (loop) xListDel(this);
     if (source) xEventDel(source);
-    if (socket)
-      socket_owner.reset();
-    else if (owns_fd && fd >= 0)
-      ::close(fd);
+    if (owns_fd && fd >= 0) ::close(fd);
     if (rebind) xEventLoopLeave();
     loop = nullptr;
     fd   = -1;
@@ -169,13 +141,10 @@ struct AsyncFdState final : xpp::_::LoopTask {
   int    fd;
   xErrno registration_error = xErrno_InvalidContext;
   bool   cancelled          = false;
-  void  *resource() const {
-    return socket_owner.get();
-  }
 
 private:
   xErrno set_mask(xEventMask mask) {
-    auto result = socket ? xSocketSetMask(socket, mask) : xEventMod(source, mask);
+    auto result = xEventMod(source, mask);
     if (result == xErrno_Ok) interests = mask;
     return result;
   }
@@ -198,9 +167,7 @@ private:
   }
 
   bool                  owns_fd;
-  const std::thread::id thread = std::this_thread::get_id();
-  xSocket               socket;
-  SocketOwner           socket_owner;
+  const std::thread::id thread    = std::this_thread::get_id();
   xEventLoop            loop      = nullptr;
   xEventSource          source    = nullptr;
   xEventMask            interests = 0;
@@ -212,6 +179,16 @@ private:
 inline Result<size_t> fd_result(ssize_t n) {
   if (n < 0) return err(Error::from_errno(errno));
   return ok(static_cast<size_t>(n));
+}
+
+template <class T, class Func> Option<Result<T>> fd_attempt(int fd, Func &fn) {
+  for (;;) {
+    auto result = fn(fd);
+    if (result.is_ok()) return result;
+    int code = result.unwrap_err().raw_os_error();
+    if (code == EAGAIN || code == EWOULDBLOCK) return none;
+    if (code != EINTR) return result;
+  }
 }
 
 // Readiness is a hint. A syscall can still return EAGAIN after a notification.
@@ -229,16 +206,6 @@ template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<Re
     release();
   }
 
-  static Option<Result<T>> attempt(int fd, Func &fn) {
-    for (;;) {
-      auto result = fn(fd);
-      if (result.is_ok()) return result;
-      int code = result.unwrap_err().raw_os_error();
-      if (code == EAGAIN || code == EWOULDBLOCK) return none;
-      if (code != EINTR) return result;
-    }
-  }
-
   Option<Result<T>> poll(const PromiseContext &cx) override {
     if (!owner->can_retry(cx)) return none;
     while (auto ready = waiting->poll(cx)) {
@@ -254,7 +221,7 @@ template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<Re
         release();
         return Result<T>(err, ready.unwrap().unwrap_err());
       }
-      auto result = attempt(owner->fd, fn);
+      auto result = fd_attempt<T>(owner->fd, fn);
       if (result) {
         release();
         return result;

@@ -6,6 +6,12 @@
  * transport_test.cpp - Unit tests for xnet transport layer
  */
 
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstring>
 
 #include <gtest/gtest.h>
@@ -14,10 +20,6 @@
 #include "tls_private.h"
 #endif
 #include "transport_private.h"
-
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <unistd.h>
 
 #include <x/net/transport.h>
 
@@ -44,7 +46,10 @@ protected:
 };
 
 TEST_F(PlainTransportTest, InitSetsCallbacks) {
+  EXPECT_EQ(xTransportWant(nullptr), xTransportResult_Done);
+  EXPECT_EQ(xTransportWant(&t), xTransportResult_Done);
   xTransportPlainInit(&t, fds[0]);
+  EXPECT_EQ(xTransportWant(&t), xTransportResult_Done);
   EXPECT_NE(t.read, nullptr);
   EXPECT_NE(t.writev, nullptr);
   EXPECT_EQ(t.handshake, nullptr);
@@ -123,6 +128,53 @@ TEST_F(PlainTransportTest, NullTransportIsSafe) {
  */
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+
+// Both TLS backends start the handshake on the first application I/O.
+// Before the server answers, a write needs a read. With the send buffer
+// full, a read needs a write to get the ClientHello out first.
+class TlsDirectionTest : public PlainTransportTest {
+protected:
+  void SetUp() override {
+    PlainTransportTest::SetUp();
+    ASSERT_EQ(fcntl(fds[0], F_SETFL, O_NONBLOCK), 0);
+    xTlsConf conf{};
+    conf.skip_verify = 1;
+    auto ctx         = xTlsCtxCreate(&conf);
+    ASSERT_NE(ctx, nullptr);
+    int rc = xTransportTlsClientInit(&t, ctx, "localhost", fds[0]);
+    xTlsCtxDestroy(ctx);
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(xTransportWant(&t), xTransportResult_Done);
+  }
+};
+
+TEST_F(TlsDirectionTest, WriteCanRequireReadAndClearsTheHintOnError) {
+  char  data[] = "test";
+  iovec part{data, sizeof(data)};
+  ASSERT_EQ(t.writev(t.ctx, &part, 1), -1);
+  ASSERT_EQ(errno, EAGAIN);
+  EXPECT_EQ(xTransportWant(&t), xTransportResult_WantRead);
+  ASSERT_EQ(write(fds[1], "invalid TLS response", 20), 20);
+  ASSERT_EQ(t.writev(t.ctx, &part, 1), -1);
+  EXPECT_NE(errno, EAGAIN);
+  EXPECT_EQ(xTransportWant(&t), xTransportResult_Done);
+}
+
+TEST_F(TlsDirectionTest, ReadCanRequireWriteThenReadWithTheSameArguments) {
+  char block[4096]{};
+  while (write(fds[0], block, sizeof(block)) > 0) {}
+  ASSERT_EQ(errno, EAGAIN);
+  char data[32]{};
+  ASSERT_EQ(t.read(t.ctx, data, sizeof(data)), -1);
+  ASSERT_EQ(errno, EAGAIN);
+  ASSERT_EQ(xTransportWant(&t), xTransportResult_WantWrite);
+  ASSERT_EQ(fcntl(fds[1], F_SETFL, O_NONBLOCK), 0);
+  while (read(fds[1], block, sizeof(block)) > 0) {}
+  ASSERT_EQ(errno, EAGAIN);
+  ASSERT_EQ(t.read(t.ctx, data, sizeof(data)), -1);
+  ASSERT_EQ(errno, EAGAIN);
+  EXPECT_EQ(xTransportWant(&t), xTransportResult_WantRead);
+}
 
 TEST(TlsCtxTest, CreateWithNullConfReturnsNull) {
   xTlsCtx ctx = xTlsCtxCreate(nullptr);

@@ -265,6 +265,16 @@ typedef void (*xTcpListenerFunc)(xTcpListener listener, xTcpConn conn, const str
                                  socklen_t addrlen, void *arg);
 
 /**
+ * @brief Take sole ownership of an accepted fd before event registration or TLS.
+ *
+ * The fd has FD_CLOEXEC set. Close it or pass it to xSocketCreateFromFd()
+ * on the target loop to set nonblocking mode and register it for I/O.
+ * The peer address is valid only during this callback.
+ */
+typedef void (*xTcpListenerFdFunc)(xTcpListener listener, int fd, const struct sockaddr *addr,
+                                   socklen_t len, void *arg);
+
+/**
  * @brief Create a TCP listener.
  *
  * Creates a socket, sets SO_REUSEADDR, binds, listens, and registers
@@ -284,7 +294,17 @@ XCAPI(xTcpListener) xTcpListenerCreate(const char *host, uint16_t port,
                                        void *arg);
 
 /**
- * @brief Change the accept callback on the listener's event loop.
+ * @brief Create a listener that delivers accepted fds directly.
+ *
+ * Uses the same binding options as xTcpListenerCreate(). The callback is
+ * required and conf->tls_ctx must be NULL when a configuration is supplied.
+ */
+XCAPI(xTcpListener) xTcpListenerCreateFd(const char *host, uint16_t port,
+                                         const xTcpListenerConf *conf, xTcpListenerFdFunc callback,
+                                         void *arg);
+
+/**
+ * @brief Replace either accept callback with a connection callback on the listener's loop.
  *
  * For plain TCP, a NULL callback pauses acceptance, including the current
  * accept batch. New connections stay in the kernel backlog until a callback
@@ -294,10 +314,20 @@ XCAPI(xTcpListener) xTcpListenerCreate(const char *host, uint16_t port,
 XCAPI(xErrno) xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg);
 
 /**
+ * @brief Replace either accept callback with an fd callback on the listener's loop.
+ *
+ * Only plain listeners support this operation. NULL pauses acceptance as
+ * in xTcpListenerSetCallback(). Either setter can resume a paused listener.
+ * On error the previous callback and argument remain in effect.
+ */
+XCAPI(xErrno) xTcpListenerSetFdCallback(xTcpListener listener, xTcpListenerFdFunc callback,
+                                        void *arg);
+
+/**
  * @brief Destroy a TCP listener.
  *
  * May be called from the accept callback. Closes the listening socket and
- * cancels pending TLS handshakes. Delivered connections stay with the caller.
+ * cancels pending TLS handshakes. Delivered connections and fds stay with the caller.
  * Safe to call with NULL (no-op).
  *
  * @param listener  Listener to destroy, or NULL.

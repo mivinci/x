@@ -143,17 +143,18 @@ TEST(PromiseSchedTest, WakeCallbackFailureReturnsToItsOwnRun) {
 TEST(PromiseSchedTest, IndependentFiberWaitsInsideDispatchButNestedPollCannotWait) {
   EventLoop loop;
   WaitScope scope(loop);
-  auto      task = spawn([&] {
-    return fiber([&] {
-      EXPECT_THROW(resolve().then([] { resolve().await(); }).await(), BlockingAwaitError);
-      auto child = fiber([] {
-        after(1).await();
-        return 42;
+  auto      task =
+    spawn_local([&] {
+      return fiber([&] {
+        EXPECT_THROW(resolve().then([] { resolve().await(); }).await(), BlockingAwaitError);
+        auto child = fiber([] {
+          after(1).await();
+          return 42;
+        });
+        after(0).await();
+        return child.await();
       });
-      after(0).await();
-      return child.await();
-    });
-  });
+    }).join();
   EXPECT_EQ(task.await(), 42);
 }
 
@@ -485,7 +486,7 @@ TEST(PromiseSchedTest, SpawnReleasesCapturesAfterCompletion) {
     {
       auto token = Arc<int>::make(1);
       watch      = Arc<int>::downgrade(token);
-      h          = spawn([token] { return after(5); });
+      h          = spawn_local([token] { return after(5); }).join();
     }
     h.await();
     drain(loop);

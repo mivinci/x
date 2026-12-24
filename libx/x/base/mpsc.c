@@ -6,27 +6,12 @@
  * mpsc.c - Multi-Producer Single-Consumer queue implementation
  */
 
-#include <stddef.h>
+#include "mpsc.h"
 
-#include <x/base/atomic.h>
-#include <x/base/mpsc.h>
+#include "mpsc_private.h"
 
 void xMpscPush(xMpsc **head, xMpsc **tail, xMpsc *node) {
-  xMpsc *_tail;
-
-  node->next = NULL;
-  _tail      = xAtomicXchgPtr(tail, node, xAtomicAcqRel);
-
-  if (_tail) {
-    /* Release-store: this write publishes the node (and everything its
-     * producer wrote before pushing) to the consumer, which acquire-
-     * loads ->next in xMpscPop. A plain store here breaks the
-     * happens-before chain and is a data race (TSan-visible). */
-    xAtomicStore(&_tail->next, node, xAtomicRelease);
-  } else {
-    /* update head if it is the first node */
-    xAtomicStore(head, node, xAtomicRelease);
-  }
+  mpsc_push_range(head, tail, node, node);
 }
 
 xMpsc *xMpscPop(xMpsc **head, xMpsc **tail) {

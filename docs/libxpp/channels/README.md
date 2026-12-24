@@ -11,6 +11,9 @@ Use `xpp::sync` to exchange values, wait for a signal, protect shared state or l
 | [Notify](notify.md) | A wake-up without a payload |
 | [CancellationToken](cancellation_token.md) | A one-shot signal observable by both current and future waiters |
 | [Mutex and RwLock](locks.md) | Exclusive updates or concurrent reads of a shared value |
+| [Condvar](conditions.md) | A mutex guard when a condition on the protected value holds |
+| [Barrier](barrier.md) | A point in each round where all participants must arrive before work continues |
+| [Once](once.md) | A single successful initialization, optionally with a shared result |
 | [Semaphore](../promise/tasks.md#limit-concurrency-with-a-semaphore) | A bound on the number of operations in flight |
 
 ## Ownership and threads
@@ -19,7 +22,7 @@ Use `xpp::sync` to exchange values, wait for a signal, protect shared state or l
 
 `oneshot` and `mpsc` support move-only values. `broadcast` copies retained messages out to each receiver. `watch` copies the initial value into shared storage. Both require a copy-constructible value.
 
-Use [`xpp::sys::Mutex<T>`](locks.md) for a short critical section where blocking the thread is appropriate. For a task that needs to suspend while waiting for access, use `xpp::sync::Mutex<T>` or `xpp::sync::RwLock<T>`.
+Use [`xpp::sys::Mutex<T>`](locks.md) for a short critical section where blocking the thread is appropriate. Release its guard before suspending. For a task that needs to suspend while waiting for access, use `xpp::sync::Mutex<T>` or `xpp::sync::RwLock<T>`.
 
 ## Closing and cancellation
 

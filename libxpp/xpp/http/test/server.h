@@ -304,7 +304,7 @@ inline void Server::build_spec_routes(ServerBuilder &b, const TestResponseSpec &
       // the .then chain (C++11 has no move-capture).
       auto     tx_holder = Arc<sync::mpsc::Sender<Bytes>>::make(std::move(tx));
       uint64_t ms        = spec.mid_body_delay_ms;
-      xpp::spawn([tx_holder, first, second, ms]() -> Promise<void> {
+      xpp::spawn_local([tx_holder, first, second, ms]() -> Promise<void> {
         return tx_holder->send(first).then([tx_holder, second, ms]() -> Promise<void> {
           return xpp::after(ms).then([tx_holder, second]() -> Promise<void> {
             return tx_holder->send(second).then([tx_holder]() -> Promise<void> {

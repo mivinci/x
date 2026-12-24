@@ -32,10 +32,6 @@
 #include <x/base/event.h>
 
 namespace xpp {
-namespace net {
-class TcpStream;
-class UdpSocket;
-} // namespace net
 namespace io {
 
 namespace _ {
@@ -150,15 +146,8 @@ public:
   }
 
 private:
-  friend class net::TcpStream;
-  friend class net::UdpSocket;
   friend Promise<Result<size_t>> read(AsyncFd &, void *, size_t);
   friend Promise<Result<size_t>> write(AsyncFd &, const void *, size_t);
-
-  // Reuse the existing backend registration. Its owner releases the
-  // transport and then the socket on either close or loop shutdown.
-  AsyncFd(xSocket socket, _::AsyncFdState::SocketOwner owner)
-      : m_state(Arc<_::AsyncFdState>::make(xSocketFd(socket), false, socket, std::move(owner))) {}
 
   // A closed wrapper resolves failure without calling fn. A busy slot rejects
   // without replacing the pending waiter or operation in that direction.
@@ -172,7 +161,7 @@ private:
     // Keep zero-length transfers on the syscall path for empty datagrams.
     auto transfer   = [buf, len, fn](int fd) { return fn(fd, buf, len); };
     using Operation = _::FdOperation<T, decltype(transfer)>;
-    auto result     = Operation::attempt(fd(), transfer);
+    auto result     = _::fd_attempt<T>(fd(), transfer);
     if (result) return xpp::resolve(std::move(result).unwrap());
     return _::operation<Result<T>, Operation>(m_state, direction, std::move(transfer));
   }

@@ -48,6 +48,13 @@ static void plain_destroy(void *ctx) {
 
 /* ───────────────────── Public API ───────────────────── */
 
+#if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
+int xTransportWant(const xTransport *transport) {
+  (void)transport;
+  return xTransportResult_Done;
+}
+#endif
+
 void xTransportPlainInit(xTransport *transport, int fd) {
   if (!transport) return;
 

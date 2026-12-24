@@ -172,7 +172,10 @@ TEST(PromiseTest, ThenConsumesOnlyOnce) {
   xpp::Promise<void> empty;
   EXPECT_THROW(empty.discard(), std::logic_error);
   EXPECT_THROW(empty.await(), std::logic_error);
-  EXPECT_THROW(xpp::spawn(std::move(empty)), std::logic_error);
+  xpp::EventLoop loop;
+  xpp::WaitScope scope(loop);
+  auto job = xpp::spawn_local([](xpp::Promise<void> value) { return value; }, std::move(empty));
+  EXPECT_THROW(job.join().await(), std::logic_error);
 }
 
 /* ───────────────────── Resolver ───────────────────── */

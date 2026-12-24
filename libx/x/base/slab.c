@@ -29,8 +29,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <x/base/atomic.h>
 #include <x/base/slab.h>
+#include <x/base/spinlock_private.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -269,27 +269,11 @@ size_t xSlabSlotSize(const xSlab *h) {
 struct xSlabMt_ {
   xSlabChunk    *chunks;    /* head of chunk list               */
   xSlabFreeNode *free_head; /* freelist head, guarded by `lock` */
-  int            lock;      /* 0=free, 1=locked                 */
+  xSpinLock      lock;
   size_t         slot_size;
   size_t         align;
   size_t         chunk_bytes;
 };
-
-static void xslabmt_lock(struct xSlabMt_ *s) {
-  int expected;
-  for (;;) {
-    expected = 0;
-    if (xAtomicCasWeak(&s->lock, &expected, 1, xAtomicAcquire)) return;
-    /* Back off briefly; spin in the load domain to avoid CAS storms. */
-    while (xAtomicLoad(&s->lock, xAtomicRelaxed) != 0) {
-      /* CPU hint would go here; keep it portable for now. */
-    }
-  }
-}
-
-static void xslabmt_unlock(struct xSlabMt_ *s) {
-  xAtomicStore(&s->lock, 0, xAtomicRelease);
-}
 
 /* Caller must hold s->lock. */
 static int xslabmt_grow_locked(struct xSlabMt_ *s) {
@@ -352,16 +336,16 @@ void *xSlabMtAlloc(xSlabMt *h) {
   struct xSlabMt_ *s = (struct xSlabMt_ *)h;
   if (!s) return NULL;
 
-  xslabmt_lock(s);
+  xSpinLockAcquire(&s->lock);
   if (!s->free_head) {
     if (xslabmt_grow_locked(s) != 0) {
-      xslabmt_unlock(s);
+      xSpinLockRelease(&s->lock);
       return NULL;
     }
   }
   xSlabFreeNode *n = s->free_head;
   s->free_head     = n->next;
-  xslabmt_unlock(s);
+  xSpinLockRelease(&s->lock);
   return (void *)n;
 }
 
@@ -370,10 +354,10 @@ void xSlabMtFree(xSlabMt *h, void *p) {
   if (!s || !p) return;
 
   xSlabFreeNode *n = (xSlabFreeNode *)p;
-  xslabmt_lock(s);
+  xSpinLockAcquire(&s->lock);
   n->next      = s->free_head;
   s->free_head = n;
-  xslabmt_unlock(s);
+  xSpinLockRelease(&s->lock);
 }
 
 size_t xSlabMtSlotSize(const xSlabMt *h) {

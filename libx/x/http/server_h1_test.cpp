@@ -9,7 +9,11 @@
 #include "server_private.h"
 #include "server_test_helper.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /* ───────────────────── Lifecycle tests ───────────────────── */
 
@@ -75,6 +79,50 @@ TEST_F(HttpServerTest, ListenerTransferRequiresTheSameLoopAndLeavesFailedTransfe
   ASSERT_NE(extra, nullptr);
   EXPECT_EQ(xHttpServerListenOn(server, extra), xErrno_InvalidState);
   xTcpListenerDestroy(extra);
+}
+
+static void expect_socket_closed(int fd, int peer) {
+  EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+  char byte;
+  EXPECT_EQ(recv(peer, &byte, 1, MSG_DONTWAIT), 0);
+}
+
+TEST_F(HttpServerTest, AcceptFdClosesRejectedDescriptors) {
+  auto expect_rejected = [](xHttpServer target, xErrno expected) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    EXPECT_EQ(xHttpServerAcceptFd(target, fds[0]), expected);
+    expect_socket_closed(fds[0], fds[1]);
+    close(fds[1]);
+  };
+
+  expect_rejected(nullptr, xErrno_InvalidArg);
+
+  auto other = xEventLoopCreate();
+  ASSERT_NE(other, nullptr);
+  xEventLoopLeave();
+  expect_rejected(server, xErrno_InvalidContext);
+  xEventLoopEnter(other);
+  expect_rejected(server, xErrno_InvalidContext);
+  xEventLoopLeave();
+  xEventLoopDestroy(other);
+  xEventLoopEnter(loop);
+
+  ASSERT_EQ(xHttpServerShutdown(server, nullptr, nullptr), xErrno_Ok);
+  expect_rejected(server, xErrno_InvalidState);
+}
+
+TEST_F(HttpServerTest, AcceptFdKeepsSocketOpenUntilServerDestroy) {
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  EXPECT_EQ(xHttpServerAcceptFd(server, fds[0]), xErrno_Ok);
+  EXPECT_GE(fcntl(fds[0], F_GETFD), 0);
+
+  xHttpServerDestroy(server);
+  server = nullptr;
+  expect_socket_closed(fds[0], fds[1]);
+  close(fds[1]);
 }
 
 /* ───────────────────── Configuration tests ───────────────────── */

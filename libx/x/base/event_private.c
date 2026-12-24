@@ -95,6 +95,7 @@ int loop_run_timers(struct xEventLoop_ *loop) {
     } else {
       timer_free(loop, timer);
     }
+    if (loop->worker) xSchedulerRelay(loop->worker);
     fn(arg);
     dispatched++;
   }
@@ -120,6 +121,7 @@ int loop_run_done(struct xEventLoop_ *loop, int max_batch) {
     xMpsc *node = xMpscPop(&loop->done_head, &loop->done_tail);
     if (!node) break;
     struct xWork_ *w = xContainerOf(node, struct xWork_, mpsc);
+    if (loop->worker) xSchedulerRelay(loop->worker);
     if (w->work_fn) {
       offload_dispatch(loop, w, 0);
     } else {

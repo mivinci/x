@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
   for (;;) {
     while (index < argc && tasks.size() < 2 && !batch.stop.is_cancelled()) {
       const char *path = argv[index++];
-      tasks.spawn([&batch, path] { return batch.run(path); });
+      tasks.spawn_local([&batch, path] { return batch.run(path); });
     }
     if (tasks.empty()) break;
     auto        next   = tasks.join_next().await();

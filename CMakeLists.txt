@@ -133,3 +133,11 @@ endif()
 # ── Modules ───────────────────────────────────────────────────────────
 add_subdirectory(libx)
 add_subdirectory(libxpp)
+
+# Optional migration checker (needs Clang development libraries). Targets opt in
+# with xpp_check_target(); see tools/xpp-check/README.md.
+option(XPP_BUILD_CHECK "Build the xpp-check migration checker" OFF)
+if(XPP_BUILD_CHECK)
+  add_subdirectory(tools/xpp-check)
+  xpp_check_target(xpp_runtime)
+endif()

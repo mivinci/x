@@ -65,7 +65,7 @@ int main() {
 | An executor rejects a new submission after closure | `xpp::ExecutorClosed` |
 | A timer or work submission fails, for example without a bound loop | `std::runtime_error` |
 
-A join is single-use. Dropping it detaches the task and relinquishes its result.
+A join is single-use. Dropping it relinquishes the result. An uncaught child failure still reaches the closest [scope or root](structured.md#joining-a-subtree).
 
 A C++ [Timer](../timer.md) or a `PromiseWaker` callback can throw. The enclosing `EventLoop::run()` or synchronous wait rethrows the first exception after the C dispatcher finishes the batch. A runtime worker or a top-level raw C run logs the error. Callbacks supplied directly to the C API must catch their own exceptions.
 

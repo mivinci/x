@@ -98,7 +98,7 @@ xpp::Promise<bool> observe_cancel() {
     auto task = xpp::Executor::current().spawn([] { return xpp::after(60000); });
     task.abort();
     try {
-        co_await task.join();
+        co_await task;
     } catch (const xpp::TaskCancelled &) {
         co_return true;
     }

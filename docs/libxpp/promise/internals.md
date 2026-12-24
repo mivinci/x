@@ -76,9 +76,13 @@ The single poller installs a copy of `cx.waker()`. A producer takes the registra
 
 The first scheduled operation on an entered loop installs a scheduler in `xEventLoopGetScheduler()` and records the owner thread. A thread-local loop binding alone gives no authority to poll that scheduler. Each executor holds a reference to the shared loop state. A cross-thread submission locks the admission gate through queue publication and the last backend wake. The owner can enqueue directly. If a host poller uses `xEventLoopFd()`, local submissions also signal the backend.
 
-A spawned task is owned by its initial queue entry and then tracked by the loop through completion. Its waker owns a separate notification state with an embedded queue entry. Multiple wakes coalesce until dequeue. The queue holds a strong reference across that interval. Before dispatch the owner removes the entry and reopens the slot, so a wake during a poll can schedule another turn. If a nested run reaches an already active poll, the driver defers that poll until the outer call returns pending.
+A task submitted to an explicit executor stays on that loop. The initial queue entry owns it until the loop starts tracking it. Its waker owns a separate notification state with an embedded queue entry. Multiple wakes coalesce until dequeue. The queue holds a strong reference across that interval. Before dispatch the owner removes the entry and reopens the slot, so a wake during a poll can schedule another turn. If a nested run reaches an already active poll, the driver defers that poll until the outer call returns pending.
 
-On completion the owner disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, unwinds parked fibers, cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.
+A caller-driven [Runtime](executor.md#start-a-runtime) uses just its local loop. Each pool worker also attaches to a shared C scheduler. The worker alternates between fixed entries and shared tasks when both queues have work. External submissions enter a global FIFO. A worker can submit to its own queue, and an idle peer can steal a batch from the tail. A shared task's waker points to its runnable. The runnable records a wake during a poll and publishes the next turn only after that poll returns. One task can therefore change workers while keeping exclusive access to its promise chain.
+
+A join stores its result and waker in the same publication state. A separate atomic flag grants one poller the wait, releases it when that pending wait is dropped, and records consumption on delivery. For thread-bound values only, the loop registers an owning slot. The completion carries a ticket that can request disposal from another thread. Loop teardown invalidates any outstanding tickets.
+
+On completion the driver disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, unwinds parked fibers, cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.
 
 ## Synchronous wait checks
 
@@ -90,11 +94,17 @@ A pending loop-bound node records a dependency on the poll context if its owner 
 
 `PromiseContext` constructs a waker on demand. A waiting fiber reuses its own waker and switches to its actual resumer. An ordinary loop waiter rechecks its notification after each `X_RUN_WAIT` step. A waiter with no bound loop sleeps on a condition variable.
 
+The poll context starts with 128 credits. Participating combinators, transfers and synchronization operations share that allowance. A nested operation that already paid for a completion leaves its caller with no second charge. An immediate repeat poll on the shared scheduler keeps the remaining allowance. A new turn starts with a fresh budget.
+
+A Runtime worker with shared work ready dispatches up to 16 poll steps before checking I/O and timers. A timer that is ready or due within one millisecond reduces that batch to four steps. An idle worker uses the single-step wait path below.
+
+If a task wakes itself, returns pending and has credit left, the worker can poll it again immediately while the other queues are empty. Up to eight consecutive polls can share one turn, subject to the remaining batch budget. A competing task, an explicit yield or exhausted credit sends a notified task back to the queue. A pending task that spent its last credit still needs a wake before it can run again.
+
 After exhausting a batch of ready work, a node calls `cx.reschedule()` and returns pending. A scheduled task queues another poll. If the whole parent poll stays pending, a synchronous loop waiter wakes the backend and performs one `X_RUN_WAIT` step, and a fiber queues itself and switches to its resumer. This lets timers, signals and completed worker callbacks run even during a long sequence of immediate transfers. A loopless waiter can poll again immediately.
 
 [`for_each_concurrent`](combinators.md#bounded-traversal) periodically posts a refill on the loop's completion queue. A worker can publish a result before the loop releases the callable's captures. Placing the refill behind earlier completions gives that cleanup a turn even when several batches share a busy task. Dropping the batch releases its children immediately. The queued post holds only a weak resolver, and loop shutdown reclaims any undelivered post.
 
-When a pending operation needs loop dispatch, the waiter goes directly to the loop. For an independent producer, an idle loop with no timer deadline first checks the notification up to 256 times. This brief check runs once per park and can avoid a kernel wake if the producer is already running.
+When a pending operation needs loop dispatch, the waiter goes directly to the loop. For an independent producer, a standalone idle loop with no timer deadline first checks the notification up to 256 times. This brief check runs once per park and can avoid a kernel wake if the producer is already running.
 
 | Notification | Action |
 | --- | --- |

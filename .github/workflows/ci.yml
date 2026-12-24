@@ -289,6 +289,26 @@ jobs:
           done
           exit $FAIL
 
+  xpp-check:
+    name: Task migration checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang-18 llvm-18-dev libclang-18-dev \
+            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev libcurl4-openssl-dev
+      - name: Check and build the runtime cases
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_STANDARD=20 -DX_TLS_BACKEND=openssl \
+            -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 -DXPP_BUILD_CHECK=ON -DXPP_CHECK_BUILD_TESTS=ON
+          cmake --build build --target xpp_check_runtime_test xpp_runtime -j 2
+          test "$(build/libxpp/xpp_runtime < README.md)" -eq "$(wc -l < README.md)"
+      - name: Check C++11 and C++20 submissions
+        run: ctest --test-dir build -L xpp-check --no-tests=error --output-on-failure
+
   # ── clang-tidy ────────────────────────────────────────────────────────
   # Lint test files using the .clang-tidy config. Currently enforces
   # google-readability-casting (no C-style casts). Adding new checks

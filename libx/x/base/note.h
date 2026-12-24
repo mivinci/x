@@ -123,6 +123,8 @@ static inline void xNoteWait(xNote *n) {
 #else
     __builtin_ia32_pause();
 #endif
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    YieldProcessor();
 #elif defined(__aarch64__) || defined(_M_ARM64)
     __asm__ volatile("yield");
 #endif

@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`xpp::net::UdpSocket` is a move-only, header-only C++11 wrapper around a non-blocking UDP descriptor. libx has no public UDP socket API, so this class uses POSIX `socket(2)`, `bind(2)`, `recvfrom(2)`, `sendto(2)`, and `xpp::io::AsyncFd` directly. All asynchronous methods need a currently entered `xpp::EventLoop`.
+`xpp::net::UdpSocket` is a move-only, header-only C++11 wrapper around a non-blocking UDP descriptor. libx has no public UDP socket API, so this class uses POSIX `socket(2)`, `bind(2)`, `recvfrom(2)`, `sendto(2)`, and a single readiness registration. Bind on an entered `xpp::EventLoop`. The socket then supports [worker migration](./#ownership-and-migration).
 
 Every asynchronous method returns `Promise<io::Result<T>>`. Check `is_err()` before accessing the value with `unwrap()`. Move a bound socket out with `std::move(result).unwrap()`. For a failed call, `unwrap_err().raw_os_error()` gives the saved syscall error. Use `raw_xerrno()` to inspect a libx error from registration or hostname resolution.
 
@@ -10,7 +10,7 @@ Every asynchronous method returns `Promise<io::Result<T>>`. Check `is_err()` bef
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `bind(SocketAddr)` | `Promise<io::Result<UdpSocket>>` | Non-blocking socket, `bind`, and `AsyncFd` registration in one call; IPv4 or IPv6. |
+| `bind(SocketAddr)` | `Promise<io::Result<UdpSocket>>` | Create a nonblocking IPv4 or IPv6 socket, bind and register it on the current loop. |
 | `bind(const char*)` | `Promise<io::Result<UdpSocket>>` | Parse an IP literal; otherwise resolve `host:port` asynchronously and bind the first result. The parsed port is preserved for `localhost` and hostname results. |
 | `recv_from(buf, len)` | `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | Receive the byte count and sender address of one datagram. |
 | `send_to(buf, len, target)` | `Promise<io::Result<size_t>>` | Send a datagram to `target` and return the byte count. |
@@ -34,9 +34,9 @@ A zero-byte datagram succeeds with `Ok(0)` for `recv` and `peek`. The address va
 
 ## Read, write, and peek behavior
 
-A null buffer with nonzero length returns `InvalidInput`. Each valid transfer tries the syscall immediately, including a zero-length send. `EINTR` triggers an immediate retry. `EAGAIN` or `EWOULDBLOCK` arms the corresponding direction through [AsyncFd](../io/async_fd.md) and the operation retries after notification. Keep `buf` valid until completion or until you drop the promise.
+A null buffer with nonzero length returns `InvalidInput`. Each valid transfer tries the syscall immediately, including a zero-length send. `EINTR` triggers an immediate retry. `EAGAIN` or `EWOULDBLOCK` arms the corresponding direction on the owner loop. The worker polling the task retries after notification. Keep `buf` valid until completion or until you drop the promise.
 
-Read and write each allow one pending waiter or transfer. A duplicate in the same direction or a new operation on another loop rejects with `std::logic_error`. Dropping a pending promise frees its slot. A read and a write can run concurrently.
+Read and write each allow one pending waiter or transfer. A duplicate in the same direction rejects with `std::logic_error`. A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending promise frees its slot. A read and a write can run concurrently.
 
 `connect()` records a new peer only after `::connect` succeeds. A closed socket returns `xErrno_InvalidState`. A syscall failure returns `xErrno_SysError` and preserves the previously recorded peer. Check the return code before relying on `peer_addr()`.
 
@@ -142,5 +142,5 @@ xpp::Promise<xpp::io::Result<size_t>> echo_one(xpp::net::UdpSocket &socket) {
 
 ## Implementation notes
 
-- `bind()` creates a nonblocking `SOCK_DGRAM` socket for the IPv4 or IPv6 address, sets close-on-exec and registers it with `AsyncFd`.
+- `bind()` creates a nonblocking `SOCK_DGRAM` socket for the IPv4 or IPv6 address, sets close-on-exec and registers it on the current loop.
 - `bind("host:port")` tries `SocketAddr::parse()` first. For a hostname, `lookup_host_port()` applies the requested port to every candidate. Binding uses the first candidate and propagates resolver errors.

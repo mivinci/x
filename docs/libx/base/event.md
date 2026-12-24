@@ -263,7 +263,7 @@ Every loop callback (`xEventFunc`, `xTimerFunc`, `xSignalFunc`, `xEventLoopPostF
 | `destroy(context)` | Releases queued and suspended tasks during `xEventLoopDestroy()`, before timers and I/O sources are torn down |
 | `external_poll` | Set to `true` when `xEventLoopFd()` exposes a backend fd |
 
-Scheduler callbacks execute on the loop thread. When `ready()` reports runnable work, `run()` receives a budget of 1 in `X_RUN_WAIT` and 16 in other modes.
+Scheduler callbacks execute on the loop thread. When `ready()` reports runnable work, `run()` receives a budget of 1 in `X_RUN_WAIT` and up to 16 in other modes. On a loop with an attached shared worker, a ready timer or a deadline within one millisecond reduces the batch to 4 steps. Each new batch checks the deadline again.
 
 `destroy()` runs with the loop temporarily bound as current, so task destructors may cancel timers and work on that loop. `xEventLoopGetScheduler()` returns `NULL` throughout destruction. The loop closes admission before invoking any cleanup. New timer, work and I/O registrations return `NULL`, new posts return `xErrno_InvalidState` and a run on that loop returns `0`. Finish all external uses of the loop handle before destruction. Each `Enter` still requires a matching `Leave`. A binding to a destroyed loop on the owner thread reads as `NULL` until that `Leave` restores the outer scope. Consumers that watch the backend fd in an external poller must wake the loop (`xEventLoopWake()`) even for locally submitted work when `external_poll` is set, otherwise the external poller may not observe the new work until some unrelated event.
 
@@ -322,6 +322,98 @@ int main(void) {
 ```
 
 Call `init_scheduler()` on the loop thread after `xEventLoopEnter(loop)`, before submitting scheduler work. A non-empty ready state keeps `xEventLoopRun()` alive, and `X_RUN_WAIT` runs one task per step until its 16-step poll budget is reached.
+
+### Sharing Tasks Across Event Loops
+
+`<x/base/scheduler.h>` lets several loops poll tasks from the same `xScheduler`. The application supplies the threads. On each loop's driving thread, enter the loop and call `xSchedulerAttach()` once. Use the resulting `xSchedulerWorker` only on that thread with that loop current.
+
+One worker at a time polls a given task. Later polls and the `finish` callback may run on a different worker. Posts, timers, I/O and `xWorkSubmit()` completions still run on their original loop.
+
+Each loop has one [scheduler hook](#scheduler-hook). Attaching a worker preserves any existing hook.
+
+- **With an empty slot**, call `xSchedulerInstall(worker)` to let `xEventLoopRun()` drive shared work. Installation preserves `external_poll` and returns `xErrno_Busy` for an occupied slot. Detaching removes the standard hook.
+- **With a custom hook**, include `xSchedulerReady(worker)` in `ready()`. In `run()`, subtract the return value of `xSchedulerRunOne(worker, remaining)` from the remaining budget. Each poll costs one unit, as does an abort before polling. A peer may claim the task first, so handle a return of zero. Call `xSchedulerRelay(worker)` before dispatching loop-local work. Clear the custom hook's worker pointer when detaching.
+
+In this C99 example, the main thread polls once directly, wakes the suspended task and lets a second loop run one nonblocking turn through the standard hook. The main thread joins the peer before reading the result. If the peer fails to start, the main worker can still finish the aborted task. Link the program against `xbase`.
+
+```c
+#include <stdbool.h>
+#include <stddef.h>
+
+#include <x/base/scheduler.h>
+#include <x/base/thread.h>
+
+struct Job {
+    int polls;
+    bool completed;
+};
+
+static xPoll step(void *body, xRunnable self) {
+    struct Job *job = body;
+    (void)self;
+    return ++job->polls == 1 ? xPoll_Pending : xPoll_Ready;
+}
+
+static void finish(void *body, bool aborted) {
+    struct Job *job = body;
+    job->completed = !aborted;
+}
+
+static void *run_peer(void *arg) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return NULL;
+    xEventLoopEnter(loop);
+    xSchedulerWorker worker;
+    if (xSchedulerAttach(arg, loop, &worker) == xErrno_Ok &&
+        xSchedulerInstall(worker) == xErrno_Ok) {
+        xEventLoopRun(loop, X_RUN_NOWAIT);
+    }
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);  // Also detaches the peer if attached.
+    return NULL;
+}
+
+int main(void) {
+    xScheduler scheduler = xSchedulerCreate();
+    if (!scheduler) return 1;
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) {
+        xSchedulerRelease(scheduler);
+        return 1;
+    }
+
+    struct Job job = {0};
+    xSchedulerWorker worker;
+    xRunnable task;
+    xEventLoopEnter(loop);
+    xErrno status = xSchedulerAttach(scheduler, loop, &worker);
+    if (status == xErrno_Ok) {
+        if (xSchedulerSubmit(scheduler, step, finish, &job, &task) == xErrno_Ok) {
+            xSchedulerRunOne(worker, 1);  // First poll returns Pending.
+            xRunnableWake(task);
+            xRunnableRelease(task);
+            xThread peer;
+            if (xThreadCreate(&peer, run_peer, scheduler) == 0) xThreadJoin(peer);
+        }
+        xSchedulerStop(scheduler);
+        xSchedulerRunOne(worker, 1);  // Finish the sole task if peer setup failed.
+        status = xSchedulerDetach(worker);
+    }
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    xErrno drained = xSchedulerDrain(scheduler);
+    xSchedulerRelease(scheduler);
+    return status != xErrno_Ok || drained != xErrno_Ok || !job.completed || job.polls != 2;
+}
+```
+
+The program exits with status 0 after two polls and one successful finish. The stack-allocated `job` lives through shutdown. Submission requires an attached worker. On failure the caller keeps the body. On success the scheduler owns it through exactly one `finish` call, which may run before `xSchedulerSubmit()` returns.
+
+Release the returned `xRunnable` reference after its last use. A poll borrows `self`. If a wake source saves it, call `xRunnableRetain(self)` first and `xRunnableRelease()` when the source is done. `xPoll_Pending` waits for a wake, including one received during the poll. Use `xPoll_Yield` to requeue without a wake. Returning `xPoll_Ready` completes the task successfully even if `xRunnableAbort()` raced with that poll.
+
+`xSchedulerStop()` rejects new submissions, requests aborts and wakes the workers. Keep driving them through cleanup. `xSchedulerDrain()` waits for all `finish` callbacks to return. It returns `xErrno_Busy` on a thread still attached to this scheduler, as does `xSchedulerDetach()` on the last worker while tasks remain.
+
+`X_RUN_DEFAULT` can return when only suspended tasks remain. For long-lived workers, check a synchronized exit flag between `X_RUN_WAIT` steps. Once cleanup finishes, set the flag and call `xEventLoopWake()` on each waiting loop. `xEventLoopStop()` ends a default run, while a wait step leaves that stop pending.
 
 ## Usage Examples
 

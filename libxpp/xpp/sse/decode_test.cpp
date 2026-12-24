@@ -174,11 +174,13 @@ TEST(SseDecodeTest, LongCommentYieldsAndResumesAfterCancelledPull) {
   EXPECT_FALSE(timeout(0, stream.next()).await());
 
   bool finished = false;
-  auto read     = spawn(stream.next_result().then([&](http::Result<Option<Event>> item) {
-    finished = true;
-    return item;
-  }));
-  auto sibling  = spawn([&] { return finished; });
+  auto read     = spawn_local([&] {
+                return stream.next_result().then([&](http::Result<Option<Event>> item) {
+                  finished = true;
+                  return item;
+                });
+              }).join();
+  auto sibling  = spawn_local([&] { return finished; }).join();
   auto last     = read.await();
   EXPECT_FALSE(sibling.await());
   ASSERT_TRUE(last && last.unwrap());

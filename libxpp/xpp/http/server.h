@@ -33,7 +33,11 @@
 #ifndef XPP_HTTP_SERVER_H
 #define XPP_HTTP_SERVER_H
 
+#include <atomic>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <utility>
 
@@ -44,6 +48,8 @@
 #include <xpp/http/response.h>
 #include <xpp/http/router.h>
 #include <xpp/io/utils.h>
+#include <xpp/join_set.h>
+#include <xpp/net/accept_queue.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
@@ -54,6 +60,7 @@
 #include <xpp/string.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/task.h>
 #include <xpp/vec.h>
 
 #include <x/base/error.h>
@@ -65,13 +72,29 @@ namespace http {
 class ServerBuilder;
 class Server;
 
+/// Settings shared by the workers serving one bound listener.
+struct ServeOptions {
+  /// Maximum accepted sockets awaiting registration per worker.
+  size_t queue_capacity = 64;
+  /// Zero selects the server default. The value must fit in an int.
+  uint64_t               idle_timeout_ms = 60000;
+  Option<net::TlsConfig> tls;
+  /// Called once on the listener loop after all workers have opened.
+  std::function<void()> on_ready;
+  /// Resolve to stop accepting and drain all active connections.
+  Promise<void> shutdown;
+};
+
 namespace _ {
 
 // The owning serve() operation cancels its handlers on close. The handle
 // API lets already started handlers finish and discards their responses.
 struct ServerLifetime {
-  bool destroyed       = false;
-  bool cancel_handlers = false;
+  // Each active request keeps this state alive through its last cleanup,
+  // including completion after the owning loop has already stopped.
+  xpp::_::TaskCleanup                   cleanup;
+  bool                                  destroyed       = false;
+  bool                                  cancel_handlers = false;
   bool                                  drained         = false;
   size_t                                sessions        = 0;
   sync::CancellationToken               shutdown;
@@ -82,6 +105,11 @@ struct ServerLifetime {
     if (stop_resolver) stop_resolver.take().unwrap().resolve(Result<void>(xpp::ok));
   }
 
+  void finish_session() {
+    --sessions;
+    notify();
+  }
+
   void notify() {
     if (!drained || sessions) return;
     if (waiter) waiter.take().unwrap().wake();
@@ -89,20 +117,23 @@ struct ServerLifetime {
   }
 };
 
-struct ReqState {
-  explicit ReqState(Arc<ServerLifetime> server) : server(std::move(server)) {}
+struct ReqState : xpp::_::ReadyTask {
+  ReqState(xHttpCtx *ctx, Arc<ServerLifetime> server) : ctx(ctx), server(std::move(server)) {}
 
+  xHttpCtx            *ctx;
   Arc<ServerLifetime>  server;
   IncomingBody         input;
   Option<PromiseWaker> waiter;
+  Option<PromiseWaker> group;
+  Option<Response>     reply;
   bool                 closed = false;
-};
 
-// The C context owns its upload until on_close. Only the owner loop
-// touches ReqState, even when the handler passes the body to another loop.
-struct Upload {
-  xHttpCtx     *ctx;
-  Arc<ReqState> request;
+  // Independent references held by the C stream and the ready queue.
+  // on_close releases the first. Only the completion producer touches
+  // the second until dispatch takes it on the connection's loop.
+  Option<Arc<ReqState>> upload;
+  Option<Arc<ReqState>> queued;
+  bool                  failed = false;
 };
 
 inline const xHttpRouteInfo *xpp_router_resolve(void *router, xHttpCtx * /*ctx*/) {
@@ -116,6 +147,9 @@ public:
   xErrno open();
 
   ~ServerImpl() {
+    // A forced stop drops the service before it can poll the normal drain.
+    // Transfer that wait to the enclosing task's join before cancelling.
+    if (lifetime->cancel_handlers && lifetime->sessions) lifetime->cleanup.begin();
     close();
   }
 
@@ -161,42 +195,6 @@ public:
 };
 
 /* ── Response writing (handler completed) ──────────────────────────── */
-
-// The server detaches its request tasks. Convert exceptions from both
-// invocation and subsequent polls to the same 500 path as a returned Err.
-struct ServerHandler final : xpp::_::PromiseNode<Result<Response>> {
-  ServerHandler(Router::HandlerFn endpoint, Request req, Arc<ReqState> conn)
-      : endpoint(std::move(endpoint)), request(std::move(req)), conn(std::move(conn)) {}
-
-  Option<Result<Response>> poll(const PromiseContext &cx) override {
-    conn->waiter = none;
-    // Let a pending body read observe an interrupted upload. If the handler
-    // suspends again, there is no client left to run it for.
-    if (conn->server->cancel_handlers && conn->closed &&
-        (conn->server->destroyed || !child || conn->input.error->is_none()))
-      return Result<Response>(xpp::err, Error{});
-    try {
-      if (!child) {
-        request.body() = conn->input.take_body();
-        child          = xpp::_::_extract_node(endpoint(std::move(request)));
-      }
-      auto result = child->poll(cx);
-      if (!result && conn->server->cancel_handlers) {
-        if (conn->closed) return Result<Response>(xpp::err, Error{});
-        conn->waiter = cx.waker();
-      }
-      return result;
-    } catch (...) {
-      child.reset();
-      return Result<Response>(xpp::err, Error{});
-    }
-  }
-
-  Router::HandlerFn                        endpoint;
-  Request                                  request;
-  Arc<ReqState>                            conn;
-  xpp::_::OwnPromiseNode<Result<Response>> child;
-};
 
 // Reuse a single buffer and the normal I/O poll budget. A long response
 // must not grow a recursive promise chain with every chunk it writes.
@@ -279,25 +277,17 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
   xpp::_::OwnPromiseNode<void> shutdown;
 };
 
-inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Response> r) {
-  if (conn->closed) return xpp::resolve();
-  if (r.is_err()) {
-    xHttpCtxSetStatus(ctx, 500);
-    xHttpCtxSend(ctx, "Internal Server Error", 21);
-    return xpp::resolve();
-  }
-  Response resp = std::move(r).unwrap();
-  if (auto upgrade = Upgrade::take(resp)) {
-    auto server  = conn->server;
-    auto session = upgrade->start(ctx);
-    // Switching protocols retires the HTTP context synchronously. The
-    // server also waits for the handler's last poll after the socket closes.
-    ++server->sessions;
-    return session.then([server] {
-      --server->sessions;
-      server->notify();
-    });
-  }
+inline void fail_request(ReqState &request) {
+  // After the first chunk the status is already on the wire. Only abort
+  // this stream, even when its connection carries other requests.
+  if (request.closed) return;
+  auto rc = xHttpCtxAbortStream(request.ctx);
+  if (rc == xErrno_Ok || request.closed) return;
+  xHttpCtxSetStatus(request.ctx, 500);
+  xHttpCtxSend(request.ctx, "Internal Server Error", 21);
+}
+
+inline void write_headers(xHttpCtx *ctx, const Response &resp) {
   xHttpCtxSetStatus(ctx, resp.status_code());
   HeaderBuffer text;
   for (auto kv : resp.headers()) {
@@ -307,15 +297,131 @@ inline Promise<void> write_response(xHttpCtx *ctx, Arc<ReqState> conn, Result<Re
     *HeaderBuffer::copy(value, kv.second) = '\0';
     xHttpCtxSetHeader(ctx, name, value);
   }
-  Body body = std::move(resp).into_body();
-  if (!body.is_channel()) {
-    Bytes bytes = body.into_once_bytes();
-    xHttpCtxSend(ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
-    return xpp::resolve();
-  }
-  return io::_::operation<void, StreamResponse>(ctx, std::move(conn), std::move(body),
-                                                resp.ends_on_shutdown());
 }
+
+// A channel must be consumed while its producers can still run. A regular
+// response stays on the loop until the whole request subtree has joined.
+struct ServerHandler final : xpp::_::PromiseNode<void> {
+  ServerHandler(Router::HandlerFn endpoint, Request req, Arc<ReqState> conn)
+      : endpoint(std::move(endpoint)), request(std::move(req)), conn(std::move(conn)) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    if (stream) return stream->poll(cx);
+    conn->waiter = none;
+    // Let a pending body read observe an interrupted upload once.
+    if (conn->server->cancel_handlers && conn->closed &&
+        (conn->server->destroyed || !child || conn->input.error->is_none()))
+      return Void{};
+    if (!child) {
+      request.m_owner = cx.waker();
+      request.body()  = conn->input.take_body();
+      child           = xpp::_::_extract_node(endpoint(std::move(request)));
+    }
+    auto result = child->poll(cx);
+    if (conn->server->cancel_handlers) {
+      if (conn->closed) throw xpp::_::CancelledJoin();
+      if (!result) conn->waiter = cx.waker();
+    }
+    if (!result) return none;
+    if (conn->closed) return Void{};
+    if (!result.unwrap()) {
+      xHttpCtxSetStatus(conn->ctx, 500);
+      xHttpCtxSend(conn->ctx, "Internal Server Error", 21);
+      return Void{};
+    }
+    auto response = std::move(result).unwrap().unwrap();
+    if (!response.body().is_channel()) {
+      conn->reply = std::move(response);
+      return Void{};
+    }
+    write_headers(conn->ctx, response);
+    bool end = response.ends_on_shutdown();
+    stream   = xpp::_::_extract_node(io::_::operation<void, StreamResponse>(
+      conn->ctx, conn, std::move(response).into_body(), end));
+    return stream->poll(cx);
+  }
+
+  Router::HandlerFn                        endpoint;
+  Request                                  request;
+  Arc<ReqState>                            conn;
+  xpp::_::OwnPromiseNode<Result<Response>> child;
+  xpp::_::OwnPromiseNode<void>             stream;
+};
+
+// Only a protocol upgrade needs another task after the HTTP handler has
+// joined. Allocate its driver before switching protocols in start().
+struct UpgradeSession final : xpp::_::PromiseNode<void> {
+  UpgradeSession(Arc<ReqState> conn, Upgrade::Owner upgrade)
+      : conn(std::move(conn)), upgrade(std::move(upgrade)) {}
+
+  Option<Void> poll(const PromiseContext &cx) override {
+    if (!session) {
+      if (conn->closed) return Void{};
+      // The protocol switch closes the HTTP stream synchronously. The
+      // upgraded protocol now determines when its task group should end.
+      conn->group = none;
+      session     = xpp::_::_extract_node(upgrade->start(conn->ctx));
+    }
+    auto result = session->poll(cx);
+    if (result && conn->closed) xpp::_::TaskState::request_local(cx.waker(), true);
+    return result;
+  }
+  Arc<ReqState>                conn;
+  Upgrade::Owner               upgrade;
+  xpp::_::OwnPromiseNode<void> session;
+};
+
+// The last child or cleanup ticket may finish on another worker. Publish
+// just one ready entry, never dereference the HTTP context on that thread.
+struct RequestOutput {
+  xpp::_::LoopRef owner;
+  Arc<ReqState>   request;
+
+  // Count both HTTP and upgraded sessions until their task trees finish,
+  // including any cleanup acknowledged after the body has been destroyed.
+  static void start(const Arc<ReqState> &conn, Promise<void> body) {
+    using Driver              = xpp::_::SpawnState<void, RequestOutput>;
+    const auto         &owner = xpp::_::LoopState::get(EventLoop::current());
+    xpp::_::TaskOptions options;
+    options.lazy_root = true;
+    auto driver       = Driver::make(&owner, std::move(body), RequestOutput{owner, conn}, options);
+    conn->group       = driver->waker;
+    ++conn->server->sessions;
+    driver.release()->schedule(owner);
+  }
+
+  void operator()(Option<Void> &&, std::exception_ptr failure, bool) {
+    auto *state     = request.get();
+    state->failed   = static_cast<bool>(failure);
+    state->dispatch = &deliver;
+    state->queued   = std::move(request);
+    if (!owner->enqueue(state)) state->queued.take();
+  }
+
+  static void deliver(xpp::_::ReadyTask *entry, bool closing) {
+    auto conn   = static_cast<ReqState *>(entry)->queued.take();
+    conn->group = none;
+    if (!closing && !conn->closed) {
+      try {
+        if (conn->failed) {
+          fail_request(*conn);
+        } else if (conn->reply) {
+          auto response = conn->reply.take().unwrap();
+          if (auto upgrade = Upgrade::take(response)) {
+            start(conn, io::_::operation<void, UpgradeSession>(conn, std::move(upgrade)));
+          } else {
+            write_headers(conn->ctx, response);
+            Bytes bytes = std::move(response).into_body().into_once_bytes();
+            xHttpCtxSend(conn->ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
+          }
+        }
+      } catch (...) {
+        fail_request(*conn);
+      }
+    }
+    conn->server->finish_session();
+  }
+};
 
 /* ── C callback trampolines ────────────────────────────────────────── */
 
@@ -344,18 +450,15 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
       xHttpCtxSend(ctx, nullptr, 0);
       return 1;
     }
-    auto        req  = std::move(parsed).unwrap();
-    auto        conn = Arc<ReqState>::make(impl->lifetime);
-    Own<Upload> upload(new Upload{ctx, conn});
-    auto        endpoint = impl->m_router.compose(req);
+    auto req      = std::move(parsed).unwrap();
+    auto conn     = Arc<ReqState>::make(ctx, impl->lifetime);
+    auto endpoint = impl->m_router.compose(req);
     if (conn->server->destroyed) return 1;
-    auto handler =
-      io::_::operation<Result<Response>, ServerHandler>(std::move(endpoint), std::move(req), conn);
-    xpp::spawn(handler.then(
-      [ctx, conn](Result<Response> r) { return write_response(ctx, conn, std::move(r)); }));
-    // spawn queues the first poll on this loop. Publish only after every
-    // potentially throwing step, so a failed composition needs no rollback.
-    xHttpCtxSetUser(ctx, upload.release());
+    auto handler = io::_::operation<void, ServerHandler>(std::move(endpoint), std::move(req), conn);
+    RequestOutput::start(conn, std::move(handler));
+    // The first poll and final delivery are queued, even on this loop.
+    conn->upload = conn;
+    xHttpCtxSetUser(ctx, conn.get());
     return 0;
   } catch (...) {
     return 1; // libx sends 500 and skips on_data/on_done.
@@ -363,8 +466,8 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
 }
 
 inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
-  auto &upload  = *static_cast<Upload *>(arg);
-  auto &request = upload.request->input;
+  auto &upload  = *static_cast<ReqState *>(arg);
+  auto &request = upload.input;
   if (request.finished) return 0;
   try {
     auto sent = request.push(Bytes::copy(data, len));
@@ -374,10 +477,10 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
       // The pending send owns this chunk. Closing the request or dropping
       // its reader also wakes the waiting task.
       auto *ctx   = upload.ctx;
-      auto  state = upload.request;
+      auto  state = upload.upload;
       if (xHttpCtxPauseBody(ctx) != xErrno_Ok) return 1;
-      xpp::spawn(request.tx.unwrap().send(std::move(failure.value)).then([ctx, state] {
-        if (!state->closed) xHttpCtxResumeBody(ctx);
+      xpp::_::spawn_detached(request.tx.unwrap().send(std::move(failure.value)).then([ctx, state] {
+        if (!state.as_deref()->closed) xHttpCtxResumeBody(ctx);
       }));
       return 0;
     }
@@ -391,15 +494,17 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
 }
 
 inline void srv_on_done_cb(xHttpCtx *, void *arg) {
-  static_cast<Upload *>(arg)->request->input.finish();
+  static_cast<ReqState *>(arg)->input.finish();
 }
 
 inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
-  Own<Upload> upload(static_cast<Upload *>(xHttpCtxUser(ctx)));
+  auto *upload = static_cast<ReqState *>(xHttpCtxUser(ctx));
   if (!upload) return;
   xHttpCtxSetUser(ctx, nullptr);
-  auto &state  = *upload->request;
+  auto  keep   = upload->upload.take();
+  auto &state  = *keep;
   state.closed = true;
+  state.reply  = none;
   if (!state.input.finished) {
     // A disconnect during an upload skips on_done. Publish the error
     // before dropping the sender and waking the pending body reader.
@@ -407,7 +512,12 @@ inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
       xpp::some(Error(Error::Kind::Body, String::from_utf8("request body interrupted").unwrap()));
     state.input.finish();
   }
-  if (state.waiter) state.waiter.unwrap().wake();
+  if (state.server->cancel_handlers && state.group &&
+      (state.server->destroyed || !state.waiter || !*state.input.error)) {
+    xpp::_::TaskState::request_local(state.group.unwrap(), true);
+  } else if (state.waiter) {
+    state.waiter.unwrap().wake();
+  }
 }
 
 inline xErrno ServerImpl::open() {
@@ -482,6 +592,215 @@ struct Serve final : xpp::_::PromiseNode<Result<void>> {
   ServerImpl                   server;
 };
 
+struct WorkerConfig {
+  WorkerConfig(size_t count, ServeOptions &options, PromiseResolver<void> ready)
+      : tls(std::move(options.tls)), idle_timeout_ms(options.idle_timeout_ms), starting(count),
+        ready(std::move(ready)) {}
+
+  const Option<net::TlsConfig> tls;
+  const uint64_t               idle_timeout_ms;
+  std::atomic<size_t>          starting;
+  PromiseResolver<void>        ready;
+};
+
+using RouterFactory = std::function<Router()>;
+using FdReceiver    = net::_::AcceptQueue::Receiver;
+
+inline Error serve_error(const char *reason, Error::Kind kind = Error::Kind::Io) {
+  return Error(kind, String::from_utf8(reason).unwrap());
+}
+
+// Construct, poll and destroy the router and its connections on one loop.
+struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
+  ServeWorker(Arc<WorkerConfig> config, FdReceiver incoming, Router router)
+      : config(std::move(config)), incoming(std::move(incoming)) {
+    server.m_router                  = std::move(router);
+    server.m_idle_timeout_ms         = this->config->idle_timeout_ms;
+    server.lifetime->cancel_handlers = true;
+  }
+
+  Option<Result<void>> poll(const PromiseContext &cx) override {
+    if (server.lifetime->destroyed) throw TaskCancelled();
+    if (!server.m_server) {
+      auto rc = server.open();
+      if (rc == xErrno_Cancelled) throw TaskCancelled();
+      if (rc != xErrno_Ok) return Result<void>(err, serve_error("cannot create HTTP worker"));
+      if (config->tls &&
+          xHttpServerSetTls(server.m_server, config->tls.unwrap().raw()) != xErrno_Ok)
+        return Result<void>(err, serve_error("cannot configure HTTPS worker", Error::Kind::Tls));
+      if (config->starting.fetch_sub(1) == 1) config->ready.resolve();
+    }
+
+    while (!draining) {
+      if (!receive) receive = xpp::_::_extract_node(incoming.recv());
+      auto next = receive->poll(cx);
+      if (!next) return none;
+      receive.reset();
+      auto fd = std::move(next).unwrap();
+      if (!fd) {
+        draining = true;
+        if (server.shutdown() != xErrno_Ok)
+          return Result<void>(err, serve_error("cannot drain HTTP worker"));
+        break;
+      }
+      // As with a local listener, a failed connection consumes its fd
+      // without taking down the other clients on this worker.
+      xHttpServerAcceptFd(server.m_server, fd.unwrap().release());
+    }
+    if (server.lifetime->drained && !server.lifetime->sessions) return Result<void>(ok);
+    server.lifetime->waiter = cx.waker();
+    return none;
+  }
+
+  Arc<WorkerConfig>                                  config;
+  FdReceiver                                         incoming;
+  xpp::_::OwnPromiseNode<Option<net::_::AcceptedFd>> receive;
+  ServerImpl                                         server;
+  bool                                               draining = false;
+};
+
+struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask {
+  ServeWorkers(task::Scope scope, net::TcpListener listener, Vec<Executor> workers,
+               RouterFactory factory, ServeOptions options)
+      : listener(std::move(listener)), workers(std::move(workers)), factory(std::move(factory)),
+        options(std::move(options)), jobs(std::move(scope)) {
+    if (this->options.shutdown) shutdown = xpp::_::_extract_node(std::move(this->options.shutdown));
+    cancel = [](LoopTask *task) {
+      auto &self     = *static_cast<ServeWorkers *>(task);
+      self.cancelled = true;
+      self.stop();
+      self.jobs.abort_all();
+    };
+  }
+
+  ~ServeWorkers() override {
+    stop();
+  }
+
+  void stop() {
+    if (!raw) return;
+    xListDel(this);
+    bool rebind = loop != xEventLoopCurrent();
+    if (rebind) xEventLoopEnter(loop);
+    xTcpListenerDestroy(raw);
+    if (rebind) xEventLoopLeave();
+    raw = nullptr;
+    connections.close();
+  }
+
+  void bind() {
+    loop = xEventLoopCurrent();
+    if (!loop || workers.empty() || !factory || !options.queue_capacity) {
+      failure = serve_error("serve requires an event loop, workers, a router factory and capacity");
+      return;
+    }
+    if (options.idle_timeout_ms > INT_MAX ||
+        options.queue_capacity > SIZE_MAX / sizeof(net::_::AcceptedFd)) {
+      failure = serve_error("HTTP worker limits are out of range");
+      return;
+    }
+    const auto &owner = xpp::_::LoopState::get(loop);
+    if (owner->stopping()) throw TaskCancelled();
+    raw = std::move(listener).into_raw();
+    if (!raw) {
+      failure = serve_error("serve requires an idle TCP listener on its owning loop");
+      return;
+    }
+    owner->track(this);
+  }
+
+  void launch() {
+    auto started = xpp::async<void>();
+    auto config  = Arc<WorkerConfig>::make(workers.len(), options, std::move(started.second));
+    ready        = xpp::_::_extract_node(std::move(started.first));
+    for (const auto &worker : workers) {
+      jobs.spawn_on(
+        worker,
+        [config](RouterFactory make, FdReceiver rx) {
+          return io::_::operation<Result<void>, ServeWorker>(config, std::move(rx), make());
+        },
+        factory, connections.subscribe(options.queue_capacity));
+    }
+    workers.clear();
+    factory = nullptr;
+  }
+
+  Option<Result<void>> poll(const PromiseContext &cx) override {
+    if (loop && raw && !cx.require_loop(loop)) return none;
+    try {
+      if (!loop) bind();
+      if (raw && shutdown && shutdown->poll(cx)) {
+        stop();
+        shutdown.reset();
+      }
+      if (raw && !workers.empty()) launch();
+      if (raw && ready && ready->poll(cx)) ready.reset();
+      if (raw && !ready) {
+        if (connections.arm(raw, cx) != xErrno_Ok)
+          failure = serve_error("cannot update HTTP listener");
+        else if (options.on_ready) {
+          auto notify      = std::move(options.on_ready);
+          options.on_ready = nullptr;
+          notify();
+        }
+      }
+    } catch (...) {
+      exception = std::current_exception();
+    }
+    for (;;) {
+      if (failure || exception) {
+        stop();
+        jobs.abort_all();
+      }
+      if (jobs.empty()) break;
+      if (!joined) joined = xpp::_::_extract_node(jobs.join_next());
+      try {
+        auto result = joined->poll(cx);
+        if (!result) return none;
+        auto status = std::move(result).unwrap().unwrap();
+        if (!failure && !exception && !status) failure = std::move(status).unwrap_err();
+      } catch (...) {
+        if (!failure && !exception) exception = std::current_exception();
+      }
+      joined.reset();
+    }
+    if (cancelled) throw TaskCancelled();
+    if (exception) std::rethrow_exception(exception);
+    if (failure) return Result<void>(err, failure.take().unwrap());
+    return Result<void>(ok);
+  }
+
+  net::TcpListener                             listener;
+  Vec<Executor>                                workers;
+  RouterFactory                                factory;
+  ServeOptions                                 options;
+  xEventLoop                                   loop = nullptr;
+  xTcpListener                                 raw  = nullptr;
+  JoinSet<Result<void>>                        jobs;
+  xpp::_::OwnPromiseNode<void>                 shutdown, ready;
+  xpp::_::OwnPromiseNode<Option<Result<void>>> joined;
+  net::_::AcceptQueue                          connections;
+  bool                                         cancelled = false;
+  Option<Error>                                failure;
+  std::exception_ptr                           exception;
+};
+
+// Start on the loop that polls the listener. On abort the enclosing
+// scope still joins worker teardown after the accept operation is gone.
+struct ServeGroup {
+  net::TcpListener      listener;
+  Option<Vec<Executor>> workers;
+  RouterFactory         factory;
+  ServeOptions          options;
+
+  Promise<Result<void>> operator()(task::Scope scope) {
+    auto targets = workers ? std::move(workers).unwrap() : Executor::current_workers();
+    return io::_::operation<Result<void>, ServeWorkers>(std::move(scope), std::move(listener),
+                                                        std::move(targets), std::move(factory),
+                                                        std::move(options));
+  }
+};
+
 } // namespace _
 
 /**
@@ -505,6 +824,23 @@ inline Promise<Result<void>> serve(net::TcpListener listener, Router app, Promis
   return io::_::operation<Result<void>, _::Serve>(
     std::move(listener), std::move(app),
     xpp::_::_extract_node(std::move(shutdown), "serve() on empty shutdown promise"));
+}
+
+/// Serve one TCP port on a set of executors. Each executor runs its own
+/// copy of the factory. Poll the service on the listener's loop. Resolving
+/// options.shutdown drains every worker, dropping the promise aborts them.
+inline Promise<Result<void>> serve(net::TcpListener listener, Vec<Executor> workers,
+                                   std::function<Router()> factory, ServeOptions options = {}) {
+  return task::scope(
+    _::ServeGroup{std::move(listener), std::move(workers), std::move(factory), std::move(options)});
+}
+
+/// Construct one router per worker of the runtime driving the listener.
+/// On a standalone loop the factory runs once on that loop.
+inline Promise<Result<void>> serve(net::TcpListener listener, std::function<Router()> factory,
+                                   ServeOptions options = {}) {
+  return task::scope(
+    _::ServeGroup{std::move(listener), none, std::move(factory), std::move(options)});
 }
 
 /**

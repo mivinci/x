@@ -13,11 +13,18 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-uint64_t xMonoNs(void) {
-  static LARGE_INTEGER freq;
-  LARGE_INTEGER        count;
+#include <x/base/thread.h>
 
-  if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+static xOnce         frequency_once = X_ONCE_INIT;
+static LARGE_INTEGER freq;
+
+static void frequency_init(void) {
+  QueryPerformanceFrequency(&freq);
+}
+
+uint64_t xMonoNs(void) {
+  LARGE_INTEGER count;
+  xOnceCall(&frequency_once, frequency_init);
 
   QueryPerformanceCounter(&count);
   /* Convert to nanoseconds:
