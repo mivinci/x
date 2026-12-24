@@ -15,6 +15,7 @@
 #include <cstring>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
@@ -27,6 +28,16 @@
 namespace {
 
 constexpr size_t kFrameSize = 64 * 1024;
+
+struct Args : xpp::cli::Parser<Args> {
+  xpp::cli::OsString           address;
+  xpp::Vec<xpp::cli::OsString> files;
+
+  static void cli(Command &cmd) {
+    cmd.arg("HOST:PORT", &Args::address).positional().help("Address of xpp_framed_echo");
+    cmd.arg("FILE", &Args::files).positional().help("Files to send and verify");
+  }
+};
 
 // xpp::io::copy_counted owns the input buffer until write() settles. Reuse a single
 // frame for the request and reply, and compare it with that original input.
@@ -98,29 +109,30 @@ struct Transfer {
 };
 
 struct Report {
-  const char                            *path;
+  xpp::cli::OsString                     path;
   xpp::Option<xpp::io::Result<uint64_t>> outcome; // None means a sibling failed first.
 
   void print() const {
     if (!outcome) {
-      std::fprintf(stderr, "%s cancelled\n", path);
+      std::fprintf(stderr, "%s cancelled\n", path.c_str());
     } else if (outcome.unwrap().is_err()) {
-      std::fprintf(stderr, "%s failed: %s\n", path, outcome.unwrap().unwrap_err().message());
+      std::fprintf(stderr, "%s failed: %s\n", path.c_str(),
+                   outcome.unwrap().unwrap_err().message());
     } else {
-      std::printf("%s verified=%" PRIu64 "\n", path, *outcome.unwrap());
+      std::printf("%s verified=%" PRIu64 "\n", path.c_str(), *outcome.unwrap());
     }
   }
 };
 
 struct FileJob {
-  const char                  *address;
-  const char                  *path;
+  xpp::cli::OsString           address;
+  xpp::cli::OsString           path;
   xpp::sync::CancellationToken stop;
 
   xpp::Promise<Report> operator()() {
     auto cancelled =
       stop.cancelled().then([] { return xpp::Option<xpp::io::Result<uint64_t>>(xpp::none); });
-    auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address, path)))
+    auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address.c_str(), path.c_str())))
                       .then([this](xpp::Option<xpp::io::Result<uint64_t>> result) {
                         if (!result)
                           result = xpp::io::Result<uint64_t>(
@@ -130,17 +142,17 @@ struct FileJob {
                       });
     return xpp::race(std::move(cancelled), std::move(admitted))
       .then([this](xpp::Option<xpp::io::Result<uint64_t>> result) {
-        return Report{path, std::move(result)};
+        return Report{std::move(path), std::move(result)};
       });
   }
 };
 
 struct Batch {
-  Batch(int argc, char **argv) : argc(argc), argv(argv) {}
+  explicit Batch(Args args) : args(std::move(args)) {}
 
   xpp::Promise<bool> step() {
-    while (index < argc && tasks.size() < 2 && !stop.is_cancelled()) {
-      tasks.spawn_local(FileJob{argv[1], argv[index++], stop});
+    while (index < args.files.len() && tasks.size() < 2 && !stop.is_cancelled()) {
+      tasks.spawn_local(FileJob{args.address, std::move(args.files[index++]), stop});
     }
     if (tasks.empty()) return xpp::resolve(false);
     return tasks.join_next().then([](xpp::Option<Report> next) {
@@ -151,15 +163,14 @@ struct Batch {
 
   xpp::Promise<int> operator()() {
     return xpp::repeat_while([this] { return step(); }).then([this] {
-      for (; index < argc; ++index)
-        std::fprintf(stderr, "%s cancelled\n", argv[index]);
+      for (; index < args.files.len(); ++index)
+        std::fprintf(stderr, "%s cancelled\n", args.files[index].c_str());
       return stop.is_cancelled() ? 1 : 0;
     });
   }
 
-  int                          argc;
-  char                       **argv;
-  int                          index = 2;
+  Args                         args;
+  size_t                       index = 0;
   xpp::sync::CancellationToken stop;
   xpp::task::JoinSet<Report>   tasks;
 };
@@ -167,10 +178,8 @@ struct Batch {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 3) {
-    std::fprintf(stderr, "usage: xpp_file_transfer host:port file [file ...]\n");
-    return 1;
-  }
+  auto args = Args::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(Batch(argc, argv));
+  return runtime.block_on(Batch(std::move(*args)));
 }

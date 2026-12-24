@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`flag.h` is a self-contained POSIX/GNU-style command-line parser. It replaces ad-hoc `getopt(3)` usage across examples and applications, producing structured values in caller-owned storage and auto-generating a usage screen. It is deliberately scoped to a single, flat flag set — subcommand trees, environment fallback, shell-completion, and long-name prefix matching are left to a future higher-level `xcli` module layered on top.
+`flag.h` parses a flat set of POSIX/GNU-style command-line flags into caller-owned storage and generates a usage screen. It shares an [argument cursor](#argument-cursor) with the C++11 [xpp::cli](../../libxpp/cli.md) parser, which supports typed argument objects and subcommands.
 
 ## Design Philosophy
 
@@ -291,7 +291,7 @@ Options:
 
 2. **CLI Tools** — Small libx-based utilities (benchmarks, migration scripts, diagnostic tools) that want conventional POSIX/GNU syntax without pulling in `argp` or a heavyweight parser.
 
-3. **Application Front-Ends** — Projects under `cli/` that wrap libx modules into standalone binaries can use `flag.h` for their startup configuration, and later upgrade to `xcli` once subcommand trees are needed.
+3. **Application Front-Ends** — Use `flag.h` for a flat C interface or [xpp::cli](../../libxpp/cli.md) for C++ programs with nested commands.
 
 4. **Configuration Overrides** — Parse command-line overrides before loading a config file; `xFlagAttr_Required` marks mandatory knobs and `[default: ...]` documents the rest in `--help`.
 
@@ -323,13 +323,27 @@ Options:
 | **Default values in help** | Yes | No | No | No |
 | **Positional + tail support** | Yes | Manual | Manual | Via parser fn |
 | **Never calls `exit()`** | Yes | Yes | Yes | No (default handlers) |
-| **Subcommand trees** | No (future `xcli`) | No | No | Yes |
+| **Subcommand trees** | Available in [xpp::cli](../../libxpp/cli.md) | No | No | Yes |
 | **Environment / config fallback** | No | No | No | No |
 | **Platform** | macOS + Linux | POSIX | GNU | glibc |
 
 **Key Differentiator:** `flag.h` gives you `argp`-class ergonomics (typed storage, auto-help, validation) in a header-plus-`.c` pair that is portable across macOS and Linux, without `exit()`-by-default behaviour or glibc dependencies.
 
 ## Implementation Details
+
+### Argument cursor
+
+`<x/base/flag_cursor.h>` exposes the C99 scanner used by `xFlagParse` and `xpp::cli`. The cursor and its tokens borrow the input strings. Keep the original `argv` alive while reading them. Scanning allocates no memory.
+
+| Call | Behavior |
+| --- | --- |
+| `xFlagCursorStart(argc, argv)` | Return a cursor by value, starting at `argv[1]`. |
+| `xFlagCursorNext(&cursor, &token)` | Read a word, short option or long option. Return false at the end of input. |
+| `xFlagCursorValue(&cursor, &token)` | For an option that needs a value, call once immediately after `Next`. Return an attached value, the next word or `NULL` if missing. |
+
+`token.index` identifies the source word. Read `token.name` with `token.length` because an option name can end inside a word. For `--file=`, `token.assigned` points to an empty string. For `--file` it is `NULL`.
+
+In `-vn8`, call `Next` twice if `v` is a switch. Calling `Value` for `n` then yields `8`. If `v` takes a value, calling `Value` immediately after `v` yields `n8`. A standalone `--` ends option scanning unless a preceding option consumes it as its value.
 
 ### Supported Syntax
 
@@ -346,7 +360,7 @@ Options:
 
 ### Not Supported (by design, in v1)
 
-- Subcommand trees (deferred to a future `xcli` module)
+- Subcommand trees in `xFlagSet`
 - Environment / config-file fallback
 - Shell-completion generation
 - Long-name prefix matching (`--fi` for `--file`): exact match required

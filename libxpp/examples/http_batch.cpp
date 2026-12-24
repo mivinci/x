@@ -11,12 +11,22 @@
 #include <cstdio>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/http/client.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/vec.h>
 
 namespace {
+
+struct Args : xpp::cli::Parser<Args> {
+  xpp::Vec<xpp::cli::OsString> urls;
+
+  static void cli(Command &cmd) {
+    cmd.arg("URL", &Args::urls).positional().help("Fetch one or more URLs concurrently");
+  }
+};
 
 struct Outcome {
   int      status;
@@ -83,7 +93,7 @@ struct Fetch {
 };
 
 struct Batch {
-  xpp::Promise<int> operator()(int argc, char **argv) {
+  xpp::Promise<int> operator()(const Args &args) {
     auto built = xpp::http::Client::builder().redirect(0).build();
     if (built.is_err()) {
       std::fprintf(stderr, "cannot create HTTP client\n");
@@ -91,8 +101,8 @@ struct Batch {
     }
     client = std::move(built).unwrap();
     // Allow two more URLs to make progress while other URLs are backing off.
-    auto requests = xpp::for_each_concurrent(argv + 1, argv + argc, 4, [this](const char *url) {
-      return xpp::lazy(Fetch{client, slots, url, 0}).then([this](bool ok) {
+    auto requests = xpp::for_each_concurrent(args.urls, 4, [this](const xpp::cli::OsString &url) {
+      return xpp::lazy(Fetch{client, slots, url.c_str(), 0}).then([this](bool ok) {
         if (!ok) success = false;
       });
     });
@@ -107,10 +117,8 @@ struct Batch {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: xpp_http_batch URL [URL ...]\n");
-    return 1;
-  }
+  auto args = Args::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(Batch{}, argc, argv);
+  return runtime.block_on(Batch{}, std::move(*args));
 }

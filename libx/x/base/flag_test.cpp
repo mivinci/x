@@ -10,12 +10,14 @@
 #include <string.h>
 
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include <x/base/error.h>
 #include <x/base/flag.h>
+#include <x/base/flag_cursor.h>
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -39,6 +41,137 @@ static ParseResult Parse(xFlagSet set, std::initializer_list<const char *> args)
   ParseResult r{xErrno_Ok, nullptr};
   r.rc = xFlagParse(set, static_cast<int>(args.size()), argv.data(), &r.err);
   return r;
+}
+
+TEST(FlagCursor, ScansLongShortAndWordTokens) {
+  char       *argv[] = {const_cast<char *>("prog"),       const_cast<char *>("first"),
+                        const_cast<char *>("--file=abc"), const_cast<char *>("-vn8"),
+                        const_cast<char *>("--"),         const_cast<char *>("--literal"),
+                        const_cast<char *>("-")};
+  xFlagCursor cursor = xFlagCursorStart(7, argv);
+  xFlagToken  token;
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "first");
+  EXPECT_EQ(token.length, 5u);
+  EXPECT_EQ(token.assigned, nullptr);
+  EXPECT_EQ(token.index, 1);
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Long);
+  EXPECT_EQ(std::string(token.name, token.length), "file");
+  EXPECT_STREQ(token.assigned, "abc");
+  EXPECT_EQ(token.index, 2);
+  EXPECT_STREQ(xFlagCursorValue(&cursor, &token), "abc");
+
+  const char shorts[] = {'v', 'n'};
+  for (char expected : shorts) {
+    ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+    EXPECT_EQ(token.kind, xFlagToken_Short);
+    EXPECT_EQ(*token.name, expected);
+    EXPECT_EQ(token.length, 1u);
+    EXPECT_EQ(token.assigned, nullptr);
+    EXPECT_EQ(token.index, 3);
+  }
+  EXPECT_STREQ(xFlagCursorValue(&cursor, &token), "8");
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "--literal");
+  EXPECT_EQ(token.index, 5);
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "-");
+  EXPECT_EQ(token.index, 6);
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
+}
+
+TEST(FlagCursor, EmptyWordsAndAssignedValues) {
+  char *argv[] = {const_cast<char *>("prog"), const_cast<char *>(""), const_cast<char *>("--key="),
+                  const_cast<char *>("--"),   const_cast<char *>(""), const_cast<char *>("--end")};
+  xFlagCursor cursor = xFlagCursorStart(6, argv);
+  xFlagToken  token;
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_EQ(token.length, 0u);
+  EXPECT_EQ(token.index, 1);
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Long);
+  EXPECT_EQ(token.length, 3u);
+  ASSERT_NE(token.assigned, nullptr);
+  EXPECT_STREQ(xFlagCursorValue(&cursor, &token), "");
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_EQ(token.length, 0u);
+  EXPECT_EQ(token.index, 4);
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "--end");
+  EXPECT_EQ(token.index, 5);
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
+}
+
+TEST(FlagCursor, ValuesConsumeOptionLikeWordsAndDoubleDash) {
+  char *argv[] = {const_cast<char *>("prog"),   const_cast<char *>("-n"), const_cast<char *>("--"),
+                  const_cast<char *>("--file"), const_cast<char *>("-"),  const_cast<char *>("--"),
+                  const_cast<char *>("literal")};
+  xFlagCursor cursor = xFlagCursorStart(7, argv);
+  xFlagToken  token;
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Short);
+  EXPECT_EQ(*token.name, 'n');
+  EXPECT_STREQ(xFlagCursorValue(&cursor, &token), "--");
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Long);
+  EXPECT_EQ(std::string(token.name, token.length), "file");
+  EXPECT_STREQ(xFlagCursorValue(&cursor, &token), "-");
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "literal");
+  EXPECT_EQ(token.index, 6);
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
+}
+
+TEST(FlagCursor, RepeatedSentinel) {
+  char *argv[] = {const_cast<char *>("prog"), const_cast<char *>("--"), const_cast<char *>("--"),
+                  const_cast<char *>("literal")};
+  xFlagCursor cursor = xFlagCursorStart(4, argv);
+  xFlagToken  token;
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "--");
+  EXPECT_EQ(token.index, 2);
+
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Word);
+  EXPECT_STREQ(token.name, "literal");
+  EXPECT_EQ(token.index, 3);
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
+}
+
+TEST(FlagCursor, NullInputAndMissingValue) {
+  xFlagCursor cursor = xFlagCursorStart(2, nullptr);
+  xFlagToken  token;
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
+
+  char  app[]    = "prog";
+  char  option[] = "--file";
+  char *argv[]   = {app, option};
+  cursor         = xFlagCursorStart(2, argv);
+  ASSERT_TRUE(xFlagCursorNext(&cursor, &token));
+  EXPECT_EQ(token.kind, xFlagToken_Long);
+  EXPECT_EQ(xFlagCursorValue(&cursor, &token), nullptr);
+  EXPECT_FALSE(xFlagCursorNext(&cursor, &token));
 }
 
 /* ───────────────────── Lifecycle ───────────────────── */

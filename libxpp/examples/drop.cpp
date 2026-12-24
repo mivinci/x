@@ -17,41 +17,45 @@
 #include <cstring>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/http/server.h>
+#include <xpp/net/addr.h>
 #include <xpp/net/dns.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 
 #include <x/base/random.h>
 
+template <> struct xpp::cli::Value<xpp::net::SocketAddrV4> {
+  static bool read(const char *text, xpp::net::SocketAddrV4 &out) {
+    auto address = xpp::net::SocketAddrV4::parse(text);
+    if (!address || address->ip().is_unspecified()) return false;
+    out = *address;
+    return true;
+  }
+};
+
 namespace {
 
-struct Config {
-  const char       *address     = "127.0.0.1:0";
-  const char       *source      = nullptr;
-  const char       *destination = nullptr;
-  bool              share_turn  = false;
-  xpp::p2p::Options peer;
+struct Args : xpp::cli::Parser<Args> {
+  xpp::net::SocketAddrV4 address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), 0);
+  xpp::Option<xpp::cli::OsString> source;
+  xpp::Option<xpp::cli::OsString> destination;
+  bool                            relay_only = false;
+  bool                            share_turn = false;
 
-  bool parse(int argc, char **argv) {
-    for (int i = 1; i < argc; ++i) {
-      if (!std::strcmp(argv[i], "--relay-only"))
-        peer.relay_only = true;
-      else if (!std::strcmp(argv[i], "--share-turn"))
-        share_turn = true;
-      else if (i + 1 == argc)
-        return false;
-      else if (!std::strcmp(argv[i], "--listen"))
-        address = argv[++i];
-      else if (!std::strcmp(argv[i], "--send"))
-        source = argv[++i];
-      else if (!std::strcmp(argv[i], "--receive"))
-        destination = argv[++i];
-      else
-        return false;
-    }
-    return source || destination;
+  static void cli(Command &cmd) {
+    cmd.arg("listen", &Args::address).help("Specific local IPv4:port (default 127.0.0.1:0)");
+    cmd.arg("send", &Args::source).help("File to send to the browser");
+    cmd.arg("receive", &Args::destination).help("New file to receive from the browser");
+    cmd.arg("relay-only", &Args::relay_only).help("Use only TURN relay candidates");
+    cmd.arg("share-turn", &Args::share_turn).help("Share TURN credentials with the browser");
   }
+};
+
+struct Config {
+  bool              share_turn = false;
+  xpp::p2p::Options peer;
 
   bool servers() {
     peer.stun_server   = std::getenv("XPP_STUN_SERVER");
@@ -170,29 +174,32 @@ xpp::Promise<int> run(xpp::net::SocketAddr address, Config config, xpp::Arc<exam
 } // namespace
 
 int main(int argc, char **argv) {
+  auto args = Args::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
+  if (!args->source && !args->destination)
+    return xpp::cli::Exit(xpp::cli::ExitKind::Usage, argc, "Specify --send, --receive or both")
+      .report();
+
   Config config;
-  if (!config.parse(argc, argv))
-    return example::fail("usage: xpp_drop [--listen IPv4:port] [--send file] [--receive new-file] "
-                         "[--relay-only] [--share-turn]");
+  config.share_turn      = args->share_turn;
+  config.peer.relay_only = args->relay_only;
   if (!config.servers())
     return example::fail("Check XPP_STUN_SERVER and XPP_TURN_SERVER (host:port), "
                          "XPP_TURN_USERNAME and XPP_TURN_PASSWORD");
-  auto address = xpp::net::SocketAddrV4::parse(config.address);
-  if (!address || address.unwrap().ip().is_unspecified())
-    return example::fail("Use a specific local IPv4 address and port");
-
-  auto share  = xpp::Arc<example::Share>::make();
-  auto opened = share->files.open(config.source, config.destination);
+  const char *source      = args->source ? args->source.unwrap().c_str() : nullptr;
+  const char *destination = args->destination ? args->destination.unwrap().c_str() : nullptr;
+  auto        share       = xpp::Arc<example::Share>::make();
+  auto        opened      = share->files.open(source, destination);
   if (!opened) return example::fail(opened.unwrap_err().message());
-  if (config.source) {
-    const char *slash = std::strrchr(config.source, '/');
-    auto        name  = xpp::String::from_utf8(slash ? slash + 1 : config.source);
+  if (source) {
+    const char *slash = std::strrchr(source, '/');
+    auto        name  = xpp::String::from_utf8(slash ? slash + 1 : source);
     if (!name) return example::fail("Use a UTF-8 file name");
     share->info.name = std::move(name).unwrap();
     share->info.size = share->files.source_size();
     if (share->info.size > example::Transfer::max_size) return example::fail("File too large");
   }
-  share->info.receive = config.destination != nullptr;
+  share->info.receive = destination != nullptr;
   xpp::Runtime runtime;
-  return runtime.block_on(run, xpp::net::SocketAddr::from(*address), config, std::move(share));
+  return runtime.block_on(run, xpp::net::SocketAddr::from(args->address), config, std::move(share));
 }

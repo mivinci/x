@@ -20,6 +20,7 @@
   - [String](libxpp/string.md)
   - [Enum](libxpp/enum.md)
   - [Vec](libxpp/vec.md)
+  - [Command-line arguments](libxpp/cli.md)
   - [Serde](libxpp/serde/README.md)
     - [JSON Backend](libxpp/serde/json.md)
     - [Binary Backend](libxpp/serde/bin.md)

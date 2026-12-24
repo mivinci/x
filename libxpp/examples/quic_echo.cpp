@@ -14,6 +14,7 @@
 #include <tuple>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
@@ -22,6 +23,18 @@
 #include <xpp/vec.h>
 
 namespace {
+
+struct ClientArgs : xpp::cli::Parser<ClientArgs> {
+  xpp::cli::OsString ca;
+  uint16_t           port = 0;
+  xpp::cli::OsString text;
+
+  static void cli(Command &cmd) {
+    cmd.arg("CA", &ClientArgs::ca).positional().help("PEM certificate to trust");
+    cmd.arg("PORT", &ClientArgs::port).positional().min(1).max_digits(5);
+    cmd.arg("TEXT", &ClientArgs::text).positional().help("Message to echo");
+  }
+};
 
 xpp::Vec<xpp::String> protocols() {
   xpp::Vec<xpp::String> list;
@@ -119,14 +132,19 @@ xpp::Promise<int> request(const char *ca, uint16_t port, const char *text) {
 } // namespace
 
 int main(int argc, char **argv) {
+  auto args = xpp::cli::commands()
+                .subcommand<example::TlsServerArgs>("server")
+                .subcommand<ClientArgs>("client")
+                .parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
+
   xpp::Runtime runtime;
-  if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "server") == 0) {
-    auto port = example::port_number(argc == 5 ? argv[4] : "0");
-    if (port) return runtime.block_on(serve, argv[2], argv[3], *port);
-  }
-  if (argc == 5 && std::strcmp(argv[1], "client") == 0) {
-    auto port = example::port_number(argv[3]);
-    if (port && *port) return runtime.block_on(request, argv[2], *port, argv[4]);
-  }
-  return example::fail("usage: xpp_quic_echo server CERT KEY [PORT] | client CA PORT TEXT");
+  return xpp::match(
+    *args,
+    [&runtime](const example::TlsServerArgs &server) {
+      return runtime.block_on(serve, server.cert.c_str(), server.key.c_str(), server.port);
+    },
+    [&runtime](const ClientArgs &client) {
+      return runtime.block_on(request, client.ca.c_str(), client.port, client.text.c_str());
+    });
 }

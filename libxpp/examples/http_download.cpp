@@ -18,6 +18,7 @@
 #include <cstring>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/fs/file.h>
 #include <xpp/http/client.h>
 #include <xpp/io/utils.h>
@@ -28,22 +29,21 @@
 
 namespace {
 
-struct Options {
+struct Args : xpp::cli::Parser<Args> {
   uint64_t max_bytes  = UINT64_MAX;
-  uint64_t timeout_ms = 30000;
-};
+  uint32_t timeout_ms = 30000;
 
-bool parse_number(const char *text, uint64_t &value) {
-  if (!*text) return false;
-  value = 0;
-  for (; *text; ++text) {
-    if (*text < '0' || *text > '9') return false;
-    const unsigned digit = *text - '0';
-    if (value > (UINT64_MAX - digit) / 10) return false;
-    value = value * 10 + digit;
+  xpp::Vec<std::pair<xpp::cli::OsString, xpp::cli::OsString>> files;
+
+  static void cli(Command &cmd) {
+    cmd.arg("max-bytes", &Args::max_bytes).short_name('m').help("Size limit per file in bytes");
+    cmd.arg("timeout-ms", &Args::timeout_ms)
+      .short_name('t')
+      .min(1)
+      .help("Deadline per attempt in milliseconds (default 30000)");
+    cmd.arg("URL FILE", &Args::files).positional().help("Download each URL to a new file");
   }
-  return true;
-}
+};
 
 // Create in the destination directory. The worker owns the temporary name
 // even if the deadline expires before its result reaches the event loop.
@@ -81,16 +81,16 @@ enum class Step {
 };
 
 struct Save {
-  Save(const char *path, int attempt, uint64_t limit, xpp::http::Body body)
+  Save(const xpp::cli::OsString &path, int attempt, uint64_t limit, xpp::http::Body body)
       : path(path), attempt(attempt), limit(limit), body(std::move(body)) {}
 
-  const char              *path;
-  int                      attempt;
-  uint64_t                 limit;
-  xpp::http::Body          body;
-  xpp::Option<PartialFile> output;
-  uint64_t                 reported    = 0;
-  bool                     interrupted = false;
+  const xpp::cli::OsString &path;
+  int                       attempt;
+  uint64_t                  limit;
+  xpp::http::Body           body;
+  xpp::Option<PartialFile>  output;
+  uint64_t                  reported    = 0;
+  bool                      interrupted = false;
 
   // A failed body read can be retried. A file error must reach the caller
   // even when both failures map to the same I/O error kind.
@@ -102,14 +102,15 @@ struct Save {
   }
 
   xpp::Promise<Step> operator()() {
-    const char *destination = path;
-    return xpp::work([destination] { return PartialFile::create(destination); })
+    // Copy the destination into the worker in case it outlives the root task.
+    const auto &destination = path;
+    return xpp::work([destination] { return PartialFile::create(destination.c_str()); })
       .and_then([this](PartialFile file) {
         output = xpp::some(std::move(file));
         return xpp::io::copy_counted<65536>(*this, output.unwrap().file, limit, [this](uint64_t n) {
           if (n - reported < 1024 * 1024) return;
           reported = n;
-          std::fprintf(stderr, "%s attempt=%d progress=%" PRIu64 "\n", path, attempt, n);
+          std::fprintf(stderr, "%s attempt=%d progress=%" PRIu64 "\n", path.c_str(), attempt, n);
         });
       })
       .and_then(
@@ -117,58 +118,60 @@ struct Save {
       .and_then([this](uint64_t n) -> xpp::io::Result<uint64_t> {
         // Publish only a closed, complete file. link fails atomically if
         // another download or an existing file already occupies the path.
-        if (::link(output.unwrap().name.data(), path) != 0)
+        if (::link(output.unwrap().name.data(), path.c_str()) != 0)
           return xpp::err(xpp::io::Error::from_errno(errno));
         return xpp::ok(n);
       })
       .then([this](xpp::io::Result<uint64_t> saved) {
         if (!saved) {
-          std::fprintf(stderr, "%s attempt=%d %s\n", path, attempt, saved.unwrap_err().message());
+          std::fprintf(stderr, "%s attempt=%d %s\n", path.c_str(), attempt,
+                       saved.unwrap_err().message());
           return interrupted ? Step::Retry : Step::Failed;
         }
-        std::printf("%s bytes=%" PRIu64 " attempts=%d\n", path, *saved, attempt);
+        std::printf("%s bytes=%" PRIu64 " attempts=%d\n", path.c_str(), *saved, attempt);
         return Step::Saved;
       });
   }
 };
 
 struct Download {
-  Download(xpp::http::Client &client, const Options &options,
-           const xpp::sync::CancellationToken &stop, const char *url, const char *path)
-      : client(client), options(options), stop(stop), url(url), path(path) {}
+  Download(xpp::http::Client &client, const Args &args, const xpp::sync::CancellationToken &stop,
+           const xpp::cli::OsString &url, const xpp::cli::OsString &path)
+      : client(client), args(args), stop(stop), url(url), path(path) {}
 
   xpp::http::Client                  &client;
-  const Options                      &options;
+  const Args                         &args;
   const xpp::sync::CancellationToken &stop;
-  const char                         *url;
-  const char                         *path;
+  const xpp::cli::OsString           &url;
+  const xpp::cli::OsString           &path;
   int                                 attempts = 0;
 
   xpp::Promise<Step> attempt() {
     ++attempts;
-    auto request = client.get(url).then([this](xpp::http::Result<xpp::http::Response> reply) {
-      if (!reply) {
-        const auto &error = reply.unwrap_err();
-        auto        text  = error.to_string();
-        std::fprintf(stderr, "%s attempt=%d %.*s\n", path, attempts, static_cast<int>(text.len()),
-                     reinterpret_cast<const char *>(text.as_bytes().data()));
-        const bool retry = error.is_timeout() || error.is_connect() || error.is_io();
-        return xpp::resolve(retry ? Step::Retry : Step::Failed);
-      }
-      const int status = reply->status_code();
-      if (status != 200) {
-        std::fprintf(stderr, "%s attempt=%d HTTP %d\n", path, attempts, status);
-        return xpp::resolve(status == 502 || status == 503 || status == 504 ? Step::Retry
-                                                                            : Step::Failed);
-      }
-      return xpp::lazy(Save(path, attempts, options.max_bytes, reply->into_body()));
-    });
-    return xpp::timeout(options.timeout_ms, std::move(request))
-      .then([this](xpp::Option<Step> step) {
-        if (step) return step.unwrap();
-        std::fprintf(stderr, "%s attempt=%d timed out\n", path, attempts);
-        return Step::Retry;
+    auto request =
+      client.get(url.c_str()).then([this](xpp::http::Result<xpp::http::Response> reply) {
+        if (!reply) {
+          const auto &error = reply.unwrap_err();
+          auto        text  = error.to_string();
+          std::fprintf(stderr, "%s attempt=%d %.*s\n", path.c_str(), attempts,
+                       static_cast<int>(text.len()),
+                       reinterpret_cast<const char *>(text.as_bytes().data()));
+          const bool retry = error.is_timeout() || error.is_connect() || error.is_io();
+          return xpp::resolve(retry ? Step::Retry : Step::Failed);
+        }
+        const int status = reply->status_code();
+        if (status != 200) {
+          std::fprintf(stderr, "%s attempt=%d HTTP %d\n", path.c_str(), attempts, status);
+          return xpp::resolve(status == 502 || status == 503 || status == 504 ? Step::Retry
+                                                                              : Step::Failed);
+        }
+        return xpp::lazy(Save(path, attempts, args.max_bytes, reply->into_body()));
       });
+    return xpp::timeout(args.timeout_ms, std::move(request)).then([this](xpp::Option<Step> step) {
+      if (step) return step.unwrap();
+      std::fprintf(stderr, "%s attempt=%d timed out\n", path.c_str(), attempts);
+      return Step::Retry;
+    });
   }
 
 #if XPP_HAS_COROUTINES
@@ -204,15 +207,8 @@ struct Download {
 #endif
 };
 
-int usage() {
-  std::fprintf(
-    stderr, "usage: xpp_http_download [--max-bytes N] [--timeout-ms N] URL FILE [URL FILE ...]\n");
-  return 1;
-}
-
 struct Downloads {
-  Downloads(int argc, int next, char **argv, const Options &options)
-      : argc(argc), next(next), argv(argv), options(options) {}
+  explicit Downloads(Args args) : args(std::move(args)) {}
 
   xpp::Promise<int> operator()() {
     if (!stop->install()) {
@@ -226,8 +222,8 @@ struct Downloads {
     }
     client         = std::move(built).unwrap();
     auto downloads = xpp::all(worker(), worker()).then([this] {
-      for (; next < argc; next += 2)
-        std::fprintf(stderr, "%s cancelled\n", argv[next + 1]);
+      for (; next < args.files.len(); ++next)
+        std::fprintf(stderr, "%s cancelled\n", args.files[next].second.c_str());
       return success && !stop->signal.is_cancelled() ? 0 : 1;
     });
     return stop->drain(std::move(downloads),
@@ -238,20 +234,18 @@ struct Downloads {
   // worker is free and admission is still open.
   xpp::Promise<void> worker() {
     return xpp::repeat_while([this] {
-      if (next == argc || stop->signal.is_cancelled()) return xpp::resolve(false);
-      const char *url  = argv[next++];
-      const char *path = argv[next++];
-      return xpp::lazy(Download(client, options, stop->signal, url, path)).then([this](bool saved) {
-        if (!saved) success = false;
-        return true;
-      });
+      if (next == args.files.len() || stop->signal.is_cancelled()) return xpp::resolve(false);
+      const auto &file = args.files[next++];
+      return xpp::lazy(Download(client, args, stop->signal, file.first, file.second))
+        .then([this](bool saved) {
+          if (!saved) success = false;
+          return true;
+        });
     });
   }
 
-  int                        argc;
-  int                        next;
-  char                     **argv;
-  Options                    options;
+  Args                       args;
+  size_t                     next = 0;
   xpp::Rc<example::Shutdown> stop = xpp::Rc<example::Shutdown>::make();
   xpp::http::Client          client;
   bool                       success = true;
@@ -260,22 +254,8 @@ struct Downloads {
 } // namespace
 
 int main(int argc, char **argv) {
-  Options options;
-  int     next = 1;
-  while (next < argc && argv[next][0] == '-') {
-    if (next + 1 == argc) return usage();
-    if (std::strcmp(argv[next], "--max-bytes") == 0) {
-      if (!parse_number(argv[next + 1], options.max_bytes)) return usage();
-    } else if (std::strcmp(argv[next], "--timeout-ms") == 0) {
-      if (!parse_number(argv[next + 1], options.timeout_ms) || !options.timeout_ms ||
-          options.timeout_ms > UINT32_MAX)
-        return usage();
-    } else {
-      return usage();
-    }
-    next += 2;
-  }
-  if (next == argc || (argc - next) % 2) return usage();
+  auto args = Args::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(Downloads(argc, next, argv, options));
+  return runtime.block_on(Downloads(std::move(*args)));
 }

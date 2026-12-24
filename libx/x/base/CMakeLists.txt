@@ -16,6 +16,7 @@ if(WIN32)
 else()
   add_library(xbase ${X_LIB_TYPE} ${XBASE_SOURCES} ${XBASE_HEADERS})
 endif()
+target_include_directories(xbase PUBLIC "${PROJECT_SOURCE_DIR}/libx")
 x_source_group(xbase "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(xbase PROPERTIES FOLDER "libx")
 

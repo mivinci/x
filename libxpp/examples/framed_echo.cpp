@@ -109,7 +109,7 @@ struct EchoServer {
                        "Closing unfinished frames after shutdown timeout");
   }
 
-  xpp::Promise<int> operator()(const char *port) {
+  xpp::Promise<int> operator()(uint16_t port) {
     if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
     return example::listen(port).then([this](xpp::io::Result<xpp::net::TcpListener> listener) {
       if (!listener) return xpp::resolve(example::fail(listener.unwrap_err().message()));
@@ -132,7 +132,8 @@ struct EchoServer {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc > 2) return example::fail("usage: xpp_framed_echo [port]");
+  auto args = example::ListenArgs::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(EchoServer{}, argc == 2 ? argv[1] : "0");
+  return runtime.block_on(EchoServer{}, args->port);
 }

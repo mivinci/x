@@ -8,9 +8,11 @@
 
 #include "server.h"
 
-#include <cstring>
+#include <cstdint>
+#include <cstdio>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
 #include <xpp/rc.h>
@@ -18,6 +20,24 @@
 #include <xpp/string.h>
 
 namespace {
+
+struct Args : xpp::cli::Parser<Args> {
+  uint16_t upstream = 0;
+  uint16_t port     = 0;
+
+  static void cli(Command &cmd) {
+    cmd.arg("UPSTREAM", &Args::upstream)
+      .positional()
+      .min(1)
+      .max_digits(5)
+      .help("Port of the upstream server on 127.0.0.1");
+    cmd.arg("PORT", &Args::port)
+      .positional()
+      .optional()
+      .max_digits(5)
+      .help("Proxy port (default: let the OS choose)");
+  }
+};
 
 // Copy end-to-end metadata only. Each connection decides its own framing.
 template <class Builder>
@@ -52,8 +72,11 @@ xpp::Promise<xpp::http::Result<xpp::http::Response>> forward(xpp::http::Client &
 #endif
 }
 
-xpp::http::Router proxy(const xpp::Rc<xpp::http::Client> &client, const char *upstream) {
-  return xpp::http::Router().fallback([client, upstream](xpp::http::Request incoming) {
+xpp::http::Router proxy(const xpp::Rc<xpp::http::Client> &client, uint16_t upstream) {
+  char prefix[sizeof("http://127.0.0.1:65535")];
+  std::snprintf(prefix, sizeof(prefix), "http://127.0.0.1:%u", static_cast<unsigned>(upstream));
+  auto origin = xpp::String::from_utf8(prefix).unwrap();
+  return xpp::http::Router().fallback([client, origin](xpp::http::Request incoming) {
     auto method = incoming.method();
     if (method != xpp::http::Method::Get && method != xpp::http::Method::Post) {
       auto reply = xpp::http::Response::builder()
@@ -66,11 +89,9 @@ xpp::http::Router proxy(const xpp::Rc<xpp::http::Client> &client, const char *up
       auto reply = xpp::http::Response::builder().status(xpp::http::StatusCode::BadRequest).body();
       return xpp::resolve<xpp::http::Result<xpp::http::Response>>(xpp::ok(std::move(reply)));
     }
-    constexpr char prefix[] = "http://127.0.0.1:";
-    xpp::String    url;
-    url.reserve(sizeof(prefix) - 1 + std::strlen(upstream) + incoming.url().len());
-    url.push_str(prefix);
-    url.push_str(upstream);
+    xpp::String url;
+    url.reserve(origin.len() + incoming.url().len());
+    url.push_str(origin);
     url.push_str(incoming.url());
     auto request = xpp::http::Request::builder();
     request.method(method).url(std::move(url));
@@ -85,7 +106,7 @@ xpp::http::Router proxy(const xpp::Rc<xpp::http::Client> &client, const char *up
   });
 }
 
-xpp::Promise<int> run(const char *upstream, const char *port) {
+xpp::Promise<int> run(uint16_t upstream, uint16_t port) {
   auto stop = xpp::Rc<example::Shutdown>::make();
   if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
   auto built = xpp::http::Client::builder()
@@ -112,10 +133,8 @@ xpp::Promise<int> run(const char *upstream, const char *port) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 2 || argc > 3) return example::fail("usage: xpp_stream_proxy upstream-port [port]");
-  auto upstream = example::port_number(argv[1]);
-  if (upstream.is_err() || !upstream.unwrap())
-    return example::fail("expected upstream port 1..65535");
+  auto args = Args::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(run, argv[1], argc == 3 ? argv[2] : "0");
+  return runtime.block_on(run, args->upstream, args->port);
 }

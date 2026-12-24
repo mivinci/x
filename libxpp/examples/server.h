@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <utility>
 
+#include <xpp/cli.h>
 #include <xpp/io/error.h>
 #include <xpp/net/tcp.h>
 
@@ -23,23 +24,36 @@ inline int fail(const char *message) {
   return 1;
 }
 
-inline xpp::io::Result<uint16_t> port_number(const char *text) {
-  const xpp::io::Error invalid(xpp::io::ErrorKind::InvalidInput);
-  if (!*text) return xpp::err(invalid);
-  unsigned value = 0;
-  for (unsigned i = 0; text[i]; ++i) {
-    if (i >= 5 || text[i] < '0' || text[i] > '9') return xpp::err(invalid);
-    value = value * 10 + (text[i] - '0');
-  }
-  if (value > 65535) return xpp::err(invalid);
-  return xpp::ok(static_cast<uint16_t>(value));
-}
+struct ListenArgs : xpp::cli::Parser<ListenArgs> {
+  uint16_t port = 0;
 
-inline xpp::Promise<xpp::io::Result<xpp::net::TcpListener>> listen(const char *port) {
-  auto number = port_number(port);
-  if (!number)
-    return xpp::resolve<xpp::io::Result<xpp::net::TcpListener>>(xpp::err(number.unwrap_err()));
-  auto addr = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), number.unwrap());
+  static void cli(Command &cmd) {
+    cmd.arg("PORT", &ListenArgs::port)
+      .positional()
+      .optional()
+      .max_digits(5)
+      .help("Loopback port (default: let the OS choose)");
+  }
+};
+
+struct TlsServerArgs : xpp::cli::Parser<TlsServerArgs> {
+  xpp::cli::OsString cert;
+  xpp::cli::OsString key;
+  uint16_t           port = 0;
+
+  static void cli(Command &cmd) {
+    cmd.arg("CERT", &TlsServerArgs::cert).positional().help("PEM certificate chain");
+    cmd.arg("KEY", &TlsServerArgs::key).positional().help("PEM private key");
+    cmd.arg("PORT", &TlsServerArgs::port)
+      .positional()
+      .optional()
+      .max_digits(5)
+      .help("Loopback port (default: let the OS choose)");
+  }
+};
+
+inline xpp::Promise<xpp::io::Result<xpp::net::TcpListener>> listen(uint16_t port) {
+  auto addr = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), port);
   return xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(addr))
     .and_then([](xpp::net::TcpListener listener) -> xpp::io::Result<xpp::net::TcpListener> {
       auto local = listener.local_addr();
