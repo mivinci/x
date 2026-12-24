@@ -224,6 +224,34 @@ TEST_F(QuicTest, InvalidConfigurationAndBindingFailureLeaveNoEndpoint) {
   ASSERT_NE(pair.server, nullptr);
 }
 
+TEST_F(QuicTest, PinnedClientSharesOnlyItsSelectedDestination) {
+  bind_server();
+  bind_trusted_client();
+  const auto     port  = xQuicEndpointPort(server);
+  const uint16_t other = port == 1 ? 2 : 1;
+  EXPECT_EQ(xQuicEndpointPinPeer(server, host, port), xErrno_InvalidState);
+  EXPECT_EQ(xQuicEndpointPinPeer(client, host, 0), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicEndpointPinPeer(client, "::1", port), xErrno_InvalidArg);
+  ASSERT_EQ(xQuicEndpointPinPeer(client, host, port), xErrno_Ok);
+
+  Pair first;
+  connect_pair(first);
+  ASSERT_NE(first.server, nullptr);
+  EXPECT_EQ(xQuicEndpointPinPeer(client, host, port), xErrno_Ok);
+  EXPECT_EQ(xQuicEndpointPinPeer(client, host, other), xErrno_Busy);
+  xQuicConn rejected = nullptr;
+  EXPECT_EQ(xQuicEndpointConnect(client, host, other, "localhost", &rejected), xErrno_Busy);
+  EXPECT_EQ(rejected, nullptr);
+
+  Pair second;
+  connect_pair(second);
+  ASSERT_NE(second.server, nullptr);
+  xQuicEndpointDestroy(client);
+  client = nullptr;
+  EXPECT_EQ(xQuicConnStatus(first.client), xErrno_Ok);
+  EXPECT_EQ(xQuicConnStatus(second.client), xErrno_Ok);
+}
+
 TEST_F(QuicTest, CustomAlpnAuthenticatesAndSupportsMultipleConnections) {
   bind_server();
   bind_trusted_client();
@@ -234,6 +262,7 @@ TEST_F(QuicTest, CustomAlpnAuthenticatesAndSupportsMultipleConnections) {
   EXPECT_NE(first.client_events & xQuicEvent_Connected, 0u);
   EXPECT_STREQ(xQuicConnAlpn(first.client), "xquic-test");
   EXPECT_STREQ(xQuicConnAlpn(first.server), "xquic-test");
+  EXPECT_EQ(xQuicEndpointPinPeer(client, host, xQuicEndpointPort(server)), xErrno_Busy);
 
   Pair second;
   connect_pair(second);

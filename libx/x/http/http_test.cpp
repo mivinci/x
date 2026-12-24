@@ -25,6 +25,7 @@
 
 struct RespCtx {
   std::atomic<bool> done{false};
+  xHttpVersion      version{xHttpVersion_Default};
   long              status_code{0};
   int               curl_code{-1};
   std::string       body;
@@ -35,6 +36,7 @@ struct RespCtx {
 
 static void on_resp(xHttpCtx *ctx, void *arg) {
   auto *c        = static_cast<RespCtx *>(arg);
+  c->version     = ctx->http_version;
   c->status_code = ctx->status_code;
   c->curl_code   = ctx->curl_code;
   if (ctx->headers && ctx->headers_len > 0) c->headers.assign(ctx->headers, ctx->headers_len);
@@ -822,12 +824,6 @@ TEST_F(IntegrationTest, ConcurrentH1AndH2c) {
   RespCtx     ctx_h1, ctx_h2c;
   std::string url = make_url("/hello");
 
-  /* Use separate clients — curl may reuse the H1 connection for
-   * the H2C request, which fails because H2C prior-knowledge
-   * requires a fresh connection to send the HTTP/2 preface. */
-  xHttpClient client_h2c = xHttpClientCreate(nullptr);
-  ASSERT_NE(client_h2c, nullptr);
-
   xHttpRequestConf req_conf = {};
   req_conf.url              = url.c_str();
   req_conf.method           = xHttpMethod_GET;
@@ -844,7 +840,7 @@ TEST_F(IntegrationTest, ConcurrentH1AndH2c) {
   config.on_data      = on_data_collect;
   config.on_done      = on_resp;
 
-  xErrno err2 = xHttpClientDo(client_h2c, &config, &ctx_h2c);
+  xErrno err2 = xHttpClientDo(client, &config, &ctx_h2c);
   ASSERT_EQ(err2, xErrno_Ok);
 
   /* Wait for both concurrently */
@@ -866,14 +862,14 @@ TEST_F(IntegrationTest, ConcurrentH1AndH2c) {
   if (checker) xTimerStop(checker);
   if (watchdog) xTimerStop(watchdog);
 
-  xHttpClientDestroy(client_h2c);
-
   ASSERT_TRUE(ctx_h1.done.load()) << "H1 request timed out";
+  EXPECT_EQ(ctx_h1.version, xHttpVersion_H1);
   EXPECT_EQ(ctx_h1.curl_code, 0);
   EXPECT_EQ(ctx_h1.status_code, 200);
   EXPECT_EQ(ctx_h1.body, "hello");
 
   ASSERT_TRUE(ctx_h2c.done.load()) << "H2C request timed out";
+  EXPECT_EQ(ctx_h2c.version, xHttpVersion_H2);
   EXPECT_EQ(ctx_h2c.curl_code, 0);
   EXPECT_EQ(ctx_h2c.status_code, 200);
   EXPECT_EQ(ctx_h2c.body, "hello");

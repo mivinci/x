@@ -12,7 +12,10 @@ target_compile_features(xpp INTERFACE cxx_std_11)
 # serde/json.h includes x/json/json.h, so xjson is needed by any TU that pulls in the JSON backend.
 # http/client.h includes x/http/client.h, so xhttp is needed when the HTTP client is used.
 # p2p.h wraps the peer connection and DataChannel APIs from xp2p.
-target_link_libraries(xpp INTERFACE xbase xlog xfs xnet xjson xhttp xp2p)
+target_link_libraries(xpp INTERFACE xbase xlog xfs xnet xjson xhttp)
+if(TARGET xp2p)
+  target_link_libraries(xpp INTERFACE xp2p)
+endif()
 if(TARGET xquic)
   target_link_libraries(xpp INTERFACE xquic)
 endif()
@@ -58,6 +61,9 @@ if(XPP_BUILD_TESTS)
       continue()
     endif()
     if(test_src MATCHES "^quic/" AND NOT TARGET xquic)
+      continue()
+    endif()
+    if(test_src MATCHES "^p2p/" AND NOT TARGET xp2p)
       continue()
     endif()
 

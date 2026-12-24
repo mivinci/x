@@ -25,6 +25,7 @@ TEST(Http3Test, BuildChecksServerBackendAndCredentials) {
   EventLoop loop;
   WaitScope scope(loop);
   EXPECT_EQ(Server::supports_http3(), xHttpServerSupportsHttp3() != 0);
+  EXPECT_EQ(Client::supports_http3(), Server::supports_http3());
   auto missing = Server::builder().http3().build();
   ASSERT_TRUE(missing.is_err());
   EXPECT_TRUE(missing.unwrap_err().is_protocol());
@@ -96,16 +97,12 @@ TEST(Http3Test, OneRouterAdvertisesTheActualPortAndIsolatesStrictRequests) {
   ASSERT_TRUE(empty.header("alt-svc"));
   EXPECT_EQ(empty.header("alt-svc").unwrap(), "clear");
 
-  if (Client::supports_http3()) {
-    auto upgrade = client.get(url(port)).await().unwrap();
-    EXPECT_EQ(upgrade.version(), Version::H3);
-    EXPECT_EQ(seen, Version::H3);
-    EXPECT_EQ(upgrade.text().await().unwrap(), "welcome");
-  }
+  auto upgrade = client.get(url(port)).await().unwrap();
+  EXPECT_EQ(upgrade.version(), Version::H3);
+  EXPECT_EQ(seen, Version::H3);
+  EXPECT_EQ(upgrade.text().await().unwrap(), "welcome");
 
-  // Some curl versions reuse a warm HTTP/1.1 connection for an HTTP/2
-  // preference. Exercise strict HTTP/3 against each warm pool independently.
-  client      = trusted_client(certificate).http3_only().redirect(4).build().unwrap();
+  // All three negotiated protocols coexist in the same client pool.
   auto h2     = Request::builder().http2_prior_knowledge().url(url(port)).body().unwrap();
   auto second = client.send(std::move(h2)).await().unwrap();
   EXPECT_EQ(second.version(), Version::H2);
@@ -114,29 +111,18 @@ TEST(Http3Test, OneRouterAdvertisesTheActualPortAndIsolatesStrictRequests) {
   EXPECT_EQ(second.header("alt-svc").unwrap(), advertised);
   EXPECT_EQ(second.text().await().unwrap(), "welcome");
 
-  if (Client::supports_http3()) {
-    auto strict = client.get(url(port, "/redirect")).await();
-    ASSERT_TRUE(strict.is_ok());
-    EXPECT_EQ(strict.unwrap().version(), Version::H3);
-    EXPECT_EQ(seen, Version::H3);
-    EXPECT_FALSE(strict.unwrap().header("alt-svc"));
-    EXPECT_EQ(strict.unwrap().text().await().unwrap(), "welcome");
-    auto rejected = client.get(url(port, "/downgrade")).await();
-    ASSERT_TRUE(rejected.is_err());
-    EXPECT_TRUE(rejected.unwrap_err().is_protocol());
-    auto next = client.get(url(port, "/custom")).await().unwrap();
-    EXPECT_EQ(next.version(), Version::H3);
-    EXPECT_EQ(next.status_code(), 204);
-  } else {
-    auto strict = client.get(url(port)).await();
-    ASSERT_TRUE(strict.is_err());
-    EXPECT_TRUE(strict.unwrap_err().is_protocol());
-    auto preferred = Request::builder().http3().url(url(port)).body().unwrap();
-    auto response  = client.send(std::move(preferred)).await().unwrap();
-    EXPECT_EQ(response.version(), seen);
-    EXPECT_EQ(response.text().await().unwrap(), "welcome");
-  }
-  // An idle curl connection cache does not drive the peer's GOAWAY.
+  auto strict = client.get(url(port, "/redirect")).await();
+  ASSERT_TRUE(strict.is_ok());
+  EXPECT_EQ(strict.unwrap().version(), Version::H3);
+  EXPECT_EQ(seen, Version::H3);
+  EXPECT_FALSE(strict.unwrap().header("alt-svc"));
+  EXPECT_EQ(strict.unwrap().text().await().unwrap(), "welcome");
+  auto rejected = client.get(url(port, "/downgrade")).await();
+  ASSERT_TRUE(rejected.is_err());
+  EXPECT_TRUE(rejected.unwrap_err().is_protocol());
+  auto next = client.get(url(port, "/custom")).await().unwrap();
+  EXPECT_EQ(next.version(), Version::H3);
+  EXPECT_EQ(next.status_code(), 204);
   client = Client();
   ASSERT_TRUE(server.shutdown());
   EXPECT_TRUE(running.await());
@@ -179,7 +165,7 @@ TEST(Http3Test, OnlyPreferenceCanReachATcpOnlyOrigin) {
 }
 
 TEST(Http3Test, ChannelUploadAndResponseCrossTheStreamWindowOnce) {
-  if (!Client::supports_http3()) GTEST_SKIP() << "libcurl lacks strict HTTP/3";
+  ASSERT_TRUE(Client::supports_http3());
   EventLoop              loop;
   WaitScope              scope(loop);
   quic_test::Certificate certificate;

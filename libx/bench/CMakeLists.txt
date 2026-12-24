@@ -34,7 +34,7 @@ target_compile_options(tcp_echo_client PRIVATE -Wno-error)
 
 # ── HTTP benchmark server (only when xhttp is available) ──
 
-if(Libcurl_FOUND)
+if(TARGET xhttp)
   add_executable(http_bench_server http/http_bench_server.cpp)
   target_link_libraries(http_bench_server PRIVATE xhttp xnet xbase)
   target_compile_options(http_bench_server PRIVATE -Wno-error)

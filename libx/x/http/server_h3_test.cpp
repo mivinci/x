@@ -19,8 +19,7 @@
 
 namespace {
 
-// Drive requests directly over QUIC so a curl build without HTTP/3 still
-// exercises the server. Small literal field sections use QPACK's static table.
+// Drive the server with independent QUIC frames and QPACK's static table.
 std::string headers(unsigned method = 17, const std::string &path = "/", bool blocked = false) {
   std::string fields(2, '\0');
   fields[0] = blocked ? 2 : 0; // Required Insert Count 1 or 0, Delta Base 0.

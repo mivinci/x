@@ -76,6 +76,9 @@ typedef xTlsConf xTlsServerConf;
  */
 XCAPI(xTlsCtx) xTlsCtxCreate(const xTlsConf *conf);
 
+/** Create a client context, including when presenting a certificate for mTLS. */
+XCAPI(xTlsCtx) xTlsClientCtxCreate(const xTlsConf *conf);
+
 /**
  * @brief Destroy a TLS context.
  *

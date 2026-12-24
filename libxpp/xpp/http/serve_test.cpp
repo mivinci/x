@@ -481,7 +481,7 @@ TEST(ServeTest, PausedHttp2DownloadPreservesEveryByteWhileAnotherStreamRuns) {
   auto target = url_for(server.port(), "/data");
   auto slow   = client.get(target);
   auto fast   = client.get(target);
-  // Leave the first channel full while curl dispatches DATA for both streams.
+  // Leave the first channel full while the client dispatches DATA for both streams.
   for (auto *download : {&fast, &slow}) {
     auto response = download->await();
     ASSERT_TRUE(response.is_ok());
@@ -806,6 +806,191 @@ TEST(UploadTest, RedirectCannotReplayAConsumedChannel) {
   ASSERT_TRUE(response.is_err());
   EXPECT_TRUE(response.unwrap_err().is_body());
   EXPECT_EQ(replays, 0);
+}
+
+http::ClientBuilder upload_client(bool h2) {
+  auto builder = Client::builder();
+  builder.timeout(3000);
+  if (h2)
+    builder.http2_prior_knowledge();
+  else
+    builder.http1_only();
+  return builder;
+}
+
+TEST(UploadTest, RedirectDistinguishesPausedAndEmptyChannels) {
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    EventLoop loop;
+    WaitScope scope(loop);
+    int       replays = 0;
+    auto      chunks  = sync::mpsc::channel<Bytes>(2);
+    chunks.first.try_send(Bytes::from("first")).unwrap();
+    auto server =
+      http::Server::builder()
+        .route("GET /held",
+               [&](Request) {
+                 return Response::builder().body(Body::from_channel(std::move(chunks.second)));
+               })
+        .route("POST /",
+               [](Request) {
+                 return Response::builder().status(307).header("Location", "/again").body("moved");
+               })
+        .route("POST /empty",
+               [](Request req) {
+                 return req.into_body().bytes().then([](http::Result<Bytes> r) {
+                   return std::move(r).map([](Bytes bytes) {
+                     EXPECT_TRUE(bytes.empty());
+                     return Response::builder().status(308).header("Location", "/again").body();
+                   });
+                 });
+               })
+        .route("/again",
+               [&](Request req) {
+                 ++replays;
+                 EXPECT_EQ(req.method(), http::Method::Post);
+                 return req.into_body().bytes().then([](http::Result<Bytes> r) {
+                   return std::move(r).map([](Bytes bytes) {
+                     EXPECT_TRUE(bytes.empty());
+                     return Response::ok("followed");
+                   });
+                 });
+               })
+        .bind("127.0.0.1", 0)
+        .build()
+        .unwrap();
+    auto running = server.serve();
+    auto client  = upload_client(h2).build().unwrap();
+    // Keep a second stream active on the HTTP/2 connection during cancellation.
+    auto other = client.get(url_for(server.port(), "/held")).await();
+    ASSERT_TRUE(other.is_ok());
+    EXPECT_EQ(other.unwrap().version(), h2 ? http::Version::H2 : http::Version::H1);
+    auto pipe = sync::mpsc::channel<Bytes>(1);
+    auto blocked =
+      client.post(url_for(server.port()), Body::from_channel(std::move(pipe.second))).await();
+    ASSERT_TRUE(blocked.is_err());
+    EXPECT_TRUE(blocked.unwrap_err().is_body());
+    EXPECT_EQ(replays, 0);
+    EXPECT_EQ(pipe.first.try_send(Bytes::from("late")).unwrap_err().kind,
+              sync::mpsc::TrySendError<Bytes>::Closed);
+
+    chunks.first.try_send(Bytes::from("-last")).unwrap();
+    chunks.first.close();
+    auto text = other.unwrap().text().await();
+    ASSERT_TRUE(text.is_ok());
+    EXPECT_EQ(text.unwrap(), "first-last");
+
+    auto empty = sync::mpsc::channel<Bytes>(1);
+    empty.first.close();
+    auto reply =
+      client.post(url_for(server.port(), "/empty"), Body::from_channel(std::move(empty.second)))
+        .await();
+    ASSERT_TRUE(reply.is_ok());
+    EXPECT_EQ(reply.unwrap().text().await().unwrap(), "followed");
+    EXPECT_EQ(replays, 1);
+    server.stop();
+    EXPECT_TRUE(running.await().is_ok());
+  }
+}
+
+TEST(UploadTest, RedirectNeedsBothFollowAndLocation) {
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    EventLoop loop;
+    WaitScope scope(loop);
+    int       replays = 0;
+    auto      server =
+      http::Server::builder()
+        .route("/see-other",
+               [](Request req) {
+                 return req.into_body().bytes().then([](http::Result<Bytes> r) {
+                   return std::move(r).map([](Bytes bytes) {
+                     EXPECT_EQ(bytes, Bytes::from("payload"));
+                     return Response::builder().status(303).header("Location", "/redirect").body();
+                   });
+                 });
+               })
+        .route("/redirect",
+               [](Request) {
+                 return Response::builder()
+                   .status(308)
+                   .header("Location", "/again")
+                   .body("redirect body");
+               })
+        .route("/missing",
+               [](Request) { return Response::builder().status(308).body("redirect body"); })
+        .route("/again",
+               [&](Request) {
+                 ++replays;
+                 return Response::ok();
+               })
+        .bind("127.0.0.1", 0)
+        .build()
+        .unwrap();
+    auto running = server.serve();
+    for (bool follow : {false, true}) {
+      SCOPED_TRACE(follow);
+      auto client = upload_client(h2).redirect(follow).build().unwrap();
+      auto pipe   = sync::mpsc::channel<Bytes>(1);
+      auto url    = url_for(server.port(), follow ? "/missing" : "/redirect");
+      auto result = client.post(url, Body::from_channel(std::move(pipe.second))).await();
+      ASSERT_TRUE(result.is_ok());
+      EXPECT_EQ(result.unwrap().status(), http::StatusCode::PermanentRedirect);
+      auto text = result.unwrap().text().await();
+      ASSERT_TRUE(text.is_ok());
+      EXPECT_EQ(text.unwrap(), "redirect body");
+      EXPECT_TRUE(pipe.first.try_send(Bytes()).is_err());
+    }
+    EXPECT_EQ(replays, 0);
+    // A 303 discards the request body. The next 308 has nothing to rewind.
+    auto client = upload_client(h2).build().unwrap();
+    auto pipe   = sync::mpsc::channel<Bytes>(1);
+    pipe.first.try_send(Bytes::from("payload")).unwrap();
+    pipe.first.close();
+    auto response =
+      client.post(url_for(server.port(), "/see-other"), Body::from_channel(std::move(pipe.second)))
+        .await();
+    ASSERT_TRUE(response.is_ok());
+    EXPECT_EQ(response.unwrap().status(), http::StatusCode::Ok);
+    EXPECT_EQ(replays, 1);
+    server.stop();
+    EXPECT_TRUE(running.await().is_ok());
+  }
+}
+
+TEST(UploadTest, RejectionReleasesTheProducerBeforeTheErrorResponseEnds) {
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    EventLoop loop;
+    WaitScope scope(loop);
+    auto      chunks = sync::mpsc::channel<Bytes>(2);
+    chunks.first.try_send(Bytes::from("first")).unwrap();
+    auto server = http::Server::builder()
+                    .route("POST /",
+                           [&](Request) {
+                             return Response::builder().status(413).body(
+                               Body::from_channel(std::move(chunks.second)));
+                           })
+                    .bind("127.0.0.1", 0)
+                    .build()
+                    .unwrap();
+    auto running  = server.serve();
+    auto client   = upload_client(h2).error_for_status(false).build().unwrap();
+    auto pipe     = sync::mpsc::channel<Bytes>(1);
+    auto body     = Body::from_channel(std::move(pipe.second));
+    auto response = client.post(url_for(server.port()), std::move(body)).await();
+    ASSERT_TRUE(response.is_ok());
+    EXPECT_EQ(response.unwrap().status(), http::StatusCode::PayloadTooLarge);
+    EXPECT_EQ(pipe.first.try_send(Bytes::from("late")).unwrap_err().kind,
+              sync::mpsc::TrySendError<Bytes>::Closed);
+    chunks.first.try_send(Bytes::from("-second")).unwrap();
+    chunks.first.close();
+    auto text = response.unwrap().text().await();
+    ASSERT_TRUE(text.is_ok());
+    EXPECT_EQ(text.unwrap(), "first-second");
+    server.stop();
+    EXPECT_TRUE(running.await().is_ok());
+  }
 }
 
 TEST(ServeTest, ShutdownWaitsForBufferedWritesToASlowClient) {

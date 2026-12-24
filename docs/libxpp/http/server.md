@@ -368,7 +368,7 @@ if (!server.port()) return 1;
 
 The paired listeners use server authentication by default. To require a client certificate on both transports, pass the client CA as the third argument of `TlsConfig::server` and keep peer verification enabled. TCP uses the selected TLS backend. QUIC uses TLS 1.3 through OpenSSL.
 
-`shutdown()` stops advertising HTTP/3 and admitting new connections. The server sends GOAWAY, keeps the UDP socket active for admitted requests and closes remaining HTTP/3 sessions after five seconds. Await `running` for the drain result. The [client](client.md#http3) checks its own libcurl capability independently.
+`shutdown()` stops advertising HTTP/3 and admitting new connections. The server sends GOAWAY, keeps the UDP socket active for admitted requests and closes remaining HTTP/3 sessions after five seconds. Await `running` for the drain result. The same build option enables the [HTTP/3 client](client.md#http3).
 
 ## Related
 

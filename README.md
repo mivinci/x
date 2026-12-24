@@ -68,8 +68,8 @@ cd build && ctest
 | `X_BUILD_STATIC` | `OFF` | Build static libraries |
 | `X_BUILD_TESTS` | `ON` | Build tests |
 | `X_QUIC` | `OFF` | Build [standalone QUIC](docs/libx/quic.md#build) with OpenSSL 3.5+ and ngtcp2 1.24+ on Linux and macOS |
-| `X_HTTP3` | `OFF` | Serve [HTTP/3 alongside HTTPS](docs/libxpp/http/server.md#http3) with `X_QUIC=ON`, TCP TLS and nghttp3 1.12+. [Client support](docs/libxpp/http/client.md#http3) depends on libcurl. |
-| `X_TLS_BACKEND` | `auto` | TLS backend: `auto`, `openssl`, `mbedtls`, `none` |
+| `X_HTTP3` | `OFF` | Enable the [HTTP/3 client](docs/libxpp/http/client.md#http3) and [paired HTTPS and HTTP/3 listener](docs/libxpp/http/server.md#http3) with `X_QUIC=ON`, TCP TLS and nghttp3 1.12+. |
+| `X_TLS_BACKEND` | `auto` | Select `auto`, `openssl`, `mbedtls` or `none`. The `none` build supports plaintext HTTP/1.1 and h2c and omits DTLS-dependent P2P. |
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
 | `XPP_BUILD_CHECK` | `OFF` | Build [xpp-check](tools/xpp-check/README.md) to check supported task submissions with Clang |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |

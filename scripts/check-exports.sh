@@ -32,7 +32,7 @@ fi
 # Extract exported symbols (uppercase T = public text segment).
 # On macOS, nm prepends '_' to C symbols; strip it for comparison.
 # Filter to only our symbols (x*) — external libraries
-# (libcurl, OpenSSL, nghttp2, etc.) may re-export their symbols through
+# (OpenSSL, nghttp2, etc.) may re-export their symbols through
 # our .dylib, but those are not our responsibility.
 EXPORTED=$(nm "$LIB" 2>/dev/null \
   | awk '$2 == "T" { print $3 }' \

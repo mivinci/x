@@ -14,10 +14,13 @@
  */
 
 #include <cstdint>
+#include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
+#include <xpp/http/server.h>
 #include <xpp/http/test/evil_server.h>
 #include <xpp/http/test/server.h>
 #include <xpp/promise/combinators.h>
@@ -41,15 +44,107 @@ TEST(ClientTest, BuilderProducesWorkingClient) {
   (void)client;
 }
 
-TEST(ClientTest, BuilderRejectsNoEventLoop) {
-  auto client_r = Client::builder().build();
-  EXPECT_TRUE(client_r.is_err());
-  EXPECT_TRUE(client_r.unwrap_err().is_connect());
+TEST(ClientTest, BuildOutsideLoopAndSubmitFromCopies) {
+  auto client = Client::builder().build().unwrap();
+  EXPECT_FALSE(client.is_active());
+  auto rejected = client.get("http://localhost/").await();
+  ASSERT_TRUE(rejected.is_err());
+  EXPECT_EQ(rejected.unwrap_err().kind(), Error::Kind::Io);
+  const auto copy  = client;
+  auto       moved = std::move(client);
+  EventLoop  loop;
+  WaitScope  scope(loop);
+  EXPECT_FALSE(client.is_active());
+  EXPECT_TRUE(copy.is_active());
+  EXPECT_TRUE(moved.is_active());
+  test::TestResponseSpec spec;
+  spec.body = Bytes::from("copy");
+  test::Server server(spec);
+  auto         response = copy.get(server.url()).await().unwrap();
+  EXPECT_EQ(response.text().await().unwrap(), "copy");
 }
 
-TEST(ClientTest, Http3CapabilityMatchesTheLinkedLibcurl) {
+TEST(ClientTest, Http3CapabilityMatchesXhttp) {
   const bool supports = Client::supports_http3();
   EXPECT_EQ(supports, xHttpClientSupportsHttp3() != 0);
+}
+
+TEST(ClientTest, BuilderValidatesHeadersAndOptionsBeforeEnteringALoop) {
+  const auto embedded = String::from_utf8("a\0b", 3).unwrap();
+  EXPECT_TRUE(Client::builder().user_agent("example\r\nOther: value").build().is_err());
+  EXPECT_TRUE(Client::builder().header("Name: value", "other").build().is_err());
+  EXPECT_TRUE(Client::builder().header("Name", "a\nb").build().is_err());
+  EXPECT_TRUE(Client::builder().proxy(embedded).build().is_err());
+  EXPECT_TRUE(Client::builder().no_proxy(embedded).build().is_err());
+  EXPECT_TRUE(Client::builder().tls(embedded).build().is_err());
+  EXPECT_TRUE(Client::builder().proxy("").header("X-Note", "a\tb").build().is_ok());
+  EXPECT_TRUE(Request::builder().url("http://localhost/").header("Bad: name", "x").body().is_err());
+}
+
+TEST(ClientTest, NestedAndReenteredLoopsKeepSeparateRequestBudgets) {
+  auto                   client = Client::builder().max_requests(1).timeout(3000).build().unwrap();
+  EventLoop              outer;
+  test::TestResponseSpec spec;
+  spec.body = Bytes::from("ok");
+  {
+    WaitScope    scope(outer);
+    test::Server server(spec);
+    auto         pending = client.get(server.url());
+    {
+      EventLoop    inner;
+      WaitScope    nested(inner);
+      test::Server other(spec);
+      auto         result = client.get(other.url()).await();
+      ASSERT_TRUE(result.is_ok());
+      EXPECT_EQ(result.unwrap().text().await().unwrap(), "ok");
+    }
+    auto excess = client.get(server.url()).await();
+    ASSERT_TRUE(excess.is_err());
+    EXPECT_TRUE(excess.unwrap_err().is_io());
+    auto result = pending.await();
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result.unwrap().text().await().unwrap(), "ok");
+  }
+  EXPECT_FALSE(client.is_active());
+  WaitScope    again(outer);
+  test::Server server(spec);
+  EXPECT_EQ(client.get(server.url()).await().unwrap().text().await().unwrap(), "ok");
+}
+
+TEST(ClientTest, CopiesShareAdmissionWhileRepeatedBuildsAreIndependent) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  test::Server server([](Request) { return Response::ok("done"); });
+  auto         builder = Client::builder();
+  builder.max_requests(1).timeout(3000);
+  auto client  = builder.build().unwrap();
+  auto copy    = client;
+  auto other   = builder.build().unwrap();
+  auto pending = copy.get(server.url());
+  auto excess  = client.get(server.url()).await();
+  ASSERT_TRUE(excess.is_err());
+  EXPECT_TRUE(excess.unwrap_err().is_io());
+  EXPECT_EQ(other.get(server.url()).await().unwrap().text().await().unwrap(), "done");
+  EXPECT_EQ(pending.await().unwrap().text().await().unwrap(), "done");
+  EXPECT_EQ(client.get(server.url()).await().unwrap().text().await().unwrap(), "done");
+}
+
+TEST(ClientTest, DroppingLastHandleOnAnotherThreadClosesOnOwner) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      channel = sync::mpsc::channel<Bytes>(1);
+  ASSERT_TRUE(channel.first.try_send(Bytes::from("open")).is_ok());
+  test::Server server([&](Request) {
+    return Response::builder().body(Body::from_channel(std::move(channel.second)));
+  });
+  auto         client   = Client::builder().timeout(5000).build().unwrap();
+  auto         response = client.get(server.url()).await().unwrap();
+  std::thread  release([](Client) {}, std::move(client));
+  release.join();
+  auto body = timeout(2000, response.bytes()).await();
+  ASSERT_TRUE(body);
+  ASSERT_TRUE(body.unwrap().is_err());
+  EXPECT_TRUE(body.unwrap().unwrap_err().is_io());
 }
 
 /* ───────────────────────────────────────────────────────────────────
@@ -174,7 +269,7 @@ TEST(ClientSendTest, CompletedChunkKeepsStreamSemanticsWithoutAQueue) {
     EXPECT_EQ(http::_::on_response_cb(&ctx, adapter.get()), 0);
     EXPECT_EQ(http::_::on_data_cb("abc", 3, adapter.get()), 0);
     EXPECT_FALSE(adapter->producer->input.tx);
-    if (truncated) ctx.curl_code = 18; // CURLE_PARTIAL_FILE
+    if (truncated) ctx.curl_code = xHttpClientError_Truncated;
     http::_::on_done_cb(&ctx, adapter.release());
 
     auto body = response.await().unwrap().into_body();
@@ -380,7 +475,7 @@ TEST(ClientSendTest, LargeBodyRoundTrips) {
   WaitScope scope(loop);
 
   // 2MB request + 2MB echoed response. Exercises:
-  //  - request upload via on_read (multi-chunk)
+  //  - multi-chunk upload from a byte buffer
   //  - server-side partial reads / partial writes (level-triggered events)
   //  - response channel headroom (128 chunks > 64 would have overflowed)
   test::TestResponseSpec spec;
@@ -450,6 +545,69 @@ TEST(ClientSendTest, RedirectFollowed) {
 
   auto body = resp.bytes().await().unwrap();
   EXPECT_EQ(body.to_string().unwrap(), String::from_utf8("redirected!").unwrap());
+}
+
+TEST(ClientSendTest, RedirectReplaysBinaryPostAndRespectsTheHopLimit) {
+  Vec<uint8_t> bytes;
+  bytes.resize(128 * 1024 + 3, 0);
+  for (size_t i = 0; i < bytes.size(); ++i)
+    bytes[i] = static_cast<uint8_t>(i % 251);
+  const auto payload = Bytes::from(std::move(bytes));
+
+  for (bool h2 : {false, true}) {
+    SCOPED_TRACE(h2);
+    EventLoop loop;
+    WaitScope scope(loop);
+    unsigned  calls = 0;
+    auto      hop   = [&](Request request, StatusCode::Value status, const char *location) {
+      ++calls;
+      EXPECT_EQ(request.method(), Method::Post);
+      return request.into_body().bytes().then([&, status, location](Result<Bytes> result) {
+        return std::move(result).map([&](Bytes body) {
+          EXPECT_EQ(body, payload);
+          if (!location) return Response::ok(std::move(body));
+          return Response::builder().status(status).header("Location", location).body();
+        });
+      });
+    };
+    auto server =
+      Server::builder()
+        .route(
+          "/one",
+          [&](Request req) { return hop(std::move(req), StatusCode::TemporaryRedirect, "/two"); })
+        .route(
+          "/two",
+          [&](Request req) { return hop(std::move(req), StatusCode::PermanentRedirect, "/three"); })
+        .route("/three", [&](Request req) { return hop(std::move(req), StatusCode::Ok, nullptr); })
+        .bind("127.0.0.1", 0)
+        .build()
+        .unwrap();
+    auto running = server.serve();
+    auto target  = test::url_for(server.port(), "/one");
+    auto builder = Client::builder();
+    if (h2)
+      builder.http2_prior_knowledge();
+    else
+      builder.http1_only();
+    auto client = builder.max_redirects(2).timeout(5000).build().unwrap();
+    // Give the request the only reference to its upload buffer.
+    auto response = client.post(target, Bytes::from(payload.data(), payload.size())).await();
+    ASSERT_TRUE(response.is_ok());
+    EXPECT_EQ(response.unwrap().status(), StatusCode::Ok);
+    EXPECT_EQ(response.unwrap().version(), h2 ? Version::H2 : Version::H1);
+    EXPECT_EQ(response.unwrap().url().unwrap(), test::url_for(server.port(), "/three"));
+    EXPECT_EQ(response.unwrap().bytes().await().unwrap(), payload);
+    EXPECT_EQ(calls, 3u);
+
+    calls        = 0;
+    auto limited = builder.max_redirects(1).build().unwrap();
+    auto failure = limited.post(target, Body::from(payload)).await();
+    ASSERT_TRUE(failure.is_err());
+    EXPECT_TRUE(failure.unwrap_err().is_redirect());
+    EXPECT_EQ(calls, 2u);
+    server.stop();
+    EXPECT_TRUE(running.await().is_ok());
+  }
 }
 
 TEST(ClientSendTest, LargeBodyBackpressure) {

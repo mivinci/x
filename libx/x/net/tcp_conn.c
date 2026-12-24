@@ -7,6 +7,8 @@
  */
 
 #include "tcp_private.h"
+#include "tls_private.h"
+#include "transport_private.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +30,17 @@ xTransport *xTcpConnTransport(xTcpConn conn) {
   if (!conn) return NULL;
   xTcpConn_ *c = (xTcpConn_ *)conn;
   return &c->transport;
+}
+
+xErrno xTcpConnStartTls(xTcpConn conn, xTlsCtx ctx, const char *hostname) {
+  xTcpConn_ *c = conn;
+  if (!c || !ctx || !hostname || !*hostname || xTlsCtxIsServer(ctx)) return xErrno_InvalidArg;
+  if (!c->sock || !c->transport.read || c->transport.handshake) return xErrno_InvalidState;
+  xTransport tls = {0};
+  if (xTransportTlsClientInit(&tls, ctx, hostname, xSocketFd(c->sock)) < 0) return xErrno_SysError;
+  if (c->transport.destroy) c->transport.destroy(c->transport.ctx);
+  c->transport = tls;
+  return xErrno_Ok;
 }
 
 xSocket xTcpConnSocket(xTcpConn conn) {

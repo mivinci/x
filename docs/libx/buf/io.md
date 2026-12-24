@@ -194,7 +194,7 @@ void handle_data(int sockfd) {
 
 ## Use Cases
 
-1. **HTTP Response Body** — The [`xhttp`](../http/index.html) module uses `xIOBuffer` to accumulate response chunks from libcurl without copying between buffers.
+1. **HTTP/3 uploads** — The [HTTP client](../http/client.md) uses `xIOBuffer` to retain outgoing body bytes until the peer acknowledges them or the stream closes.
 
 2. **Protocol Framing** — Use `xIOBufferCut()` to split headers from body in a zero-copy fashion, then process each part independently.
 

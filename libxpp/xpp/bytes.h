@@ -150,11 +150,7 @@ public:
 
   /** @brief Copy @p len bytes from @p data. */
   static Bytes from(const uint8_t *data, size_t len) {
-    Vec<uint8_t> v;
-    v.reserve(len);
-    for (size_t i = 0; i < len; ++i)
-      v.push(data[i]);
-    return from(std::move(v));
+    return from(copy_bytes(data, len));
   }
 
   /** @brief Copy @p len bytes from @p data (char* overload). */
@@ -241,13 +237,7 @@ public:
    * O(n): the returned Vec owns its own buffer, independent of this Bytes.
    */
   Vec<uint8_t> to_vec() const {
-    Vec<uint8_t> v;
-    v.reserve(m_len);
-    const Impl    *impl = m_impl.as_deref();
-    const uint8_t *src  = impl ? impl->buf.data() + m_offset : nullptr;
-    for (size_t i = 0; i < m_len; ++i)
-      v.push(src[i]);
-    return v;
+    return copy_bytes(data(), m_len);
   }
 
   /**
@@ -318,6 +308,15 @@ public:
   }
 
 private:
+  static Vec<uint8_t> copy_bytes(const uint8_t *data, size_t len) {
+    Vec<uint8_t> result;
+    if (len) {
+      result.resize(len, 0);
+      std::memcpy(result.data(), data, len);
+    }
+    return result;
+  }
+
   Option<Arc<Impl>> m_impl;
   size_t            m_offset;
   size_t            m_len;

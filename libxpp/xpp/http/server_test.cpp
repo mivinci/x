@@ -313,11 +313,11 @@ TEST(ServerTest, ListenFailureIsErr) {
   r1.await();
 }
 
-TEST(ServerTest, ListenAndSendRequireTheOwnerLoop) {
+TEST(ServerTest, ListenerStaysOnItsLoopAndClientUsesTheCurrentLoop) {
   EventLoop loop;
   WaitScope scope(loop);
   auto      server = Server::builder().bind("127.0.0.1", 0).build().unwrap();
-  auto      client = Client::builder().build().unwrap();
+  auto      client = Client::builder().timeout(3000).build().unwrap();
   {
     EventLoop other;
     WaitScope inner(other);
@@ -330,10 +330,21 @@ TEST(ServerTest, ListenAndSendRequireTheOwnerLoop) {
   {
     EventLoop other;
     WaitScope inner(other);
-    auto      result = client.get(test::url_for(server.port())).await();
-    ASSERT_TRUE(result.is_err());
-    EXPECT_EQ(result.unwrap_err().kind(), Error::Kind::Io);
+    auto      local = Server::builder()
+                   .bind("127.0.0.1", 0)
+                   .route("GET /", [](Request) { return Response::ok("inner"); })
+                   .build()
+                   .unwrap();
+    auto serving = local.serve();
+    auto result  = client.get(test::url_for(local.port())).await();
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result.unwrap().text().await().unwrap(), "inner");
+    local.stop();
+    EXPECT_TRUE(serving.await().is_ok());
   }
+  auto outer = client.get(test::url_for(server.port())).await();
+  ASSERT_TRUE(outer.is_err());
+  EXPECT_EQ(outer.unwrap_err().status().unwrap(), StatusCode::NotFound);
   server.stop();
   EXPECT_TRUE(running.await().is_ok());
 }

@@ -54,6 +54,11 @@ XDEF_HANDLE(xTcpConn);
  */
 XCAPI(xTransport *) xTcpConnTransport(xTcpConn conn);
 
+/** Upgrade a plain connection to client TLS. Finish the handshake using
+ * xTcpConnTransport(conn)->handshake before performing application I/O.
+ * A failed upgrade leaves the original plain transport intact. */
+XCAPI(xErrno) xTcpConnStartTls(xTcpConn conn, xTlsCtx ctx, const char *hostname);
+
 /**
  * @brief Get the underlying xSocket.
  *

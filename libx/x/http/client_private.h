@@ -1,145 +1,191 @@
 /*
- * Copyright 2025 The libx Authors. All rights reserved.
+ * Copyright 2026 The libx Authors. All rights reserved.
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
- *
- * client_private.h - Internal data structures for the xhttp module
  */
 
 #ifndef XHTTP_CLIENT_PRIVATE_H
 #define XHTTP_CLIENT_PRIVATE_H
 
-#include <stdlib.h>
-#include <string.h>
+#include "client_pool.h"
+#include "client_proto.h"
+#include "client_proxy.h"
+#include "client_url.h"
 
-#include <curl/curl.h>
-
-#include <x/base/base.h>
-#include <x/base/log.h>
+#include <x/base/list.h>
 #include <x/buf/buf.h>
-#include <x/http/client.h>
+#include <x/net/dns.h>
 
-/* ───────────────────── Per-socket context ───────────────────── */
+#define X_CLIENT_H1 (1u << xHttpVersion_H1)
+#define X_CLIENT_H2 (1u << xHttpVersion_H2)
+#define X_CLIENT_H3 (1u << xHttpVersion_H3)
 
-/* A multi handle owns both its connection cache and its wakeup timer. */
-XDEF_STRUCT(xHttpPool_) {
-  struct xHttpClient_ *owner;
-  CURLM               *multi;
-  xTimer               timer;
+typedef struct xHttpClient_   xClient;
+typedef struct xClientRequest xClientRequest;
+typedef struct xClientRoute   xClientRoute;
+
+typedef struct xClientChunk {
+  struct xClientChunk *next;
+  size_t               len;
+  char                 data[];
+} xClientChunk;
+
+struct xClientRequest {
+  xClientStream    stream;
+  xClient         *client;
+  xClientRoute    *route;
+  xClientConn     *conn;
+  xClientConn     *dial;
+  xList            all;
+  xList            link; /* Route queue or attached streams */
+  xList            completed;
+  xTimer           deadline;
+  xTimer           read_timer;
+  uint64_t         last_data;
+  long             read_timeout;
+  long             connect_timeout;
+  xHttpRequestConf conf;
+  void            *arg;
+  void            *identity;
+  int              sse;
+  xHttpUrl_        url;
+  xHttpUrl_        redirect;
+  long             redirects;
+  unsigned         protocols;
+  int              cross_origin;
+  int              retried;
+  int              retry;
+  int              discarded;
+  const uint8_t   *bytes;
+  size_t           size;
+  size_t           sent;
+  int              empty_reader;
+  int              upload_paused;
+  int              final_headers;
+  int              published;
+  int              ended;
+  xHttpCtx         ctx;
+  xBuffer          headers;
+  size_t           location;
+  size_t           location_len;
+  xClientChunk    *first;
+  xClientChunk    *last;
+  size_t           buffered;
+  xClientField    *fields;
+  xClientField    *supplied;
+  size_t           nsupplied;
+  int              has_connection;
+  char             content_length[32];
+  char             error[160];
 };
 
-XDEF_STRUCT(xHttpSocketCtx_) {
-  xEventSource src; /* event source handle from xEventAdd */
-  int          fd;  /* the socket file descriptor         */
-  xHttpPool_  *pool;
+struct xClientRoute {
+  xList       link;
+  xList       pending;
+  xList       connections;
+  xHttpProxy_ proxy;
+  size_t      slots;
+  uint64_t    key;
+  int         secure;
+  uint16_t    port;
+  char        host[];
 };
 
-/* ───────────────────── Vtable for request polymorphism ───────────────── */
+typedef struct {
+  uint8_t  data[X_CLIENT_IO_SIZE];
+  size_t   pos;
+  size_t   end;
+  unsigned want;
+} xClientBuffer;
 
-struct xHttpReq_;
-
-/**
- * @brief Virtual table for request completion and cleanup.
- *
- * Different request types (oneshot HTTP, SSE, WebSocket) implement
- * their own handlers.
- */
-XDEF_STRUCT(xHttpReqVtable) {
-  void (*on_done)(struct xHttpReq_ *req, CURLcode result);
-  void (*on_cleanup)(struct xHttpReq_ *req);
+struct xClientConn {
+  xClient       *client;
+  xClientRoute  *route;
+  xList          link;
+  xList          streams;
+  size_t         count;
+  size_t         waiters;
+  unsigned       protocols;
+  xHttpVersion   version;
+  uint64_t       generation;
+  xClientCodec  *codec;
+  int            advertised;
+  int            advertised_idle;
+  uint64_t       dial_started;
+  uint64_t       connect_ns;
+  int            draining;
+  int            dirty;
+  int            dead;
+  int            slots;
+  uint64_t       last_used;
+  uint64_t       expires;
+  xTimer         timeout;
+  xTcpConnectOp  connector;
+  xTcpConn       tcp;
+  xHttpTunnel_  *tunnel;
+  xDnsQuery      dns;
+  xClientBuffer *rx;
+  xIovec         tx[2];
+  int            tx_count;
+  unsigned       tx_want;
+  unsigned       events;
+  int            tls_started;
+  int            tcp_started;
+  int            tcp_failed;
+#ifdef X_HAS_HTTP3
+  xQuicConn   quic[2];
+  xDnsResult *addresses;
+  xDnsAddr   *next_address;
+  xTimer      address_timer;
+  xTimer      fallback;
+  int         quic_failed;
+#endif
 };
 
-/* ───────────────────── Per-request context ───────────────────── */
-
-XDEF_STRUCT(xHttpReq_) {
-  const struct xHttpReqVtable *vt;     /**< vtable for polymorphism      */
-  CURL                        *easy;   /* curl easy handle            */
-  struct xHttpClient_         *client; /* back-pointer to client      */
-  xHttpPool_                  *pool;
-  void                        *arg;                     /* user argument               */
-  char                         errbuf[CURL_ERROR_SIZE]; /* curl error   */
-
-  /* For oneshot HTTP requests */
-  xHttpCtx           ctx;          /* per-request context for callbacks   */
-  xHttpDoneFunc      on_done;      /* completion callback                 */
-  xHttpInitFunc      on_response;  /* called once after headers           */
-  xHttpDataFunc      on_data;      /* per body chunk callback             */
-  xHttpReadFunc      on_read;      /* request body provider               */
-  int                headers_done; /* on_response has been called flag    */
-  xBuffer            header_buf;   /* response headers                    */
-  char              *post_data;    /* copy of POST body (owned)           */
-  struct curl_slist *req_headers;  /* custom request headers              */
-  /* Backpressure pause (on_data returned > 0) */
-  xBuffer paused_buf;                /* single response chunk for redelivery */
-  int     paused;                    /* non-zero while the transfer is paused */
-  int     upload_paused;             /* on_read is waiting for input */
-  int     upload_eof_after_response; /* last read ended an upload after a response chunk */
-
-  /* Read timeout (idle body detection) */
-  long   read_timeout_ms; /* idle threshold (0 = disabled)          */
-  xTimer read_timer;      /* reset on each body chunk; fires on stall */
-
-  struct xHttpReq_ *next; /* intrusive list link (client) */
+struct xHttpClient_ {
+  xEventLoop      loop;
+  xHttpClientConf conf;
+  xTlsConf        tls;
+  xTlsCtx         contexts[3]; /* H1, H2, ALPN negotiation */
+#ifdef X_HAS_HTTP3
+  xQuicEndpoint endpoints[2]; /* IPv4 and IPv6 */
+#endif
+  xHttpPoolHooks hooks;
+  xList          routes;
+  xList          requests;
+  xList          completed;
+  size_t         count;
+  size_t         slots;
+  uint64_t       generation;
+  xTimer         wake;
+  xTimer         idle;
+  int            running;
+  int            in_callback;
+  int            closing;
+  int            again;
 };
 
-/* With no explicit source, CURLOPT_POST would read from stdin. */
-static inline void xHttpSetPost(CURL *easy, xHttpReadFunc on_read) {
-  if (on_read)
-    curl_easy_setopt(easy, CURLOPT_POST, 1L);
-  else
-    curl_easy_setopt(easy, CURLOPT_POSTFIELDS, "");
-}
+/* Request policy and delivery, shared by all transports. */
+XCAPI_LOCAL(xErrno)
+xClientSubmitSse(xHttpClient client, const xHttpRequestConf *conf, void *adapter, void *identity);
+XCAPI_LOCAL(void) xClientFinish(xClientRequest *r);
+XCAPI_LOCAL(int) xClientPrepareFields(xClientRequest *r);
+XCAPI_LOCAL(void) xClientProgress(xClientRequest *r);
+XCAPI_LOCAL(void) xClientFree(xClient *client);
 
-/* Both regular requests and SSE use the same pull callback. Never retain
- * libcurl's destination across a pause. */
-static inline size_t xHttpReadUpload(char *buf, size_t size, size_t nmemb, void *userdata) {
-  struct xHttpReq_ *req = (struct xHttpReq_ *)userdata;
-  size_t            n   = req->on_read(buf, size * nmemb, req->arg);
-  if (n == X_HTTP_READ_PAUSE || n == CURL_READFUNC_PAUSE) {
-    req->upload_paused = 1;
-    return CURL_READFUNC_PAUSE;
-  }
-  req->upload_eof_after_response = n == 0 && req->headers_done;
-  return n == X_HTTP_READ_ABORT ? CURL_READFUNC_ABORT : n;
-}
+/* Pool and outermost dispatch. */
+XCAPI_LOCAL(xErrno) xClientRouteRequest(xClientRequest *r, uint64_t generation);
+XCAPI_LOCAL(void) xClientDetach(xClientRequest *r);
+XCAPI_LOCAL(void) xClientRun(xClient *client);
+XCAPI_LOCAL(int) xClientSchedule(xClient *client);
+XCAPI_LOCAL(void)
+xClientConnectionFailed(xClientConn *conn, xHttpClientError code, const char *reason);
+XCAPI_LOCAL(int) xClientAcquire(xClientConn *conn);
+XCAPI_LOCAL(void) xClientRelease(xClientConn *conn);
 
-/* ───────────────────── Client internal structure ───────────────────── */
-
-XDEF_STRUCT(xHttpClient_) {
-  xHttpPool_   regular;
-  xHttpPool_   strict_h3;      /* Lazily initialized. Redirects share only H3 connections. */
-  xEventLoop   loop;           /* the event loop we are bound to      */
-  unsigned     dispatch_depth; /* callbacks using the multi handle */
-  int          in_transfer;    /* curl is executing data callbacks */
-  int          closing;        /* destroy after the last callback */
-  xHttpVersion http_ver;       /* default HTTP version for requests   */
-
-  /* Redirect policy (client-level defaults) */
-  int  follow_location; /* 0 = never follow; non-zero = follow  */
-  long max_redirects;   /* effective limit, defaults to 10      */
-
-  /* Timeouts (ms, 0 = no limit / use default) */
-  long timeout_ms;         /* total transfer timeout             */
-  long connect_timeout_ms; /* connect-phase-only timeout         */
-  long read_timeout_ms;    /* idle body timeout, 0=off           */
-
-  /* Identity / proxy (owned copies, freed on destroy) */
-  char *user_agent; /* default User-Agent, or NULL         */
-  char *proxy;      /* proxy URL, or NULL                  */
-  char *no_proxy;   /* no_proxy patterns, or NULL           */
-
-  /* TLS configuration (owned copies, freed on destroy) */
-  char *tls_ca;           /* CA cert file path, or NULL          */
-  char *tls_cert;         /* client certificate path, or NULL    */
-  char *tls_key;          /* client private key path, or NULL    */
-  char *tls_key_password; /* private key password, or NULL       */
-  int   tls_skip_verify;  /* skip peer & host verification       */
-
-  struct xHttpReq_ *reqs; /* linked list of in-flight requests   */
-};
-
-/* Shared by ordinary HTTP requests and SSE. Takes ownership on success. */
-XCAPI_LOCAL(xErrno) xHttpSubmitTransfer(struct xHttpReq_ *req, const xHttpRequestConf *conf);
-XCAPI_LOCAL(int) xHttpProtocolMatches(struct xHttpReq_ *req);
+/* TCP and QUIC transport lifecycle. */
+XCAPI_LOCAL(void) xClientConnect(xClientConn *conn, long timeout);
+XCAPI_LOCAL(void) xClientDrive(xClientConn *conn);
+XCAPI_LOCAL(void) xClientDisconnect(xClientConn *conn);
 
 #endif /* XHTTP_CLIENT_PRIVATE_H */

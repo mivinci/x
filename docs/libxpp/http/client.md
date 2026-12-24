@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Client` manages libcurl connections. Build it under an active `xpp::WaitScope` and submit requests on that event loop. Keep the client on its owning thread through destruction. Reuse it to share connection state and defaults. The snippets use `#include <xpp/http/client.h>`.
+`xpp::http::Client` is a copyable handle to a native connection pool. Build it once, even before creating a runtime, and pass copies to tasks. Submit requests on an active event loop. The snippets use `#include <xpp/http/client.h>`.
 
 ## Construction
 
@@ -18,15 +18,51 @@ auto client = xpp::http::Client::builder()
     .build().unwrap();
 ```
 
-All timeouts use milliseconds. `timeout` covers the transfer and defaults to no total limit. `connect_timeout` covers connection establishment. `read_timeout` starts with the first body chunk and restarts with each subsequent chunk. Zero disables this idle timer.
+All timeouts use milliseconds. `timeout` runs from submission through queueing, worker handoff, redirects and body transfer. It defaults to no total limit. `connect_timeout` covers DNS, proxy negotiation and the handshake, with a default of 300 seconds. `read_timeout` starts with the first body chunk and restarts with each subsequent chunk. Zero disables this idle timer.
 
-`redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. The builder also accepts `proxy` and `no_proxy`. A request header overrides a default of the same name, with case-insensitive matching.
+`redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. A request header overrides a default of the same name, with case-insensitive matching. On a change of origin the client drops credentials, cookies and any custom Host header.
+
+Use `proxy` for an HTTP, SOCKS5 or SOCKS5h proxy and `no_proxy` for a comma-separated bypass list. The defaults come from the environment. Set `proxy("")` to connect directly. HTTPS through an HTTP proxy uses CONNECT and verifies the origin certificate. Use `tls(ca_path)` to trust a custom CA.
+
+## Sharing a client
+
+Each `build()` creates an independent client. Copies share its configuration and limits within a Runtime. Each standalone event loop and each additional Runtime has its own connections and limits. Submitting outside an active loop returns `Error::Kind::Io`.
+
+With `#include <xpp/runtime.h>`, a synchronous entry point can submit on two workers and consume both results. Keep the runtime and a client handle alive until both bodies finish.
+
+```cpp
+xpp::Runtime runtime(2);
+auto workers = runtime.executors();
+auto fetch = [](const xpp::http::Client &http, xpp::String target) {
+    return http.get(std::move(target));
+};
+auto target = xpp::String::from_utf8(url).unwrap();
+auto first = workers[0].spawn(fetch, client, target);
+auto second = workers[1].spawn(fetch, client, target);
+auto a = first.join().await();
+auto b = second.join().await();
+if (!a || !b || !a->bytes().await() || !b->bytes().await()) return 1;
+```
+
+The client first looks for a compatible local connection. Workers can share a handshake and submit to an existing HTTP/2 or HTTP/3 session on another worker. Each connection stays on its original loop, even when the task reading a response migrates. HTTP/1.1-only requests, channel uploads and SSE subscriptions stay on the submitting loop.
+
+| Builder setting | Default | Scope |
+| --- | ---: | --- |
+| `max_requests` | 1024 | Queued and active requests, including transfers between workers |
+| `max_connections` | 64 | Connections including in-progress handshakes |
+| `max_connections_per_origin` | 8 | Connections to one scheme, hostname and port |
+| `max_concurrent_streams` | 64 | Concurrent requests per multiplexed connection, capped at 64 and by the peer |
+| `idle_timeout` | 30000 | Idle lifetime in milliseconds |
+
+Zero selects the default for each setting. A full request budget produces an immediate I/O error. An admitted request can wait for a connection or stream slot. Dropping its promise cancels the wait. A deadline that expires before the destination worker accepts a request prevents transmission.
 
 ## HTTP/3
 
-Use `.http3()` on the client builder to prefer HTTP/3 for HTTPS. libcurl can reuse a connection or fall back to HTTP/2 or HTTP/1.1. Plain HTTP and builds without HTTP/3 use ordinary negotiation. The [server build option](server.md#http3) is independent of the client.
+Enable `X_QUIC=ON` and `X_HTTP3=ON` with the [same dependencies as the server](server.md#http3). By default, cleartext requests use HTTP/1.1 and HTTPS negotiates HTTP/2 or HTTP/1.1 using ALPN. `.http1_only()` selects HTTP/1.1. `.http2_prior_knowledge()` uses the HTTP/2 preface on cleartext connections and requires the h2 ALPN on TLS connections.
 
-Use `.http3_only()` to require HTTPS and HTTP/3 on every hop. The client opens a separate connection pool on the first strict request. This keeps a warm TCP connection from serving a strict request to the same origin. The request builder overrides the client default for one transfer.
+Use `.http3()` to prefer HTTP/3 for HTTPS. A compatible connection can be reused. On a cold direct connection, the client starts QUIC first and, if necessary, starts TCP after a short delay. With just one connection slot it switches transports sequentially. Only the selected transport receives request bytes. Plain HTTP, TCP proxies and builds without HTTP/3 use ordinary TCP negotiation.
+
+Use `.http3_only()` to require HTTPS and HTTP/3 on every hop, even when a TCP connection to the same origin is warm. The request builder overrides the client default for one transfer.
 
 ```cpp
 auto client = xpp::http::Client::builder().http3().timeout(5000).build().unwrap();
@@ -38,9 +74,9 @@ if (response.version() != xpp::http::Version::H3) return 1;
 if (!response.bytes().await()) return 1;
 ```
 
-`Response::version()` reports `H1`, `H2` or `H3` for the final response, including a bodyless one. A locally constructed response defaults to `Unknown`. `Client::supports_http3()` checks the strict option in the headers used to build xhttp and the capabilities of the loaded libcurl. For example, a macOS application linked to the system libcurl can report a different result from Homebrew's `curl --version`. Check the capability in the application.
+`Response::version()` reports `H1`, `H2` or `H3` for the final response, including a bodyless one. A locally constructed response defaults to `Unknown`. `Client::supports_http3()` reports whether the linked xhttp library includes HTTP/3.
 
-Strict requests return a protocol error for a cleartext URL, an unavailable backend or a redirect to HTTP. A failed connection can still produce a connection or timeout error. The client checks the URL and local support before reading a channel upload. It leaves fallback to libcurl and never resubmits a consumed body to try another protocol.
+Strict requests return a protocol error for a cleartext URL, a TCP proxy, an unavailable backend or a redirect to HTTP. A failed handshake can produce a connection, TLS or timeout error. The client checks the route and establishes a connection before reading a channel upload.
 
 ## Status handling
 
@@ -113,9 +149,9 @@ if (text.is_err() || text.unwrap() != "hello") return 1;
 
 `response.url()` holds the effective URL after redirects when available. `response.url()` and `response.headers()` borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
 
-The client publishes a response on the first body chunk, or on completion for an empty body. It keeps the first chunk directly and opens a 256-slot channel when a second chunk arrives or the reader starts before EOF. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 streams can continue on the same connection. The reader receives the pending bytes once, in order. A transfer failure after publication reaches the body reader after the buffered bytes.
+The client publishes a response on the first body chunk, or on completion for an empty body. It keeps the first chunk directly and opens a 256-slot channel when a second chunk arrives or the reader starts before EOF. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 and HTTP/3 streams can continue on the same connection. The reader receives the pending bytes once, in order. A transfer failure after publication reaches the body reader after the buffered bytes.
 
-The send promise owns the transfer until the caller takes the response. Its body then takes over, including while `bytes()` or `text()` is pending. Dropping the current owner cancels an unfinished transfer on the client loop, even if the drop occurs on another thread. A paused sender wakes when its receiver goes away. Destroying the client aborts unfinished requests. A completed, buffered response can still be read.
+The send promise owns the transfer until the caller takes the response. Its body then takes over, including while `bytes()` or `text()` is pending. Dropping the current owner cancels an unfinished transfer on the connection's loop, even if the drop occurs on another thread. A paused sender wakes when its receiver goes away. Dropping the last client handle aborts unfinished requests. A completed, buffered response can still be read.
 
 For an end-to-end [timeout](../promise/timers.md#apply-a-timeout), include body consumption in the timed operation. Timing only `client.get(url)` limits the wait for the initial response. A [semaphore](../promise/tasks.md) can cover the whole attempt, including body reads, and release its permit before a retry delay.
 
@@ -128,11 +164,12 @@ auto a = client.post(url, "abc");
 auto b = client.post(url, xpp::Bytes::copy("abc", 3));
 ```
 
-For a stream of unknown length, pass the receiving end of an mpsc channel to `Body::from_channel`. The [C++11 and C++20 producers](body.md#streaming-response-bodies) both define `make_stream()`. The same producer works for an upload.
+For a stream of unknown length, pass the receiving end of an mpsc channel to `Body::from_channel`. Include `<xpp/task.h>` and use either [body producer](body.md#streaming-response-bodies) to define `make_stream(group)`. The scope keeps the producer running during the upload.
 
 ```cpp
-auto upload = client.post(url, make_stream());
-auto result = upload.await();
+auto result = xpp::task::scope([&](xpp::task::Scope group) {
+    return client.post(url, make_stream(group));
+}).await();
 if (result.is_err()) return 1;
 auto echoed = result.unwrap().text().await();
 if (echoed.is_err() || echoed.unwrap() != "part1-part2") return 1;
@@ -144,7 +181,9 @@ The server can start a successful response while the upload is still open. Keep 
 
 The client reads ahead into one 8 KiB buffer on its event loop. If the producer has no data ready, only that upload pauses. A transfer timeout includes time spent waiting for input. Dropping the pending upload promise cancels the request on the owner loop. Completion, cancellation and client destruction release the receiver, waking any blocked producers. If the loop itself shuts down, a pending request raises `xpp::TaskCancelled`.
 
-Let the client choose HTTP/1.1 chunked framing or HTTP/2 and HTTP/3 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source and a redirect that requires rewinding consumed channel data also produce body errors. To retry an upload, supply a fresh body.
+Let the client choose HTTP/1.1 chunked framing or HTTP/2 and HTTP/3 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source also produces a body error.
+
+The client can replay an in-memory `Bytes` body across redirects such as 307 and 308. Channel uploads are single-pass. If a redirect requires replay, the client returns `Error::Kind::Body` before sending the next request. This includes a producer still waiting to send its first byte. A channel that has already reached EOF without producing bytes can follow. To retry a channel upload, supply a fresh body. Use `.redirect(0)` to inspect the redirect response yourself.
 
 ## Error types
 

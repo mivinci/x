@@ -86,6 +86,11 @@ XCAPI(void)     xQuicEndpointSetNotify(xQuicEndpoint endpoint, xQuicNotifyFunc f
  * Wait for xQuicConnStatus() before opening streams. */
 XCAPI(xErrno) xQuicEndpointConnect(xQuicEndpoint endpoint, const char *host, uint16_t port,
                                    const char *server_name, xQuicConn *out);
+/** Restrict a fresh client endpoint to one numeric destination. The kernel
+ * can then cache the UDP route and filter unrelated datagrams. Repeating the
+ * same address succeeds. A different peer or an existing unpinned session
+ * returns xErrno_Busy. Each handshake still verifies its own server name. */
+XCAPI(xErrno) xQuicEndpointPinPeer(xQuicEndpoint endpoint, const char *host, uint16_t port);
 /** Take the next authenticated server session, or return xErrno_Again. */
 XCAPI(xErrno) xQuicEndpointAccept(xQuicEndpoint endpoint, xQuicConn *out);
 /** Explicit shutdown closes every session and can synchronously notify

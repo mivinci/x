@@ -87,7 +87,7 @@ A disconnect releases the receiver and wakes blocked sends with an error. The re
 
 ## Subscription policy
 
-`xpp::sse::subscribe(url, options)` owns the URL and submits its first GET on the first pull. Use `subscribe(std::move(client), url, options)` for a configured [HTTP client](client.md), for example to supply a private CA, request headers or read timeout. Poll the stream on the client's loop. Requests set `Accept: text/event-stream` and `Cache-Control: no-cache`.
+`xpp::sse::subscribe(url, options)` owns the URL and submits its first GET on the first pull. Use `subscribe(std::move(client), url, options)` for a configured [HTTP client](client.md), for example to supply a private CA, request headers or read timeout. Poll the subscription on the loop where its first pull runs. Requests set `Accept: text/event-stream` and `Cache-Control: no-cache`.
 
 | `xpp::sse::Options` field | Default | Meaning |
 | --- | ---: | --- |

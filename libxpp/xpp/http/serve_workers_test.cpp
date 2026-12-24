@@ -306,7 +306,7 @@ TEST_F(ServeWorkersTest, HttpsNegotiatesOnEachWorkerAndKeepsConnectionsOnTheirLo
   auto done = xpp::spawn_local([&] {
                 return serve(std::move(listener), workers, factory, std::move(options));
               }).join();
-  // The in-process libcurl client may use the same TLS library as the workers.
+  // The in-process HTTP client shares the workers' TCP TLS backend.
   // Start it after every server context has been initialized.
   wait_for(ready->notified());
   char url[64];

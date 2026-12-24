@@ -44,6 +44,7 @@
   mbedtls_ssl_conf_min_version((conf), MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3)
 #endif
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,8 @@ XDEF_STRUCT(xTlsMbedTLS_) {
   int                 fd;
   xTlsCtx             tls_ctx;
   int                 wait_direction; /**< Last TLS wait direction (Done when not waiting). */
+  unsigned char       peer_ip[16];
+  size_t              peer_ip_len;
 };
 
 static int mbed_send_cb(void *ctx, const unsigned char *buf, size_t len) {
@@ -100,6 +103,11 @@ static ssize_t mbed_read(void *ctx, void *buf, size_t len) {
   xTlsMbedTLS_ *t   = (xTlsMbedTLS_ *)ctx;
   t->wait_direction = xTransportResult_Done;
   int n             = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+  /* A post-handshake ticket can precede application data in the same read. */
+  while (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+    n = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
+#endif
   if (n > 0) return (ssize_t)n;
 
   switch (n) {
@@ -251,6 +259,21 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
  * ═══════════════════════════════════════════════════════════════════
  */
 
+/* A numeric origin requires an exact iPAddress SAN on the leaf. Some versions
+ * also match its text against dNSName. Preserve all chain verification flags. */
+static int verify_ip(void *arg, mbedtls_x509_crt *cert, int depth, uint32_t *flags) {
+  if (depth != 0) return 0;
+  const xTlsMbedTLS_ *t = arg;
+  for (const mbedtls_x509_sequence *name = &cert->subject_alt_names; name; name = name->next) {
+    const mbedtls_x509_buf *san = &name->buf;
+    if (san->tag == (MBEDTLS_ASN1_CONTEXT_SPECIFIC | MBEDTLS_X509_SAN_IP_ADDRESS) &&
+        san->len == t->peer_ip_len && !memcmp(san->p, t->peer_ip, san->len))
+      return 0;
+  }
+  *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
+  return 0;
+}
+
 int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *hostname, int fd) {
   if (!transport || !tls_ctx) return -1;
 
@@ -270,8 +293,15 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
     goto fail;
   }
 
-  /* Set hostname for SNI and verification */
   if (hostname) {
+    if (inet_pton(AF_INET, hostname, t->peer_ip) == 1)
+      t->peer_ip_len = 4;
+    else if (inet_pton(AF_INET6, hostname, t->peer_ip) == 1)
+      t->peer_ip_len = 16;
+    if (t->peer_ip_len) {
+      mbedtls_ssl_set_verify(&t->ssl, verify_ip, t);
+      hostname = NULL; /* SNI host_name only carries DNS names. */
+    }
     ret = mbedtls_ssl_set_hostname(&t->ssl, hostname);
     if (ret != 0) {
       xLog(false, "xnet: mbedtls_ssl_set_hostname failed: -0x%04x", -ret);

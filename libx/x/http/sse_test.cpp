@@ -59,7 +59,7 @@ public:
     int opt = 1;
     setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    struct sockaddr_in addr{};
+    struct sockaddr_in addr {};
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = 0; /* OS picks a free port */
@@ -271,6 +271,59 @@ TEST_F(SseClientTest, MultilineData) {
   EXPECT_EQ(ctx.data[0], "line1\nline2\nline3");
 }
 
+class SseLineEndingsTest : public HttpServerTest {
+protected:
+  void check_chunks(std::vector<std::string> chunks) {
+    auto serve = [](xHttpCtx *ctx, void *arg) {
+      auto ready = [](xHttpCtx *, void *) { FAIL() << "small response should fit"; };
+      EXPECT_EQ(xHttpCtxSetHeader(ctx, "Content-Type", "text/event-stream"), xErrno_Ok);
+      /* Each HTTP/1.1 chunk forces a body boundary even if TCP coalesces the writes. */
+      for (const auto &chunk : *static_cast<const std::vector<std::string> *>(arg)) {
+        EXPECT_EQ(xHttpCtxTryWrite(ctx, chunk.data(), chunk.size(), ready, nullptr), xErrno_Ok);
+      }
+      EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+    };
+    route("GET /events", serve, &chunks);
+    ASSERT_EQ(xHttpServerListen(server, "127.0.0.1", 0), xErrno_Ok);
+    std::string url = "http://127.0.0.1:" + std::to_string(xHttpServerPort(server)) + "/events";
+
+    SseCtx          ctx;
+    xHttpClientConf conf = {};
+    conf.proxy           = "";
+    conf.http_version    = xHttpVersion_H1;
+    xHttpClient client   = xHttpClientCreate(&conf);
+    ASSERT_NE(client, nullptr);
+    xErrno err = xHttpClientGetSse(client, url.c_str(), on_sse_event, on_sse_done, &ctx);
+    if (err == xErrno_Ok) run_until(loop, ctx.done, 5000);
+    xHttpClientDestroy(client);
+
+    ASSERT_EQ(err, xErrno_Ok);
+    ASSERT_TRUE(ctx.done.load());
+    EXPECT_EQ(ctx.done_curl_code, xHttpClientError_Ok);
+    EXPECT_EQ(ctx.data, (std::vector<std::string>{"a\nb", "c"}));
+  }
+};
+
+TEST_F(SseLineEndingsTest, Lf) {
+  check_chunks({"data: a\n", "data: b\n\ndata: c\n\n"});
+}
+
+TEST_F(SseLineEndingsTest, Cr) {
+  check_chunks({"data: a\r", "data: b\r\rdata: c\r", "\r"});
+}
+
+TEST_F(SseLineEndingsTest, CrLf) {
+  check_chunks({"data: a\r\ndata: b\r\n\r\ndata: c\r\n\r\n"});
+}
+
+TEST_F(SseLineEndingsTest, SplitCrLf) {
+  check_chunks({"data: a\r", "\ndata: b\r", "\n", "\r", "\ndata: c\r\n\r\n"});
+}
+
+TEST_F(SseLineEndingsTest, Mixed) {
+  check_chunks({"data: a\r", "da", "ta: b\n\r", "\ndata: c\r\n\ndata: unfinished\r", "\n"});
+}
+
 TEST_F(SseClientTest, EventWithId) {
   std::string payload = "id: 42\n"
                         "data: with-id\n"
@@ -357,7 +410,7 @@ TEST_F(SseClientTest, OnDoneCalledOnStreamEnd) {
   run_until(loop, ctx.done, 5000);
 
   ASSERT_TRUE(ctx.done.load());
-  /* Server closes connection cleanly — curl_code should be CURLE_OK (0) */
+  /* Server closes the connection cleanly. */
   EXPECT_EQ(ctx.done_curl_code, 0);
 }
 
@@ -408,7 +461,7 @@ TEST(SseLifecycle, DestroyWithInflightSse) {
   xErrno err = xHttpClientGetSse(c, srv.url().c_str(), cb, nullptr, nullptr);
   ASSERT_EQ(err, xErrno_Ok);
 
-  /* Pump briefly to let curl start the connection */
+  /* Pump briefly to let the client start the connection */
   run_for(loop, 100);
 
   /* Destroy while SSE is in flight — must not crash or leak */
@@ -430,6 +483,6 @@ TEST_F(SseClientTest, ConnectionFailureCallsDone) {
   run_until(loop, ctx.done, 10000);
 
   ASSERT_TRUE(ctx.done.load()) << "on_done was not called on connection failure";
-  EXPECT_NE(ctx.done_curl_code, 0);     /* should be a curl error */
+  EXPECT_NE(ctx.done_curl_code, 0);
   EXPECT_EQ(ctx.event_count.load(), 0); /* no events received */
 }

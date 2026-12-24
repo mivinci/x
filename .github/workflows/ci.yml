@@ -67,13 +67,12 @@ jobs:
             libnghttp2-dev \
             libssl-dev \
             libmbedtls-dev \
-            libusrsctp-dev \
-            libcurl4-openssl-dev
+            libusrsctp-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install googletest llhttp nghttp2 openssl mbedtls libusrsctp curl
+          brew install googletest llhttp nghttp2 openssl mbedtls libusrsctp
           if [[ "${{ matrix.tls }}" == openssl ]]; then
             brew install libngtcp2 libnghttp3 pkgconf
           fi
@@ -170,15 +169,16 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git cmake ninja-build g++ pkgconf openssl libssl-dev \
             libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev libusrsctp-dev \
-            libnghttp2-dev libnghttp3-dev libllhttp-dev libcurl4-openssl-dev zlib1g-dev
+            libnghttp2-dev libnghttp3-dev libllhttp-dev zlib1g-dev
       - uses: actions/checkout@v4
       - name: Build and test QUIC and HTTP/3
         run: |
           cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
           cmake --build build --target xquic_test quic_async_test quic_migration_test xpp_quic_echo \
-            xhttp_test http_http3_test xpp_http3 -j 3
-          ctest --test-dir build -R 'quic|http_http3_test' --output-on-failure --no-tests=error --timeout 120
+            xhttp_test http_http3_test http_client_runtime_test xpp_http3 -j 3
+          ctest --test-dir build -R 'quic|http_http3_test|http_client_runtime_test' \
+            --output-on-failure --no-tests=error --timeout 120
           build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
           ./scripts/check-exports.sh build/libx/x/quic/libxquic.so scripts/export-allowlist.txt
           ./scripts/check-exports.sh build/libx/x/http/libxhttp.so scripts/export-allowlist.txt
@@ -213,8 +213,7 @@ jobs:
             libgtest-dev \
             libnghttp2-dev \
             libssl-dev \
-            libusrsctp-dev \
-            libcurl4-openssl-dev
+            libusrsctp-dev
 
       # Use the same sanitizer toolchain family on both platforms.
       - name: Set clang (Linux)
@@ -226,7 +225,7 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install googletest llhttp nghttp2 openssl libusrsctp curl libngtcp2 libnghttp3 pkgconf
+          brew install googletest llhttp nghttp2 openssl libusrsctp libngtcp2 libnghttp3 pkgconf
 
       - name: Build & Test (Linux, TSan)
         if: runner.os == 'Linux'
@@ -262,7 +261,6 @@ jobs:
             libnghttp2-dev \
             libssl-dev \
             libusrsctp-dev \
-            libcurl4-openssl-dev \
             ninja-build
 
       - name: Build with X_BUILD_SHARED=ON
@@ -299,7 +297,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang-18 llvm-18-dev libclang-18-dev \
-            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev libcurl4-openssl-dev
+            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev
       - name: Check and build the runtime cases
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_CXX_STANDARD=20 -DX_TLS_BACKEND=openssl \
@@ -330,7 +328,6 @@ jobs:
             libnghttp2-dev \
             libssl-dev \
             libusrsctp-dev \
-            libcurl4-openssl-dev \
             ninja-build
 
       - name: Generate compile_commands.json

@@ -1,12 +1,13 @@
 # macOS 系统 libcurl 与客户端证书
 
-2026-12-23 在 macOS arm64 复现。基线 `3a2cb79` 与多线程调度器工作区均受影响。
-客户端证书的加载和握手失败原因仍待定位。
+2026-12-24 已随[原生 HTTP 客户端](../todos/native-http-client.md)迁移解决。HTTPS 通过
+`xTlsClientCtxCreate` 加载客户端身份，OpenSSL 和 mbedTLS 都已覆盖有效证书、错误 CA、
+缺少证书和加密私钥。下文保留 2026-12-23 在 macOS arm64 上的系统库对照记录。
 
 ## 现象
 
 [双向 TLS 测试](../libx/x/http/https_test.cpp)要求客户端提供证书。
-[客户端](../libx/x/http/client.c)通过 `CURLOPT_SSLCERT` 和 `CURLOPT_SSLKEY`
+基线 `3a2cb79` 与多线程调度器工作区中的旧客户端通过 `CURLOPT_SSLCERT` 和 `CURLOPT_SSLKEY`
 分别传入 PEM 证书和私钥路径。两份源码均使用 Release、C++20 和 `X_TLS_BACKEND=openssl`。
 
 | 客户端链接的 libcurl | 基线 | 调度器工作区 |
@@ -20,7 +21,7 @@
 
 ## 复现
 
-在仓库根目录使用两个独立构建目录。系统库一组将 `Libcurl_INCLUDE_DIRS` 设为
+在 `3a2cb79` 的仓库根目录使用两个独立构建目录。系统库一组将 `Libcurl_INCLUDE_DIRS` 设为
 macOS SDK 下的 `usr/include`，将 `Libcurl_LIBRARIES` 设为该 SDK 下的
 `usr/lib/libcurl.tbd`。Homebrew 一组使用其 curl 安装目录下的 `include` 和
 `lib/libcurl.dylib`。用 `otool -L` 核对每组 `libxhttp.dylib` 的实际依赖。
@@ -31,5 +32,4 @@ cmake --build . --target xhttp_test
 ./libx/x/http/xhttp_test --gtest_filter=HttpsMtlsTest.MtlsWithClientCert --gtest_repeat=3
 ```
 
-后续核对各后端加载客户端身份时的返回值和握手日志。验收同时覆盖合法证书成功、
-缺少证书被拒和服务端证书验证。
+当前版本可用 `--gtest_filter='HttpsMtlsTest.*'` 复核全部客户端证书场景。

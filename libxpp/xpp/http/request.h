@@ -28,6 +28,7 @@
 #include <xpp/vec.h>
 
 #include <x/http/client.h>
+#include <x/http/field.h>
 
 namespace xpp {
 namespace http {
@@ -44,11 +45,16 @@ inline bool has_nul(const String &text) {
   return !text.empty() && std::memchr(text.as_bytes().data(), '\0', text.len());
 }
 
+inline bool valid_header(const String &key, const String &value) {
+  return xHttpValidFieldName(reinterpret_cast<const char *>(key.as_bytes().data()), key.len()) &&
+         xHttpValidFieldValue(reinterpret_cast<const char *>(value.as_bytes().data()), value.len());
+}
+
 inline bool insert_text_header(HeaderMap &headers, const char *key, const char *value) {
   if (!key || !value) return false;
   auto name  = String::from_utf8(key);
   auto field = String::from_utf8(value);
-  if (name.is_err() || field.is_err()) return false;
+  if (name.is_err() || field.is_err() || !valid_header(name.unwrap(), field.unwrap())) return false;
   headers.insert(std::move(name).unwrap(), std::move(field).unwrap());
   return true;
 }
@@ -229,7 +235,7 @@ public:
 #endif
 
   RequestBuilder &header(String key, String value) {
-    if (_::has_nul(key) || _::has_nul(value)) m_invalid_header = true;
+    if (!_::valid_header(key, value)) m_invalid_header = true;
     m_headers.insert(std::move(key), std::move(value));
     return *this;
   }

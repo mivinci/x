@@ -2,7 +2,7 @@
 
 ## Introduction
 
-`tls.h` defines `xTlsConf`, the unified TLS configuration structure shared across libx modules, and `xTlsCtx`, the opaque handle to a server-level TLS context. It controls certificate loading, peer verification, and optional ALPN negotiation for both client-side and server-side TLS. These are the central TLS abstractions — the actual TLS handshake is handled by the TLS backend (OpenSSL or mbedTLS) in the transport layer.
+`tls.h` defines `xTlsConf`, the unified TLS configuration structure shared across libx modules, and `xTlsCtx`, the opaque handle to a shared TLS context. It controls certificate loading, peer verification, and optional ALPN negotiation for both client-side and server-side TLS. These are the central TLS abstractions — the actual TLS handshake is handled by the TLS backend (OpenSSL or mbedTLS) in the transport layer.
 
 ## Design Philosophy
 
@@ -10,7 +10,7 @@
 
 2. **Zero-Initialize for Defaults** — A zero-initialized `xTlsConf` uses the system CA bundle with full peer and host verification enabled. This is the secure default for both client and server.
 
-3. **Unified Client/Server** — A single `xTlsConf` struct serves both roles. Client-only fields (`key_password`) and server-only fields (`alpn`) are simply left as `NULL` / zero when unused.
+3. **Unified Client/Server** — Both roles use `xTlsConf`. Use `xTlsClientCtxCreate` to present a client certificate on outbound connections.
 
 4. **Separation of Concerns** — TLS configuration is defined in xnet (the networking primitives layer) and consumed by xhttp (the HTTP layer). This avoids circular dependencies and allows future modules to reuse the same types.
 
@@ -25,8 +25,8 @@ Unified TLS configuration for both client and server.
 | `cert` | `const char *` | `NULL` (none) | Path to PEM certificate file |
 | `key` | `const char *` | `NULL` (none) | Path to PEM private key file |
 | `ca` | `const char *` | `NULL` (system CA) | Path to CA certificate file |
-| `key_password` | `const char *` | `NULL` (none) | Private key password (client-side) |
-| `alpn` | `const char **` | `NULL` (none) | NULL-terminated ALPN protocol list (server-side) |
+| `key_password` | `const char *` | `NULL` (none) | Password for the PEM private key |
+| `alpn` | `const char **` | `NULL` (none) | NULL-terminated ALPN protocol list for either role |
 | `skip_verify` | `int` | `0` (verify) | Non-zero to skip peer & host verification |
 
 **Backward-compatible aliases:** `xTlsClientConf` and `xTlsServerConf` are `typedef`'d to `xTlsConf`.
@@ -45,6 +45,14 @@ Create a shared TLS context. Loads the certificate (if provided), private key (i
 
 - `conf` — Pass a valid configuration. Supplying both `cert` and `key` selects server mode. With peer verification enabled, a server requires a trusted client certificate. Set `ca` to the client CA. In client mode, `ca` selects a trust store for the server certificate.
 - Returns a TLS context handle, or `NULL` on failure.
+
+### xTlsClientCtxCreate
+
+```c
+xTlsCtx xTlsClientCtxCreate(const xTlsConf *conf);
+```
+
+Use this constructor for outbound TLS, including mutual TLS with a client certificate and key. The client verifies the server against `ca` or the default trust store. Set `alpn` to the supported application protocols. Pass the resulting context to the TCP connector, or use `xTcpConnStartTls(conn, ctx, hostname)` after establishing a plaintext tunnel. In the latter case, drive the transport handshake to completion before sending application data.
 
 ### xTlsCtxDestroy
 
@@ -155,7 +163,7 @@ xHttpClient client = xHttpClientCreate(&conf);
 ## Relationship with Other Modules
 
 - **xnet** — `tls.h` declares the context API implemented in `tls_openssl.c` and `tls_mbedtls.c`. The TCP listener accepts `xTcpListenerConf.tls_ctx` and the connector accepts `xTcpConnectConf.tls_ctx`.
-- **xhttp** — The HTTP server calls `xTlsCtxCreate()` internally when `xHttpServerListenTls()` is invoked, automatically setting ALPN to `{"h2", "http/1.1"}`. The HTTP client uses libcurl for TLS management and consumes `xTlsConf` directly. The WebSocket client supports both `xTlsConf` (auto-creates a context) and a pre-created `xTlsCtx` (shared across connections) via `xWsConnectConf.tls_ctx`. See the [TLS Deployment Guide](../http/tls.md) for end-to-end examples.
+- **xhttp** — The HTTP server calls `xTlsCtxCreate()` when `xHttpServerListenTls()` is invoked, setting ALPN to `{"h2", "http/1.1"}`. The HTTP client caches a client context per ALPN policy and verifies the origin hostname even through a proxy tunnel. QUIC handles TLS for HTTP/3. The WebSocket client supports both `xTlsConf` and a shared `xTlsCtx` via `xWsConnectConf.tls_ctx`. See the [TLS Deployment Guide](../http/tls.md) for end-to-end examples.
 
 ## Security Notes
 
