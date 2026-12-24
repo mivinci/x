@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -13,6 +14,7 @@
 #include <xpp/arc.h>
 #include <xpp/join_set.h>
 #include <xpp/own.h>
+#include <xpp/rc.h>
 #include <xpp/sync/semaphore.h>
 
 namespace xpp {
@@ -49,17 +51,45 @@ TEST(JoinSetTest, CancelledNextDoesNotLoseAResultOrAbortItsProducer) {
   EXPECT_EQ(jobs.join_next().await().unwrap(), 12);
 }
 
+TEST(JoinSetTest, ReplacedAndDroppedWakersCanObserveTheSet) {
+  EventLoop    loop;
+  WaitScope    scope(loop);
+  JoinSet<int> jobs;
+  jobs.spawn([] { return 7; });
+  struct Observer {
+    JoinSet<int> &jobs;
+    int           releases;
+  } observer{jobs, 0};
+  auto next = _::_extract_node(jobs.join_next());
+  for (int i = 0; i < 2; ++i) {
+    auto wake = PromiseWaker::create();
+    wake.attach_wake_arg(
+      &observer, [](void *) {},
+      [](void *arg) {
+        auto &current = *static_cast<Observer *>(arg);
+        EXPECT_EQ(current.jobs.size(), 1u);
+        ++current.releases;
+      });
+    PromiseContext cx(wake);
+    ASSERT_FALSE(next->poll(cx));
+    EXPECT_EQ(observer.releases, i);
+  }
+  next.reset();
+  EXPECT_EQ(observer.releases, 2);
+  EXPECT_EQ(jobs.join_next().await().unwrap(), 7);
+}
+
 TEST(JoinSetTest, ASecondWaitCannotStealTheFirstOne) {
   EventLoop     loop;
   WaitScope     scope(loop);
   JoinSet<void> jobs;
   auto          signal = async<void>();
   jobs.spawn([&] { return std::move(signal.first); });
-  auto first = spawn(jobs.join_next());
+  auto first = spawn_local([&] { return jobs.join_next(); });
   loop.run(RunMode::NoWait);
   EXPECT_THROW(jobs.join_next().await(), std::logic_error);
   signal.second.resolve();
-  EXPECT_TRUE(first.await());
+  EXPECT_TRUE(first.join().await());
   EXPECT_FALSE(jobs.join_next().await());
 }
 
@@ -74,6 +104,33 @@ TEST(JoinSetTest, AFailedTaskConsumesOnlyItsEntry) {
   EXPECT_THROW(jobs.join_next().await(), std::logic_error);
   EXPECT_EQ(jobs.join_next().then([](Option<int> n) { return n.unwrap(); }).await(), 7);
   EXPECT_TRUE(jobs.empty());
+}
+
+TEST(JoinSetTest, FailedConstructionAndRejectedSubmissionLeaveNoOrphanedEntry) {
+  struct Job {
+    Job() = default;
+    Job(Job &&) {
+      throw std::bad_alloc();
+    }
+    int operator()() const {
+      return 0;
+    }
+  };
+
+  Runtime      runtime(1);
+  JoinSet<int> jobs;
+  EXPECT_THROW(jobs.spawn_on(runtime, Job()), std::bad_alloc);
+  EXPECT_TRUE(jobs.empty());
+  jobs.spawn_on(runtime, [] { return 7; });
+  EXPECT_EQ(jobs.join_next().await().unwrap(), 7);
+  runtime.shutdown();
+
+  auto owner = Arc<int>::make(42);
+  jobs.spawn_on(runtime, [owner] { return *owner; });
+  EXPECT_EQ(owner.strong_count(), 1);
+  EXPECT_EQ(jobs.size(), 1u);
+  EXPECT_THROW(jobs.join_next().await(), ExecutorClosed);
+  EXPECT_FALSE(jobs.join_next().await());
 }
 
 TEST(JoinSetTest, AbortBeforeStartAndAfterSuspensionRetainsCompletions) {
@@ -182,6 +239,31 @@ TEST(JoinSetTest, WrongLoopCanRetryAndATaskOnAnotherThreadCanWin) {
     EXPECT_THROW(jobs.join_next().await(), BlockingAwaitError);
   }
   EXPECT_EQ(jobs.join_next().await().unwrap(), 1);
+}
+
+TEST(JoinSetTest, WrongLocalConsumerPreservesTheEntryAndClosedOwnersDoNotBlockTheQueue) {
+  EventLoop        owner;
+  WaitScope        scope(owner);
+  JoinSet<Rc<int>> jobs;
+  jobs.spawn_local([] { return Rc<int>::make(1); });
+  owner.run(RunMode::NoWait);
+  {
+    EventLoop other;
+    WaitScope nested(other);
+    EXPECT_THROW(jobs.join_next().await(), std::logic_error);
+    EXPECT_EQ(jobs.size(), 1u);
+  }
+  EXPECT_EQ(*jobs.join_next().await().unwrap(), 1);
+  {
+    EventLoop other;
+    WaitScope nested(other);
+    jobs.spawn_local([] { return Rc<int>::make(2); });
+    other.run(RunMode::NoWait);
+  }
+  jobs.spawn_local([] { return Rc<int>::make(3); });
+  EXPECT_THROW(jobs.join_next().await(), TaskCancelled);
+  EXPECT_EQ(*jobs.join_next().await().unwrap(), 3);
+  EXPECT_TRUE(jobs.empty());
 }
 
 TEST(JoinSetTest, CrossThreadCompletionsAndShutdownSettleEveryEntry) {

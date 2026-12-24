@@ -102,5 +102,6 @@ static void BM_IOBuffer_BlockPool(benchmark::State &state) {
     benchmark::DoNotOptimize(blk);
     xIOBlockRelease(blk);
   }
+  state.SetItemsProcessed(state.iterations());
 }
-BENCHMARK(BM_IOBuffer_BlockPool);
+BENCHMARK(BM_IOBuffer_BlockPool)->ThreadRange(1, 8)->UseRealTime();

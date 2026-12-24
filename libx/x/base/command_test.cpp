@@ -8,6 +8,12 @@
 
 #include <string.h>
 
+#ifndef _WIN32
+#include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <x/base/command.h>
@@ -572,6 +578,114 @@ TEST(Command, WorkingDirectory) {
   xEventLoopLeave();
   xEventLoopDestroy(loop);
 }
+
+#ifndef _WIN32
+TEST(Command, IndependentLoopsCollectOnlyTheirOwnChildren) {
+  xEventLoop first  = xEventLoopCreate();
+  xEventLoop second = xEventLoopCreate();
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  xCommandExecutor left  = xCommandExecutorCreate(first);
+  xCommandExecutor right = xCommandExecutorCreate(second);
+  ASSERT_NE(left, nullptr);
+  ASSERT_NE(right, nullptr);
+
+  xCommandConf conf     = {};
+  conf.cmd              = echo_cmd();
+  conf.stdout_mode      = xCommandOutput_Discard;
+  conf.stderr_mode      = xCommandOutput_Discard;
+  conf.timeout_ms       = 1000;
+  xEventLoop left_loop  = nullptr;
+  xEventLoop right_loop = nullptr;
+  auto       finish     = [](xCommandExecutor, const xCommandResult *, void *arg) {
+    *static_cast<xEventLoop *>(arg) = xEventLoopCurrent();
+  };
+  auto submit = [&](xCommandExecutor exec, xEventLoop &completed_on) {
+    return xCommandExecutorSubmit(exec, &conf, nullptr, nullptr, finish, &completed_on);
+  };
+
+  xEventLoopEnter(first);
+  EXPECT_EQ(submit(right, right_loop), xErrno_InvalidState);
+  EXPECT_EQ(submit(left, left_loop), xErrno_Ok);
+  xEventLoopEnter(second);
+  EXPECT_EQ(submit(right, right_loop), xErrno_Ok);
+  xEventLoopLeave();
+  EXPECT_EQ(left_loop, nullptr);
+  EXPECT_EQ(right_loop, nullptr);
+  EXPECT_EQ(xEventLoopRun(first, X_RUN_DEFAULT), 0);
+  EXPECT_EQ(left_loop, first);
+  EXPECT_EQ(right_loop, nullptr);
+  EXPECT_TRUE(xCommandExecutorIsRunning(right));
+  EXPECT_EQ(submit(left, left_loop), xErrno_Ok);
+  xCommandExecutorDestroy(left);
+  EXPECT_EQ(xEventLoopRun(first, X_RUN_NOWAIT), 0);
+  xEventLoopLeave();
+
+  xEventLoopEnter(second);
+  EXPECT_EQ(xEventLoopRun(second, X_RUN_DEFAULT), 0);
+  EXPECT_EQ(right_loop, second);
+  xCommandExecutorDestroy(right);
+  xEventLoopLeave();
+  xEventLoopDestroy(first);
+  xEventLoopDestroy(second);
+}
+
+#ifdef WNOWAIT
+TEST(Command, EarlyExitsSurviveDestroyInCompletion) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  struct Job {
+    xCommandExecutor executor;
+    int              completions;
+    int              status;
+  } jobs[2]   = {};
+  auto finish = [](xCommandExecutor executor, const xCommandResult *result, void *arg) {
+    Job &job = *static_cast<Job *>(arg);
+    ++job.completions;
+    job.status = result->exit_code;
+    xCommandExecutorDestroy(executor);
+    job.executor = nullptr;
+  };
+
+  const char  *args[] = {"-c", "exit 42", nullptr};
+  xCommandConf conf   = {};
+  conf.cmd            = shell_cmd();
+  conf.argv           = args;
+  conf.stdout_mode    = xCommandOutput_Discard;
+  conf.stderr_mode    = xCommandOutput_Discard;
+  for (auto &job : jobs) {
+    job.executor = xCommandExecutorCreate(loop);
+    EXPECT_NE(job.executor, nullptr);
+    if (!job.executor) break;
+    xErrno submitted = xCommandExecutorSubmit(job.executor, &conf, nullptr, nullptr, finish, &job);
+    EXPECT_EQ(submitted, xErrno_Ok);
+    if (submitted != xErrno_Ok || !job.executor) break;
+    // Observe both exits without reaping them or driving the loop.
+    siginfo_t info = {};
+    int       rc;
+    do {
+      rc = waitid(P_PID, xCommandExecutorPid(job.executor), &info, WEXITED | WNOWAIT);
+    } while (rc < 0 && errno == EINTR);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(job.completions, 0);
+  }
+  // A discarded command must keep the loop alive on its own.
+  const uint64_t deadline = xMonoMs() + 2000;
+  while ((jobs[0].executor || jobs[1].executor) && xMonoMs() < deadline) {
+    if (!xEventLoopRun(loop, X_RUN_NOWAIT)) break;
+  }
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  for (auto &job : jobs) {
+    EXPECT_EQ(job.completions, 1);
+    EXPECT_EQ(job.status, 42);
+    xCommandExecutorDestroy(job.executor);
+  }
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+#endif
+#endif
 
 /* ───────────────────── Sequential runs ───────────────────── */
 

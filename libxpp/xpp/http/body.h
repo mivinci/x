@@ -495,11 +495,11 @@ inline Stream<Result<Bytes>> Body::into_stream() && {
         if (!budget.allow(cx)) return none;
         auto &source = body.m_storage.unwrap();
         if (source.is<Bytes>()) {
-          budget.consumed();
+          budget.consumed(cx);
           return Option<Item>(Item(ok, body.into_once_bytes()));
         }
         if (!body.m_pending.empty()) {
-          budget.consumed();
+          budget.consumed(cx);
           auto chunk     = std::move(body.m_pending);
           body.m_pending = Bytes();
           return Option<Item>(Item(ok, std::move(chunk)));
@@ -515,7 +515,7 @@ inline Stream<Result<Bytes>> Body::into_stream() && {
         if (!item) return none;
         if (!item.unwrap()) continue;
         auto chunk = std::move(item).unwrap().unwrap();
-        budget.consumed();
+        budget.consumed(cx);
         if (!chunk.empty()) return Option<Item>(Item(ok, std::move(chunk)));
       }
       return Option<Item>(none);

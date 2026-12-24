@@ -23,6 +23,8 @@ enum {
   H3_UNI_STREAMS      = 8,
   H3_STREAM_WINDOW    = 64 * 1024,
   H3_SEND_WINDOW      = 1024 * 1024,
+  H3_STREAM_SPANS     = 64,
+  H3_REQUEST_SPANS    = 1024,
   H3_DRAIN_TIMEOUT_MS = 5000
 };
 
@@ -53,6 +55,7 @@ typedef struct {
   xQuicConn     quic;
   H3Stream     *streams;
   size_t        buffered;
+  size_t        request_spans;
   size_t        active_requests;
   uint64_t      max_requests;
   uint64_t      close_code;
@@ -272,10 +275,16 @@ static int ack_body(nghttp3_conn *session, int64_t id, uint64_t len, void *user,
   return 0;
 }
 
+/* A tiny DATA frame can cost multiple QUIC references. Bound these
+ * independently of bytes, leaving control and QPACK their own slots. */
+static bool can_borrow(const H3Connection *h3, const H3Stream *s) {
+  return s->borrowed < H3_STREAM_SPANS && (!s->request || h3->request_spans < H3_REQUEST_SPANS);
+}
+
 static int h3_writable(struct xHttpStream_ *request) {
   H3Stream     *s  = request->proto_data;
   H3Connection *h3 = s->conn->proto.state;
-  return !s->error && xIOBufferLen(&s->body) < XHTTP_WRITE_HIGH_WATER &&
+  return !s->error && can_borrow(h3, s) && xIOBufferLen(&s->body) < XHTTP_WRITE_HIGH_WATER &&
          h3->buffered < H3_SEND_WINDOW;
 }
 
@@ -371,9 +380,21 @@ static int h3_abort_stream(struct xHttpStream_ *request) {
 static void release_span(void *arg) {
   H3Stream *s = arg;
   --s->borrowed;
+  if (s->request) {
+    H3Connection *h3 = s->conn->proto.state;
+    --h3->request_spans;
+  }
 }
 
 static int flush_output(H3Connection *h3) {
+  /* A reset later in the stream list can release slots for an earlier writer. */
+  for (H3Stream *s = h3->streams; s; s = s->next) {
+    if (!s->blocked || s->error || !can_borrow(h3, s) || !xQuicStreamWriteCapacity(s->quic))
+      continue;
+    int rc = nghttp3_conn_unblock_stream(h3->session, xQuicStreamId(s->quic));
+    if (rc) return protocol_error(h3, rc);
+    s->blocked = false;
+  }
   for (;;) {
     int64_t       id;
     int           fin;
@@ -386,10 +407,15 @@ static int flush_output(H3Connection *h3) {
     size_t accepted = 0;
     for (nghttp3_ssize i = 0; i < count; ++i) {
       if (!vec[i].len) continue;
-      size_t n;
-      xErrno rc = xQuicStreamWriteRef(s->quic, vec[i].base, vec[i].len, release_span, s, &n);
-      if (rc != xErrno_Ok && rc != xErrno_Again) return -1;
-      if (n) ++s->borrowed;
+      size_t n = 0;
+      if (can_borrow(h3, s)) {
+        xErrno rc = xQuicStreamWriteRef(s->quic, vec[i].base, vec[i].len, release_span, s, &n);
+        if (rc != xErrno_Ok && rc != xErrno_Again) return -1;
+        if (n) {
+          ++s->borrowed;
+          if (s->request) ++h3->request_spans;
+        }
+      }
       accepted += n;
       if (n < vec[i].len) {
         nghttp3_conn_block_stream(h3->session, id);
@@ -456,11 +482,6 @@ static int finish_streams(struct xHttpConn_ *conn) {
     }
     if (s->error && !s->cancelled) {
       if (cancel_stream(h3, s) < 0 || conn->closed) return -1;
-    }
-    if (!s->error && s->blocked && xQuicStreamWriteCapacity(s->quic)) {
-      int rc = nghttp3_conn_unblock_stream(h3->session, id);
-      if (rc) return protocol_error(h3, rc);
-      s->blocked = false;
     }
     bool complete = s->eof && (!request || (s->closed && !request->body_paused));
     if (s->borrowed || (!s->cancelled && !complete)) {

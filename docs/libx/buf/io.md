@@ -12,7 +12,7 @@
 
 3. **Zero-Copy Operations** — `xIOBufferAppendIOBuffer()` transfers block references without copying data. `xIOBufferCut()` splits a buffer by adjusting offsets and sharing blocks at the boundary.
 
-4. **Lock-Free Block Pool** — Released blocks are returned to a global Treiber stack (lock-free) for reuse, avoiding `malloc`/`free` overhead in steady state.
+4. **Shared block pool** — Workers can reuse released blocks across threads. Each worker tries its preferred free list first to minimize contention.
 
 5. **Inline Ref Array** — Small buffers (≤ 8 refs) use an inline array, avoiding heap allocation for the ref array itself. Larger buffers transition to a heap-allocated array.
 
@@ -36,8 +36,8 @@ graph TD
         RELEASE["xIOBlockRelease"]
     end
 
-    subgraph "Block Pool (Treiber Stack)"
-        POOL["g_pool_head"]
+    subgraph "Shared Block Pool"
+        POOL["Free lists with one lock per shard"]
         WARMUP["xIOBlockPoolWarmup"]
         DRAIN["xIOBlockPoolDrain"]
     end
@@ -68,11 +68,11 @@ graph TD
 
 | Function | Signature | Description | Thread Safety |
 | --- | --- | --- | --- |
-| `xIOBlockAcquire` | `xIOBlock *xIOBlockAcquire(void)` | Get a block from pool (or malloc). refs=1. | **Thread-safe** (lock-free pool) |
+| `xIOBlockAcquire` | `xIOBlock *xIOBlockAcquire(void)` | Acquire a block with one reference and size zero. | **Thread-safe** |
 | `xIOBlockRetain` | `void xIOBlockRetain(xIOBlock *blk)` | Increment refcount. | **Thread-safe** (atomic) |
-| `xIOBlockRelease` | `void xIOBlockRelease(xIOBlock *blk)` | Decrement refcount; return to pool at 0. | **Thread-safe** (atomic + lock-free pool) |
+| `xIOBlockRelease` | `void xIOBlockRelease(xIOBlock *blk)` | Return the block to the pool on the last release. | **Thread-safe** |
 | `xIOBlockPoolWarmup` | `xErrno xIOBlockPoolWarmup(size_t n)` | Pre-allocate `n` blocks into pool. | **Thread-safe** |
-| `xIOBlockPoolDrain` | `void xIOBlockPoolDrain(void)` | Free all pooled blocks. Call at shutdown. | **Not thread-safe** (no concurrent use) |
+| `xIOBlockPoolDrain` | `void xIOBlockPoolDrain(void)` | Free idle blocks in each shard. Stop producers first to empty the pool. | **Thread-safe** (one shard at a time) |
 
 ### IOBuffer Lifecycle
 
@@ -217,17 +217,16 @@ void handle_data(int sockfd) {
 | **Reference Counting** | Atomic (per block) | Atomic (per block) | Atomic (per buffer) | GC |
 | **Zero-Copy Split** | `xIOBufferCut` | `cutn` | `slice` | No |
 | **Zero-Copy Append** | `xIOBufferAppendIOBuffer` | `append(IOBuf)` | `addComponent` | No |
-| **Block Pool** | Treiber stack (lock-free) | Thread-local + global | Arena allocator | N/A |
+| **Block Pool** | Shared, sharded free lists | Thread-local + global | Arena allocator | N/A |
 | **Scatter-Gather I/O** | `writev` via `ReadIov` | `writev` via `pappend` | `nioBuffers` | No |
 | **Inline Optimization** | 8 inline refs | No | No | N/A |
 | **Language** | C99 | C++ | Java | Go |
 
-**Key Differentiator:** xbuf's `xIOBuffer` combines brpc-style block-chain architecture with a lock-free Treiber stack block pool and inline ref optimization. The zero-copy `Cut` and `AppendIOBuffer` operations make it ideal for protocol parsing and data pipeline scenarios in C.
+Splitting an `xIOBuffer` can leave a block shared by two buffers. The thread dropping the last reference returns that block to the shared pool.
 
 ## Benchmark
 
-> Environment: Apple M3 Pro, 36 GB RAM, macOS 26.4, Release build (`-O2`).
-> Source: [`xbuf/io_bench.cpp`](https://github.com/mivinci/libx/blob/main/xbuf/io_bench.cpp)
+> These measurements predate the sharded pool. They were collected on an Apple M3 Pro with 36 GB RAM, macOS 26.4 and a Release build (`-O2`).
 
 | Benchmark | Size | Time (ns) | CPU (ns) | Throughput |
 | --- | ---: | ---: | ---: | --- |
@@ -252,7 +251,7 @@ void handle_data(int sockfd) {
 - **Append** peaks at ~48 GiB/s for 4KB chunks. The slight drop at 8KB reflects block boundary crossing overhead.
 - **Cut** (zero-copy split) is extremely fast — 167ns for 8KB — because it only manipulates reference metadata, not data. This validates the block-chain architecture for protocol parsing.
 - **AppendIOBuffer** (zero-copy concatenation) achieves ~43 GiB/s, confirming that block ownership transfer avoids data copies.
-- **BlockPool** acquire/release cycle takes ~9ns, showing the lock-free Treiber stack's efficiency for block recycling.
+- **BlockPool** now measures acquire and release at 1, 2, 4 and 8 threads. Use the reported items per second to compare aggregate throughput.
 
 ## Implementation Details
 
@@ -319,38 +318,22 @@ graph TD
     style C fill:#50b86c,color:#fff
 ```
 
-### Treiber Stack Block Pool
+### Shared block pool
 
-The global block pool uses a lock-free Treiber stack:
+The pool has 32 free lists. Each thread remembers a preferred list index. A
+release goes to that list, and an acquire tries that list first, then checks
+the others before allocating. This lets a worker reuse blocks preallocated by
+the main thread or returned by a worker that has already exited.
 
-```c
-// Pool node overlays xIOBlock memory
-XDEF_STRUCT(PoolNode_) {
-    PoolNode_ *next;
-};
+A free block stores its link in the same memory that holds its reference count
+while in use. A short spinlock protects both reading the link and unlinking
+the block. Once the lock is released, the new owner can initialize the block
+immediately. Allocation and deallocation happen outside the lock.
 
-static PoolNode_ *volatile g_pool_head = NULL;
-```
-
-**Push (return to pool):**
-
-```text
-do {
-    head = atomic_load(g_pool_head)
-    node->next = head
-} while (!CAS(g_pool_head, head, node))
-```
-
-**Pop (acquire from pool):**
-
-```text
-do {
-    head = atomic_load(g_pool_head)
-    if (!head) return malloc(new block)
-    next = head->next
-} while (!CAS(g_pool_head, head, next))
-return head
-```
+`xIOBlockPoolDrain()` detaches one list at a time and frees its blocks. Live
+references remain valid. A concurrent release can refill a list that has
+already been drained. To release all idle memory at shutdown, finish the
+workers and release the remaining buffers before calling `xIOBlockPoolDrain()`.
 
 ### Zero-Copy Cut
 

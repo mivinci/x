@@ -101,6 +101,8 @@ Both byte limits must be positive. Choose a write budget that includes the frame
 
 After queued data, 1000, 1001 and an empty Close frame (1005) give clean EOF. Other terminal conditions produce one error followed by EOF. Inspect `error.kind`, `error.code` and `error.reason`, or query the socket with `close_code()` and `close_reason()`. `is_open()` becomes false when closing starts. A missed close deadline ends with local code 1006. [Server shutdown](server.md#graceful-shutdown) initiates a 1001 close on upgraded sessions.
 
+Return `xpp::task::scope(fn)` from the WebSocket handler to tie child tasks to the session. Submit those children with `group.spawn` or `group.spawn_local`. When the session is cancelled, the server waits for the scope's children and their cleanup. A peer can receive the Close frame before `serve()` completes. Independent tasks submitted with `xpp::spawn` have their own lifetime.
+
 ## Chat rooms
 
 Build [the example targets](../#build-the-example-applications) and run the chat server.

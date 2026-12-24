@@ -31,8 +31,10 @@ int main() {
         return xpp::http::Response::ok(std::move(id));
     });
     auto stop = xpp::async<void>();
-    auto running = xpp::spawn(xpp::http::serve(
-        std::move(listener), std::move(app), std::move(stop.first)));
+    auto running = xpp::spawn_local(
+        [](xpp::net::TcpListener listener, xpp::http::Router app, xpp::Promise<void> stop) {
+            return xpp::http::serve(std::move(listener), std::move(app), std::move(stop));
+        }, std::move(listener), std::move(app), std::move(stop.first));
 
     auto client = xpp::http::Client::builder().timeout(5000).build();
     if (client.is_err()) return 1;
@@ -42,7 +44,7 @@ int main() {
     auto text = read_text(client.unwrap().get(url)).await();
 
     stop.second.resolve();
-    if (running.await().is_err()) return 1;
+    if (running.join().await().is_err()) return 1;
     return text.is_ok() && text.unwrap() == "42" ? 0 : 1;
 }
 ```
@@ -73,7 +75,7 @@ xpp::Promise<xpp::http::Result<xpp::String>> read_text(
 | `body.read(buf, len)` | Reads on the first poll | Returns `io::Result<size_t>` with a byte count, `Ok(0)` at EOF for a nonempty buffer, or a transfer error |
 | `body.bytes()` or `body.text()` | Takes ownership immediately and polls a live stream on demand | Returns the accumulated body or a read or decoding error |
 
-The example starts an independent task and keeps the shutdown resolver. Resolving it stops new connections and gives active requests time to finish. Dropping a spawned task's result detaches the task. For details about direct cancellation and the handle API, see [Server](server.md).
+The example starts an independent task and keeps the shutdown resolver. Resolving it stops new connections and gives active requests time to finish. Dropping the handle releases access to the result while the service keeps running. For details about direct cancellation and the handle API, see [Server](server.md).
 
 Keep the client alive through the transfer. The send promise owns cancellation until it delivers the response. The body then owns cancellation. Dropping either owner during a transfer schedules cancellation on the client loop. A fully buffered response can outlive the client.
 

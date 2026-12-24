@@ -60,7 +60,9 @@ TEST(ServeTest, InvalidTextHeaderRejectsTheRequestBeforeDispatch) {
     ++calls;
     return Response::ok("ok");
   });
-  auto       done = spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+  auto       done     = spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+              }).join();
   auto       client = TcpStream::connect(addr).await().unwrap();
   const char raw[]  = "POST / HTTP/1.1\r\nHost: localhost\r\nX-Text: \xff\r\n"
                       "Content-Length: 3\r\nConnection: close\r\n\r\nabc";
@@ -108,7 +110,9 @@ TEST(ServeTest, FirstPollAcceptsQueuedClientsOnTheOriginalPort) {
   loop.run(RunMode::NoWait);
   EXPECT_EQ(calls, 0);
 
-  auto done = xpp::spawn(std::move(running));
+  auto done = xpp::spawn_local([](Promise<http::Result<void>> service) { return service; },
+                               std::move(running))
+                .join();
   auto a    = io::read_all(first).await().unwrap();
   auto b    = io::read_all(second).await().unwrap();
   EXPECT_TRUE(find_bytes(a.as_span(), "\r\n\r\na"));
@@ -126,7 +130,9 @@ TEST(ServeTest, EarlyReplyDiscardsUnreadUploadAndKeepsTheNextRequest) {
   auto      addr     = listener.local_addr().unwrap();
   auto      stop     = xpp::async<void>();
   auto      app      = Router().route("GET /", [](Request) { return Response::ok("next"); });
-  auto done   = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+  auto       done      = xpp::spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+              }).join();
   auto client = TcpStream::connect(addr).await().unwrap();
   const char headers[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n";
   ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await().unwrap(), sizeof(headers) - 1);
@@ -224,13 +230,15 @@ TEST(ServeTest, FullUploadQueueResumesAndDrainsDuringShutdown) {
     started.second.resolve();
     return std::move(pending.first);
   });
-  auto done   = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+  auto       done      = xpp::spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+              }).join();
   auto client = TcpStream::connect(addr).await().unwrap();
   const char headers[] = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
   ASSERT_EQ(client.write(headers, sizeof(headers) - 1).await().unwrap(), sizeof(headers) - 1);
   started.first.await();
   stop.second.resolve();
-  xpp::spawn([] {}).await(); // Process shutdown while the upload is still active.
+  xpp::spawn_local([] {}).join().await(); // Process shutdown while the upload is still active.
 
   // One-byte chunks keep the number of body callbacks independent of TCP read boundaries.
   String chunks;
@@ -316,16 +324,18 @@ TEST(ServeTest, ShutdownReleasesThePortBeforeTheLastStreamFinishes) {
   auto      app      = Router().route(
     "/", [&](Request) { return Response::ok(http::Body::from_channel(std::move(chunks.second))); });
   bool drained = false;
-  auto done    = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first))
-                              .then([&](http::Result<void> result) {
-                             drained = true;
-                             return result.is_ok();
-                           }));
+  auto done    = xpp::spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first))
+                  .then([&](http::Result<void> result) {
+                    drained = true;
+                    return result.is_ok();
+                  });
+              }).join();
   auto client  = Client::builder().timeout(3000).build().unwrap();
   chunks.first.try_send(Bytes::from("first")).unwrap();
   auto response = client.get(url_for(addr.port())).await().unwrap();
   stop.second.resolve();
-  xpp::spawn([] {}).await();
+  xpp::spawn_local([] {}).join().await();
   EXPECT_FALSE(drained);
   auto replacement = TcpListener::bind(addr).await();
   EXPECT_TRUE(replacement.is_ok());
@@ -382,7 +392,9 @@ TEST(ServeTest, SlowReaderLimitsHowFarAChannelProducerCanRunAhead) {
   auto   app     = Router().route("/", [&](Request) {
     return Response::ok(Body::from_channel(std::move(pipe.second), [&] { ++drained; }));
   });
-  auto   done    = spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+  auto   done    = spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+              }).join();
   auto   client  = TcpStream::connect(addr).await().unwrap();
   int    window  = 65536;
   ASSERT_EQ(setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)), 0);
@@ -396,7 +408,7 @@ TEST(ServeTest, SlowReaderLimitsHowFarAChannelProducerCanRunAhead) {
   client.close();
   stop.second.resolve();
   EXPECT_TRUE(timeout(2000, std::move(done)).await().unwrap().is_ok());
-  spawn([] {}).await();
+  spawn_local([] {}).join().await();
   EXPECT_EQ(pipe.first.try_send(Bytes()).unwrap_err().kind,
             sync::mpsc::TrySendError<Bytes>::Closed);
 }
@@ -418,7 +430,9 @@ TEST(ServeTest, FailedStreamDoesNotReportCleanEofOrCancelANeighbor) {
                  return Response::ok(Body::from_channel(std::move(pipe.second), {}, error));
                })
         .route("/ok", [](Request) { return Response::ok("live"); });
-    auto done    = spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+    auto done    = spawn_local([&] {
+                  return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+                }).join();
     auto builder = Client::builder();
     if (h2)
       builder.http2_prior_knowledge();
@@ -578,7 +592,7 @@ TEST(UploadTest, CancelAndTimeoutReleaseTheReceiverAndKeepOtherRequestsLive) {
   auto target  = url_for(server.port());
   auto pipe    = sync::mpsc::channel<Bytes>(1);
   auto upload  = client.post(target, Body::from_channel(std::move(pipe.second)));
-  xpp::spawn([] {}).await();
+  xpp::spawn_local([] {}).join().await();
   std::thread cancel([&] { upload = {}; });
   cancel.join();
   auto other = client.get(target).await();
@@ -596,6 +610,50 @@ TEST(UploadTest, CancelAndTimeoutReleaseTheReceiverAndKeepOtherRequestsLive) {
             sync::mpsc::TrySendError<Bytes>::Closed);
 }
 
+TEST(UploadTest, StartingTaskCanFinishBeforeTheFirstUploadChunk) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  Runtime   workers(2);
+  auto      server = http::Server::builder()
+                  .route("POST /",
+                         [&](Request req) {
+                           return workers
+                             .spawn(
+                               [](Body body) {
+                                 return body.bytes().then([](http::Result<Bytes> data) {
+                                   return std::move(data).map(
+                                     [](Bytes bytes) { return Response::ok(std::move(bytes)); });
+                                 });
+                               },
+                               req.into_body())
+                             .join();
+                         })
+                  .bind("127.0.0.1", 0)
+                  .build()
+                  .unwrap();
+  auto                            serving = server.serve();
+  auto                            client  = Client::builder().timeout(3000).build().unwrap();
+  auto                            pipe    = sync::mpsc::channel<Bytes>(1);
+  Promise<http::Result<Response>> reply;
+  auto                            producer =
+    xpp::spawn_local([&] {
+      reply = client.post(url_for(server.port()), Body::from_channel(std::move(pipe.second)));
+    }).join();
+  // The upload driver belongs to the client. Waiting for it here would
+  // deadlock the caller that has yet to produce the first byte.
+  ASSERT_TRUE(xpp::timeout(1000, std::move(producer)).await());
+  auto payload = payload_of(256 * 1024 + 3, 0);
+  ASSERT_TRUE(pipe.first.try_send(payload));
+  pipe.first.close();
+  auto response = reply.await();
+  ASSERT_TRUE(response);
+  auto bytes = response.unwrap().bytes().await().unwrap();
+  ASSERT_EQ(bytes.size(), payload.size());
+  EXPECT_EQ(std::memcmp(bytes.data(), payload.data(), payload.size()), 0);
+  server.stop();
+  EXPECT_TRUE(serving.await());
+}
+
 TEST(UploadTest, LosingARaceBeforeTheFirstReadReleasesABlockedProducer) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -603,7 +661,7 @@ TEST(UploadTest, LosingARaceBeforeTheFirstReadReleasesABlockedProducer) {
   auto      client   = Client::builder().timeout(3000).build().unwrap();
   auto      pipe     = sync::mpsc::channel<Bytes>(1);
   pipe.first.try_send(Bytes::from("first")).unwrap();
-  auto     blocked  = xpp::spawn(pipe.first.send(Bytes::from("second")));
+  auto blocked = xpp::spawn_local([&] { return pipe.first.send(Bytes::from("second")); }).join();
   unsigned drains   = 0;
   auto     input    = Body::from_channel(std::move(pipe.second), [&] { ++drains; });
   auto     target    = url_for(listener.local_addr().unwrap().port());
@@ -679,7 +737,7 @@ TEST(UploadTest, LoopShutdownCancelsAPendingReadBeforeClientDestruction) {
     client             = Client::builder().build().unwrap();
     auto target        = url_for(listener.local_addr().unwrap().port());
     upload             = client.post(target, Body::from_channel(std::move(pipe.second)));
-    xpp::spawn([] {}).await();
+    xpp::spawn_local([] {}).join().await();
   }
   EXPECT_THROW(upload.await(), TaskCancelled);
   EXPECT_EQ(pipe.first.try_send(Bytes()).unwrap_err().kind,
@@ -767,11 +825,13 @@ TEST(ServeTest, ShutdownWaitsForBufferedWritesToASlowClient) {
     return Response::ok(expected);
   });
   bool finished  = false;
-  auto done      = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(signal))
-                                .then([&](http::Result<void> result) {
-                             finished = true;
-                             return result.is_ok();
-                           }));
+  auto done                   = xpp::spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(signal))
+                  .then([&](http::Result<void> result) {
+                    finished = true;
+                    return result.is_ok();
+                  });
+              }).join();
   auto client    = TcpStream::connect(addr).await().unwrap();
   int  window    = 65536;
   ASSERT_EQ(setsockopt(client.fd(), SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)), 0);
@@ -806,7 +866,7 @@ TEST(ServeTest, LosingARaceDropsAParkedHandlerAndItsListener) {
               started.first.then([] { return true; }), after(3000).then([] { return false; }))
       .await();
   ASSERT_TRUE(entered);
-  xpp::spawn([] {}).await();
+  xpp::spawn_local([] {}).join().await();
   EXPECT_FALSE(pending.second.is_pending());
   EXPECT_TRUE(response.await().is_err());
   EXPECT_TRUE(TcpListener::bind(addr).await().is_ok());
@@ -870,7 +930,9 @@ TEST(ServeTest, AnInterruptedUploadReportsItsBodyErrorAndReleasesTheHandler) {
       return std::move(pending.first);
     });
   });
-  auto done = xpp::spawn(http::serve(std::move(listener), std::move(app), std::move(stop.first)));
+  auto      done        = xpp::spawn_local([&] {
+                return http::serve(std::move(listener), std::move(app), std::move(stop.first));
+              }).join();
   {
     auto       client = TcpStream::connect(addr).await().unwrap();
     const char text[] = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nab";
@@ -883,6 +945,94 @@ TEST(ServeTest, AnInterruptedUploadReportsItsBodyErrorAndReleasesTheHandler) {
   EXPECT_FALSE(pending.second.is_pending());
   stop.second.resolve();
   EXPECT_TRUE(done.await().is_ok());
+}
+
+TEST(ServeTest, RequestJoinsItsChildrenAndIsolatesFailureOnAnotherWorker) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  Runtime   workers(2);
+  auto      release = xpp::async<void>();
+  auto      started = xpp::async<void>();
+  auto      parked  = xpp::async<void>();
+  auto      server =
+    http::Server::builder()
+      .route("/fail",
+             [&](Request req) {
+               auto group = req.scope();
+               group.spawn_local([&] { return std::move(parked.first); });
+               group.spawn_local([&] {
+                 return workers
+                   .spawn([&] {
+                     started.second.resolve();
+                     return release.first.then([] { throw std::runtime_error("child"); });
+                   })
+                   .join();
+               });
+               return Response::ok("too early");
+             })
+      .route("/other", [](Request) { return Response::ok("live"); })
+      .bind("127.0.0.1", 0)
+      .build()
+      .unwrap();
+  auto serving  = server.serve();
+  auto client   = Client::builder().http2_prior_knowledge().timeout(3000).build().unwrap();
+  auto response = client.get(url_for(server.port(), "/fail"));
+  ASSERT_TRUE(timeout(1500, std::move(started.first)).await());
+  auto other = [&] {
+    auto result = client.get(url_for(server.port(), "/other")).await();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result.unwrap().text().await().unwrap(), "live");
+  };
+  other();
+  release.second.resolve();
+  auto result = response.await();
+  ASSERT_TRUE(result.is_err());
+  ASSERT_TRUE(result.unwrap_err().is_status_error());
+  EXPECT_EQ(result.unwrap_err().status().unwrap(), http::StatusCode::InternalServerError);
+  EXPECT_FALSE(parked.second.is_pending());
+  other();
+  server.stop();
+  EXPECT_TRUE(serving.await());
+}
+
+TEST(ServeTest, ChildFailureDuringStreamingAbortsOnlyThatResponse) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      fail = xpp::async<void>();
+  auto      pipe = sync::mpsc::channel<Bytes>(1);
+  auto      server =
+    http::Server::builder()
+      .route("/stream",
+             [&](Request req) {
+               pipe.first.try_send(Bytes::from("one")).unwrap();
+               req.scope()
+                 .spawn_local([&] {
+                   return pipe.first.send(Bytes::from("two")).then([&] {
+                     return fail.first.then([] { throw std::runtime_error("stream producer"); });
+                   });
+                 })
+                 .detach();
+               return Response::ok(Body::from_channel(std::move(pipe.second)));
+             })
+      .route("/other", [](Request) { return Response::ok("live"); })
+      .bind("127.0.0.1", 0)
+      .build()
+      .unwrap();
+  auto serving  = server.serve();
+  auto client   = Client::builder().http2_prior_knowledge().timeout(3000).build().unwrap();
+  auto response = client.get(url_for(server.port(), "/stream")).await();
+  ASSERT_TRUE(response);
+  char prefix[6];
+  ASSERT_TRUE(io::read_exact(response.unwrap().body(), prefix, sizeof(prefix)).await());
+  EXPECT_EQ(std::memcmp(prefix, "onetwo", sizeof(prefix)), 0);
+  auto other = client.get(url_for(server.port(), "/other"));
+  fail.second.resolve();
+  auto rest = response.unwrap().bytes().await();
+  ASSERT_TRUE(rest.is_err());
+  EXPECT_FALSE(rest.unwrap_err().is_timeout());
+  EXPECT_EQ(other.await().unwrap().text().await().unwrap(), "live");
+  server.stop();
+  EXPECT_TRUE(serving.await());
 }
 
 TEST(ServeTest, RuntimeRunsTheServerAndAcceptsACrossThreadShutdownSignal) {
@@ -963,18 +1113,19 @@ TEST(ServeTest, CoroutineCanSignalShutdownDuringAnUploadAndFinishItsResponse) {
   auto              bound    = xpp::async<uint16_t>();
   auto              stop     = xpp::async<void>();
   auto              draining = xpp::async<void>();
-  auto              task     = xpp::spawn([&]() -> Promise<http::Result<void>> {
-    auto result   = co_await TcpListener::bind("127.0.0.1:0");
-    auto listener = std::move(result).unwrap();
-    bound.second.resolve(listener.local_addr().unwrap().port());
-    auto app = Router().route("POST /", [&](Request req) -> Promise<http::Result<Response>> {
-      stop.second.resolve();
-      auto bytes = co_await req.into_body().bytes();
-      co_return std::move(bytes).map([](Bytes body) { return Response::ok(std::move(body)); });
-    });
-    auto signal = stop.first.then([&] { draining.second.resolve(); });
-    co_return co_await http::serve(std::move(listener), std::move(app), std::move(signal));
-  });
+  auto              task =
+    xpp::spawn_local([&]() -> Promise<http::Result<void>> {
+      auto result   = co_await TcpListener::bind("127.0.0.1:0");
+      auto listener = std::move(result).unwrap();
+      bound.second.resolve(listener.local_addr().unwrap().port());
+      auto app    = Router().route("POST /", [&](Request req) -> Promise<http::Result<Response>> {
+        stop.second.resolve();
+        auto bytes = co_await req.into_body().bytes();
+        co_return std::move(bytes).map([](Bytes body) { return Response::ok(std::move(body)); });
+      });
+      auto signal = stop.first.then([&] { draining.second.resolve(); });
+      co_return co_await http::serve(std::move(listener), std::move(app), std::move(signal));
+    }).join();
   auto              client   = TcpStream::connect(loopback(bound.first.await())).await().unwrap();
   const char        start[]  = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nabc";
   ASSERT_EQ(client.write(start, sizeof(start) - 1).await().unwrap(), sizeof(start) - 1);

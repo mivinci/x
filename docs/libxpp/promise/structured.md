@@ -1,0 +1,118 @@
+# Task scopes and cancellation
+
+[← Promise](./)
+
+Include `<xpp/task.h>`. A task has two independent properties. Its [submission API](executor.md#choose-a-submission-api) decides where it can run. Its parent decides whose completion and cancellation include it.
+
+## Joining a subtree
+
+`xpp::spawn`, `xpp::spawn_local`, `executor.spawn` and `runtime.spawn` create independent roots. To join a subtree, call `xpp::task::scope(fn)`. Its first poll starts the body on the current loop and passes a copyable `xpp::task::Scope` by value. Return an owned value, `void` or a promise. The result becomes ready after the body, all admitted descendants and registered cleanup finish.
+
+```cpp
+#include <atomic>
+#include <cassert>
+#include <xpp/arc.h>
+#include <xpp/task.h>
+
+int main() {
+    xpp::Runtime runtime(2);
+    auto completed = xpp::Arc<std::atomic<int>>::make(0);
+    runtime.block_on([completed] {
+        return xpp::task::scope([completed](xpp::task::Scope group) {
+            for (int i = 0; i < 8; ++i) {
+                group.spawn([completed] { ++*completed; }).detach();
+            }
+        });
+    });
+    assert(completed->load() == 8);
+}
+```
+
+`group.spawn` lets a child migrate within the runtime. `group.spawn_local` pins it to the submitting loop. The child belongs to its caller's subtree. A child can capture `group` by value and start its own children even after the body returns. Give it ownership of the data it needs, since the body's stack variables can already have been destroyed.
+
+A copy of `group` holds a weak reference. Only members of that innermost scope may submit or signal it. An unrelated root or a task inside a nested scope receives `std::logic_error`. An expired group throws `ExecutorClosed`. If cancellation wins the race with child admission, the rejected submission reports `ExecutorClosed` through its join. Otherwise cancellation includes the admitted child.
+
+An exception escaping a child stops the group at the nearest scope or root. The first failure keeps its original type even if cleanup takes time. A later child failure stays observable through that child's join. The runtime logs an unobserved secondary exception once. Return a [`Result`](error.md) to let the caller decide how to handle an expected error. Use a [`JoinSet`](tasks.md) when each job should have its own failure boundary.
+
+The body can return a value while a child is still running. If a failure, cancellation or deadline then prevents delivery, the task drops that value and waits for cleanup started by its destructor. For example, a socket returned by the body is closed before the join reports the child's failure.
+
+`handle.detach()` discards a handle while preserving the lifetime chosen at submission. Use `xpp::task::JoinSet<T> jobs(group)` for completion-order results with per-job failure isolation and the group's cancellation and cleanup guarantees.
+
+## Cancellation
+
+- `group.cancel()` and `group.abort()` signal every member. `group.is_cancelled()` reads the group signal. Use a child handle to stop only its subtree.
+- `handle.cancel()` signals the task and its descendants. Read `xpp::task::is_cancelled()` at a checkpoint or await `xpp::task::cancelled()`. A task may finish asynchronous cleanup and return a value.
+- `handle.abort()` asks the scheduler to terminate the subtree at a poll boundary. A queued factory can be skipped. A running poll may still return a value or throw. A task stopped by the scheduler reports `xpp::TaskCancelled`.
+- Both operations are idempotent. Calling `abort()` after `cancel()` upgrades the request. A child can be stopped independently. If the cancellation thrown by a child's join escapes its parent, the parent stops its own subtree too.
+
+A pending read, lock or receive keeps its own completion conditions. To respond to a stop while waiting, [select](combinators.md#select-a-branch) between the operation and `task::cancelled()`. Outside a running task, `is_cancelled()` returns false and `cancelled()` throws `std::logic_error`.
+
+```cpp
+#include <cassert>
+
+#include <xpp/task.h>
+
+int main() {
+    xpp::Runtime runtime(2);
+    auto job = runtime.spawn([] {
+        return xpp::task::cancelled().then([] {
+            return xpp::task::yield_now().then([] { return 42; });
+        });
+    });
+    job.cancel();
+    int result = job.join().await();
+    assert(result == 42);
+}
+```
+
+## Deadlines and grace periods
+
+`scope_for(timeout_ms, fn, grace_ms)` returns a promise of `Option<T>` (`Option<xpp::Void>` for a void body). The timeout begins on the first poll and covers queueing, execution and cleanup. Zero skips the factory. At the deadline the group receives a cooperative stop. After the grace period the scheduler aborts remaining work. Both `scope` and `scope_for` default to zero grace.
+
+```cpp
+#include <cassert>
+
+#include <xpp/task.h>
+
+int main() {
+    xpp::EventLoop loop;
+    xpp::WaitScope wait(loop);
+    auto result = xpp::task::scope_for(5, [](xpp::task::Scope) {
+        return xpp::task::cancelled().then([] { return xpp::after(1); });
+    }, 100).await();
+    assert(result.is_none());
+}
+```
+
+An inner scope inherits the earlier deadline. Only the scope that owns the expired deadline returns `None`. Descendants receive the stop request. A failure recorded before expiry wins even when cleanup crosses the deadline. Joining still waits for any running poll to return and for mandatory cleanup. Dropping a started scope requests cancellation and leaves its parent responsible for joining. For a timeout that ends one wait while retaining the work, use an [`Operation`](combinators.md#resume-an-operation).
+
+## Task-local values
+
+`xpp::task::Local<T>` is a typed key. Copies refer to the same key. `with(value, fn)` binds a snapshot for the call and its returned promise, including cleanup. A scope inherits active bindings on entry. A scoped child or attached set entry inherits the submitting member's snapshot. Independent roots and default-constructed sets start with empty bindings. Workers restore the bindings on each poll, and independent branches can shadow a key. `get()` returns an owned `Option<T>`.
+
+```cpp
+#include <cassert>
+
+#include <xpp/task.h>
+
+int main() {
+    xpp::Runtime runtime(2);
+    xpp::task::Local<int> request;
+    auto job = runtime.spawn([request] {
+        return request.with(81, [request] {
+            return xpp::task::scope([request](xpp::task::Scope group) {
+                return group.spawn([request] { return request.get().unwrap_or(-1); }).join();
+            });
+        });
+    });
+    int id = job.join().await();
+    assert(id == 81);
+    assert(request.get().is_none());
+}
+```
+
+Use arithmetic types, enums, `xpp::String` or `xpp::Bytes`. A string is copied when bound and read. Binding bytes copies the visible range once, so a writable pointer into the source cannot alter a child's snapshot. Reads then share the immutable bytes. Pass shared mutable state explicitly as task arguments.
+
+## Cooperative scheduling
+
+`xpp::task::yield_now()` requests another turn. `xpp::task::consume_budget()` charges one step and yields only when the current turn runs out of credit. Return these promises in a chain or use `co_await` in C++20. In a long compute loop, put a checkpoint between bounded chunks of work. Synchronous code runs until it returns control. The existing `xpp::yield()` completes immediately, like `xpp::resolve()`.

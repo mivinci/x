@@ -21,6 +21,7 @@
 
 #include <x/base/atomic.h>
 #include <x/base/log.h>
+#include <x/base/thread.h>
 
 /* ═══════════════════════════════════════════════════════════════════
  *  ALPN callback (server-side, parameterized)
@@ -58,13 +59,39 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
  * ═══════════════════════════════════════════════════════════════════
  */
 
+/* TSan reports overlapping accesses in libcrypto during concurrent first
+ * SSL_CTX_new calls, even after OPENSSL_init_ssl. Let one call finish first.
+ * Certificate loading and handshakes stay outside this startup gate. */
+static xOnce  ctx_once = X_ONCE_INIT;
+static xMutex ctx_mutex;
+static int    ctx_ready;
+
+static void init_ctx_mutex(void) {
+  xMutexInit(&ctx_mutex);
+}
+
+static SSL_CTX *new_ssl_ctx(const SSL_METHOD *method) {
+  if (!xAtomicLoad(&ctx_ready, xAtomicAcquire)) {
+    xOnceCall(&ctx_once, init_ctx_mutex);
+    xMutexLock(&ctx_mutex);
+    if (!xAtomicLoad(&ctx_ready, xAtomicRelaxed)) {
+      SSL_CTX *ctx = SSL_CTX_new(method);
+      if (ctx) xAtomicStore(&ctx_ready, 1, xAtomicRelease);
+      xMutexUnlock(&ctx_mutex);
+      return ctx;
+    }
+    xMutexUnlock(&ctx_mutex);
+  }
+  return SSL_CTX_new(method);
+}
+
 xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
   if (!conf) return NULL;
 
   /* Determine mode: server if cert+key provided, client otherwise */
   int is_server = (conf->cert && conf->key) ? 1 : 0;
 
-  SSL_CTX *ssl_ctx = SSL_CTX_new(is_server ? TLS_server_method() : TLS_client_method());
+  SSL_CTX *ssl_ctx = new_ssl_ctx(is_server ? TLS_server_method() : TLS_client_method());
   if (!ssl_ctx) {
     xLog(false, "xnet: SSL_CTX_new failed");
     return NULL;

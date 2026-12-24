@@ -1,0 +1,33 @@
+# Driven by run.cmake: each case is a business target checked before it compiles.
+cmake_minimum_required(VERSION 3.20)
+project(xpp-check-cases LANGUAGES CXX)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/XppCheck.cmake)
+
+file(GLOB cases "${CMAKE_CURRENT_SOURCE_DIR}/cases/*.cpp")
+foreach(case ${cases})
+  get_filename_component(name "${case}" NAME_WE)
+  if(name MATCHES "_20$")
+    set(standard 20)
+  else()
+    set(standard 11)
+  endif()
+  add_library(${name} OBJECT "${case}")
+  if(name STREQUAL "mixed_sources_11")
+    target_sources(${name} PRIVATE support.h additional.CPP)
+  endif()
+  set_target_properties(${name} PROPERTIES
+    CXX_STANDARD ${standard} CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  if(name STREQUAL "interface_sources_11")
+    add_library(interface_extra INTERFACE)
+    target_sources(interface_extra INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/interface/bad.cpp")
+    target_link_libraries(${name} PRIVATE interface_extra)
+  endif()
+  target_include_directories(${name} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${XPP_ROOT}/libxpp" "${XPP_ROOT}/libx")
+  if(name MATCHES "^configured_")
+    xpp_check_target(${name} ENTRIES plain::Runtime::migrate)
+  else()
+    xpp_check_target(${name})
+  endif()
+endforeach()

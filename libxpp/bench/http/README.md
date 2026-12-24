@@ -5,6 +5,23 @@
 
 基准程序调用 `TcpListener::bind`，把监听器和 `Router` 交给 `http::serve`。传入端口 `0` 可以让系统选端口。SIGINT 或 SIGTERM 会停止接收新连接并等待在途响应写完。
 
+## 单端口多线程
+
+用 Release 构建基准程序。下面三条启动命令分别使用单循环、四个明文 HTTP worker 和四个 HTTPS worker。每次运行一条，等程序打印监听地址后再开始施压。
+
+```sh
+cmake -S . -B build-bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DX_BUILD_BENCHMARKS=ON -DX_TLS_BACKEND=openssl
+cmake --build build-bench --target xpp_http_echo_server
+
+./build-bench/libxpp/bench/xpp_http_echo_server 8080
+./build-bench/libxpp/bench/xpp_http_echo_server 8080 4
+./build-bench/libxpp/bench/xpp_http_echo_server 8443 4 cert.pem key.pem
+```
+
+指定 worker 数时，主线程负责监听。每个 worker 在自己的事件循环上初始化路由和可选的 TLS 上下文。一个端口接收所有连接，握手、收发和协议处理都在选定的 worker 上完成。证书和私钥用 PEM 格式，HTTPS 采用单向认证。服务在所有 worker 就绪后打印地址，初始化失败会释放监听端口。
+
+对比 1、2、4、8 个 worker 时，固定客户端线程数、总连接数与请求大小。测握手时每个请求新建连接并关闭会话恢复，记录实际完成的握手数。测长连接时先预热，分别观察吞吐和 P99。HTTP/2 的多个流共享同一条连接，要让多个 worker 同时处理协议工作，需要建立多条 TCP 连接。
+
 ## M4 单事件循环测量方法
 
 2026-12-20 在 Apple M4、macOS 27.0.1 上，用 Apple Clang 21 编译 C++20 Release

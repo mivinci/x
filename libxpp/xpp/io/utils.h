@@ -125,6 +125,7 @@ private:
   // Even a copy from repeat() to sink() must give the scheduler a turn
   // to run other tasks and deliver cancellation.
   bool yield_if_busy(const PromiseContext &cx) {
+    if (!cx.has_budget()) return true;
     if (m_completed < 64) return false;
     m_completed = 0;
     cx.reschedule();
@@ -132,8 +133,10 @@ private:
   }
 
   Option<Result<size_t>> poll(const PromiseContext &cx, size_t len) {
+    unsigned before = cx.remaining_budget();
     auto n = m_node->poll(cx);
     if (n) {
+      cx.completed(before);
       ++m_completed;
       m_node.reset();
       if (n.unwrap() && *n.unwrap() > len)

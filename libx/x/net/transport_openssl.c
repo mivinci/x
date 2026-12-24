@@ -35,6 +35,7 @@ XDEF_STRUCT(xTlsOpenSSL_) {
   SSL    *ssl;
   xTlsCtx tls_ctx; /**< Keeps the ALPN callback data alive through SSL_free. */
   int     fd;
+  int     wait_direction; /**< Last TLS wait direction (Done when not waiting). */
   char    alpn_result[16];
 };
 
@@ -44,7 +45,8 @@ XDEF_STRUCT(xTlsOpenSSL_) {
  */
 
 static ssize_t openssl_read(void *ctx, void *buf, size_t len) {
-  xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)ctx;
+  xTlsOpenSSL_ *t   = (xTlsOpenSSL_ *)ctx;
+  t->wait_direction = xTransportResult_Done;
   ERR_clear_error();
   int n = SSL_read(t->ssl, buf, (int)len);
   if (n > 0) return (ssize_t)n;
@@ -52,8 +54,12 @@ static ssize_t openssl_read(void *ctx, void *buf, size_t len) {
   int err = SSL_get_error(t->ssl, n);
   switch (err) {
   case SSL_ERROR_WANT_READ:
+    t->wait_direction = xTransportResult_WantRead;
+    errno             = EAGAIN;
+    return -1;
   case SSL_ERROR_WANT_WRITE:
-    errno = EAGAIN;
+    t->wait_direction = xTransportResult_WantWrite;
+    errno             = EAGAIN;
     return -1;
   case SSL_ERROR_ZERO_RETURN:
     return 0; /* Clean shutdown (EOF) */
@@ -66,6 +72,7 @@ static ssize_t openssl_read(void *ctx, void *buf, size_t len) {
 static ssize_t openssl_writev(void *ctx, const struct iovec *iov, int iovcnt) {
   xTlsOpenSSL_ *t     = (xTlsOpenSSL_ *)ctx;
   ssize_t       total = 0;
+  t->wait_direction   = xTransportResult_Done;
 
   for (int i = 0; i < iovcnt; i++) {
     if (iov[i].iov_len == 0) continue;
@@ -81,6 +88,8 @@ static ssize_t openssl_writev(void *ctx, const struct iovec *iov, int iovcnt) {
     int err = SSL_get_error(t->ssl, n);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
       if (total > 0) break;
+      t->wait_direction =
+        err == SSL_ERROR_WANT_READ ? xTransportResult_WantRead : xTransportResult_WantWrite;
       errno = EAGAIN;
       return -1;
     }
@@ -90,6 +99,12 @@ static ssize_t openssl_writev(void *ctx, const struct iovec *iov, int iovcnt) {
   }
 
   return total;
+}
+
+int xTransportWant(const xTransport *transport) {
+  if (!transport || transport->read != openssl_read || !transport->ctx)
+    return xTransportResult_Done;
+  return ((const xTlsOpenSSL_ *)transport->ctx)->wait_direction;
 }
 
 static int openssl_handshake(void *ctx) {
@@ -184,6 +199,7 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   t->ssl            = ssl;
   t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->fd             = fd;
+  t->wait_direction = xTransportResult_Done;
   t->alpn_result[0] = '\0';
 
   transport->read      = openssl_read;
@@ -231,6 +247,7 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   t->ssl            = ssl;
   t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->fd             = fd;
+  t->wait_direction = xTransportResult_Done;
   t->alpn_result[0] = '\0';
 
   transport->read      = openssl_read;

@@ -69,9 +69,9 @@ TEST(MpscReserveTest, SendAndReserveShareFifoAndProtectUnpolledGrants) {
   auto      ch = channel<int>(1);
   auto      tx = ch.first;
   ASSERT_TRUE(tx.try_send(0));
-  auto first  = spawn(ch.first.send(1));
-  auto second = spawn(tx.reserve());
-  auto third  = spawn(ch.first.send(3));
+  auto first  = spawn_local([&] { return ch.first.send(1); }).join();
+  auto second = spawn_local([&] { return tx.reserve(); }).join();
+  auto third  = spawn_local([&] { return ch.first.send(3); }).join();
   loop.run(RunMode::NoWait);
 
   EXPECT_EQ(ch.second.try_recv().unwrap(), 0);
@@ -120,7 +120,7 @@ TEST(MpscReserveTest, DropOnAnotherThreadAndCancelGrantedSend) {
   auto      ch      = channel<int>(1);
   auto      held    = ch.first.try_reserve().unwrap();
   auto      send    = Executor::current().spawn([&] { return ch.first.send(4); });
-  auto      reserve = spawn(ch.first.reserve());
+  auto      reserve = spawn_local([&] { return ch.first.reserve(); }).join();
   loop.run(RunMode::NoWait);
   std::thread release([](SendPermit<int>) {}, std::move(held));
   release.join();
@@ -128,7 +128,7 @@ TEST(MpscReserveTest, DropOnAnotherThreadAndCancelGrantedSend) {
   send.abort();
   EXPECT_THROW(send.join().await(), TaskCancelled);
   auto permit  = reserve.await().unwrap();
-  auto receive = spawn(ch.second.recv());
+  auto receive = spawn_local([&] { return ch.second.recv(); }).join();
   loop.run(RunMode::NoWait);
   std::thread producer([](SendPermit<int> slot) { EXPECT_TRUE(slot.send(5)); }, std::move(permit));
   producer.join();
@@ -143,10 +143,10 @@ TEST(MpscReserveTest, CloseRetiresIdleAndGrantedPermitsAndWakesBothKindsOfWriter
   ASSERT_TRUE(ch.first.try_send(1));
   ASSERT_TRUE(ch.first.try_send(2));
   ASSERT_TRUE(ch.first.try_send(3));
-  auto granted      = spawn(ch.first.reserve());
-  auto granted_send = spawn(ch.first.send(4));
-  auto queued       = spawn(ch.first.reserve());
-  auto queued_send  = spawn(ch.first.send(5));
+  auto granted      = spawn_local([&] { return ch.first.reserve(); }).join();
+  auto granted_send = spawn_local([&] { return ch.first.send(4); }).join();
+  auto queued       = spawn_local([&] { return ch.first.reserve(); }).join();
+  auto queued_send  = spawn_local([&] { return ch.first.send(5); }).join();
   loop.run(RunMode::NoWait);
   EXPECT_EQ(ch.second.try_recv().unwrap(), 1);
   EXPECT_EQ(ch.second.try_recv().unwrap(), 2);
@@ -173,7 +173,7 @@ TEST(MpscReserveTest, LastSenderClosesWithLivePermitAndPendingReader) {
   auto      ch      = channel<int>(1);
   auto      held    = ch.first.try_reserve().unwrap();
   auto      reserve = ch.first.reserve();
-  auto      reader  = spawn(ch.second.recv());
+  auto      reader  = spawn_local([&] { return ch.second.recv(); }).join();
   loop.run(RunMode::NoWait);
   { auto sender = std::move(ch.first); }
   EXPECT_FALSE(reader.await());
@@ -189,7 +189,7 @@ TEST(MpscReserveTest, LastReadEndClosesPendingReserveAndReturnsMoveOnlyValue) {
   auto      ch      = channel<Own<int>>(1);
   auto      pending = ch.second.recv();
   auto      held    = ch.first.try_reserve().unwrap();
-  auto      task    = spawn(ch.first.reserve());
+  auto      task    = spawn_local([&] { return ch.first.reserve(); }).join();
   loop.run(RunMode::NoWait);
   { auto receiver = std::move(ch.second); }
   EXPECT_EQ(ch.first.try_reserve().unwrap_err(), ReserveError::Full);
@@ -213,8 +213,8 @@ TEST(MpscReserveTest, ThrowingMovesHandOffExactlyOneSlot) {
   bool      fail = false;
   auto      ch   = channel<Message>(1);
   auto      held = ch.first.try_reserve().unwrap();
-  auto      send = spawn(ch.first.send(Message(fail)));
-  auto      next = spawn(ch.first.reserve());
+  auto      send = spawn_local([&] { return ch.first.send(Message(fail)); }).join();
+  auto      next = spawn_local([&] { return ch.first.reserve(); }).join();
   loop.run(RunMode::NoWait);
   Message value(fail);
   fail = true;
@@ -226,7 +226,7 @@ TEST(MpscReserveTest, ThrowingMovesHandOffExactlyOneSlot) {
   fail = false;
   EXPECT_EQ(held.send(Message(fail)).unwrap_err().kind, TrySendError<Message>::Closed);
   ASSERT_TRUE(permit.send(Message(fail)));
-  auto waiting = spawn(ch.first.reserve());
+  auto waiting = spawn_local([&] { return ch.first.reserve(); }).join();
   loop.run(RunMode::NoWait);
   fail = true;
   EXPECT_THROW(ch.second.try_recv(), std::runtime_error);
@@ -285,7 +285,7 @@ TEST(MpscReserveTest, CloseWaitsForAdmittedWriteAndIgnoresUnusedPermit) {
   gate.started.get_future().wait();
   ch.first.close();
   EXPECT_EQ(ch.second.try_recv().unwrap_err(), TryRecvError::Empty);
-  auto receive = spawn(ch.second.recv());
+  auto receive = spawn_local([&] { return ch.second.recv(); }).join();
   loop.run(RunMode::NoWait);
   gate.resume.set_value();
   producer.join();

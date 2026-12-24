@@ -47,6 +47,18 @@ static void notify_writer(xQuicStream s) {
   }
 }
 
+/* The owner alone updates these counters. Another thread may sample them
+ * while the handle is alive, so publish each change with an atomic store. */
+static void charge(xQuicStream s, size_t len) {
+  xAtomicStore(&s->buffered, s->buffered + len, xAtomicRelaxed);
+  xAtomicStore(&s->conn->buffered, s->conn->buffered + len, xAtomicRelaxed);
+}
+
+static void refund(xQuicStream s, size_t len) {
+  xAtomicStore(&s->buffered, s->buffered - len, xAtomicRelaxed);
+  xAtomicStore(&s->conn->buffered, s->conn->buffered - len, xAtomicRelaxed);
+}
+
 /* A submitted span must stay at the same address until acknowledged.
  * Charge a partial ACK's whole allocation until its last byte is safe. */
 static void release_writes(xQuicStream s, bool all) {
@@ -55,8 +67,7 @@ static void release_writes(xQuicStream s, bool all) {
   while (s->head && (all || s->head->end <= s->acked)) {
     QuicWrite *w = s->head;
     s->head      = w->next;
-    s->buffered -= w->len;
-    c->buffered -= w->len;
+    refund(s, w->len);
     if (w->release) w->release(w->arg);
     free(w);
   }
@@ -140,7 +151,7 @@ static int stream_acked(ngtcp2_conn *quic, int64_t id, uint64_t offset, uint64_t
   (void)id;
   (void)user;
   xQuicStream s = stream;
-  s->acked      = offset + len;
+  xAtomicStore(&s->acked, offset + len, xAtomicRelaxed);
   release_writes(s, false);
   quic_notify(s->conn->ep, &s->signal, xQuicEvent_Acked);
   return 0;
@@ -292,11 +303,11 @@ int64_t xQuicStreamId(xQuicStream s) {
 }
 
 size_t xQuicStreamBuffered(xQuicStream s) {
-  return s ? s->buffered : 0;
+  return s ? xAtomicLoad(&s->buffered, xAtomicRelaxed) : 0;
 }
 
 uint64_t xQuicStreamAcked(xQuicStream s) {
-  return s ? s->acked : 0;
+  return s ? xAtomicLoad(&s->acked, xAtomicRelaxed) : 0;
 }
 
 xQuicError xQuicStreamReadError(xQuicStream s) {
@@ -406,8 +417,7 @@ static xErrno write_data(xQuicStream s, const void *src, size_t len, void (*rele
     s->head = w;
   if (!s->unsent) s->unsent = w;
   s->tail = w;
-  s->buffered += len;
-  s->conn->buffered += len;
+  charge(s, len);
   s->written += len;
   *nwritten = len;
   queue_send(s);

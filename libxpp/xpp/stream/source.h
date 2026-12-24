@@ -7,6 +7,7 @@
 #ifndef XPP_STREAM_SOURCE_H
 #define XPP_STREAM_SOURCE_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -36,8 +37,12 @@ public:
   static constexpr unsigned kOperations = 64;
 
   bool allow(const PromiseContext &cx) {
-    static thread_local uint64_t serial = 0;
-    if (cx.m_stream_turn == 0) cx.m_stream_turn = ++serial;
+    if (!cx.has_budget()) return false;
+    m_before = cx.remaining_budget();
+    // A cursor can resume on a different worker whose local sequence
+    // would otherwise collide with its preceding turn.
+    static std::atomic<uint64_t> serial{1};
+    if (cx.m_stream_turn == 0) cx.m_stream_turn = serial.fetch_add(1, std::memory_order_relaxed);
     if (m_turn != cx.m_stream_turn) {
       m_turn      = cx.m_stream_turn;
       m_remaining = kOperations;
@@ -47,13 +52,15 @@ public:
     return false;
   }
 
-  void consumed() {
+  void consumed(const PromiseContext &cx) {
     --m_remaining;
+    cx.completed(m_before);
   }
 
 private:
   uint64_t m_turn      = 0;
   unsigned m_remaining = 0;
+  unsigned m_before    = 0;
 };
 
 // None is pending. Some(None) is permanent EOF, even when T is an Option.

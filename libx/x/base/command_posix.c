@@ -6,13 +6,21 @@
  * command_posix.c - Async command executor for POSIX (fork/exec/waitpid)
  */
 
-#include <stdlib.h>
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include <x/base/command.h>
 
 #ifdef _WIN32
 /* Windows implementation is in command_windows.c */
 #else /* POSIX implementation */
+
+#ifdef X_HAS_KQUEUE
+#include "event_private.h"
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +31,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <x/base/command.h>
 #include <x/base/string.h>
 
 #ifdef X_HAS_PTY
@@ -109,58 +116,11 @@ struct xCommandExecutor_ {
   int stderr_eof;
   int child_exited;
 
-  /* Linked list for SIGCHLD multiplexer */
-  struct xCommandExecutor_ *next;
+  /* The owning loop watches this child independently of all other loops. */
+  xEventSource exit_src;
+  int          exit_fd;
+  xTimer       exit_timer;
 };
-
-/* ───────────────────── SIGCHLD multiplexer ───────────────────── */
-
-/*
- * Multiple xCommandExecutor instances may be active on the same event loop.
- * We maintain a singly-linked list of running executors and
- * register SIGCHLD once. When SIGCHLD fires we walk the list
- * and call waitpid(WNOHANG) for each.
- */
-
-static struct xCommandExecutor_ *g_sigchld_head  = NULL;
-static int                       g_sigchld_count = 0;
-
-/* No-op signal handler so that SIGCHLD is delivered to kqueue/epoll.
- * SIG_IGN causes kqueue to not receive EVFILT_SIGNAL events. */
-static void sigchld_handler(int signo, void *arg);
-
-static int sigchld_register(xEventLoop loop __attribute__((unused))) {
-  if (g_sigchld_count == 0) {
-    xErrno err = xSignal(SIGCHLD, sigchld_handler, NULL);
-    if (err != xErrno_Ok) return -1;
-  }
-  g_sigchld_count++;
-  return 0;
-}
-
-static void sigchld_unregister(xEventLoop loop __attribute__((unused))) {
-  g_sigchld_count--;
-  if (g_sigchld_count == 0) {
-    xSignal(SIGCHLD, NULL, NULL);
-  }
-}
-
-static void sigchld_add(struct xCommandExecutor_ *exec) {
-  exec->next     = g_sigchld_head;
-  g_sigchld_head = exec;
-}
-
-static void sigchld_remove(struct xCommandExecutor_ *exec) {
-  struct xCommandExecutor_ **pp = &g_sigchld_head;
-  while (*pp) {
-    if (*pp == exec) {
-      *pp        = exec->next;
-      exec->next = NULL;
-      return;
-    }
-    pp = &(*pp)->next;
-  }
-}
 
 /* ───────────────────── Forward declarations ───────────────────── */
 
@@ -169,6 +129,8 @@ static void on_stderr_readable(int fd, xEventMask mask, void *arg);
 #ifdef X_HAS_PTY
 static void on_pty_readable(int fd, xEventMask mask, void *arg);
 #endif
+static xErrno watch_child(struct xCommandExecutor_ *exec);
+static void   stop_watching_child(struct xCommandExecutor_ *exec);
 static void on_timeout(void *arg);
 static void on_cancel_grace(void *arg);
 static void cmd_check_completion(struct xCommandExecutor_ *exec);
@@ -176,8 +138,11 @@ static void cmd_fire_done(struct xCommandExecutor_ *exec);
 static void cmd_cleanup(struct xCommandExecutor_ *exec);
 static void cmd_kill_pg(struct xCommandExecutor_ *exec, int sig);
 #ifdef X_HAS_PTY
-static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xCommandConf *conf);
+static xErrno submit_pty(struct xCommandExecutor_ *exec, const xCommandConf *conf,
+                         const char **exec_argv);
 #endif
+static xErrno submit_pipe(struct xCommandExecutor_ *exec, const xCommandConf *conf,
+                          const char **exec_argv);
 
 /* ───────────────────── Pipe helpers ───────────────────── */
 
@@ -204,6 +169,7 @@ static int pipe_cloexec_nonblock(int fds[2]) {
 fail:
   close(fds[0]);
   close(fds[1]);
+  fds[0] = fds[1] = -1;
   return -1;
 }
 
@@ -225,7 +191,7 @@ static int fd_set_nonblock(int fd) {
 
 /* ───────────────────── Lifecycle ───────────────────── */
 
-xCommandExecutor xCommandExecutorCreate(xEventLoop loop __attribute__((unused))) {
+xCommandExecutor xCommandExecutorCreate(xEventLoop loop) {
   if (!loop) return NULL;
 
   struct xCommandExecutor_ *exec = (struct xCommandExecutor_ *)calloc(1, sizeof(*exec));
@@ -233,6 +199,7 @@ xCommandExecutor xCommandExecutorCreate(xEventLoop loop __attribute__((unused)))
 
   exec->loop           = loop;
   exec->child_pid      = -1;
+  exec->exit_fd        = -1;
   exec->stdout_pipe[0] = -1;
   exec->stdout_pipe[1] = -1;
   exec->stderr_pipe[0] = -1;
@@ -251,22 +218,20 @@ xCommandExecutor xCommandExecutorCreate(xEventLoop loop __attribute__((unused)))
   return (xCommandExecutor)exec;
 }
 
+static void cmd_discard(struct xCommandExecutor_ *exec) {
+  cmd_kill_pg(exec, SIGKILL);
+  if (exec->child_pid > 0 && !exec->child_exited) {
+    while (waitpid(exec->child_pid, NULL, 0) < 0 && errno == EINTR)
+      ;
+  }
+  cmd_cleanup(exec);
+}
+
 void xCommandExecutorDestroy(xCommandExecutor exec_) {
   if (!exec_) return;
   struct xCommandExecutor_ *exec = (struct xCommandExecutor_ *)exec_;
 
-  if (exec->state != xCommandExecutorState_Idle) {
-    /* Kill the child process group immediately */
-    cmd_kill_pg(exec, SIGKILL);
-    if (exec->child_pid > 0) {
-      /* Reap zombie (blocking — child was already sent SIGKILL) */
-      int status;
-      waitpid(exec->child_pid, &status, 0);
-    }
-    sigchld_remove(exec);
-    sigchld_unregister(exec->loop);
-    cmd_cleanup(exec);
-  }
+  if (exec->state != xCommandExecutorState_Idle) cmd_discard(exec);
 
   if (exec->stdout_buf) xStringDestroy(exec->stdout_buf);
   if (exec->stderr_buf) xStringDestroy(exec->stderr_buf);
@@ -308,6 +273,7 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
   struct xCommandExecutor_ *exec = (struct xCommandExecutor_ *)exec_;
 
   if (exec->state != xCommandExecutorState_Idle) return xErrno_Busy;
+  if (exec->loop != xEventLoopCurrent()) return xErrno_InvalidState;
 
   /* ── Reset state from previous run ── */
   if (exec->stdout_buf) xStringDestroy(exec->stdout_buf);
@@ -324,14 +290,15 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
   /* Create capture buffers for Capture mode */
   if (conf->stdout_mode == xCommandOutput_Capture) {
     exec->stdout_buf = xStringCreate(NULL);
-    if (!exec->stdout_buf) goto fail;
+    if (!exec->stdout_buf) return xErrno_SysError;
   }
   if (conf->stderr_mode == xCommandOutput_Capture && conf->input_mode != xCommandInput_Pty) {
     exec->stderr_buf = xStringCreate(NULL);
-    if (!exec->stderr_buf) goto fail;
+    if (!exec->stderr_buf) return xErrno_SysError;
   }
   exec->stdout_eof    = 0;
   exec->stderr_eof    = 0;
+  exec->child_pid     = -1;
   exec->child_exited  = 0;
   exec->pty_master_fd = -1;
   exec->result.pty_fd = -1;
@@ -343,47 +310,54 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
   exec->on_done   = on_done;
   exec->ud        = ud;
 
-  /* ── PTY mode ── */
+  /* Both modes allocate argv on the parent thread. */
+  const char **exec_argv = build_exec_argv(conf->cmd, conf->argv);
+  if (!exec_argv) return xErrno_SysError;
+  xErrno err;
+  exec->start_ms = xMonoMs();
   if (conf->input_mode == xCommandInput_Pty) {
 #ifdef X_HAS_PTY
-    return xCommandExecutorSubmitPty(exec, conf);
+    err = submit_pty(exec, conf, exec_argv);
 #else
-    return xErrno_NotSupported;
+    err = xErrno_NotSupported;
 #endif
+  } else {
+    err = submit_pipe(exec, conf, exec_argv);
   }
+  free((void *)exec_argv);
 
-  /* ── Pipe mode (default) ── */
+  if (err == xErrno_Ok) err = watch_child(exec);
+  if (err == xErrno_Ok && conf->timeout_ms > 0) {
+    exec->timeout_timer = xTimerStart(on_timeout, exec, NULL, conf->timeout_ms, 0);
+    if (!exec->timeout_timer) err = xErrno_SysError;
+  }
+  if (err != xErrno_Ok) {
+    cmd_discard(exec);
+    return err;
+  }
+  exec->state = xCommandExecutorState_Running;
+  return xErrno_Ok;
+}
 
+static xErrno submit_pipe(struct xCommandExecutor_ *exec, const xCommandConf *conf,
+                          const char **exec_argv) {
   /* ── Create pipes ── */
   /* Stdin pipe: parent writes to [1], child reads from [0] */
-  if (pipe_cloexec_nonblock(exec->stdin_pipe) != 0) goto fail;
-  /* Make the write end non-blocking so writes don't block the event loop */
-  fd_set_nonblock(exec->stdin_pipe[1]);
+  if (pipe_cloexec_nonblock(exec->stdin_pipe) != 0) return xErrno_SysError;
 
   if (conf->stdout_mode != xCommandOutput_Discard) {
-    if (pipe_cloexec_nonblock(exec->stdout_pipe) != 0) goto fail;
+    if (pipe_cloexec_nonblock(exec->stdout_pipe) != 0) return xErrno_SysError;
   }
   if (conf->stderr_mode != xCommandOutput_Discard) {
-    if (pipe_cloexec_nonblock(exec->stderr_pipe) != 0) goto fail_pipes;
+    if (pipe_cloexec_nonblock(exec->stderr_pipe) != 0) return xErrno_SysError;
   }
 
   /* Save pipe fds for child (before fork, to avoid race) */
   int child_stdout_wfd = exec->stdout_pipe[1];
   int child_stderr_wfd = exec->stderr_pipe[1];
 
-  /* Register SIGCHLD BEFORE fork so we don't miss the signal if the
-   * child exits before we get a chance to call xEventLoopSignalWatch. */
-  if (sigchld_register(exec->loop) != 0) goto fail_pipes;
-  sigchld_add(exec);
-
-  /* ── Fork ── */
-  exec->start_ms = xMonoMs();
-  pid_t pid      = fork();
-  if (pid < 0) {
-    sigchld_remove(exec);
-    sigchld_unregister(exec->loop);
-    goto fail_pipes;
-  }
+  pid_t pid = fork();
+  if (pid < 0) return xErrno_SysError;
 
   if (pid == 0) {
     /* ── Child process ── */
@@ -448,10 +422,6 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
       if (chdir(conf->cwd) != 0) _exit(127);
     }
 
-    /* Build argv for execvp */
-    const char **exec_argv = build_exec_argv(conf->cmd, conf->argv);
-    if (!exec_argv) _exit(127);
-
     /* Execute */
     if (conf->envp) {
       execve(conf->cmd, (char *const *)exec_argv, (char *const *)conf->envp);
@@ -484,72 +454,28 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
     exec->stderr_pipe[1] = -1;
   }
 
-  /* Probe: the child may have already exited before we registered
-   * event sources.  Do a non-blocking waitpid to catch this race. */
-  {
-    int   status;
-    pid_t ret = waitpid(pid, &status, WNOHANG);
-    if (ret == pid) {
-      exec->child_exited = 1;
-      if (WIFEXITED(status)) {
-        exec->result.exit_code = WEXITSTATUS(status);
-      } else if (WIFSIGNALED(status)) {
-        exec->result.signaled = WTERMSIG(status);
-      }
-    }
-  }
-
   /* Watch read ends for output */
   if (conf->stdout_mode != xCommandOutput_Discard && exec->stdout_pipe[0] >= 0) {
     exec->stdout_src = xEventAdd(exec->stdout_pipe[0], xEvent_Read, on_stdout_readable, exec);
-    if (!exec->stdout_src) goto fail_sigchld;
+    if (!exec->stdout_src) return xErrno_SysError;
   } else {
     exec->stdout_eof = 1;
   }
 
   if (conf->stderr_mode != xCommandOutput_Discard && exec->stderr_pipe[0] >= 0) {
     exec->stderr_src = xEventAdd(exec->stderr_pipe[0], xEvent_Read, on_stderr_readable, exec);
-    if (!exec->stderr_src) goto fail_sigchld;
+    if (!exec->stderr_src) return xErrno_SysError;
   } else {
     exec->stderr_eof = 1;
   }
 
-  /* Start timeout timer */
-  if (conf->timeout_ms > 0) {
-    exec->timeout_timer = xTimerStart(on_timeout, exec, NULL, conf->timeout_ms, 0);
-  }
-
-  exec->state = xCommandExecutorState_Running;
   return xErrno_Ok;
-
-fail_sigchld:
-  sigchld_remove(exec);
-  sigchld_unregister(exec->loop);
-  kill(pid, SIGKILL);
-  waitpid(pid, NULL, 0);
-fail_pipes:
-  if (exec->stdin_pipe[0] >= 0) close(exec->stdin_pipe[0]);
-  if (exec->stdin_pipe[1] >= 0) close(exec->stdin_pipe[1]);
-  exec->stdin_pipe[0] = -1;
-  exec->stdin_pipe[1] = -1;
-  if (exec->stdout_pipe[0] >= 0) close(exec->stdout_pipe[0]);
-  if (exec->stdout_pipe[1] >= 0) close(exec->stdout_pipe[1]);
-  if (exec->stderr_pipe[0] >= 0) close(exec->stderr_pipe[0]);
-  if (exec->stderr_pipe[1] >= 0) close(exec->stderr_pipe[1]);
-  exec->stdout_pipe[0] = -1;
-  exec->stdout_pipe[1] = -1;
-  exec->stderr_pipe[0] = -1;
-  exec->stderr_pipe[1] = -1;
-fail:
-  exec->state = xCommandExecutorState_Idle;
-  return xErrno_SysError;
 }
-
-/* ───────────────────── PTY mode execution ───────────────────── */
 
 #ifdef X_HAS_PTY
 
-static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xCommandConf *conf) {
+static xErrno submit_pty(struct xCommandExecutor_ *exec, const xCommandConf *conf,
+                         const char **exec_argv) {
   /* In PTY mode:
    * - We use forkpty() to create a PTY master/slave pair and fork.
    * - The child gets the slave side as its controlling terminal.
@@ -558,24 +484,6 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
    * - stderr_mode is ignored (all output merged through PTY).
    * - stdout_mode controls how the merged output is handled.
    */
-
-  /* If stdout is discarded and we're in PTY mode, there's no point
-   * reading from the master fd.  We still allocate a PTY for the
-   * child's sake (so it thinks it has a terminal), but we don't
-   * watch the master fd. */
-
-  /* Build argv before fork (to avoid malloc in child) */
-  const char **exec_argv = build_exec_argv(conf->cmd, conf->argv);
-  if (!exec_argv) goto fail;
-
-  /* Register SIGCHLD BEFORE fork */
-  if (sigchld_register(exec->loop) != 0) {
-    free((void *)exec_argv);
-    goto fail;
-  }
-  sigchld_add(exec);
-
-  exec->start_ms = xMonoMs();
 
   int   master_fd = -1;
   pid_t pid;
@@ -590,12 +498,7 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
   errno = ENOTSUP;
 #endif
 
-  if (pid < 0) {
-    free((void *)exec_argv);
-    sigchld_remove(exec);
-    sigchld_unregister(exec->loop);
-    goto fail;
-  }
+  if (pid < 0) return xErrno_SysError;
 
   if (pid == 0) {
     /* ── Child process ── */
@@ -623,8 +526,6 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
   }
 
   /* ── Parent process ── */
-  free((void *)exec_argv);
-
   exec->child_pid     = pid;
   exec->pty_master_fd = master_fd;
   exec->result.pty_fd = master_fd;
@@ -635,101 +536,18 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
 
   /* Set master fd to non-blocking for event loop integration */
   if (fd_set_nonblock(master_fd) != 0) {
-    goto fail_sigchld;
+    return xErrno_SysError;
   }
 
   /* In PTY mode, we always mark stderr as EOF since it's merged */
   exec->stderr_eof = 1;
 
-  /* Watch master fd for output.
-   * IMPORTANT: Register the event source BEFORE the waitpid probe below.
-   * In edge-triggered epoll mode, if the child exits before we register,
-   * the readable event on the master fd (EIO from slave close) is lost
-   * and on_pty_readable will never fire, leaving stdout_eof = 0 forever.
-   *
-   * We must register even in Discard mode: reading from the master fd
-   * drains the PTY buffer and ensures the child doesn't block on write.
-   * The data is simply discarded in on_pty_readable when mode == Discard. */
+  /* Drain even discarded output so a full terminal cannot stall the child.
+   * The exit callback also drains a slave that closed before registration. */
   exec->stdout_src = xEventAdd(master_fd, xEvent_Read, on_pty_readable, exec);
-  if (!exec->stdout_src) goto fail_sigchld;
+  if (!exec->stdout_src) return xErrno_SysError;
 
-  /* Probe: the child may have already exited */
-  {
-    int   status;
-    pid_t ret = waitpid(pid, &status, WNOHANG);
-    if (ret == pid) {
-      exec->child_exited = 1;
-      if (WIFEXITED(status)) {
-        exec->result.exit_code = WEXITSTATUS(status);
-      } else if (WIFSIGNALED(status)) {
-        exec->result.signaled = WTERMSIG(status);
-      }
-      /* If we haven't read any output yet, do a non-blocking read now.
-       * For fast-exiting children (e.g. /bin/echo), the PTY slave may have
-       * already closed before the event source was registered, so the
-       * edge-triggered epoll won't fire.  Drain the pending data here to
-       * avoid hanging. */
-      if (!exec->stdout_eof) {
-        char buf[CMD_READ_BUF_SIZE];
-        for (;;) {
-          ssize_t n = read(master_fd, buf, sizeof(buf));
-          if (n > 0) {
-            if (exec->stdout_mode == xCommandOutput_Capture) {
-              xStringAppendLen(&exec->stdout_buf, buf, (size_t)n);
-            } else if (exec->stdout_mode == xCommandOutput_Stream && exec->on_stdout) {
-              exec->on_stdout((xCommandExecutor)exec, buf, (size_t)n, exec->ud);
-            }
-          } else if (n == 0) {
-            /* EOF */
-            xEventDel(exec->stdout_src);
-            exec->stdout_src = NULL;
-            exec->stdout_eof = 1;
-            break;
-          } else {
-            if (errno == EIO) {
-              /* Slave closed — treat as EOF for PTY */
-              xEventDel(exec->stdout_src);
-              exec->stdout_src = NULL;
-              exec->stdout_eof = 1;
-              break;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-              /* No more data for now; the event source will notify later */
-              break;
-            }
-            /* Other error — treat as EOF */
-            xEventDel(exec->stdout_src);
-            exec->stdout_src = NULL;
-            exec->stdout_eof = 1;
-            break;
-          }
-        }
-      }
-      cmd_check_completion(exec);
-    }
-  }
-
-  /* Start timeout timer */
-  if (conf->timeout_ms > 0) {
-    exec->timeout_timer = xTimerStart(on_timeout, exec, NULL, conf->timeout_ms, 0);
-  }
-
-  exec->state = xCommandExecutorState_Running;
   return xErrno_Ok;
-
-fail_sigchld:
-  sigchld_remove(exec);
-  sigchld_unregister(exec->loop);
-  kill(pid, SIGKILL);
-  waitpid(pid, NULL, 0);
-  if (master_fd >= 0) {
-    close(master_fd);
-    exec->pty_master_fd = -1;
-    exec->result.pty_fd = -1;
-  }
-fail:
-  exec->state = xCommandExecutorState_Idle;
-  return xErrno_SysError;
 }
 
 #endif /* X_HAS_PTY */
@@ -931,39 +749,84 @@ static void on_cancel_grace(void *arg) {
 
   /* Child didn't exit after SIGTERM — force kill */
   cmd_kill_pg(exec, SIGKILL);
-  /* SIGCHLD handler will reap and complete */
 }
 
-/* ───────────────────── SIGCHLD handler ───────────────────── */
+/* ───────────────────── Child exit ───────────────────── */
 
-static void sigchld_handler(int signo, void *arg) {
-  (void)signo;
-  (void)arg;
-
-  /* Walk all registered executors and try to reap. */
-  struct xCommandExecutor_ *cur = g_sigchld_head;
-  while (cur) {
-    struct xCommandExecutor_ *exec = cur;
-    if (exec->child_pid > 0 && !exec->child_exited) {
-      int   status;
-      pid_t ret = waitpid(exec->child_pid, &status, WNOHANG);
-      if (ret == exec->child_pid) {
-        exec->child_exited = 1;
-        if (WIFEXITED(status)) {
-          exec->result.exit_code = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-          exec->result.signaled = WTERMSIG(status);
-        }
-        cmd_check_completion(exec);
-      } else if (ret < 0 && errno == ECHILD) {
-        /* Child was auto-reaped by kernel (SIG_IGN).  We cannot know
-         * the exit status, so assume success unless already set. */
-        exec->child_exited = 1;
-        cmd_check_completion(exec);
-      }
-    }
-    cur = exec->next;
+static void stop_watching_child(struct xCommandExecutor_ *exec) {
+  if (exec->exit_src) {
+    xEventDel(exec->exit_src);
+    exec->exit_src = NULL;
   }
+  if (exec->exit_fd >= 0) {
+    close(exec->exit_fd);
+    exec->exit_fd = -1;
+  }
+  if (exec->exit_timer) {
+    xTimerStop(exec->exit_timer);
+    exec->exit_timer = NULL;
+  }
+}
+
+static void collect_child(struct xCommandExecutor_ *exec, int options) {
+  int   status;
+  pid_t pid;
+  do {
+    pid = waitpid(exec->child_pid, &status, options);
+  } while (pid < 0 && errno == EINTR);
+  if (pid == 0) return;
+  stop_watching_child(exec);
+  if (pid == exec->child_pid) {
+    if (WIFEXITED(status))
+      exec->result.exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status))
+      exec->result.signaled = WTERMSIG(status);
+  }
+  exec->child_exited = 1;
+#ifdef X_HAS_PTY
+  if (exec->input_mode == xCommandInput_Pty && !exec->stdout_eof) {
+    on_pty_readable(exec->pty_master_fd, xEvent_Read, exec);
+    return;
+  }
+#endif
+  cmd_check_completion(exec);
+}
+
+#if defined(X_HAS_KQUEUE) || defined(SYS_pidfd_open)
+static void on_child_exit(int fd, xEventMask mask, void *arg) {
+  (void)fd;
+  (void)mask;
+  /* NOTE_EXIT and a readable pidfd both report a terminated child. */
+  collect_child(arg, 0);
+}
+#endif
+
+static void check_child_exit(void *arg) {
+  collect_child(arg, WNOHANG);
+}
+
+static xErrno watch_child(struct xCommandExecutor_ *exec) {
+  /* A process-wide SIGCHLD handler cannot route simultaneous completions
+   * to independent loops. Keep a per-child watch even with no output fds. */
+#ifdef X_HAS_KQUEUE
+  exec->exit_src = kq_watch_child(exec->loop, exec->child_pid, on_child_exit, exec);
+#elif defined(SYS_pidfd_open)
+  int fd = (int)syscall(SYS_pidfd_open, exec->child_pid, 0);
+  if (fd >= 0) {
+    exec->exit_src = xEventAdd(fd, xEvent_Read, on_child_exit, exec);
+    if (exec->exit_src)
+      exec->exit_fd = fd;
+    else
+      close(fd);
+  }
+#endif
+  if (exec->exit_src) return xErrno_Ok;
+
+  /* Registration can race a fast exit. Check on the very next turn and
+   * keep polling on systems without child notifications. Even the first
+   * completion must run after Submit returns. */
+  exec->exit_timer = xTimerStart(check_child_exit, exec, NULL, 0, 10);
+  return exec->exit_timer ? xErrno_Ok : xErrno_SysError;
 }
 
 /* ───────────────────── Completion check ───────────────────── */
@@ -978,16 +841,6 @@ static void cmd_check_completion(struct xCommandExecutor_ *exec) {
 /* ───────────────────── Fire completion ───────────────────── */
 
 static void cmd_fire_done(struct xCommandExecutor_ *exec) {
-  /* Cancel any pending timers */
-  if (exec->timeout_timer) {
-    xTimerStop(exec->timeout_timer);
-    exec->timeout_timer = NULL;
-  }
-  if (exec->cancel_timer) {
-    xTimerStop(exec->cancel_timer);
-    exec->cancel_timer = NULL;
-  }
-
   /* Finalize result */
   exec->result.elapsed_ms = xMonoMs() - exec->start_ms;
 
@@ -1006,10 +859,6 @@ static void cmd_fire_done(struct xCommandExecutor_ *exec) {
     exec->result.pty_fd = -1;
   }
 
-  /* Unregister from SIGCHLD list */
-  sigchld_remove(exec);
-  sigchld_unregister(exec->loop);
-
   /* Clean up fds and event sources */
   cmd_cleanup(exec);
 
@@ -1025,6 +874,17 @@ static void cmd_fire_done(struct xCommandExecutor_ *exec) {
 /* ───────────────────── Cleanup ───────────────────── */
 
 static void cmd_cleanup(struct xCommandExecutor_ *exec) {
+  stop_watching_child(exec);
+  /* Cancel any pending timers */
+  if (exec->timeout_timer) {
+    xTimerStop(exec->timeout_timer);
+    exec->timeout_timer = NULL;
+  }
+  if (exec->cancel_timer) {
+    xTimerStop(exec->cancel_timer);
+    exec->cancel_timer = NULL;
+  }
+
   /* Remove event sources */
   if (exec->stdout_src) {
     xEventDel(exec->stdout_src);
@@ -1077,8 +937,9 @@ static void cmd_cleanup(struct xCommandExecutor_ *exec) {
 
 static void cmd_kill_pg(struct xCommandExecutor_ *exec, int sig) {
   if (exec->child_pid > 0) {
-    /* Kill the entire process group (negative pid = killpg) */
-    kill(-exec->child_pid, sig);
+    /* A setup failure can precede creation of the child's process group. */
+    if (kill(-exec->child_pid, sig) < 0 && errno == ESRCH && !exec->child_exited)
+      kill(exec->child_pid, sig);
   }
 }
 

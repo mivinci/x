@@ -5,8 +5,7 @@
  *
  * tcp_listener.c - Async TCP listener with optional TLS
  *
- * Implements xTcpListenerCreate() / xTcpListenerDestroy().
- * Handles accept loop, optional TLS handshake, and xTcpConn creation.
+ * Handles fd delivery or xTcpConn creation with optional TLS handshake.
  */
 
 #include "tcp_private.h"
@@ -15,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -34,14 +34,15 @@
  */
 
 XDEF_STRUCT(xTcpListener_) {
-  unsigned         refs; /**< Owner plus any active accept loops on this thread. */
-  xList            pending;
-  xEventLoop       loop;
-  xSocket          listen_sock;
-  int              listen_fd;
-  xTlsCtx          tls_ctx; /**< NULL for plain TCP */
-  xTcpListenerFunc callback;
-  void            *user_arg;
+  unsigned           refs; /**< Owner plus any active accept loops on this thread. */
+  xList              pending;
+  xEventLoop         loop;
+  xSocket            listen_sock;
+  int                listen_fd;
+  xTlsCtx            tls_ctx; /**< NULL for plain TCP */
+  xTcpListenerFunc   callback;
+  xTcpListenerFdFunc fd_callback;
+  void              *user_arg;
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -151,7 +152,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
   /* A callback can destroy the listener, including from a nested loop.
    * Keep the state alive until every dispatch has seen the closed socket. */
   ++l->refs;
-  while (l->listen_sock && l->callback) {
+  while (l->listen_sock && (l->callback || l->fd_callback)) {
     struct sockaddr_storage client_addr;
     socklen_t               addr_len = sizeof(client_addr);
     int client_fd = accept(l->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
@@ -163,6 +164,18 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
         break;
       }
       break;
+    }
+
+    if (l->fd_callback) {
+      /* The destination loop sets O_NONBLOCK when it adopts the fd. */
+      int flags = fcntl(client_fd, F_GETFD, 0);
+      if (flags < 0 || fcntl(client_fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        close(client_fd);
+        continue;
+      }
+      l->fd_callback((xTcpListener)l, client_fd, (struct sockaddr *)&client_addr, addr_len,
+                     l->user_arg);
+      continue;
     }
 
     if (l->tls_ctx) {
@@ -235,14 +248,15 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  Public API
+ *  Listener creation and callback selection
  * ═══════════════════════════════════════════════════════════════════
  */
 
-xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListenerConf *conf,
-                                xTcpListenerFunc callback, void *arg) {
+static xTcpListener listener_create(const char *host, uint16_t port, const xTcpListenerConf *conf,
+                                    xTcpListenerFunc callback, xTcpListenerFdFunc fd_callback,
+                                    void *arg) {
   xEventLoop loop = xEventLoopCurrent();
-  if (!loop || !callback) {
+  if (!loop || (!callback && !fd_callback) || (fd_callback && conf && conf->tls_ctx)) {
     errno = EINVAL;
     return NULL;
   }
@@ -313,11 +327,12 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   }
 
   xListInit(&l->pending);
-  l->refs      = 1;
-  l->loop      = loop;
-  l->listen_fd = fd;
-  l->callback  = callback;
-  l->user_arg  = arg;
+  l->refs        = 1;
+  l->loop        = loop;
+  l->listen_fd   = fd;
+  l->callback    = callback;
+  l->fd_callback = fd_callback;
+  l->user_arg    = arg;
 
   /* Register with event loop */
   errno          = 0;
@@ -334,18 +349,39 @@ xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListe
   return (xTcpListener)l;
 }
 
-xErrno xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg) {
+static xErrno listener_set_callback(xTcpListener listener, xTcpListenerFunc callback,
+                                    xTcpListenerFdFunc fd_callback, void *arg) {
   xTcpListener_ *l = (xTcpListener_ *)listener;
   if (!l || (!callback && l->tls_ctx)) return xErrno_InvalidArg;
   if (l->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
   if (!l->listen_sock) return xErrno_InvalidState;
-  if ((l->callback == NULL) != (callback == NULL)) {
-    xErrno rc = xSocketSetMask(l->listen_sock, callback ? xEvent_Read : 0);
+  bool accepting = callback || fd_callback;
+  if ((l->callback || l->fd_callback) != accepting) {
+    xErrno rc = xSocketSetMask(l->listen_sock, accepting ? xEvent_Read : 0);
     if (rc != xErrno_Ok) return rc;
   }
-  l->callback = callback;
-  l->user_arg = arg;
+  l->callback    = callback;
+  l->fd_callback = fd_callback;
+  l->user_arg    = arg;
   return xErrno_Ok;
+}
+
+xTcpListener xTcpListenerCreate(const char *host, uint16_t port, const xTcpListenerConf *conf,
+                                xTcpListenerFunc callback, void *arg) {
+  return listener_create(host, port, conf, callback, NULL, arg);
+}
+
+xTcpListener xTcpListenerCreateFd(const char *host, uint16_t port, const xTcpListenerConf *conf,
+                                  xTcpListenerFdFunc callback, void *arg) {
+  return listener_create(host, port, conf, NULL, callback, arg);
+}
+
+xErrno xTcpListenerSetCallback(xTcpListener listener, xTcpListenerFunc callback, void *arg) {
+  return listener_set_callback(listener, callback, NULL, arg);
+}
+
+xErrno xTcpListenerSetFdCallback(xTcpListener listener, xTcpListenerFdFunc callback, void *arg) {
+  return listener_set_callback(listener, NULL, callback, arg);
 }
 
 xSocket xTcpListenerSocket(xTcpListener listener) {

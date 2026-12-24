@@ -55,6 +55,7 @@ struct HttpServerH3Test : ::testing::Test {
   xQuicEndpoint            client = nullptr;
   xQuicConn                conn   = nullptr;
   std::vector<xQuicStream> streams;
+  std::vector<xHttpCtx *>  writers;
   xQuicStream              encoder = nullptr;
   xHttpCtx                *pending = nullptr;
   std::string              received;
@@ -123,6 +124,20 @@ struct HttpServerH3Test : ::testing::Test {
   static void reply(xHttpCtx *ctx, void *arg) {
     ++self(arg).completed;
     EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok);
+  }
+
+  void hold_writers(size_t count) {
+    route.on_done = [](xHttpCtx *ctx, void *arg) { self(arg).writers.push_back(ctx); };
+    for (size_t i = 0; i < count; ++i) {
+      send(open(), headers());
+      ASSERT_TRUE(wait([&] { return writers.size() == i + 1; }));
+    }
+  }
+
+  static void finish_writer(xHttpCtx *ctx, void *arg) {
+    ++self(arg).writable;
+    EXPECT_EQ(xHttpCtxTryWrite(ctx, "tail", 4, finish_writer, arg), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
   }
 
   void SetUp() override {
@@ -249,6 +264,58 @@ TEST_F(HttpServerH3Test, ResetCancelsOneUploadAndLeavesSiblingWritable) {
   ASSERT_TRUE(wait([&] { return closed == 2; }));
 }
 
+TEST_F(HttpServerH3Test, ResetReturnsPausedAndUnreadBytesAcrossConnectionWindows) {
+  route.on_request = [](xHttpCtx *ctx, void *) {
+    if (!std::strcmp(ctx->method, "POST")) EXPECT_EQ(xHttpCtxSetUser(ctx, ctx), xErrno_Ok);
+    return 0;
+  };
+  route.on_data = [](const char *data, size_t len, void *arg) {
+    EXPECT_EQ(std::string(data, len), "p");
+    EXPECT_EQ(xHttpCtxPauseBody(static_cast<xHttpCtx *>(arg)), xErrno_Ok);
+    return 0;
+  };
+  route.on_done = [](xHttpCtx *ctx, void *arg) {
+    ASSERT_STREQ(ctx->method, "GET");
+    reply(ctx, arg);
+  };
+
+  // Start a 128 KiB DATA frame after the pause, filling one receive window
+  // including the framing. Most bytes are still in QUIC when the reset arrives.
+  std::string upload  = headers(20) + data_frame("p") + std::string("\x00\x80\x02\x00\x00", 5);
+  size_t      framing = upload.size() - 1;
+  upload.resize(65536, 'z');
+  // 80 windows exceed both the 64 request slots and the 72-window MAX_DATA.
+  for (int batch = 0; batch < 10; ++batch) {
+    std::vector<xQuicStream> paused;
+    for (int i = 0; i < 8; ++i) {
+      paused.push_back(open());
+      send(paused.back(), upload, false);
+    }
+    ASSERT_TRUE(wait([&] {
+      for (auto stream : paused)
+        if (xQuicStreamAcked(stream) != upload.size()) return false;
+      return true;
+    }));
+    if (!batch) {
+      // Queue another half-window while a sibling makes a complete round trip.
+      for (auto stream : paused)
+        send(stream, std::string(32768, 'z'), false);
+      auto next = open();
+      send(next, headers());
+      expect_body(next, "ok");
+      for (auto stream : paused)
+        EXPECT_LE(xQuicStreamAcked(stream), upload.size() + framing);
+    }
+    for (auto stream : paused)
+      ASSERT_EQ(xQuicStreamReset(stream, 0x10c), xErrno_Ok);
+    ASSERT_TRUE(wait([&] { return closed == (batch + 1) * 8 + 1; }));
+  }
+  auto sibling = open();
+  send(sibling, headers());
+  expect_body(sibling, "ok");
+  EXPECT_EQ(completed, 2);
+}
+
 TEST_F(HttpServerH3Test, RejectedUploadAfterResponseStartedResetsOnlyThatStream) {
   route.on_request = [](xHttpCtx *ctx, void *arg) {
     if (!std::strcmp(ctx->method, "POST")) {
@@ -360,6 +427,50 @@ TEST_F(HttpServerH3Test, AckRearmsWriterAndDeliversFinalChunkOnce) {
   expect_body(stream, received + "tail");
   EXPECT_EQ(writable, 1);
   EXPECT_EQ(completed, 0);
+}
+
+TEST_F(HttpServerH3Test, AbortReleasesSharedResponseBytesBeforeAnyAck) {
+  ASSERT_NO_FATAL_FAILURE(hold_writers(17));
+  std::string chunk(64 * 1024, 'x');
+  // Stay on the owner loop without polling QUIC while filling the shared MiB.
+  for (size_t i = 0; i < 16; ++i)
+    ASSERT_EQ(xHttpCtxTryWrite(writers[i], chunk.data(), chunk.size(), finish_writer, this),
+              xErrno_Ok);
+  ASSERT_EQ(xHttpCtxTryWrite(writers.front(), "tail", 4, finish_writer, this), xErrno_Again);
+  ASSERT_EQ(xHttpCtxTryWrite(writers.back(), "tail", 4, finish_writer, this), xErrno_Again);
+  EXPECT_EQ(xHttpCtxTryWrite(writers.back(), "tail", 4, finish_writer, this), xErrno_Busy);
+  ASSERT_EQ(xHttpCtxAbortStream(writers.front()), xErrno_Ok);
+  EXPECT_EQ(writable, 1);
+  EXPECT_EQ(closed, 1);
+  destroy();
+  EXPECT_EQ(closed, 17);
+  EXPECT_EQ(writable, 1);
+}
+
+TEST_F(HttpServerH3Test, TinyWritesShareBoundedReferencesUntilAckOrReset) {
+  size_t first = streams.size();
+  ASSERT_NO_FATAL_FAILURE(hold_writers(17));
+  std::vector<std::string> expected(writers.size());
+  // Each call outside dispatch offers new DATA to QUIC. No ACK can retire
+  // the borrowed spans while the event loop is held here.
+  for (size_t i = 0; i < 16; ++i) {
+    xErrno rc;
+    while ((rc = xHttpCtxTryWrite(writers[i], "a", 1, finish_writer, this)) == xErrno_Ok) {
+      expected[i] += 'a';
+      ASSERT_LE(expected[i].size(), 64u);
+    }
+    ASSERT_EQ(rc, xErrno_Again);
+    ASSERT_FALSE(expected[i].empty());
+    EXPECT_EQ(xHttpCtxEndStream(writers[i]), xErrno_Busy);
+  }
+  ASSERT_EQ(xHttpCtxTryWrite(writers.back(), "tail", 4, finish_writer, this), xErrno_Again);
+  ASSERT_EQ(xHttpCtxAbortStream(writers.front()), xErrno_Ok);
+  EXPECT_EQ(writable, 1);
+  for (size_t i = 1; i < writers.size(); ++i)
+    expect_body(streams[first + i], expected[i] + "tail");
+  ASSERT_TRUE(wait([&] { return closed == 17; }));
+  EXPECT_EQ(writable, 16);
+  EXPECT_EQ(xQuicConnStatus(conn), xErrno_Ok);
 }
 
 TEST_F(HttpServerH3Test, ShutdownSendsGoawayAndDrainsAdmittedRequest) {

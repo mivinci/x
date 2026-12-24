@@ -25,7 +25,7 @@ graph TD
     end
 
     subgraph "Shared Infrastructure"
-        POOL["Block Pool<br/>Treiber stack freelist"]
+        POOL["Block Pool<br/>Sharded free lists"]
         ATOMIC["xbase/atomic.h<br/>Lock-free operations"]
     end
 
@@ -122,6 +122,6 @@ int main(void) {
 
 ## Relationship with Other Modules
 
-- **xbase** — `xIOBuffer` uses [`atomic.h`](../base/atomic.md) for lock-free block pool management and reference counting.
+- **xbase** — `xIOBuffer` uses [`atomic.h`](../base/atomic.md) for reference counting and the spinlocks protecting the shared block pool.
 - **xhttp** — The HTTP client ([`client.h`](../http/client.md)) uses `xIOBuffer` for response body accumulation and SSE stream parsing.
 - **xlog** — The async logger ([`logger.h`](../log/logger.md)) may use `xBuffer` for log message formatting.

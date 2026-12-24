@@ -336,15 +336,16 @@ XCAPI(xErrno) xEventLoopPost(xEventLoop loop, xEventLoopPostFunc fn, void *arg);
 
 /**
  * Optional scheduler owned by the loop. Install on the loop thread before
- * publishing work. ready() reports runnable tasks, run() dispatches up to
- * budget tasks and returns the number run. destroy() releases queued and
+ * publishing work. ready() reports runnable tasks. run() returns the number
+ * of dispatch steps consumed, at most budget. The shared scheduler counts
+ * each poll or pre-poll abort as one step. destroy() releases queued and
  * suspended tasks before the loop tears down timers and I/O sources.
  * Readers of the backend fd need a wake even for locally submitted work.
  */
 XDEF_STRUCT(xEventLoopScheduler) {
   void *context;                         /**< Opaque state passed to the callbacks. */
   bool (*ready)(void *context);          /**< Reports whether runnable tasks exist. */
-  int (*run)(void *context, int budget); /**< Runs up to @p budget tasks. */
+  int (*run)(void *context, int budget); /**< Runs up to @p budget dispatch steps. */
   void (*destroy)(void *context);        /**< Releases queued and suspended tasks. */
   bool external_poll;                    /**< Set when xEventLoopFd() exposes a backend fd. */
 };

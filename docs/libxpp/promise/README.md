@@ -52,9 +52,9 @@ An immediately ready input needs no event loop. For a local timer or I/O operati
 
 ## Execution and ownership
 
-A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and exceptions while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()`, `co_await` or `xpp::spawn`.
+A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and exceptions while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()` or `co_await`, or return it from a task factory.
 
-Dropping a chain releases the nodes and coroutine frames it owns. Independent tasks and fibers can outlive their result promises. Dropping an ordinary join detaches the task. Keep the `JoinHandle` to request cancellation with `abort()`. Pass [move-only callbacks](executor.md#move-only-callbacks) to transfer ownership of data that independent work needs.
+Dropping a chain releases the nodes and coroutine frames it owns. Independent tasks and fibers can outlive their result promises. Dropping a pending `handle.join()` lets you retry it. Dropping the handle releases your control of the task. A [scope](structured.md) still waits for every child it admitted. Keep the `JoinHandle` to request cooperative cancellation with `cancel()` or termination with `abort()`. Pass [move-only callbacks](executor.md#move-only-callbacks) to transfer ownership of data that independent work needs.
 
 With `Promise<Result<T, E>>`, use [`and_then`, `map_ok` and `map_err`](then.md) to propagate expected errors through a chain. In a coroutine, `co_await` gives you the same `Result<T, E>` to inspect.
 
@@ -62,7 +62,7 @@ A [`JoinSet<T>`](tasks.md) collects tasks in completion order and requests cance
 
 For a large input range, [`for_each_concurrent`](combinators.md#bounded-traversal) creates a child promise only when a slot opens. A fallible step can stop the batch by returning `Err`.
 
-Each loop owns its runnable tasks and parked fibers. The owner performs every poll. Cross-thread producers publish results through a resolver and wake that loop. A `Runtime` provides several independent loop threads, with each submitted task pinned to one. See [Executors and tasks](executor.md).
+`Runtime::block_on` drives a root task on the caller's loop or on one pool worker. `xpp::spawn` and `Runtime::spawn` allow later polls on another worker. `Executor::spawn`, `xpp::spawn_local` and fibers keep their original loop. See [Executors and tasks](executor.md).
 
 Use `.await()` at the synchronous entry point or in a fiber function. It drives the bound loop, suspends the fiber or waits for a remote producer on a condition variable. Inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, `.await()` throws `xpp::BlockingAwaitError` before polling. Return a promise from a task or use `co_await` in a coroutine. See [Waiting for a promise](await.md).
 
@@ -75,17 +75,17 @@ flowchart TD
     source --> coro["C++20 · co_await"]
     chain --> node["Continuation or coroutine frame owns its input"]
     coro --> node
-    node --> task["spawn / Executor task"]
+    node --> task["Local or shared task"]
     node --> sync["Synchronous .await()"]
     node --> fiber["Fiber .await()"]
-    task --> poll["poll(cx) on the owner"]
+    task --> poll["One worker polls the task"]
     sync --> poll
     fiber --> poll
     poll -->|Some| done["Return a value to the caller"]
     poll -->|throws| failed["Propagate the exception"]
     poll -->|None| pending["Suspend with the waker registered"]
     pending --> ready["Producer publishes a result and wakes the waiter"]
-    ready -->|task or fiber| queue["Owner loop ready queue"]
+    ready -->|task or fiber| queue["Shared scheduler or owner loop"]
     queue --> poll
     ready -->|synchronous| wait["Wake the loop or condition variable"]
     wait --> poll
@@ -97,6 +97,7 @@ flowchart TD
 - [C++20 coroutines](coroutine.md) — `co_await` and `co_return` with `Promise<T>`
 - [`.await()` & Fiber](await.md) — waiting on a loop, in a fiber or on a separate thread
 - [Executors and tasks](executor.md) — `spawn`, `JoinHandle`, `Executor`, `Runtime` and move-only callbacks
+- [Task scopes and cancellation](structured.md) — child lifetimes, deadlines, task-local values and cooperative scheduling
 - [JoinSet and Semaphore](tasks.md) — collect tasks in completion order and limit concurrency with permits
 - [Error handling](error.md) — `Result`, exceptions, cancellation and recovery
 - [Deferred Resolution](deferred.md) — `async()`, `PromiseResolver`, cross-thread resolve
@@ -135,7 +136,8 @@ flowchart TD
 | ---------- | ------------- |
 | `operator co_await(Promise<T>&&)` | C++20 finds this overload through argument-dependent lookup. Use a temporary or `std::move(p)` |
 | `resolve(v)` / `resolve()` | Immediately fulfilled value or completion |
-| `spawn(fn)` / `spawn(promise)` | Queue a task on the current loop and return a result promise |
+| `spawn(fn, args...)` | Submit an independent task to the current runtime and return a `JoinHandle<T>` |
+| `spawn_local(fn, args...)` | Submit an independent task to the current loop and return a `JoinHandle<T>` |
 | `yield()` | Immediately-resolved `Promise<void>` |
 | `fiber(fn)` | With `XPP_FIBER` enabled, run the stored callable on a separate stack (64 KiB by default) and return a promise for its result |
 | `after(ms)` | Resolve after `ms` milliseconds. Returns `Promise<void>` |

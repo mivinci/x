@@ -5,6 +5,8 @@
  */
 
 #include <atomic>
+#include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -73,10 +75,12 @@ TEST(SemaphoreTest, HoldsSlotThroughSuspensionAndReleasesBeforeThen) {
     EXPECT_EQ(limit.available_permits(), 0u);
     return std::move(signal.first);
   });
-  auto      result    = spawn(std::move(operation).then([&](int value) {
-    EXPECT_TRUE(limit.try_acquire());
-    return value;
-  }));
+  auto      result    = spawn_local([&] {
+                  return std::move(operation).then([&](int value) {
+                    EXPECT_TRUE(limit.try_acquire());
+                    return value;
+                  });
+                }).join();
   loop.run(RunMode::NoWait);
   EXPECT_FALSE(limit.try_acquire());
   signal.second.resolve(42);
@@ -129,6 +133,72 @@ TEST(SemaphoreTest, CapacityIsSharedAcrossWorkerLoops) {
     EXPECT_LE(job.join().await(), 2);
   EXPECT_EQ(running.load(), 0);
   EXPECT_EQ(limit.available_permits(), 2u);
+}
+
+TEST(SemaphoreTest, CountsEveryPositiveCapacity) {
+  const size_t max = std::numeric_limits<size_t>::max();
+  for (size_t capacity : {size_t{2}, max / 2, max / 2 + 1, max - 1, max}) {
+    Semaphore limit(capacity);
+    EXPECT_EQ(limit.available_permits(), capacity);
+    {
+      auto first  = limit.acquire().await();
+      auto second = limit.try_acquire();
+      EXPECT_TRUE(second);
+      EXPECT_EQ(limit.available_permits(), capacity - 2);
+    }
+    EXPECT_EQ(limit.available_permits(), capacity);
+  }
+}
+
+TEST(SemaphoreTest, RaceBranchesKeepSeparatePlacesInTheQueue) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  for (bool cancel : {false, true}) {
+    Semaphore limit(2);
+    auto      a    = limit.try_acquire();
+    auto      b    = limit.try_acquire();
+    auto      both = Executor::current().spawn(
+      [&] { return race(limit.with_permit([] {}), limit.with_permit([] {})); });
+    auto single = spawn_local([&] { return limit.acquire(); }).join();
+    loop.run(RunMode::NoWait);
+    a = none;
+    b = none; // Both permits go to the branches of one task.
+    EXPECT_EQ(limit.available_permits(), 0u);
+    EXPECT_FALSE(limit.try_acquire());
+    if (cancel) both.abort();
+    {
+      auto permit = single.await();
+      if (cancel)
+        EXPECT_THROW(both.join().await(), TaskCancelled);
+      else
+        both.join().await();
+      EXPECT_EQ(limit.available_permits(), 1u);
+    }
+    EXPECT_EQ(limit.available_permits(), 2u);
+  }
+}
+
+TEST(SemaphoreTest, ContendedCancellationReturnsEveryPermit) {
+  Runtime               runtime(4);
+  Semaphore             limit(3);
+  std::atomic<int>      running{0};
+  Vec<JoinHandle<void>> jobs;
+  for (int i = 0; i < 2048; ++i) {
+    jobs.push(runtime.spawn([limit, i, &running]() -> Promise<void> {
+      auto work = [&running] {
+        EXPECT_LE(++running, 3);
+        --running;
+      };
+      auto operation = limit.with_permit(work);
+      if (i % 3 == 0) return timeout(0, std::move(operation)).then([](Option<Void>) {});
+      if (i % 3 == 1) return race(std::move(operation), limit.with_permit(work));
+      return operation;
+    }));
+  }
+  for (auto &job : jobs)
+    job.join().await();
+  EXPECT_EQ(running.load(), 0);
+  EXPECT_EQ(limit.available_permits(), 3u);
 }
 
 #if XPP_HAS_COROUTINES

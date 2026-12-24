@@ -25,7 +25,7 @@ struct Numbers final : _::StreamSource<int> {
   _::StreamStep<int> poll_next(const PromiseContext &cx, _::StreamBudget &budget) override {
     if (seen == count) return Option<int>(none);
     if (!budget.allow(cx)) return none;
-    budget.consumed();
+    budget.consumed(cx);
     return Option<int>(++seen);
   }
 
@@ -226,7 +226,7 @@ TEST(StreamTest, FilteringYieldsButIndependentSinglePollReadsGetFreshBudgets) {
   });
   EXPECT_FALSE(timeout(0, skipped.next()).await());
   EXPECT_EQ(seen, 64);
-  auto other = spawn([&] { return seen; });
+  auto other = spawn_local([&] { return seen; }).join();
   EXPECT_FALSE(skipped.next().await());
   EXPECT_EQ(other.await(), 128);
   EXPECT_EQ(seen, 512);
@@ -246,8 +246,8 @@ TEST(StreamTest, ConsecutiveCoroutinePullsShareATurn) {
   EventLoop loop;
   WaitScope scope(loop);
   int       seen   = 0;
-  auto      reader = spawn(sum_stream(numbers(512), seen));
-  auto      other  = spawn([&] { return seen; });
+  auto      reader = spawn_local([&] { return sum_stream(numbers(512), seen); }).join();
+  auto      other  = spawn_local([&] { return seen; }).join();
   EXPECT_EQ(reader.await(), 512 * 513 / 2);
   EXPECT_EQ(other.await(), 64);
   EXPECT_EQ(seen, 512);

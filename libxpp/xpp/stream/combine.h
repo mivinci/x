@@ -46,6 +46,10 @@ public:
     for (size_t i = 0; i < kBranches; ++i) {
       const auto current = m_preferred ^ i;
       if (!m_branches[current].source) continue;
+      if (!cx.has_budget()) {
+        m_preferred = current;
+        return none;
+      }
       auto item = m_branches[current].poll(progress);
       if (item && item.unwrap()) {
         m_preferred = current ^ 1;
@@ -80,20 +84,19 @@ public:
     // A stream that already returned EOF released its source before zip.
     if (!m_left.source || !m_right.source) return Option<Item>(none);
     RacePoll progress(cx);
-    if (!m_a) {
-      auto step = m_left.poll(progress);
-      if (step) {
-        if (!step.unwrap()) return Option<Item>(none);
-        m_a = std::move(step).unwrap();
+    // A deep filter on either side may spend the entire turn. Give
+    // the other input the first poll next time, including an early EOF.
+    for (unsigned i = 0; i < 2; ++i) {
+      bool right = i == 0 ? m_right_first : !m_right_first;
+      if (right ? m_b.is_some() : m_a.is_some()) continue;
+      if (!cx.has_budget()) {
+        m_right_first = right;
+        return none;
       }
+      if (right ? !pull(progress, m_right, m_b) : !pull(progress, m_left, m_a))
+        return Option<Item>(none);
     }
-    if (!m_b) {
-      auto step = m_right.poll(progress);
-      if (step) {
-        if (!step.unwrap()) return Option<Item>(none);
-        m_b = std::move(step).unwrap();
-      }
-    }
+    m_right_first = false;
     if (!m_a || !m_b) return progress.pending();
     Item pair(std::move(m_a).unwrap(), std::move(m_b).unwrap());
     m_a = none;
@@ -107,10 +110,20 @@ public:
   }
 
 private:
+  template <class T>
+  static bool pull(RacePoll &progress, StreamCombineBranch<T> &branch, Option<T> &item) {
+    auto step = branch.poll(progress);
+    if (!step) return true;
+    if (!step.unwrap()) return false;
+    item = std::move(step).unwrap();
+    return true;
+  }
+
   StreamCombineBranch<A> m_left;
   StreamCombineBranch<B> m_right;
   Option<A>              m_a;
   Option<B>              m_b;
+  bool                   m_right_first = false;
 };
 
 } // namespace _

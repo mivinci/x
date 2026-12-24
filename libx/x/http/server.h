@@ -134,6 +134,15 @@ XCAPI(xErrno) xHttpServerListen(xHttpServer server, const char *host, uint16_t p
  */
 XCAPI(xErrno) xHttpServerListenOn(xHttpServer server, xTcpListener listener);
 
+/**
+ * @brief Accept a connected, unregistered TCP descriptor on the server loop.
+ *
+ * Transfers ownership of fd even on failure. The receiving loop creates the
+ * socket, starts any configured TLS handshake and owns the connection through
+ * shutdown. Call xHttpServerSetTls first for HTTPS.
+ */
+XCAPI(xErrno) xHttpServerAcceptFd(xHttpServer server, int fd);
+
 /** @brief Called once on the server loop when the requested drain completes. */
 typedef void (*xHttpDrainedFunc)(void *arg);
 
@@ -309,6 +318,14 @@ XCAPI(void *) xHttpCtxUser(xHttpCtx *ctx);
 /* ── TLS ───────────────────────────────────────────────────────────────── */
 
 typedef xTlsConf xHttpTlsServerConf;
+
+/**
+ * @brief Configure HTTPS for xHttpServerAcceptFd without binding a port.
+ *
+ * Call once on the server loop before handing off TLS connections. The server
+ * owns its TLS context. As with ListenTls, the default ALPN is h2 and http/1.1.
+ */
+XCAPI(xErrno) xHttpServerSetTls(xHttpServer server, const xTlsConf *config);
 
 /**
  * @brief Start listening for HTTPS connections with TLS.

@@ -289,11 +289,12 @@ TEST(IoTransferTest, OneByteWritesYieldAndResumeWithoutRecursion) {
   LegacyShortWriter writer(1);
   Vec<uint8_t>      payload;
   payload.resize(32769, static_cast<uint8_t>('y'));
-  auto task  = spawn(io::write_all(writer, payload.data(), payload.len()));
-  auto other = spawn([&] {
-    EXPECT_GT(writer.calls, 0);
-    EXPECT_LT(writer.bytes.len(), payload.len());
-  });
+  auto task =
+    spawn_local([&] { return io::write_all(writer, payload.data(), payload.len()); }).join();
+  auto other = spawn_local([&] {
+                 EXPECT_GT(writer.calls, 0);
+                 EXPECT_LT(writer.bytes.len(), payload.len());
+               }).join();
   ASSERT_TRUE(task.await().is_ok());
   other.await();
   EXPECT_TRUE(same_bytes(writer.bytes, payload.data(), payload.len()));
@@ -311,14 +312,16 @@ TEST(IoTransferTest, ExactReadYieldsAfterTightShortReadsAndResumes) {
   destination.resize(payload.len(), static_cast<uint8_t>(0));
 
   size_t observed_calls = 0;
-  auto   read           = spawn(io::read_exact(reader, destination.data(), destination.len()));
-  auto   other          = spawn([&] {
-    observed_calls = reader.calls;
-    EXPECT_EQ(observed_calls, 64u);
-    EXPECT_EQ(reader.position, 64u);
-    EXPECT_TRUE(same_bytes(destination.data(), 64u, payload.data(), 64u));
-    EXPECT_EQ(destination[64], 0u);
-  });
+  auto   read           = spawn_local([&] {
+                return io::read_exact(reader, destination.data(), destination.len());
+              }).join();
+  auto   other          = spawn_local([&] {
+                 observed_calls = reader.calls;
+                 EXPECT_EQ(observed_calls, 64u);
+                 EXPECT_EQ(reader.position, 64u);
+                 EXPECT_TRUE(same_bytes(destination.data(), 64u, payload.data(), 64u));
+                 EXPECT_EQ(destination[64], 0u);
+               }).join();
   auto   result         = read.await();
   other.await();
   ASSERT_TRUE(result.is_ok());
@@ -332,19 +335,20 @@ TEST(IoTransferTest, ExactTransfersSuspendInsideCoroutine) {
   EventLoop loop;
   WaitScope scope(loop);
   auto      pipe     = io::simplex(1);
-  auto      sender   = spawn([&]() -> Promise<void> {
-    auto result = co_await io::write_all(pipe.second, "abc", 3);
-    EXPECT_TRUE(result.is_ok());
-    pipe.second.close();
-  });
-  auto      receiver = spawn([&]() -> Promise<void> {
-    char bytes[3] = {};
-    auto result   = co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
-    EXPECT_TRUE(result.is_ok());
-    EXPECT_TRUE(same_bytes(bytes, 3, "abc", 3));
-    auto eof = co_await io::read_exact(pipe.first, bytes, 1);
-    EXPECT_TRUE(eof.is_err() && eof.unwrap_err().kind() == io::ErrorKind::EndOfStream);
-  });
+  auto      sender   = spawn_local([&]() -> Promise<void> {
+                  auto result = co_await io::write_all(pipe.second, "abc", 3);
+                  EXPECT_TRUE(result.is_ok());
+                  pipe.second.close();
+                }).join();
+  auto      receiver =
+    spawn_local([&]() -> Promise<void> {
+      char bytes[3] = {};
+      auto result   = co_await io::read_exact(pipe.first, bytes, sizeof(bytes));
+      EXPECT_TRUE(result.is_ok());
+      EXPECT_TRUE(same_bytes(bytes, 3, "abc", 3));
+      auto eof = co_await io::read_exact(pipe.first, bytes, 1);
+      EXPECT_TRUE(eof.is_err() && eof.unwrap_err().kind() == io::ErrorKind::EndOfStream);
+    }).join();
   all(std::move(sender), std::move(receiver)).await();
 }
 #endif
@@ -367,7 +371,7 @@ TEST(IoTransferTest, CopyRetriesShortWritesWithBoundedStack) {
   WaitScope            scope(loop);
   io::Take<io::Repeat> reader(io::repeat('a'), 32769);
   LegacyShortWriter    writer(1);
-  auto                 task = spawn([&] { return io::copy(reader, writer); });
+  auto                 task = spawn_local([&] { return io::copy(reader, writer); }).join();
   ASSERT_TRUE(task.await().is_ok());
   Vec<uint8_t> expected;
   expected.resize(32769, static_cast<uint8_t>('a'));
@@ -475,16 +479,16 @@ TEST(IoTransferTest, ReturningBufferedOperationsFromSpawnWorksWithEitherFiberSet
   auto                             pipe = io::simplex(2);
   io::BufReader<io::SimplexReader> reader(std::move(pipe.first));
   io::BufWriter<io::SimplexWriter> writer(std::move(pipe.second));
-  auto                             consumer = spawn([&] { return io::read_all(reader); });
-  auto                             producer = spawn([&] {
-    return writer.write("abcdef", 6).then([&](io::Result<size_t> n) {
-      EXPECT_TRUE(transferred(n, 6));
-      return writer.flush().then([&](io::Result<void> result) {
-        EXPECT_TRUE(result.is_ok());
-        writer.inner().close();
-      });
-    });
-  });
+  auto consumer = spawn_local([&] { return io::read_all(reader); }).join();
+  auto producer = spawn_local([&] {
+                    return writer.write("abcdef", 6).then([&](io::Result<size_t> n) {
+                      EXPECT_TRUE(transferred(n, 6));
+                      return writer.flush().then([&](io::Result<void> result) {
+                        EXPECT_TRUE(result.is_ok());
+                        writer.inner().close();
+                      });
+                    });
+                  }).join();
   auto                             bytes    = consumer.await();
   producer.await();
   ASSERT_TRUE(bytes.is_ok());
@@ -509,7 +513,7 @@ TEST(IoTransferTest, ConcurrentReadCannotReplaceFirstWaiter) {
   WaitScope scope(loop);
   auto      pipe  = io::duplex(1);
   char      first = 0, second = 0;
-  auto      read = spawn(pipe.first.read(&first, 1));
+  auto      read = spawn_local([&] { return pipe.first.read(&first, 1); }).join();
   loop.run(RunMode::NoWait);
   EXPECT_THROW(pipe.first.read(&second, 1).await(), std::logic_error);
   ASSERT_TRUE(transferred(pipe.second.write("ab", 2).await(), 1));
@@ -545,7 +549,7 @@ TEST(IoTransferTest, PendingTakeReadSurvivesMoveAndDestruction) {
   Promise<io::Result<size_t>> pending;
   {
     io::Take<io::SimplexReader> first(std::move(pipe.first), 2);
-    pending = spawn(first.read(bytes, sizeof(bytes)));
+    pending = spawn_local([&] { return first.read(bytes, sizeof(bytes)); }).join();
     loop.run(RunMode::NoWait);
     auto second = std::move(first);
     EXPECT_EQ(second.remaining(), 2u);
@@ -581,7 +585,7 @@ TEST(IoTransferTest, AlwaysReadyCopyYieldsToOtherTasksAndAbort) {
   auto      source   = io::repeat();
   auto      sink     = io::sink();
   auto      task     = executor.spawn([&] { return io::copy(source, sink); });
-  auto      stop     = spawn([&] { task.abort(); });
+  auto      stop     = spawn_local([&] { task.abort(); }).join();
   EXPECT_THROW(task.join().await(), TaskCancelled);
   stop.await();
 }

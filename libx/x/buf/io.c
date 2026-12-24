@@ -9,49 +9,74 @@
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <x/base/atomic.h>
+#include <x/base/spinlock_private.h>
 #include <x/buf/io.h>
 
 /* ═══════════════════════════════════════════════════════
- *  Block pool — lock-free stack (Treiber stack)
+ *  Block pool
  * ═══════════════════════════════════════════════════════ */
 
 /*
- * PoolNode_ overlays xIOBlock to form a lock-free Treiber stack.
- * Only the first pointer-sized field (reused as `next`) is accessed in pool
- * state. When a block is in the pool, refs/size/data are stale and must not be
- * read.
+ * A free block reuses the space occupied by refs for its link. Serialize
+ * reading that link with removal: the next owner can overwrite it as soon
+ * as the block leaves the pool. Allocation and freeing stay outside the lock.
  */
 XDEF_STRUCT(PoolNode_) {
   PoolNode_ *next;
 };
 
-static PoolNode_ *volatile g_pool_head = NULL;
+/* Keep independent heads on separate cache lines. Only the preferred
+ * index is thread-local. All blocks remain available to other threads
+ * and to Drain, including after the releasing thread has exited. */
+enum {
+  POOL_COUNT = 32
+};
+XDEF_STRUCT(BlockPool_) {
+  PoolNode_ *head;
+  xSpinLock  lock;
+  char       padding[128 - sizeof(PoolNode_ *) - sizeof(xSpinLock)];
+};
+
+static BlockPool_ g_pools[POOL_COUNT];
+static unsigned   g_next_pool;
+#ifdef _MSC_VER
+static __declspec(thread) unsigned tl_pool = POOL_COUNT;
+#else
+static __thread unsigned tl_pool = POOL_COUNT;
+#endif
+
+static unsigned preferred_pool(void) {
+  if (tl_pool == POOL_COUNT)
+    tl_pool = xAtomicFetchAdd(&g_next_pool, 1u, xAtomicRelaxed) % POOL_COUNT;
+  return tl_pool;
+}
 
 static void pool_push(xIOBlock *blk) {
-  PoolNode_ *node = (PoolNode_ *)blk; /* reuse block memory as node */
-  PoolNode_ *head;
-  do {
-    head       = xAtomicLoad(&g_pool_head, xAtomicAcquire);
-    node->next = head;
-  } while (!xAtomicCasWeak(&g_pool_head, &head, node, xAtomicRelease));
+  PoolNode_  *node = (PoolNode_ *)blk;
+  BlockPool_ *pool = &g_pools[preferred_pool()];
+  xSpinLockAcquire(&pool->lock);
+  node->next = pool->head;
+  pool->head = node;
+  xSpinLockRelease(&pool->lock);
 }
 
 static xIOBlock *pool_pop(void) {
-  PoolNode_ *head;
-  PoolNode_ *next;
-  do {
-    head = xAtomicLoad(&g_pool_head, xAtomicAcquire);
-    if (!head) return NULL;
-    next = head->next;
-  } while (!xAtomicCasWeak(&g_pool_head, &head, next, xAtomicRelease));
-  return (xIOBlock *)head;
+  unsigned start = preferred_pool();
+  for (unsigned i = 0; i < POOL_COUNT; ++i) {
+    BlockPool_ *pool = &g_pools[(start + i) % POOL_COUNT];
+    xSpinLockAcquire(&pool->lock);
+    PoolNode_ *head = pool->head;
+    if (head) pool->head = head->next;
+    xSpinLockRelease(&pool->lock);
+    if (head) return (xIOBlock *)head;
+  }
+  return NULL;
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -92,21 +117,18 @@ xErrno xIOBlockPoolWarmup(size_t n) {
   return xErrno_Ok;
 }
 
-/**
- * Drain all pooled blocks back to the OS.
- *
- * Invariant: blocks enter the pool only via xIOBlockRelease (refs decremented
- * to zero) or xIOBlockPoolWarmup (never handed out).  Callers must ensure no
- * outstanding references exist before calling this function; otherwise the
- * application has a block-leak bug.
- *
- * Note: we cannot assert refs == 0 here because the PoolNode_ overlay reuses
- * the refs field as the `next` pointer while the block sits in the pool.
- */
 void xIOBlockPoolDrain(void) {
-  xIOBlock *blk;
-  while ((blk = pool_pop()) != NULL) {
-    free(blk);
+  for (unsigned i = 0; i < POOL_COUNT; ++i) {
+    BlockPool_ *pool = &g_pools[i];
+    xSpinLockAcquire(&pool->lock);
+    PoolNode_ *head = pool->head;
+    pool->head      = NULL;
+    xSpinLockRelease(&pool->lock);
+    while (head) {
+      PoolNode_ *next = head->next;
+      free(head);
+      head = next;
+    }
   }
 }
 

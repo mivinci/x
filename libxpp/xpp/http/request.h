@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 #if __cplusplus >= 201703L
 #include <string_view>
 #endif
@@ -23,6 +24,7 @@
 #include <xpp/option.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
+#include <xpp/task/scope.h>
 #include <xpp/vec.h>
 
 #include <x/http/client.h>
@@ -35,6 +37,7 @@ class RequestBuilder;
 
 namespace _ {
 
+struct ServerHandler;
 Result<Request> make_request(xHttpCtx *ctx);
 
 inline bool has_nul(const String &text) {
@@ -135,6 +138,13 @@ public:
     return !m_body.is_empty();
   }
 
+  /// Join work to this server request, including a producer that must run
+  /// while its response body is being sent. Call from the request handler.
+  task::Scope scope() const {
+    if (!m_owner) throw std::logic_error("request has no server task");
+    return xpp::_::root_scope(m_owner.unwrap());
+  }
+
   /* ── Path parameters (populated by the server's Router) ────────── */
 
   /**
@@ -157,6 +167,7 @@ private:
   friend class RequestBuilder;
   friend class Client;
   friend class Router;
+  friend struct _::ServerHandler;
   friend Result<Request> _::make_request(xHttpCtx *ctx);
 
   void add_path_param(String name, String value) {
@@ -170,6 +181,7 @@ private:
   Version::Value                 m_version    = Version::Unknown;
   xHttpVersion                   m_preference = xHttpVersion_Default;
   Vec<std::pair<String, String>> m_path_params;
+  Option<PromiseWaker>           m_owner;
 };
 
 /**

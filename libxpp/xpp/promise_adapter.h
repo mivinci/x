@@ -21,6 +21,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
@@ -64,6 +65,11 @@ template <class T> struct ResolveState {
   Option<T>          value;
   AtomicPromiseWaker waker;
   std::atomic<State> state{Waiting};
+  bool               report_unobserved = false;
+
+  ~ResolveState() {
+    if (report_unobserved) LoopDispatch::log_exception("task", exception);
+  }
 
   bool claim() {
     auto expected = Waiting;
@@ -84,7 +90,10 @@ template <class T> inline Option<T> poll_state(ResolveState<T> &s, const Promise
     if (s.state.load(std::memory_order_acquire) != ResolveState<T>::Ready) return none;
     s.waker.take_waker();
   }
-  if (s.exception) std::rethrow_exception(s.exception);
+  if (s.exception) {
+    s.report_unobserved = false;
+    std::rethrow_exception(s.exception);
+  }
   return std::move(s.value);
 }
 
@@ -98,10 +107,7 @@ public:
 
   Option<typename Node::ValueType> poll(const PromiseContext &cx) override {
     auto value = Node::poll(cx);
-    if (value.is_none()) {
-      cx.m_loop_pending = true;
-      if (m_owner->is_owner() && !m_owner->is_current_loop()) cx.m_undriven = true;
-    }
+    if (value.is_none()) cx.pending_on(*m_owner);
     return value;
   }
 

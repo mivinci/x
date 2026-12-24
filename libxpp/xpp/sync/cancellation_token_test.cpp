@@ -47,13 +47,39 @@ TEST(CancellationTokenTest, LateWaitIsReadyImmediately) {
   EXPECT_EQ(runs, 2);
 }
 
+TEST(CancellationTokenTest, WakerReleaseCanCancelTheSameToken) {
+  for (bool replace : {false, true}) {
+    xpp::sync::CancellationToken token;
+    auto                         first = xpp::_::_extract_node(token.cancelled());
+    auto                         other = xpp::_::_extract_node(token.cancelled());
+    {
+      auto wake = xpp::PromiseWaker::create();
+      wake.attach_wake_arg(
+        &token, [](void *) {},
+        [](void *arg) { static_cast<xpp::sync::CancellationToken *>(arg)->cancel(); });
+      xpp::PromiseContext initial(wake);
+      ASSERT_FALSE(first->poll(initial));
+    }
+    xpp::PromiseContext next;
+    ASSERT_FALSE(other->poll(next));
+    if (replace) {
+      ASSERT_FALSE(first->poll(next));
+    } else {
+      token.cancel();
+    }
+    ASSERT_TRUE(token.is_cancelled());
+    EXPECT_TRUE(first->poll(next));
+    EXPECT_TRUE(other->poll(next));
+  }
+}
+
 TEST(CancellationTokenTest, ThenChainResolvesAfterCancel) {
   xpp::EventLoop               loop;
   xpp::WaitScope               scope(loop);
   xpp::sync::CancellationToken token;
   bool                         done = false;
 
-  auto task = xpp::spawn(token.cancelled().then([&] { done = true; }));
+  auto task = xpp::spawn_local([&] { return token.cancelled().then([&] { done = true; }); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_FALSE(done);
 
@@ -69,9 +95,9 @@ TEST(CancellationTokenTest, EveryCurrentWaiterIsWoken) {
   xpp::sync::CancellationToken token;
   int                          hits[3] = {0, 0, 0};
 
-  auto first  = xpp::spawn(token.cancelled().then([&] { ++hits[0]; }));
-  auto second = xpp::spawn(token.cancelled().then([&] { ++hits[1]; }));
-  auto third  = xpp::spawn(token.cancelled().then([&] { ++hits[2]; }));
+  auto first  = xpp::spawn_local([&] { return token.cancelled().then([&] { ++hits[0]; }); }).join();
+  auto second = xpp::spawn_local([&] { return token.cancelled().then([&] { ++hits[1]; }); }).join();
+  auto third  = xpp::spawn_local([&] { return token.cancelled().then([&] { ++hits[2]; }); }).join();
   loop.run(xpp::RunMode::NoWait);
 
   EXPECT_EQ(hits[0], 0);
@@ -94,7 +120,8 @@ TEST(CancellationTokenTest, TimeoutDropsOnlyItsPendingWaiter) {
   xpp::sync::CancellationToken token;
   bool                         kept_runs = false;
 
-  auto kept = xpp::spawn(token.cancelled().then([&] { kept_runs = true; }));
+  auto kept =
+    xpp::spawn_local([&] { return token.cancelled().then([&] { kept_runs = true; }); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_FALSE(kept_runs);
 
@@ -114,7 +141,7 @@ TEST(CancellationTokenTest, DroppedUnpolledWaitDoesNotAffectLaterWaiter) {
   xpp::sync::CancellationToken token;
   int                          runs = 0;
 
-  auto kept = xpp::spawn(token.cancelled().then([&] { ++runs; }));
+  auto kept = xpp::spawn_local([&] { return token.cancelled().then([&] { ++runs; }); }).join();
   {
     auto dropped = token.cancelled();
     (void)dropped;
@@ -133,8 +160,8 @@ TEST(CancellationTokenMtTest, WorkerCancelsLoopWaiters) {
   xpp::sync::CancellationToken token;
   int                          runs = 0;
 
-  auto first  = xpp::spawn(token.cancelled().then([&] { ++runs; }));
-  auto second = xpp::spawn(token.cancelled().then([&] { ++runs; }));
+  auto first  = xpp::spawn_local([&] { return token.cancelled().then([&] { ++runs; }); }).join();
+  auto second = xpp::spawn_local([&] { return token.cancelled().then([&] { ++runs; }); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_EQ(runs, 0);
 
@@ -158,7 +185,7 @@ TEST(CancellationTokenMtTest, ConcurrentCancelsAreIdempotent) {
   std::atomic<int>             go{0};
   std::thread                  callers[8];
 
-  auto waiter = xpp::spawn(token.cancelled().then([&] { ++runs; }));
+  auto waiter = xpp::spawn_local([&] { return token.cancelled().then([&] { ++runs; }); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_EQ(runs, 0);
 
@@ -222,7 +249,7 @@ TEST(CancellationTokenMtTest, RemoteCancelRacesTimeoutWithoutLosingOtherWaiters)
   for (int round = 0; round < 64; ++round) {
     xpp::sync::CancellationToken token;
     int                          resumed = 0;
-    auto                         kept    = xpp::spawn(token.cancelled().then([&] { ++resumed; }));
+    auto kept = xpp::spawn_local([&] { return token.cancelled().then([&] { ++resumed; }); }).join();
     loop.run(xpp::RunMode::NoWait);
     ASSERT_EQ(resumed, 0);
 
@@ -250,7 +277,7 @@ TEST(CancellationTokenCoroutineTest, CoAwaitPendingAndLate) {
   xpp::sync::CancellationToken token;
   int                          runs = 0;
 
-  auto task = xpp::spawn(wait_for_cancel(token, runs));
+  auto task = xpp::spawn_local([&] { return wait_for_cancel(token, runs); }).join();
   loop.run(xpp::RunMode::NoWait);
   EXPECT_EQ(runs, 0);
 

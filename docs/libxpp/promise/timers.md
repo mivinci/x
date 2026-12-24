@@ -44,7 +44,7 @@ int main() {
 
 Completion stops the timeout timer. Expiry destroys the owned operation before the next `.then()` runs. Exceptions propagate through the promise. Passing an empty operation raises `std::logic_error` at the call.
 
-Timing out `task.join()` detaches the task. Retain the [handle](executor.md#join-detach-and-abort) to request cancellation. Timing out [`jobs.join_next()`](tasks.md) leaves the group and its results available for another wait.
+Timing out `task.join()` releases the pending wait. Call `task.join()` again to retrieve the result. Use [`scope_for`](structured.md#deadlines-and-grace-periods) to apply a deadline to a whole subtree. Retain the [handle](executor.md#join-detach-and-abort) to request cancellation. Timing out [`jobs.join_next()`](tasks.md) leaves the group and its results available for another wait.
 
 ## Sequence delays
 

@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
           status = example::fail(peer.unwrap_err().message());
           return xpp::resolve();
         }
-        sessions.spawn(Session(std::move(peer->first), stop.signal));
+        sessions.spawn_local(Session(std::move(peer->first), stop.signal));
         if (sessions.size() < 64) return xpp::resolve();
         return sessions.join_next().then([](xpp::Option<xpp::Void>) {});
       });

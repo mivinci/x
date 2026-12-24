@@ -4,12 +4,14 @@
  * found in the LICENSE file.
  *
  * spawn_test.cpp — xpp::spawn(): waker-driven promise chains without
- * fibers. Primary coverage uses the tokio-style lambda overload; a few
- * tests exercise the raw Promise overload directly.
+ * fibers. A callable and its arguments belong to the submitted task.
  */
 
 #include <atomic>
+#include <stdexcept>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
@@ -132,10 +134,10 @@ TEST(SpawnTest, LambdaCrossThreadWake) {
 }
 
 /* ───────────────────────────────────────────────────────────────────
- *  Raw Promise overload (spawn(promise) directly)
+ *  Take over a previously constructed chain on its owning loop
  * ─────────────────────────────────────────────────────────────────── */
 
-TEST(SpawnTest, RawPromiseOverload) {
+TEST(SpawnTest, LocalFactoryTakesOverAnExistingPromise) {
   EventLoop loop;
   WaitScope scope(loop);
 
@@ -144,11 +146,12 @@ TEST(SpawnTest, RawPromiseOverload) {
   auto             &rx      = channel.second;
   std::atomic<bool> done{false};
 
-  auto p_ = rx.recv().then([&done](Option<int> v) {
+  auto received = rx.recv().then([&done](Option<int> v) {
     EXPECT_EQ(v.unwrap(), 7);
     done.store(true, std::memory_order_release);
   });
-  spawn(std::move(p_));
+  spawn_local([](Promise<void> read) { return read; }, std::move(received)).detach();
+  EXPECT_FALSE(received);
 
   tx.try_send(7);
   tx.close();
@@ -160,41 +163,30 @@ TEST(SpawnTest, RawPromiseOverload) {
 }
 
 /* ───────────────────────────────────────────────────────────────────
- *  Overload resolution: Promise value picks the Promise overload
+ *  Named functions and owned arguments
  * ─────────────────────────────────────────────────────────────────── */
 
-TEST(SpawnTest, PromiseOverloadResolution) {
-  EventLoop loop;
-  WaitScope scope(loop);
-
-  std::atomic<bool> done{false};
-  spawn(xpp::resolve(3).then([&done](int v) {
-    EXPECT_EQ(v, 3);
-    done.store(true, std::memory_order_release);
-  }));
-
-  for (int i = 0; i < 100 && !done.load(std::memory_order_acquire); ++i) {
-    xEventLoopRun(loop.handle(), X_RUN_ONCE);
-  }
-  EXPECT_TRUE(done.load(std::memory_order_acquire));
+Promise<int> add(int a, int b) {
+  return resolve(a + b);
 }
 
-/* ───────────────────────────────────────────────────────────────────
- *  JoinHandle: await the returned Promise for the chain's result
- * ─────────────────────────────────────────────────────────────────── */
+TEST(SpawnTest, NamedFunctionWithArguments) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      job = spawn(add, 1, 2);
+  EXPECT_EQ(job.join().await(), 3);
+}
 
 TEST(SpawnTest, JoinHandleAwaitResult) {
   EventLoop loop;
   WaitScope scope(loop);
 
-  // Spawn a chain that computes a value; await the returned Promise.
   auto handle =
     spawn([]() -> Promise<int> { return xpp::resolve(21).then([](int v) { return v * 2; }); });
-  EXPECT_EQ(handle.await(), 42);
+  EXPECT_EQ(handle.join().await(), 42);
 
-  // Same via the raw Promise overload.
-  auto h2 = spawn(xpp::resolve(10).then([](int v) { return v + 5; }));
-  EXPECT_EQ(h2.await(), 15);
+  auto h2 = spawn([](int v) { return v + 5; }, 10);
+  EXPECT_EQ(h2.join().await(), 15);
 }
 
 TEST(SpawnTest, JoinHandleVoid) {
@@ -203,11 +195,78 @@ TEST(SpawnTest, JoinHandleVoid) {
 
   std::atomic<bool> ran{false};
   auto              handle = spawn([&ran] { ran.store(true, std::memory_order_release); });
-  handle.await();
+  handle.join().await();
   EXPECT_TRUE(ran.load(std::memory_order_acquire));
 }
 
+TEST(SpawnTest, FirstPollReservesTheJoinUntilItIsDropped) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      gate = async<int>();
+  auto      job  = spawn_local([](Promise<int> value) { return value; }, std::move(gate.first));
+  static_assert(std::is_same<decltype(job), task::JoinHandle<int>>::value, "shared API");
+  static_assert(!std::is_copy_constructible<decltype(job)>::value, "unique control handle");
+  auto           later = job.join();
+  auto           first = _::_extract_node(job.join());
+  PromiseContext cx;
+  EXPECT_FALSE(first->poll(cx));
+  EXPECT_THROW(job.join().await(), std::logic_error);
+  EXPECT_FALSE(job.is_finished());
+  gate.second.resolve(42);
+  loop.run(RunMode::NoWait);
+  EXPECT_TRUE(job.is_finished());
+  EXPECT_THROW(job.join().await(), std::logic_error);
+  first.reset();
+  EXPECT_EQ(later.await(), 42);
+  EXPECT_THROW(job.join().await(), std::logic_error);
+}
+
+TEST(SpawnTest, TimeoutAndLosingRaceReleaseOnlyTheWait) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      gate = async<int>();
+  auto      job  = spawn_local([](Promise<int> value) { return value; }, std::move(gate.first));
+  EXPECT_FALSE(timeout(0, job.join()).await());
+  EXPECT_EQ(race(job.join(), resolve(7)).await(), 7);
+  EXPECT_TRUE(gate.second.is_pending());
+  gate.second.resolve(42);
+  EXPECT_EQ(job.join().await(), 42);
+  auto failed = spawn([]() -> int { throw std::range_error("task failed"); });
+  EXPECT_FALSE(timeout(0, failed.join()).await());
+  EXPECT_THROW(failed.join().await(), std::range_error);
+  EXPECT_THROW(failed.join().await(), std::logic_error);
+}
+
+TEST(SpawnTest, IssuedWaitSurvivesMoveDetachAndHandleDestruction) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      job   = spawn(add, 19, 23);
+  auto      wait  = job.join();
+  auto      owner = std::move(job);
+  EXPECT_THROW(job.join(), std::logic_error);
+  owner.detach();
+  owner.abort();
+  EXPECT_THROW(owner.join(), std::logic_error);
+  EXPECT_EQ(wait.await(), 42);
+  auto lone = spawn(add, 5, 6).join();
+  EXPECT_EQ(lone.await(), 11);
+}
+
 #if XPP_HAS_COROUTINES
+
+TEST(SpawnTest, CoroutineAwaitsTheHandleAfterAPendingJoinTimesOut) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      run = []() -> Promise<int> {
+    auto job   = spawn(add, 40, 2);
+    auto first = co_await timeout(0, job.join());
+    EXPECT_FALSE(first);
+    int value = co_await job;
+    co_await spawn_local([] {});
+    co_return value;
+  };
+  EXPECT_EQ(run().await(), 42);
+}
 
 /* ───────────────────────────────────────────────────────────────────
  *  Nested spawn of a capturing-lambda coroutine (regression).
@@ -216,14 +275,8 @@ TEST(SpawnTest, JoinHandleVoid) {
  *  not a copy of the closure — the closure object must therefore
  *  outlive the spawned chain (issues/coro-nested-spawn-capture-lambda-crash.md).
  *
- *  Safe: passing the lambda directly to spawn() — the lazy node keeps
- *  a heap copy of the closure for the chain's lifetime — or keeping the
- *  closure alive where it is declared (as below).
- *  Unsafe: `auto make = [&]{...}; spawn(make());` where `make` lives on
- *  a stack frame that dies before the chain is polled (e.g. a plain
- *  outer lambda running inside a poll callback): the deferred
- *  scheduler resumes the coroutine after that frame is gone and reads
- *  the capture through a dangling closure pointer.
+ *  Passing the factory itself keeps the closure in the task node until
+ *  its coroutine has returned.
  * ─────────────────────────────────────────────────────────────────── */
 
 TEST(SpawnTest, NestedSpawnCaptureLambdaCoroutine) {
@@ -233,7 +286,6 @@ TEST(SpawnTest, NestedSpawnCaptureLambdaCoroutine) {
   bool ran       = false;
   bool inner_ran = false;
 
-  // The closure lives in this frame, which outlives the loop run below.
   auto make = [&inner_ran]() -> Promise<void> {
     inner_ran = true;
     co_return;
@@ -242,7 +294,7 @@ TEST(SpawnTest, NestedSpawnCaptureLambdaCoroutine) {
   // Outer chain: a plain lambda running inside a poll callback spawns
   // the capturing-lambda coroutine — nested spawn on the same scheduler.
   spawn([&ran, &make]() -> Promise<void> {
-    spawn(make());
+    spawn(make);
     ran = true;
     return xpp::resolve();
   });
@@ -286,9 +338,9 @@ TEST(SpawnTest, BlockingAwaitRejectsBothSidesOfBoundedChannel) {
     channel.first.send(1).await();
     channel.first.send(2).await();
   });
-  EXPECT_THROW(consumer.await(), BlockingAwaitError);
-  EXPECT_THROW(producer.await(), BlockingAwaitError);
-  EXPECT_EQ(spawn([] { return 42; }).await(), 42);
+  EXPECT_THROW(consumer.join().await(), BlockingAwaitError);
+  EXPECT_THROW(producer.join().await(), BlockingAwaitError);
+  EXPECT_EQ(spawn([] { return 42; }).join().await(), 42);
 }
 
 TEST(SpawnTest, RejectedWaitLeavesThePromiseAvailableToReturn) {
@@ -305,7 +357,7 @@ TEST(SpawnTest, RejectedWaitLeavesThePromiseAvailableToReturn) {
     EXPECT_TRUE(pending);
     return pending;
   });
-  EXPECT_EQ(task.await(), 7);
+  EXPECT_EQ(task.join().await(), 7);
   EXPECT_TRUE(polled);
 }
 
@@ -321,8 +373,8 @@ TEST(SpawnTest, ReturnedChainsMakeProgressOnBoundedChannel) {
   });
   auto      producer =
     spawn([&] { return channel.first.send(1).then([&] { return channel.first.send(2); }); });
-  EXPECT_EQ(consumer.await(), 3);
-  producer.await();
+  EXPECT_EQ(consumer.join().await(), 3);
+  producer.join().await();
 }
 
 TEST(SpawnTest, ReturnedPromiseWakesFromAnotherTask) {
@@ -331,8 +383,8 @@ TEST(SpawnTest, ReturnedPromiseWakesFromAnotherTask) {
   auto      pending = xpp::async<int>();
   auto      reader  = spawn([&] { return std::move(pending.first); });
   auto      writer  = spawn([&] { return after(1).then([&] { pending.second.resolve(7); }); });
-  EXPECT_EQ(reader.await(), 7);
-  writer.await();
+  EXPECT_EQ(reader.join().await(), 7);
+  writer.join().await();
 }
 
 } // namespace

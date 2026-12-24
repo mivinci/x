@@ -10,7 +10,8 @@ For a large range, [`for_each_concurrent`](combinators.md#bounded-traversal) bou
 
 Include `<xpp/join_set.h>`. A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.
 
-- `spawn(fn)` queues a task on the current loop. `spawn_on(executor, fn)` selects its loop explicitly. Both return `void`. Create loop-bound operations inside the callable.
+- `spawn(fn, args...)` submits work to the current runtime. `spawn_local(fn, args...)` pins work to the submitting loop. `spawn_on(executor, fn, args...)` selects a loop and `spawn_on(runtime, fn, args...)` selects a runtime. The job owns its arguments.
+- A default-constructed set manages independent jobs. Construct `xpp::task::JoinSet<T> jobs(group)` with a [Scope](structured.md) to include each job in the submitting member's subtree. Each submission checks membership and inherits cancellation, the deadline and the current task-local bindings.
 - `join_next()` returns `Promise<Option<T>>` or `Promise<Option<xpp::Void>>` for `void`. It takes the oldest queued completion, waits if only running tasks remain, and returns `None` for an empty set. The FIFO follows publication order. Across threads, either producer can publish first.
 - `size()` counts running tasks and uncollected completions. You can add tasks while draining the set or reuse it after `empty()` becomes true.
 
@@ -28,7 +29,7 @@ int main() {
     xpp::WaitScope scope(loop);
     auto signal = xpp::async<int>();
     xpp::JoinSet<int> jobs;
-    jobs.spawn([&signal] { return std::move(signal.first); });
+    jobs.spawn_local([](xpp::Promise<int> input) { return input; }, std::move(signal.first));
     jobs.spawn([] { return 2; });
 
     auto check = xpp::timeout(0, jobs.join_next()).await();
@@ -45,9 +46,9 @@ Use one consumer. Polling another `join_next()` while one wait is pending raises
 
 ## Cancellation and errors
 
-`abort_all()` requests cooperative cancellation of every unfinished task. It preserves queued results and allows further submissions. Keep joining to observe each exit. An active poll can complete before cancellation takes effect.
+`abort_all()` requests termination of every unfinished task at a poll boundary. It preserves queued results and allows further submissions. Keep joining to observe each exit. An active poll can complete before cancellation takes effect.
 
-Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. The owner loops perform cleanup. Give tasks ownership of data they may still need. Dropping an ordinary [join promise](executor.md#join-detach-and-abort) detaches the task.
+Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. Give tasks ownership of data they may still need. Each job isolates failures within its own subtree. For a set attached to a scope, cancellation reaches the jobs and the [parent join](structured.md#joining-a-subtree) waits for cleanup. To let children run to completion after the body returns, use `group.spawn` directly.
 
 For expected errors, use [`JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
 
@@ -68,7 +69,7 @@ int main() {
     xpp::sync::Semaphore slots(2);
     xpp::JoinSet<int> jobs;
     for (int i = 1; i <= 4; ++i) {
-        jobs.spawn_on(runtime.executor(), [slots, i] {
+        jobs.spawn_on(runtime, [slots, i] {
             return slots.with_permit([i] {
                 return xpp::after(1).then([i] { return i; });
             });

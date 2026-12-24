@@ -4,58 +4,142 @@
  * found in the LICENSE file.
  *
  * semaphore.h - A fixed limit on concurrent asynchronous operations.
+ *
+ * An uncontended acquisition or release is one atomic update of the free
+ * count. Contended operations queue under a short thread lock.
  */
 
 #ifndef XPP_SYNC_SEMAPHORE_H
 #define XPP_SYNC_SEMAPHORE_H
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/arc.h>
 #include <xpp/promise.h>
+#include <xpp/sync/wait_queue.h>
 #include <xpp/sys/internal.h>
-
-#include <x/base/list.h>
+#include <xpp/sys/mutex.h>
 
 namespace xpp {
 namespace sync {
 
 /// Copies share a fixed pool. Pending acquisitions queue in first-poll order.
 class Semaphore {
-  struct Waiter : xList {
-    Option<PromiseWaker> waker;
-    bool                 granted = false;
+  struct Waiter : _::Waiter {
+    bool                 polled = false; // Poll owner only.
+    sys::_::Atomic<bool> granted{false};
   };
 
+  // One word holds the free permits, or Queued while waiters exist. Waiters
+  // imply that nothing is free, so no count is lost. In a pool of SIZE_MAX
+  // permits the same value also means that all are free. The queue lock
+  // tells the two apart, and only its holder sets or clears Queued.
   struct State {
-    explicit State(size_t permits) : available(permits) {
+    explicit State(size_t permits) : available(permits), ambiguous(permits == Queued) {
       if (!permits) throw std::invalid_argument("Semaphore requires at least one permit");
-      xListInit(&waiting);
     }
 
-    void release() {
-      Option<PromiseWaker> wake;
+    size_t count() {
+      const size_t free = available.load(std::memory_order_acquire);
+      if (free != Queued) return free;
+      if (!ambiguous) return 0;
+      auto queue = waiting.lock();
+      return queue->empty() ? available.load(std::memory_order_acquire) : 0;
+    }
+
+    bool try_acquire() {
+      size_t free = available.load(std::memory_order_relaxed);
+      while (free && free != Queued) {
+        if (take_one(free)) return true;
+      }
+      if (!free || !ambiguous) return false;
+      auto queue = waiting.lock();
+      if (!queue->empty()) return false;
+      free = available.load(std::memory_order_relaxed);
+      while (free) {
+        if (take_one(free)) return true;
+      }
+      return false;
+    }
+
+    /// Poll an acquisition. The first poll takes a permit or joins the FIFO.
+    /// Later polls find the grant or refresh the waker in place.
+    bool acquire(Waiter &entry, const PromiseContext &cx) {
+      if (entry.granted.load(std::memory_order_acquire)) return true;
+      if (!entry.polled) {
+        entry.polled = true;
+        if (try_acquire()) return true;
+      }
+      const auto          &waker = cx.waker(); // Can throw, so nothing is published yet.
+      Option<PromiseWaker> replaced;           // Dropped after unlocking.
+      auto                 queue = waiting.lock();
+      if (entry.granted.load(std::memory_order_relaxed)) return true;
+      if (queue->empty()) {
+        // Take a permit returned since the first attempt, or mark the queue
+        // in the same step. A later release waits for this critical section.
+        size_t free = available.load(std::memory_order_relaxed);
+        while (!available.compare_exchange_weak(
+          free, free ? free - 1 : Queued, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        if (free) return true;
+      }
+      replaced = queue->register_or_update(entry, waker);
+      return false;
+    }
+
+    /// A wake that fails here would strand its waiter, so it terminates.
+    void release() noexcept {
+      // The caller's permit is not free, so SIZE_MAX can only mean Queued.
+      size_t free = available.load(std::memory_order_relaxed);
+      while (free != Queued) {
+        if (available.compare_exchange_weak(free, free + 1, std::memory_order_release,
+                                            std::memory_order_relaxed))
+          return;
+      }
+      Option<PromiseWaker> waker;
       {
-        sys::_::Lock lock(mutex);
-        if (xListEmpty(&waiting)) {
-          ++available;
+        auto  queue = waiting.lock();
+        auto *next  = queue->front();
+        if (!next) {
+          available.fetch_add(1, std::memory_order_release);
           return;
         }
         // Reserve the slot before waking. A new arrival cannot take it
         // between notification and the selected task's next poll.
-        auto *next = static_cast<Waiter *>(waiting.next);
-        xListDel(next);
-        next->granted = true;
-        wake          = std::move(next->waker);
+        waker = queue->take(*next);
+        if (queue->empty()) available.store(0, std::memory_order_relaxed);
+        // The waiter may consume the grant and destroy its node from here on.
+        next->granted.store(true, std::memory_order_release);
       }
-      wake.unwrap().wake();
+      waker.unwrap().wake();
     }
 
-    sys::_::Mutex mutex;
-    size_t        available;
-    xList         waiting;
+    /// Abandon an undelivered acquisition from its poll owner.
+    void cancel(Waiter &entry) noexcept {
+      if (!entry.polled) return;
+      Option<PromiseWaker> removed;
+      {
+        auto queue = waiting.lock();
+        removed    = queue->take(entry);
+        if (removed && queue->empty()) available.store(0, std::memory_order_relaxed);
+      }
+      if (!removed && entry.granted.load(std::memory_order_relaxed)) release();
+    }
+
+  private:
+    static constexpr size_t Queued = std::numeric_limits<size_t>::max();
+
+    bool take_one(size_t &free) {
+      return available.compare_exchange_weak(free, free - 1, std::memory_order_acquire,
+                                             std::memory_order_relaxed);
+    }
+
+    sys::_::Atomic<size_t>           available;
+    const bool                       ambiguous;
+    sys::Mutex<_::WaitQueue<Waiter>> waiting;
   };
 
 public:
@@ -84,14 +168,11 @@ public:
   explicit Semaphore(size_t permits) : m_state(Arc<State>::make(permits)) {}
 
   size_t available_permits() const {
-    sys::_::Lock lock(m_state->mutex);
-    return m_state->available;
+    return m_state->count();
   }
 
   Option<Permit> try_acquire() const {
-    sys::_::Lock lock(m_state->mutex);
-    if (!m_state->available) return none;
-    --m_state->available;
+    if (!m_state->try_acquire()) return none;
     return Permit(m_state);
   }
 
@@ -116,30 +197,17 @@ private:
   struct Acquire final : xpp::_::PromiseNode<Permit>, Waiter {
     explicit Acquire(const Arc<State> &state) : state(state) {}
 
-    ~Acquire() {
-      if (!state) return; // ownership passed to a Permit
-      {
-        sys::_::Lock lock(state->mutex);
-        if (waker) xListDel(this);
-        if (!granted) return;
-      }
-      // Cancelled after selection, before the next poll.
-      state->release();
+    ~Acquire() override {
+      if (state) state->cancel(*this);
     }
 
     Option<Permit> poll(const PromiseContext &cx) override {
-      sys::_::Lock lock(state->mutex);
-      if (!granted && !state->available) {
-        const auto &wake = cx.waker();
-        if (!waker) xListAddTail(&state->waiting, this);
-        waker = wake;
-        return none;
-      }
-      if (!granted) --state->available;
+      if (!cx.has_budget() || !state->acquire(*this, cx)) return none;
+      cx.consume_budget();
       return Permit(std::move(state));
     }
 
-    Arc<State> state;
+    Arc<State> state; // Empty once a permit owns the slot.
   };
 
   template <class T> struct Guarded final : xpp::_::PromiseNode<T> {

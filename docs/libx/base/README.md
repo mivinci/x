@@ -206,7 +206,7 @@ graph LR
     style XNET fill:#e74c3c,color:#fff
 ```
 
-- **xbuf** — Buffer module. `xIOBuffer` uses xbase's `atomic.h` for lock-free block pool management. xhttp uses both xbase and xbuf together.
+- **xbuf** — Buffer module. `xIOBuffer` uses atomic reference counts and a short spinlock per free list. xhttp uses both xbase and xbuf together.
 - **xhttp** — The async HTTP client is built on top of xbase's event loop (`xEventLoop`) and timer infrastructure, and uses xbuf for response buffering.
 - **xnet** — The async DNS resolver offloads name resolution with `xWorkSubmit()`. Cross-thread notifications can use `xEventLoopPost()` to schedule a callback on the loop.
 - **xlog** — The async logger uses xbase's event loop for timer-based flushing and the MPSC queue for lock-free log message passing from application threads to the logger thread.

@@ -282,10 +282,10 @@ TEST(StreamConsumeTest, RetriesOnOwnerAfterLocalReceiveReachesEof) {
   {
     WaitScope other(local);
     bool      closed = false;
-    auto      close  = spawn([&] {
-      channel.first.close();
-      closed = true;
-    });
+    auto      close  = spawn_local([&] {
+                   channel.first.close();
+                   closed = true;
+                 }).join();
     EXPECT_THROW(batch.await(), BlockingAwaitError);
     EXPECT_TRUE(closed);
     close.await();
@@ -309,7 +309,7 @@ TEST(StreamConsumeTest, SpawnedReadyVisitorsLetTheWorkerCompletionQueueDrain) {
     if (outstanding > peak) peak = outstanding;
     return resolve();
   });
-  spawn(std::move(batch)).await();
+  spawn_local([&] { return std::move(batch); }).join().await();
   loop.run();
   EXPECT_EQ(calls, 512);
   EXPECT_LE(peak, 64); // At most one stream turn of deferred releases.

@@ -24,6 +24,13 @@
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
+/* Share the same aggregate DATA watermark as HTTP/3. Each stream and
+ * the serialized socket buffer also have their own 64 KiB watermark. */
+enum {
+  H2_REQUESTS    = 100,
+  H2_SEND_WINDOW = 1024 * 1024
+};
+
 /* The session owns the protocol state, while the server owns the C
  * callbacks and their per-stream buffers, even on an abrupt disconnect. */
 XDEF_STRUCT(xH2StreamData) {
@@ -38,6 +45,9 @@ XDEF_STRUCT(xHttpProtoH2) {
   nghttp2_session *session;
   xH2StreamData   *streams;
   xH2StreamData  **tail;
+  size_t           active_requests;
+  size_t           buffered; /* DATA waiting for stream or connection credit. */
+  int              blocked;
   int              has_closed_streams;
 };
 
@@ -50,7 +60,10 @@ static ssize_t h2_send_callback(nghttp2_session *session, const uint8_t *data, s
                                 int flags, void *user_data) {
   (void)session;
   (void)flags;
-  struct xHttpConn_ *conn = (struct xHttpConn_ *)user_data;
+  struct xHttpConn_ *conn   = (struct xHttpConn_ *)user_data;
+  size_t             queued = xIOBufferLen(&conn->write_buf);
+  if (queued >= XHTTP_WRITE_HIGH_WATER) return NGHTTP2_ERR_WOULDBLOCK;
+  if (length > XHTTP_WRITE_HIGH_WATER - queued) length = XHTTP_WRITE_HIGH_WATER - queued;
   if (xIOBufferAppend(&conn->write_buf, data, length) != xErrno_Ok)
     return NGHTTP2_ERR_CALLBACK_FAILURE;
   return (ssize_t)length;
@@ -66,6 +79,16 @@ static int h2_on_begin_headers_callback(nghttp2_session *session, const nghttp2_
   /* A handler can initiate shutdown in the middle of a receive batch.
    * The queued GOAWAY will tell the peer which streams to retry. */
   if (conn->server->draining) return 0;
+
+  /* An early reply can close the nghttp2 stream while the application
+   * still owns its paused upload. Keep that window charged until resume. */
+  xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
+  if (h2->active_requests >= H2_REQUESTS) {
+    if (nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
+                                  NGHTTP2_REFUSED_STREAM))
+      return NGHTTP2_ERR_CALLBACK_FAILURE;
+    return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  }
 
   struct xHttpStream_ *stream = xHttpStreamCreate(conn, frame->hd.stream_id);
   if (!stream) {
@@ -85,9 +108,9 @@ static int h2_on_begin_headers_callback(nghttp2_session *session, const nghttp2_
   sd->stream = stream;
   xIOBufferInit(&sd->stream_buf);
   stream->writer.pending = &sd->stream_buf;
-  xHttpProtoH2 *h2       = (xHttpProtoH2 *)conn->proto.state;
-  *h2->tail              = sd;
-  h2->tail               = &sd->next;
+  ++h2->active_requests;
+  *h2->tail = sd;
+  h2->tail  = &sd->next;
   return 0;
 }
 
@@ -132,12 +155,20 @@ static int h2_on_data_chunk_recv_callback(nghttp2_session *session, uint8_t flag
 static int h2_on_frame_recv_callback(nghttp2_session *session, const nghttp2_frame *frame,
                                      void *user_data) {
   (void)user_data;
-  if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA) return 0;
+  if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA &&
+      frame->hd.type != NGHTTP2_RST_STREAM)
+    return 0;
 
   xH2StreamData *sd =
     (xH2StreamData *)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
   if (!sd) return 0;
 
+  /* RST_STREAM(NO_ERROR) shares the clean close code. Cancel even a
+   * completed, paused upload whose early reply is waiting for credit. */
+  if (frame->hd.type == NGHTTP2_RST_STREAM) {
+    sd->stream->request_complete = 0;
+    return 0;
+  }
   if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
     if (!sd->stream->pending_error) xHttpStreamResolve(sd->stream);
     if (sd->stream->conn->closed) return NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -156,8 +187,11 @@ static int h2_on_stream_close_callback(nghttp2_session *session, int32_t stream_
      * halves and still owes the application its upload completion. */
     if (error_code != NGHTTP2_NO_ERROR || !sd->stream->writer.sent)
       sd->stream->request_complete = 0;
-    sd->closed             = 1;
-    xHttpProtoH2 *h2       = (xHttpProtoH2 *)conn->proto.state;
+    sd->closed       = 1;
+    xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
+    /* A reset discards DATA before this pass checks sibling writers. */
+    h2->buffered -= xIOBufferLen(&sd->stream_buf);
+    xIOBufferReset(&sd->stream_buf);
     h2->has_closed_streams = 1;
   }
   return 0;
@@ -175,16 +209,44 @@ static void h2_close_streams(struct xHttpConn_ *conn) {
     xHttpStreamNotifyClose(sd->stream);
 }
 
+static int h2_writable(struct xHttpStream_ *stream) {
+  struct xHttpConn_ *conn = stream->conn;
+  xHttpProtoH2      *h2   = (xHttpProtoH2 *)conn->proto.state;
+  return !h2->blocked && xIOBufferLen(&conn->write_buf) < XHTTP_WRITE_HIGH_WATER &&
+         xIOBufferLen(stream->writer.pending) < XHTTP_WRITE_HIGH_WATER &&
+         h2->buffered < H2_SEND_WINDOW;
+}
+
+static int h2_send_frames(struct xHttpConn_ *conn) {
+  xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
+  if (h2->blocked) {
+    h2->blocked = 0;
+    --conn->waiting_writers;
+  }
+  for (;;) {
+    if (nghttp2_session_send(h2->session) != 0) return -1;
+    int full = xIOBufferLen(&conn->write_buf) >= XHTTP_WRITE_HIGH_WATER;
+    xHttpConnTryFlush(conn);
+    if (conn->write_failed) return -1;
+    if (!full || !nghttp2_session_want_write(h2->session)) return 0;
+    if (conn->writing) {
+      /* Socket readiness must resume nghttp2's partially serialized frame
+       * even when no application writer is waiting (e.g. a one-shot reply). */
+      h2->blocked = 1;
+      ++conn->waiting_writers;
+      return 0;
+    }
+  }
+}
+
 static int h2_flush_frames(struct xHttpConn_ *conn) {
   xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
   do {
-    if (nghttp2_session_send(h2->session) != 0) return -1;
-    xHttpConnTryFlush(conn);
-    if (conn->write_failed) return -1;
+    if (h2_send_frames(conn) < 0) return -1;
     /* Sending DATA can free stream capacity after WINDOW_UPDATE, even
      * when the socket has never blocked. Finish nghttp2's send first. */
     int notified = 0;
-    if (conn->waiting_writers && xIOBufferLen(&conn->write_buf) < XHTTP_WRITE_HIGH_WATER) {
+    if (conn->waiting_writers && !h2->blocked) {
       for (xH2StreamData *sd = h2->streams; sd; sd = sd->next) {
         if (!sd->closed) notified |= xHttpStreamNotifyWritable(sd->stream);
         if (conn->closed) return 0;
@@ -206,14 +268,15 @@ static int h2_flush_frames(struct xHttpConn_ *conn) {
         continue;
       }
       *link = sd->next;
+      --h2->active_requests;
       xHttpStreamNotifyClose(sd->stream);
       h2_free_stream(sd);
       if (conn->closed) return 0;
     }
     h2->tail = link;
     /* An on_close callback can queue another response. */
-  } while (nghttp2_session_want_write(h2->session));
-  if (conn->server->draining && !h2->streams) {
+  } while (!h2->blocked && nghttp2_session_want_write(h2->session));
+  if (conn->server->draining && !h2->streams && !h2->blocked) {
     /* The last DATA frame may still be waiting for a writable socket. */
     conn->keep_alive = 0;
     if (xIOBufferEmpty(&conn->write_buf)) xHttpConnClose(conn);
@@ -296,8 +359,9 @@ static ssize_t h2_streaming_read_callback(nghttp2_session *session, int32_t stre
                                           nghttp2_data_source *source, void *user_data) {
   (void)session;
   (void)stream_id;
-  (void)user_data;
-  xH2StreamData *sd = (xH2StreamData *)source->ptr;
+  struct xHttpConn_ *conn = (struct xHttpConn_ *)user_data;
+  xHttpProtoH2      *h2   = (xHttpProtoH2 *)conn->proto.state;
+  xH2StreamData     *sd   = (xH2StreamData *)source->ptr;
 
   size_t avail = xIOBufferLen(&sd->stream_buf);
   if (avail == 0) {
@@ -310,6 +374,7 @@ static ssize_t h2_streaming_read_callback(nghttp2_session *session, int32_t stre
 
   size_t to_copy = avail < length ? avail : length;
   xIOBufferRead(&sd->stream_buf, buf, to_copy);
+  h2->buffered -= to_copy;
 
   if (sd->stream->writer.sent && xIOBufferEmpty(&sd->stream_buf)) {
     *data_flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -318,14 +383,22 @@ static ssize_t h2_streaming_read_callback(nghttp2_session *session, int32_t stre
   return (ssize_t)to_copy;
 }
 
+static int h2_queue_body(xHttpProtoH2 *h2, xH2StreamData *sd, const char *body, size_t len) {
+  if (!len) return 0;
+  if (!body || len > SIZE_MAX - h2->buffered) return -1;
+  size_t before = xIOBufferLen(&sd->stream_buf);
+  xErrno rc     = xIOBufferAppend(&sd->stream_buf, body, len);
+  h2->buffered += xIOBufferLen(&sd->stream_buf) - before;
+  return rc == xErrno_Ok ? 0 : -1;
+}
+
 static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHttpHeader_ *headers,
                             const char *body, size_t body_len) {
   int32_t id = h2_stream_id(stream);
   if (id < 0) return -1;
   xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
   xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, id);
-  if (!sd) return -1;
-  if (body_len && xIOBufferAppend(&sd->stream_buf, body, body_len) != xErrno_Ok) return -1;
+  if (!sd || h2_queue_body(h2, sd, body, body_len) < 0) return -1;
 
   /* Publish the known size of a one-shot reply, including when an upload
    * is still open. A streaming writer has no final size yet. */
@@ -401,8 +474,7 @@ static int h2_write_data(struct xHttpStream_ *stream, const char *data, size_t l
 
   xHttpProtoH2  *h2 = (xHttpProtoH2 *)stream->conn->proto.state;
   xH2StreamData *sd = (xH2StreamData *)nghttp2_session_get_stream_user_data(h2->session, id);
-  if (!sd) return -1;
-  if (len && xIOBufferAppend(&sd->stream_buf, data, len) != xErrno_Ok) return -1;
+  if (!sd || h2_queue_body(h2, sd, data, len) < 0) return -1;
   nghttp2_session_resume_data(h2->session, id);
   return 0;
 }
@@ -462,7 +534,7 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   }
 
   nghttp2_settings_entry settings[] = {
-    {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100},
+    {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, H2_REQUESTS},
   };
   rv = nghttp2_submit_settings(h2->session, NGHTTP2_FLAG_NONE, settings, 1);
   if (rv != 0) {
@@ -484,6 +556,7 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   conn->proto.close_streams = h2_close_streams;
   conn->proto.shutdown      = h2_shutdown;
   conn->proto.flush_frames  = h2_flush_frames;
+  conn->proto.writable      = h2_writable;
   conn->proto.destroy       = h2_destroy;
   conn->proto.version       = xHttpVersion_H2;
   conn->proto.send_response = h2_send_response;

@@ -20,9 +20,8 @@
 
 #include <xpp/arc.h>
 #include <xpp/promise.h>
+#include <xpp/sync/wait_queue.h>
 #include <xpp/sys/internal.h>
-
-#include <x/base/list.h>
 
 namespace xpp {
 namespace sync {
@@ -30,34 +29,29 @@ namespace sync {
 namespace _ {
 
 struct CancellationState {
-  CancellationState() {
-    xListInit(&waiting);
-  }
-
   sys::_::Mutex        mutex;
   sys::_::Atomic<bool> cancelled{false};
-  xList                waiting;
+  WaitQueue<Waiter>    waiting;
 };
 
-struct CancellationNode final : xpp::_::PromiseNode<void>, xList {
+struct CancellationNode final : xpp::_::PromiseNode<void>, Waiter {
   explicit CancellationNode(const Arc<CancellationState> &state) : state(state) {}
 
   ~CancellationNode() override {
-    sys::_::Lock lock(state->mutex);
-    if (waker) xListDel(this);
+    Option<PromiseWaker> old;
+    sys::_::Lock         lock(state->mutex);
+    old = state->waiting.take(*this);
   }
 
   Option<Void> poll(const PromiseContext &cx) override {
-    sys::_::Lock lock(state->mutex);
+    Option<PromiseWaker> old;
+    sys::_::Lock         lock(state->mutex);
     if (state->cancelled.load(std::memory_order_relaxed)) return Void{};
-    const auto &wake = cx.waker();
-    if (!waker) xListAddTail(&state->waiting, this);
-    waker = wake;
+    old = state->waiting.register_or_update(*this, cx.waker());
     return none;
   }
 
   Arc<CancellationState> state;
-  Option<PromiseWaker>   waker; // present exactly while linked
 };
 
 } // namespace _
@@ -83,17 +77,17 @@ public:
    * either observes the flag on its next poll or is woken by this call.
    */
   void cancel() const {
-    sys::_::Lock lock(m_state->mutex);
-    if (m_state->cancelled.load(std::memory_order_relaxed)) return;
-    m_state->cancelled.store(true, std::memory_order_release);
-    // New polls now see the flag. Detach before waking so that dropping
-    // any of the other waiters concurrently is safe.
-    while (!xListEmpty(&m_state->waiting)) {
-      auto *node = static_cast<_::CancellationNode *>(m_state->waiting.next);
-      xListDel(node);
-      auto wake = node->waker.take();
-      lock.unlock();
-      wake.unwrap().wake();
+    // Releasing a waker can drop the caller's token or another waiter.
+    auto         state = m_state;
+    sys::_::Lock lock(state->mutex);
+    if (state->cancelled.load(std::memory_order_relaxed)) return;
+    state->cancelled.store(true, std::memory_order_release);
+    while (auto *node = state->waiting.front()) {
+      {
+        auto wake = state->waiting.take(*node);
+        lock.unlock();
+        wake.unwrap().wake();
+      }
       lock.lock();
     }
   }

@@ -35,6 +35,7 @@
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise_node.h>
+#include <xpp/promise_relay.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
 #include <xpp/vec.h>
@@ -61,6 +62,69 @@ template <size_t... Indices> struct MakeIndexSequence<0, Indices...> {
   using Type = IndexSequence<Indices...>;
 };
 
+// Split a large set of sleeping children without charging work credits
+// for empty polls. A real wake can coalesce with the request to run the
+// next slice. Remember it separately so a ready prefix is revisited,
+// while an entirely idle set stops after one sweep.
+struct ScanCursor {
+  size_t    next = 0;
+  WaitRelay relay;
+  bool      drivable = false;
+};
+
+class BranchScan {
+public:
+  BranchScan(ScanCursor &cursor, const PromiseContext &cx, size_t width)
+      : start(cursor.next), m_cursor(cursor), m_cx(cx), m_large(width > kSlice),
+        m_route(cx, cursor.relay, m_large) {
+    cursor.next = 0;
+    if (!start) cursor.drivable = false;
+    if (m_large && cursor.relay.wake) {
+      if (!start) cursor.relay.destination().notified.store(false, std::memory_order_relaxed);
+      (void)cx.waker();
+    }
+  }
+
+  bool allow(size_t i) {
+    if (m_scanned < kSlice && m_cx.remaining_budget()) {
+      ++m_scanned;
+      return true;
+    }
+    m_cursor.next = i;
+    m_route.detach();
+    m_cx.reschedule();
+    return false;
+  }
+
+  // For a small set, only actual work exhaustion can have split a scan.
+  // A single fresh pass avoids allocating a second waker on this path.
+  bool pending(bool drivable = false) {
+    remember(drivable);
+    auto &relay = m_cursor.relay;
+    if (start && (!m_large ||
+                  (relay.wake && relay.destination().notified.load(std::memory_order_acquire)))) {
+      m_route.detach();
+      m_cx.reschedule();
+      return true;
+    }
+    return m_cursor.drivable;
+  }
+
+  void remember(bool drivable) {
+    m_cursor.drivable = m_cursor.drivable || drivable;
+  }
+
+  const size_t start;
+
+private:
+  static constexpr unsigned kSlice = 128;
+  ScanCursor               &m_cursor;
+  const PromiseContext     &m_cx;
+  bool                      m_large;
+  WaitRelay::Scope          m_route;
+  unsigned                  m_scanned = 0;
+};
+
 /* ── AllTuplePromiseNode<Ts...> ───────────────────────────────────── */
 /*
  * Heterogeneous all. Stores one PromiseNode per input type. Polls all
@@ -84,24 +148,34 @@ private:
   std::tuple<_::OwnPromiseNode<Ts>...>              m_children;
   std::tuple<Option<typename FixVoid<Ts>::Type>...> m_results;
   size_t                                            m_remaining = N;
+  ScanCursor                                        m_cursor;
 
   template <size_t... Is>
   Option<ResultType> poll_all(const PromiseContext &cx, IndexSequence<Is...>) {
     // List initialization sequences the polls in argument order in C++11.
-    static_cast<void>(std::initializer_list<int>{(poll_one<Is>(cx), 0)...});
-    if (m_remaining != 0) return none;
+    BranchScan scan(m_cursor, cx, N);
+    bool       more = true;
+    static_cast<void>(std::initializer_list<int>{(more = more && poll_one<Is>(cx, scan), 0)...});
+    if (m_remaining != 0) {
+      if (more) scan.pending();
+      return none;
+    }
     // Option<T&>::unwrap() preserves the reference even on an rvalue Option.
     return Option<ResultType>(ResultType(std::move(std::get<Is>(m_results)).unwrap()...));
   }
 
-  template <size_t I> void poll_one(const PromiseContext &w) {
-    if (!std::get<I>(m_results).is_some()) {
+  template <size_t I> bool poll_one(const PromiseContext &w, BranchScan &scan) {
+    if (I >= scan.start && !std::get<I>(m_results).is_some()) {
+      if (!scan.allow(I)) return false;
+      unsigned before = w.remaining_budget();
       auto r = std::get<I>(m_children)->poll(w);
       if (r.is_some()) {
+        w.completed(before);
         std::get<I>(m_results) = std::move(r);
         m_remaining--;
       }
     }
+    return true;
   }
 };
 
@@ -119,15 +193,20 @@ public:
   }
 
   Option<Void> poll(const PromiseContext &cx) override {
-    for (size_t i = 0; i < N; i++) {
+    BranchScan scan(m_cursor, cx, N);
+    for (size_t i = scan.start; i < N; i++) {
       if (!m_done[i]) {
+        if (!scan.allow(i)) return none;
+        unsigned before = cx.remaining_budget();
         if (m_children[i]->poll(cx).is_some()) {
+          cx.completed(before);
           m_done[i] = true;
           m_remaining--;
         }
       }
     }
     if (m_remaining == 0) return Option<Void>(Void{});
+    scan.pending();
     return none;
   }
 
@@ -135,6 +214,7 @@ private:
   OwnPromiseNode<void> m_children[N];
   bool                 m_done[N];
   size_t               m_remaining;
+  ScanCursor           m_cursor;
 };
 
 // A blocking waiter can drive a race if any pending branch can make
@@ -168,6 +248,16 @@ public:
     return none;
   }
 
+  None pending(BranchScan &scan) {
+    m_outer = m_outer || !scan.pending(!m_all_undriven);
+    return none;
+  }
+
+  None paused(BranchScan &scan) {
+    scan.remember(!m_all_undriven);
+    return none;
+  }
+
 private:
   const PromiseContext &m_cx;
   bool                  m_outer;
@@ -191,21 +281,35 @@ public:
   }
 
   Option<ValueType> poll(const PromiseContext &cx) override {
+    return poll_ordered(cx, [](size_t) {});
+  }
+
+protected:
+  // select() chooses the next input lazily. Keep the same budget, loop
+  // checks and release-before-continuation ordering for both operations.
+  template <class Order> Option<ValueType> poll_ordered(const PromiseContext &cx, Order order) {
     RacePoll race(cx);
-    for (size_t i = 0; i < N; i++) {
+    BranchScan scan(m_cursor, cx, N);
+    for (size_t i = scan.start; i < N; i++) {
+      if (!scan.allow(i)) return race.paused(scan);
+      order(i);
+      unsigned before = cx.remaining_budget();
       auto r = race.poll(m_children[i]);
       if (r.is_some()) {
+        cx.completed(before);
         for (size_t j = 0; j < N; ++j) {
           if (j != i) m_children[j].reset();
         }
         return r;
       }
     }
-    return race.pending();
+    return race.pending(scan);
   }
 
-private:
   OwnPromiseNode<T> m_children[N];
+
+private:
+  ScanCursor m_cursor;
 };
 
 template <class T>
@@ -217,6 +321,7 @@ public:
       : m_ms(ms), m_operation(_extract_node(std::move(operation), "timeout() on empty promise")) {}
 
   Option<Option<Value>> poll(const PromiseContext &cx) override {
+    if (!cx.has_budget()) return none;
     RacePoll race(cx);
     auto     result = race.poll(m_operation);
     if (result) {
@@ -246,9 +351,12 @@ public:
   Option<Void> poll(const PromiseContext &cx) override {
     // Bound each turn even when the peer has pipelined many ready frames.
     for (unsigned i = 0; i < 64; ++i) {
+      if (!cx.has_budget()) return none;
+      unsigned before = cx.remaining_budget();
       if (!m_child) m_child = _extract_node(m_fn(), "repeat_while() received an empty promise");
       auto more = m_child->poll(cx);
       if (!more) return none;
+      cx.completed(before);
       m_child.reset();
       if (!more.unwrap()) return Void{};
     }
@@ -338,8 +446,11 @@ public:
     // revisit them sooner, but grow a large window geometrically to avoid
     // rescanning its entire pending prefix for every few new items.
     const size_t budget = m_active.empty() ? 32 : std::max<size_t>(4, m_active.len() / 2);
-    size_t       i      = 0;
+    BranchScan   scan(m_cursor, cx, m_limit);
+    size_t       i = scan.start;
     while (i < m_active.len() || (i < m_limit && m_next != m_end)) {
+      if (!scan.allow(i)) return progress.paused(scan);
+      unsigned before = cx.remaining_budget();
       if (i == m_active.len()) {
         // Count admissions across polls, including unrelated wakes.
         if (m_started >= budget) {
@@ -352,7 +463,7 @@ public:
           m_refill = BatchRefill::post(loop);
         }
         if (m_refill) {
-          if (!progress.poll(m_refill)) return progress.pending();
+          if (!progress.poll(m_refill)) return progress.pending(scan);
           m_refill.reset();
         }
         m_active.push(
@@ -365,6 +476,7 @@ public:
         ++i;
         continue;
       }
+      cx.completed(before);
       m_active.swap_remove(i);
       if (Step::failed(result.unwrap())) {
         m_refill.reset();
@@ -373,7 +485,7 @@ public:
       }
     }
 
-    if (m_active.len()) return progress.pending();
+    if (m_active.len()) return progress.pending(scan);
     return Step::done();
   }
 
@@ -382,6 +494,7 @@ private:
   Iterator             m_end;
   size_t               m_limit;
   size_t               m_started = 0;
+  ScanCursor           m_cursor;
   Func                 m_fn;
   OwnPromiseNode<void> m_refill;
   // A child may borrow the callable. Destroy all children before it.

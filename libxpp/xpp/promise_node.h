@@ -117,13 +117,13 @@ template <class U> struct ReducePromise<Promise<U>> {
  *
  * @par Thread safety
  *
- * - `poll()` is called from the WaitScope thread (the thread that owns
- *   the event loop).  It is not thread-safe — do not call `poll()` from
- *   multiple threads simultaneously.
- * - However, the *resolution* of the underlying operation may happen on
- *   a different thread (e.g., a thread-pool worker calling
- *   `PromiseResolver::resolve()`).  That path is thread-safe: it uses
- *   `AtomicPromiseWaker` + `std::atomic` to coordinate with `poll()`.
+ * - Only one caller may poll a node at a time. After a pending poll,
+ *   Runtime::spawn may resume or destroy the node on another worker.
+ *   Executor::spawn pins the pending chain to its chosen loop.
+ * - A resolver can publish from a different thread, including while the
+ *   caller is polling. Synchronize the result before notifying the waker.
+ *   PromiseResolver uses `AtomicPromiseWaker` and atomic state for this
+ *   handoff.
  *
  * @par The void specialization
  *

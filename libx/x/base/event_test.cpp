@@ -490,6 +490,18 @@ TEST(EventWake, NullArg) {
 /* An idle loop (no sources, no timers): X_RUN_WAIT must block until a
  * post from another thread arrives — and must not spin meanwhile. */
 TEST(EventRunWait, BlocksOnIdleLoopUntilPost) {
+  auto cpu_millis = []() -> long long {
+#ifdef _WIN32
+    FILETIME create, exit, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &create, &exit, &kernel, &user)) return -1;
+    auto ticks = [](FILETIME time) {
+      return (static_cast<unsigned long long>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) / 10000;
+#else
+    return static_cast<long long>(clock()) * 1000 / CLOCKS_PER_SEC;
+#endif
+  };
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);
   xEventLoopEnter(loop);
@@ -500,12 +512,14 @@ TEST(EventRunWait, BlocksOnIdleLoopUntilPost) {
     xEventLoopPost(loop, [](void *a) { static_cast<std::atomic<bool> *>(a)->store(true); }, &ran);
   });
 
-  auto    start = std::chrono::steady_clock::now();
-  clock_t cpu0  = clock();
+  auto start = std::chrono::steady_clock::now();
+  auto cpu0  = cpu_millis();
+  EXPECT_GE(cpu0, 0);
   while (!ran.load())
     xEventLoopRun(loop, X_RUN_WAIT);
   auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
-  long cpu_ms  = static_cast<long>((clock() - cpu0) * 1000 / CLOCKS_PER_SEC);
+  auto cpu_ms  = cpu_millis() - cpu0;
+  EXPECT_GE(cpu_ms, 0);
 
   EXPECT_GE(elapsed, 80);
   EXPECT_LT(elapsed, 2000);

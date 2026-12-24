@@ -52,7 +52,7 @@ struct EventSource final : xpp::_::StreamSource<http::Result<Event>> {
       if (size > 4096) size = 4096;
       size_t consumed;
       auto   decoded = decoder.push(chunk.as_span().subspan(offset, size), consumed);
-      budget.consumed();
+      budget.consumed(cx);
       offset += consumed;
       if (offset == chunk.size()) chunk = Bytes();
       if (!decoded) return fail(std::move(decoded).unwrap_err());

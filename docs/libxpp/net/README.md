@@ -69,17 +69,23 @@ Use [exact transfers](../io/utils.md#exact-transfers) for a fixed-size frame. A 
 
 ## Scheduling and ownership
 
-Each connection, listener and readiness registration belongs to one loop. A synchronous caller drives that loop with `.await()` inside a `WaitScope`. A task returns a promise or uses `co_await` in C++20. The [runtime](../promise/executor.md) can run independent loops on multiple threads.
+A listener and its readiness registration belong to the loop that created them. Keep accepting on that loop. Hand off an accepted `TcpStream` or a bound `UdpSocket` by moving it into a [runtime task](../promise/executor.md#choose-a-submission-api). A task returns a promise or uses `co_await` in C++20. A synchronous caller drives its loop with `.await()` inside a `WaitScope`.
 
 | Operation | How it progresses |
 | --- | --- |
-| TCP and UDP reads and writes | Try the nonblocking operation. On `EAGAIN`, wait through `AsyncFd` and retry on the owner loop. |
+| Plain TCP and UDP transfers | Try the nonblocking operation on the current worker. On `EAGAIN`, the owner loop monitors readiness and wakes the task for a retry on any worker. |
 | TCP connect | `xTcpConnectManaged` owns the request through resolution, connection and the optional TLS handshake. |
 | TCP accept | One waiting promise receives the next connection. Destroying the listener cancels that wait. |
 | DNS | `LookupHostAdapter` submits a managed DNS request. Completion or cancellation releases the request. |
-| TLS | Supply a `TlsContext` to `connect()`. The connector and transport retain the underlying TLS context. |
+| TLS | The owner loop drives the TLS engine, including retries that need readiness in the opposite direction. |
 
-Explicit close settles pending transfers with `EBADF` and readiness waits with `Ok`. Destroying the owning loop cancels outstanding operations with `xpp::TaskCancelled`. Starting a second wait in the same direction or using an open socket on another loop raises `std::logic_error` when awaited.
+### Ownership and migration
+
+Each socket keeps a single registration on its original loop. It can have one pending reader and one pending writer. A readiness wait occupies the same slot as a transfer. Starting another operation in that direction raises `std::logic_error` when polled. Keep buffers alive until completion or cancellation. A task can resume on another worker without moving the registration.
+
+Keep the owner loop running while other threads use the socket. On the owner's own thread, enter the original loop before starting I/O. An [`AsyncFd`](../io/async_fd.md) registered directly by application code also requires its original loop.
+
+Explicit close settles pending transfers with `EBADF` and readiness waits with `Ok`. The owner loop releases the descriptor after any active syscall returns. The closing task's `join()` includes that release. A standalone loop processes a remote close the next time it runs or when it is destroyed. Keep driving that loop while awaiting the join, even after the task's Runtime has shut down. Destroying the owner loop cancels outstanding operations with `xpp::TaskCancelled`.
 
 ## Modules
 
@@ -95,11 +101,11 @@ Explicit close settles pending transfers with `EBADF` and readiness waits with `
 | -------- | ---------- | ------------ |
 | Async model | Poll-based Promise + `.await()` | `async fn` + `.await` |
 | TCP connect | `Promise<io::Result<TcpStream>>` | `Future<Result<TcpStream>>` |
-| Readiness | `Promise<io::Result<void>>` via `AsyncFd` | `mio` (edge-triggered) |
+| Readiness | `Promise<io::Result<void>>` via the socket's owner loop | `mio` (edge-triggered) |
 | Fast path | Immediate transfer, then readiness on `EAGAIN` | `read` + EAGAIN → readiness |
 | TLS | `Option<const TlsContext&>` to `connect()` | `TlsConnector::connect()` |
 | DNS | `lookup_host()` → `Promise<io::Result<Vec<SocketAddr>>>` | `lookup_host()` → `Future<impl Iterator>` |
 | UDP | `recv_from` → `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | `recv_from` → `Future<Result<(usize, SocketAddr)>>` |
 | Bind | Async (`Promise<io::Result<T>>`, DNS for hostnames) | Async (`ToSocketAddrs` may resolve) |
 | Error type | `io::Error` (4 bytes, niche-optimized) | `std::io::Error` (heap-allocated) |
-| Threading | One owner thread per loop | Multi-threaded runtime |
+| Threading | Migratable tasks and one owner per registration | Multi-threaded runtime |

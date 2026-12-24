@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Body` is a move-only [asynchronous reader](../io/). It can hold an empty body, a single byte buffer or the receiving end of a channel. The examples use `#include <xpp/http/body.h>` and `#include <xpp/spawn.h>`.
+`xpp::http::Body` is a move-only [asynchronous reader](../io/). It can hold an empty body, a single byte buffer or the receiving end of a channel. The examples use `#include <xpp/http/body.h>` and `#include <xpp/task.h>`.
 
 ## Kinds
 
@@ -90,19 +90,19 @@ For a body created with `from_channel`, the reader skips empty chunks. The optio
 
 ## Streaming response bodies
 
-Each implementation of `make_stream()` returns the same reader. The capacity of one makes the second send wait until the consumer frees a slot. `send` returns a promise, so the producer must drive it. Closing the channel lets the reader observe EOF after the last chunk.
+Pass `request.scope()` to `make_stream` in the [route handler](server.md#streaming-responses). The server can send chunks while the producer is still running. The capacity of one makes the second send wait until the consumer frees a slot. `send` returns a promise, so the producer must drive it. Closing the channel lets the reader observe EOF after the last chunk.
 
 ### C++11 with `.then()`
 
 ```cpp
-xpp::http::Body make_stream() {
+xpp::http::Body make_stream(xpp::task::Scope group) {
     auto channel = xpp::sync::mpsc::channel<xpp::Bytes>(1);
     auto tx = std::move(channel.first);
-    xpp::spawn([tx]() mutable {
+    group.spawn_local([tx]() mutable {
         return tx.send(xpp::Bytes::from("part1"))
             .then([tx]() mutable { return tx.send(xpp::Bytes::from("-part2")); })
             .then([tx]() mutable { tx.close(); });
-    });
+    }).detach();
     return xpp::http::Body::from_channel(std::move(channel.second));
 }
 ```
@@ -110,20 +110,20 @@ xpp::http::Body make_stream() {
 ### C++20 with `co_await`
 
 ```cpp
-xpp::http::Body make_stream() {
+xpp::http::Body make_stream(xpp::task::Scope group) {
     auto channel = xpp::sync::mpsc::channel<xpp::Bytes>(1);
-    xpp::spawn([tx = std::move(channel.first)]() mutable -> xpp::Promise<void> {
+    group.spawn_local([tx = std::move(channel.first)]() mutable -> xpp::Promise<void> {
         co_await tx.send(xpp::Bytes::from("part1"));
         co_await tx.send(xpp::Bytes::from("-part2"));
         tx.close();
-    });
+    }).detach();
     return xpp::http::Body::from_channel(std::move(channel.second));
 }
 ```
 
 The server reads only as far as the response writer permits. A slow downstream peer can pause the writer, which eventually fills a bounded producer channel. When forwarding a client response directly, dropping that body also cancels an unfinished upstream transfer. See [streaming responses](server.md#streaming-responses) for framing and failure behavior.
 
-Pass the coroutine lambda itself to `spawn`. The task then owns its captures through suspension. A named coroutine taking the sender by value also keeps it in the frame. See [Coroutine lifetimes](../promise/coroutine.md).
+Pass the coroutine lambda itself to `group.spawn_local`. The producer belongs to the request even after `detach()`. The task then owns its captures through suspension. A named coroutine taking the sender by value also keeps it in the frame. See [Coroutine lifetimes](../promise/coroutine.md).
 
 ## Related
 

@@ -50,12 +50,16 @@ public:
       return;
     }
     // A raw C run or runtime worker has no synchronous C++ caller.
+    log_exception("callback", std::current_exception());
+  }
+
+  static void log_exception(const char *source, const std::exception_ptr &failure) {
     try {
-      throw;
+      std::rethrow_exception(failure);
     } catch (const std::exception &error) {
-      xLog(false, "Unhandled xpp callback exception: %s", error.what());
+      xLog(false, "Unhandled xpp %s exception: %s", source, error.what());
     } catch (...) {
-      xLog(false, "Unhandled xpp callback exception");
+      xLog(false, "Unhandled xpp %s exception", source);
     }
   }
 

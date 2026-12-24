@@ -212,6 +212,7 @@ xHttpMuxHandle
 xHttpMuxResolve
 xHttpProtoH1Init
 xHttpProtoH2Init
+xHttpServerAcceptFd
 xHttpServerCreate
 xHttpServerDestroy
 xHttpServerListen
@@ -220,6 +221,7 @@ xHttpServerListenOn
 xHttpServerListenTls
 xHttpServerPort
 xHttpServerSetMaxHeaderSize
+xHttpServerSetTls
 xHttpServerShutdown
 xHttpServerShutdownAll
 xHttpServerSupportsHttp3
@@ -429,6 +431,22 @@ xRingBufferWritable
 xRingBufferWrite
 xRingBufferWriteFd
 xRingBufferWriteIov
+xRunnableAbort
+xRunnableRelease
+xRunnableRetain
+xRunnableWake
+xSchedulerAttach
+xSchedulerCreate
+xSchedulerDetach
+xSchedulerDrain
+xSchedulerInstall
+xSchedulerReady
+xSchedulerRelay
+xSchedulerRelease
+xSchedulerRetain
+xSchedulerRunOne
+xSchedulerStop
+xSchedulerSubmit
 xSctpTransportCloseStream
 xSctpTransportCreate
 xSctpTransportDestroy
@@ -553,8 +571,10 @@ xTcpConnectCancel
 xTcpConnectManaged
 xTcpConnectStart
 xTcpListenerCreate
+xTcpListenerCreateFd
 xTcpListenerDestroy
 xTcpListenerSetCallback
+xTcpListenerSetFdCallback
 xTcpListenerSocket
 xThreadCreate
 xThreadJoin
@@ -674,3 +694,4 @@ xWsConnDestroy
 xTransportPlainInit
 xTransportTlsClientInit
 xTransportTlsServerInit
+xTransportWant

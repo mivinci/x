@@ -143,11 +143,11 @@ XCAPI_INLINE(bool) xListEmpty(xList *head) {
  * @param member The name of the xList member inside the struct.
  */
 /* typeof is GCC-specific; use std::remove_reference for MSVC C++ compatibility */
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && defined(__cplusplus)
 #include <type_traits>
 #define xListTypeof(expr) typename std::remove_reference<decltype(expr)>::type
 #else
-#define xListTypeof(expr) typeof(expr)
+#define xListTypeof(expr) __typeof__(expr)
 #endif
 
 #define xListForEachEntry(pos, head, member)                                                      \

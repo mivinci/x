@@ -61,6 +61,7 @@ XDEF_STRUCT(xTlsMbedTLS_) {
   mbedtls_ssl_context ssl;
   int                 fd;
   xTlsCtx             tls_ctx;
+  int                 wait_direction; /**< Last TLS wait direction (Done when not waiting). */
 };
 
 static int mbed_send_cb(void *ctx, const unsigned char *buf, size_t len) {
@@ -96,14 +97,19 @@ static int mbed_recv_cb(void *ctx, unsigned char *buf, size_t len) {
  */
 
 static ssize_t mbed_read(void *ctx, void *buf, size_t len) {
-  xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)ctx;
-  int           n = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
+  xTlsMbedTLS_ *t   = (xTlsMbedTLS_ *)ctx;
+  t->wait_direction = xTransportResult_Done;
+  int n             = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
   if (n > 0) return (ssize_t)n;
 
   switch (n) {
   case MBEDTLS_ERR_SSL_WANT_READ:
+    t->wait_direction = xTransportResult_WantRead;
+    errno             = EAGAIN;
+    return -1;
   case MBEDTLS_ERR_SSL_WANT_WRITE:
-    errno = EAGAIN;
+    t->wait_direction = xTransportResult_WantWrite;
+    errno             = EAGAIN;
     return -1;
   case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
   case 0:
@@ -117,6 +123,7 @@ static ssize_t mbed_read(void *ctx, void *buf, size_t len) {
 static ssize_t mbed_writev(void *ctx, const struct iovec *iov, int iovcnt) {
   xTlsMbedTLS_ *t     = (xTlsMbedTLS_ *)ctx;
   ssize_t       total = 0;
+  t->wait_direction   = xTransportResult_Done;
 
   for (int i = 0; i < iovcnt; i++) {
     if (iov[i].iov_len == 0) continue;
@@ -130,6 +137,8 @@ static ssize_t mbed_writev(void *ctx, const struct iovec *iov, int iovcnt) {
 
     if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
       if (total > 0) break;
+      t->wait_direction =
+        n == MBEDTLS_ERR_SSL_WANT_READ ? xTransportResult_WantRead : xTransportResult_WantWrite;
       errno = EAGAIN;
       return -1;
     }
@@ -139,6 +148,11 @@ static ssize_t mbed_writev(void *ctx, const struct iovec *iov, int iovcnt) {
   }
 
   return total;
+}
+
+int xTransportWant(const xTransport *transport) {
+  if (!transport || transport->read != mbed_read || !transport->ctx) return xTransportResult_Done;
+  return ((const xTlsMbedTLS_ *)transport->ctx)->wait_direction;
 }
 
 static int mbed_handshake(void *ctx) {
@@ -220,7 +234,8 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   }
 
   /* Set custom I/O callbacks using the raw fd */
-  t->tls_ctx = xTlsCtxRetain(tls_ctx);
+  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
+  t->wait_direction = xTransportResult_Done;
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
 
   transport->read      = mbed_read;
@@ -265,7 +280,8 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   }
 
   /* Set custom I/O callbacks */
-  t->tls_ctx = xTlsCtxRetain(tls_ctx);
+  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
+  t->wait_direction = xTransportResult_Done;
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
 
   /* Fill transport vtable */

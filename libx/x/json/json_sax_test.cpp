@@ -19,9 +19,9 @@
 struct SaxEvent {
   enum Type { kNull, kBool, kInt, kDouble, kString, kKey,
               kArrayBegin, kArrayEnd, kObjectBegin, kObjectEnd } type;
-  int bool_val = 0;
-  int64_t int_val = 0;
-  double double_val = 0.0;
+  int         bool_val;
+  int64_t     int_val;
+  double      double_val;
   std::string str;
 };
 

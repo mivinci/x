@@ -10,14 +10,17 @@
 
 #include <atomic>
 #include <exception>
+#include <new>
 #include <thread>
 
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/sys/internal.h>
+#include <xpp/vec.h>
 
 #include <x/base/list.h>
 #include <x/base/mpsc.h>
+#include <x/base/scheduler.h>
 
 namespace xpp {
 
@@ -51,6 +54,37 @@ struct LoopTask : xList {
 
 class LoopState;
 using LoopRef = Arc<LoopState>;
+
+// Admission and final teardown are separate. Tasks that were already
+// accepted can still enqueue wakes and owner-thread cleanup while closing.
+struct RuntimeState {
+  explicit RuntimeState(bool pooled = true) : scheduler(pooled ? xSchedulerCreate() : nullptr) {
+    if (pooled && !scheduler) throw std::bad_alloc();
+    xListInit(&tasks);
+    xListInit(&cancelling);
+  }
+
+  ~RuntimeState() {
+    xSchedulerRelease(scheduler);
+  }
+
+  void request_stop(uint64_t grace_ms = 0);
+  void release_worker_use();
+
+  const xScheduler  scheduler;
+  sys::_::Mutex     gate;
+  std::atomic<bool> closed{false};
+  bool              aborting = false;
+  uint64_t          abort_at = UINT64_MAX;
+  xList             tasks;
+  xList             cancelling;
+  // Admission holds one use until stop is issued. Every accepted body
+  // holds another. A join can also wait for a reactor outside this pool.
+  std::atomic<size_t>     worker_uses{1};
+  Vec<ArcWeak<LoopState>> workers;
+};
+
+using RuntimeRef = Arc<RuntimeState>;
 
 class LoopState {
 public:
@@ -86,6 +120,39 @@ public:
   bool stopping() const {
     return m_stopping.load(std::memory_order_acquire);
   }
+
+  bool closed() const {
+    return stopping() ||
+           (m_runtime && m_runtime.as_deref()->closed.load(std::memory_order_acquire));
+  }
+
+  void attach(const RuntimeRef &runtime) {
+    if (runtime->scheduler) {
+      xErrno rc = xSchedulerAttach(runtime->scheduler, m_loop, &m_worker);
+      if (rc == xErrno_NoMemory) throw std::bad_alloc();
+      if (rc != xErrno_Ok) throw ExecutorClosed();
+    }
+    m_runtime = runtime;
+  }
+
+  Option<RuntimeRef> runtime() const {
+    return m_runtime;
+  }
+
+  bool shared() const {
+    return m_worker != nullptr;
+  }
+
+  // A worker can spend a full dispatch batch while shared work is ready.
+  // Use a single blocking step when idle, including loops with no handles.
+  void run_worker() {
+    while (!stopping())
+      xEventLoopRun(m_loop, m_worker && xSchedulerReady(m_worker) ? X_RUN_NOWAIT : X_RUN_WAIT);
+  }
+
+  // One budget per claimed task, including immediate re-polls. A nested
+  // event-loop run saves and restores the enclosing turn's counter.
+  unsigned remaining = 0;
 
   void track(LoopTask *task) {
     xListAddTail(&m_tasks, task);
@@ -133,7 +200,27 @@ public:
 private:
   static bool ready(void *arg) {
     auto &state = **static_cast<LoopRef *>(arg);
-    return !state.stopping() && !xMpscEmpty(&state.m_head);
+    return !state.stopping() &&
+           (!xMpscEmpty(&state.m_head) || (state.m_worker && xSchedulerReady(state.m_worker)));
+  }
+
+  // A pinned producer waiting for its own child can otherwise claim it
+  // immediately, before its siblings have had a turn to feed idle peers.
+  // Only a new child earns another pinned turn. Nested runs count too.
+  void submitted_child(RuntimeState *pool) {
+    if (is_current_loop() && m_runtime.as_deref() == pool && pool->workers.len() > 1 &&
+        m_pinned_turns < 8)
+      m_prefer_shared = false;
+  }
+
+  int run_shared(int budget) {
+    unsigned previous = remaining;
+    remaining         = 128;
+    m_pinned_turns    = 0;
+    m_prefer_shared   = false;
+    int used          = xSchedulerRunOne(m_worker, budget);
+    remaining         = previous;
+    return used;
   }
 
   static int run(void *arg, int budget) {
@@ -141,10 +228,30 @@ private:
     XPP_ASSERT(state.is_owner(), "running a scheduler on another thread");
     int count = 0;
     while (count < budget && !state.stopping()) {
+      bool shared_first = state.m_worker && state.m_prefer_shared;
+      if (shared_first) {
+        int used = state.run_shared(budget - count);
+        if (used) {
+          count += used;
+          continue;
+        }
+        state.m_prefer_shared = true;
+      }
       auto *task = static_cast<ReadyTask *>(xMpscPop(&state.m_head, &state.m_tail));
-      if (!task) break;
-      task->dispatch(task, false);
-      ++count;
+      if (task) {
+        if (state.m_worker) {
+          ++state.m_pinned_turns;
+          state.m_prefer_shared = true;
+          xSchedulerRelay(state.m_worker);
+        }
+        task->dispatch(task, false);
+        ++count;
+      } else {
+        if (!state.m_worker || shared_first) break;
+        int used = state.run_shared(budget - count);
+        if (!used) break;
+        count += used;
+      }
     }
     return count;
   }
@@ -171,6 +278,11 @@ private:
     delete ref;
   }
 
+  friend class TaskState;
+  Option<RuntimeRef>    m_runtime;
+  xSchedulerWorker      m_worker        = nullptr;
+  unsigned              m_pinned_turns  = 0;
+  bool                  m_prefer_shared = false;
   xEventLoop            m_loop;
   const std::thread::id m_owner;
   sys::_::Mutex         m_gate;
@@ -179,6 +291,14 @@ private:
   xMpsc                *m_tail = nullptr;
   xList                 m_tasks;
 };
+
+inline void RuntimeState::release_worker_use() {
+  if (worker_uses.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+  for (const auto &worker : workers) {
+    auto loop = worker.upgrade();
+    if (loop) loop.as_deref()->request_stop();
+  }
+}
 
 } // namespace _
 } // namespace xpp

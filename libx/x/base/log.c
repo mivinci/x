@@ -25,7 +25,7 @@ XDEF_STRUCT(xLogCtx) {
   char         bt[XLOG_BT_SIZE];
 };
 
-#ifdef _WIN32
+#ifdef _MSC_VER
 static __declspec(thread) xLogCtx tl_ctx;
 static __declspec(thread) bool    tl_in_fatal = false;
 #else

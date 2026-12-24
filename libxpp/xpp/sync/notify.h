@@ -102,7 +102,11 @@ template <class T, class Check> Promise<T> wait_for(Check check) {
   struct Node final : xpp::_::PromiseNode<T> {
     explicit Node(Check &&fn) : check(std::move(fn)) {}
     Option<typename FixVoid<T>::Type> poll(const PromiseContext &cx) override {
-      return check(listener, cx);
+      if (!cx.has_budget()) return none;
+      unsigned before = cx.remaining_budget();
+      auto     result = check(listener, cx);
+      if (result) cx.completed(before);
+      return result;
     }
     Check              check;
     WaitList::Listener listener;

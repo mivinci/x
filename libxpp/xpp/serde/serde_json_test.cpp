@@ -32,7 +32,7 @@ namespace {
 
 struct Person {
   xpp::String name;
-  int32_t     age = 0;
+  int32_t     age;
 };
 
 } // namespace

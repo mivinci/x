@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -337,12 +338,7 @@ xHttpServer xHttpServerCreate(const xHttpServerConf *conf) {
   struct xHttpServer_ *s = (struct xHttpServer_ *)calloc(1, sizeof(*s));
   if (!s) return NULL;
 
-  s->loop            = loop;
-  s->tls_listen_sock = NULL;
-  s->tls_listen_fd   = -1;
-  s->tls_ctx         = NULL;
-  s->conns           = NULL;
-  s->ws_conns        = NULL;
+  s->loop = loop;
 
   /* Apply configuration */
   if (conf) {
@@ -386,7 +382,8 @@ xErrno xHttpServerListenOn(xHttpServer server, xTcpListener listener) {
   return rc;
 }
 
-static uint16_t listener_port(int fd) {
+static uint16_t listener_port(xTcpListener listener) {
+  int fd = xSocketFd(xTcpListenerSocket(listener));
   if (fd < 0) return 0;
   struct sockaddr_in addr;
   socklen_t          len = sizeof(addr);
@@ -397,13 +394,12 @@ static uint16_t listener_port(int fd) {
 uint16_t xHttpServerPort(xHttpServer server) {
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
   if (!s) return 0;
-  return listener_port(s->listener ? xSocketFd(xTcpListenerSocket(s->listener)) : s->tls_listen_fd);
+  return listener_port(s->listener ? s->listener : s->tls_listener);
 }
 
 static void stop_https(struct xHttpServer_ *s) {
-  xSocketDestroy(s->tls_listen_sock);
-  s->tls_listen_sock = NULL;
-  s->tls_listen_fd   = -1;
+  xTcpListenerDestroy(s->tls_listener);
+  s->tls_listener = NULL;
 }
 
 static void server_stop_listening(struct xHttpServer_ *s) {
@@ -476,6 +472,12 @@ void xHttpConnAttach(struct xHttpServer_ *s, struct xHttpConn_ *conn) {
   conn->keep_alive = 1;
   xIOBufferInit(&conn->read_buf);
   xIOBufferInit(&conn->write_buf);
+  if (conn->sock && conn->transport.handshake) {
+    /* TLS writes buffer slices as separate records. Let the short final
+     * record through even while earlier records await acknowledgement. */
+    int enabled = 1;
+    setsockopt(xSocketFd(conn->sock), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+  }
   if (conn->sock && s->idle_timeout_ms > 0) xSocketSetTimeout(conn->sock, s->idle_timeout_ms, 0);
   conn->next = s->conns;
   if (s->conns) s->conns->prev = conn;
@@ -1466,7 +1468,7 @@ xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t por
   xErrno rc       = xHttpServerListenTls(server, host, port, &tcp);
   if (rc != xErrno_Ok) return rc;
   /* A separate plain HTTP listener, if present, owns xHttpServerPort(). */
-  uint16_t bound = listener_port(s->tls_listen_fd);
+  uint16_t bound = listener_port(s->tls_listener);
   rc = bound ? xHttpProtoH3Listen(s, host ? host : "0.0.0.0", bound, config) : xErrno_SysError;
   if (rc != xErrno_Ok) {
     stop_https(s);
@@ -1483,120 +1485,81 @@ xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t por
 #endif
 }
 
-#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
-static void on_tls_listen_event(xSocket sock, xEventMask mask, void *arg);
-#endif
-
-xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port,
-                            const xTlsConf *config) {
-  if (!server) return xErrno_InvalidArg;
-  if (!config) return xErrno_InvalidArg;
-  if (!config->cert || !config->key) return xErrno_InvalidArg;
-
+xErrno xHttpServerSetTls(xHttpServer server, const xTlsConf *config) {
+  if (!server || !config || !config->cert || !config->key) return xErrno_InvalidArg;
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  (void)host;
-  (void)port;
   return xErrno_NotSupported;
 #else
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
   if (s->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
-  if (s->tls_listen_sock || s->draining || s->destroying) return xErrno_InvalidState;
+  if (s->tls_ctx || s->draining || s->destroying) return xErrno_InvalidState;
 
   static const char *http_alpn[] = {"h2", "http/1.1", NULL};
   xTlsConf           tls_conf    = *config;
   if (!tls_conf.alpn) tls_conf.alpn = http_alpn;
-  xTlsCtx tls_ctx = xTlsCtxCreate(&tls_conf);
-  if (!tls_ctx) return xErrno_SysError;
-
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    xTlsCtxDestroy(tls_ctx);
-    return xErrno_SysError;
-  }
-
-  int optval = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
-
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port   = htons(port);
-
-  if (host) {
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-      close(fd);
-      xTlsCtxDestroy(tls_ctx);
-      return xErrno_InvalidArg;
-    }
-  } else {
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  }
-
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(fd);
-    xTlsCtxDestroy(tls_ctx);
-    return xErrno_SysError;
-  }
-
-  if (listen(fd, SOMAXCONN) < 0) {
-    close(fd);
-    xTlsCtxDestroy(tls_ctx);
-    return xErrno_SysError;
-  }
-
-  xSocket sock = xSocketCreateFromFd(fd, xEvent_Read, on_tls_listen_event, s);
-  if (!sock) {
-    close(fd);
-    xTlsCtxDestroy(tls_ctx);
-    return xErrno_SysError;
-  }
-
-  s->tls_listen_sock = sock;
-  s->tls_listen_fd   = fd;
-  s->tls_ctx         = tls_ctx;
-
-  return xErrno_Ok;
-#endif /* X_HAS_OPENSSL || X_HAS_MBEDTLS */
+  s->tls_ctx = xTlsCtxCreate(&tls_conf);
+  return s->tls_ctx ? xErrno_Ok : xErrno_SysError;
+#endif
 }
+
+xErrno xHttpServerAcceptFd(xHttpServer server, int fd) {
+  if (fd < 0) return xErrno_InvalidArg;
+  struct xHttpServer_ *s = (struct xHttpServer_ *)server;
+  if (!s || s->loop != xEventLoopCurrent() || s->draining || s->destroying) {
+    close(fd);
+    if (!s) return xErrno_InvalidArg;
+    return s->loop != xEventLoopCurrent() ? xErrno_InvalidContext : xErrno_InvalidState;
+  }
+
+  struct xHttpConn_ *conn = calloc(1, sizeof(*conn));
+  if (!conn) {
+    close(fd);
+    return xErrno_NoMemory;
+  }
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
-static void on_tls_listen_event(xSocket sock, xEventMask mask, void *arg) {
-  (void)sock;
-
-  if (!(mask & xEvent_Read)) return;
-
-  struct xHttpServer_ *s = (struct xHttpServer_ *)arg;
-  for (;;) {
-    struct sockaddr_in client_addr;
-    socklen_t          addr_len = sizeof(client_addr);
-    int client_fd = accept(s->tls_listen_fd, (struct sockaddr *)&client_addr, &addr_len);
-    if (client_fd < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-      if (errno == EMFILE || errno == ENFILE) {
-        xLog(false, "xhttp: TLS accept() failed: %s (fd exhaustion)", strerror(errno));
-        break;
-      }
-      break;
-    }
-
-    struct xHttpConn_ *conn = (struct xHttpConn_ *)calloc(1, sizeof(struct xHttpConn_));
-    if (!conn) {
-      close(client_fd);
-      continue;
-    }
-
-    xTransportTlsServerInit(&conn->transport, s->tls_ctx, client_fd);
-    if (conn->transport.read)
-      conn->sock =
-        xSocketCreateFromFd(client_fd, xEvent_Read | xEvent_LevelTriggered, on_conn_event, conn);
-    if (!conn->sock) {
-      if (conn->transport.destroy) conn->transport.destroy(conn->transport.ctx);
-      free(conn);
-      close(client_fd);
-      continue;
-    }
+  if (s->tls_ctx) {
     conn->tls_listener = 1;
-    xHttpConnAttach(s, conn);
+    xTransportTlsServerInit(&conn->transport, s->tls_ctx, fd);
+  } else
+#endif
+  {
+    conn->handshake_done = 1;
+    xTransportPlainInit(&conn->transport, fd);
   }
+  if (conn->transport.read)
+    conn->sock = xSocketCreateFromFd(fd, xEvent_Read | xEvent_LevelTriggered, on_conn_event, conn);
+  if (!conn->sock) {
+    if (conn->transport.destroy) conn->transport.destroy(conn->transport.ctx);
+    free(conn);
+    close(fd);
+    return xErrno_SysError;
+  }
+  xHttpConnAttach(s, conn);
+  return xErrno_Ok;
 }
-#endif /* X_HAS_OPENSSL || X_HAS_MBEDTLS */
+
+static void accept_https(xTcpListener listener, int fd, const struct sockaddr *addr, socklen_t len,
+                         void *arg) {
+  (void)listener;
+  (void)addr;
+  (void)len;
+  xHttpServerAcceptFd(arg, fd);
+}
+
+xErrno xHttpServerListenTls(xHttpServer server, const char *host, uint16_t port,
+                            const xTlsConf *config) {
+  xErrno rc = xHttpServerSetTls(server, config);
+  if (rc != xErrno_Ok) return rc;
+
+  struct xHttpServer_ *s    = (struct xHttpServer_ *)server;
+  xTcpListenerConf     conf = {0};
+  conf.backlog              = SOMAXCONN;
+  s->tls_listener           = xTcpListenerCreateFd(host, port, &conf, accept_https, s);
+  if (s->tls_listener) return xErrno_Ok;
+
+  rc = errno == EINVAL ? xErrno_InvalidArg : xErrno_SysError;
+  xTlsCtxDestroy(s->tls_ctx);
+  s->tls_ctx = NULL;
+  return rc;
+}

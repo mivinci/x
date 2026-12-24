@@ -129,7 +129,7 @@ static void task_finished(struct xTaskGroup_ *g) {
 
 /* ───────────────────── Worker ───────────────────── */
 
-#ifdef _WIN32
+#ifdef _MSC_VER
 static __declspec(thread) bool tl_task_worker;
 #else
 static __thread bool tl_task_worker;

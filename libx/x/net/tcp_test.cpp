@@ -7,7 +7,12 @@
  */
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -241,6 +246,34 @@ static int connect_loopback(uint16_t port) {
   return client;
 }
 
+template <size_t N> static void fill_backlog(xTcpListener listener, int (&clients)[N]) {
+  const auto port = listener_port(listener);
+  for (int &client : clients) {
+    client = connect_loopback(port);
+    ASSERT_GE(client, 0);
+  }
+#if defined(__APPLE__)
+  // A successful connect only establishes the client side. Check the
+  // listener's queue before asking one dispatch to drain the entire batch.
+  int queue = kqueue();
+  ASSERT_GE(queue, 0);
+  struct kevent change, ready;
+  EV_SET(&change, xSocketFd(xTcpListenerSocket(listener)), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+  const auto     deadline = std::chrono::steady_clock::now() + ms(1000);
+  const timespec timeout{1, 0};
+  int            events = kevent(queue, &change, 1, &ready, 1, &timeout);
+  while (events == 1 && !(ready.flags & EV_ERROR) && ready.data < static_cast<intptr_t>(N) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+    events = kevent(queue, nullptr, 0, &ready, 1, &timeout);
+  }
+  close(queue);
+  ASSERT_EQ(events, 1);
+  ASSERT_FALSE(ready.flags & EV_ERROR);
+  ASSERT_EQ(ready.data, static_cast<intptr_t>(N));
+#endif
+}
+
 TEST_F(TcpTest, AcceptCallbackCanCloseTheListener) {
   int  calls    = 0;
   auto accepted = [](xTcpListener listener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
@@ -266,12 +299,8 @@ TEST_F(TcpTest, AcceptDrainsQueuedConnectionsInOneIteration) {
   };
   auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accepted, &calls);
   ASSERT_NE(listener, nullptr);
-  const auto port = listener_port(listener);
-  int        clients[3];
-  for (int &client : clients) {
-    client = connect_loopback(port);
-    ASSERT_GE(client, 0);
-  }
+  int clients[3];
+  ASSERT_NO_FATAL_FAILURE(fill_backlog(listener, clients));
   xEventLoopRun(loop, X_RUN_WAIT);
   EXPECT_EQ(calls, 3);
   xTcpListenerDestroy(listener);
@@ -289,10 +318,7 @@ TEST_F(TcpTest, PausingInTheCallbackPreservesTheRemainingBacklog) {
   auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, pause, &first);
   ASSERT_NE(listener, nullptr);
   int clients[3];
-  for (int &client : clients) {
-    client = connect_loopback(listener_port(listener));
-    ASSERT_GE(client, 0);
-  }
+  ASSERT_NO_FATAL_FAILURE(fill_backlog(listener, clients));
   run_for(loop, 15);
   EXPECT_EQ(first, 1);
   int  rest   = 0;
@@ -306,6 +332,148 @@ TEST_F(TcpTest, PausingInTheCallbackPreservesTheRemainingBacklog) {
   xTcpListenerDestroy(listener);
   for (int client : clients)
     close(client);
+}
+
+TEST_F(TcpTest, AcceptedFdBelongsToTheDestinationLoopOnly) {
+  int  accepted_fd = -1;
+  auto accept_fd   = [](xTcpListener listener, int fd, const sockaddr *peer, socklen_t len,
+                      void *arg) {
+    *static_cast<int *>(arg) = fd;
+    int flags                = fcntl(fd, F_GETFD, 0);
+    EXPECT_GE(flags, 0);
+    EXPECT_NE(flags & FD_CLOEXEC, 0);
+    xTcpListenerDestroy(listener);
+    // The accepted fd is still open, but the source loop has no live handles.
+    EXPECT_EQ(xEventLoopRun(xEventLoopCurrent(), X_RUN_NOWAIT), 0);
+    ASSERT_NE(peer, nullptr);
+    ASSERT_EQ(len, sizeof(sockaddr_in));
+    EXPECT_EQ(peer->sa_family, AF_INET);
+    EXPECT_EQ(reinterpret_cast<const sockaddr_in *>(peer)->sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+  };
+  auto listener = xTcpListenerCreateFd("127.0.0.1", 0, nullptr, accept_fd, &accepted_fd);
+  ASSERT_NE(listener, nullptr);
+  int client = connect_loopback(listener_port(listener));
+  ASSERT_GE(client, 0);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_WAIT), 0);
+  if (accepted_fd < 0) xTcpListenerDestroy(listener);
+  ASSERT_GE(accepted_fd, 0);
+  EXPECT_EQ(send(client, "x", 1, 0), 1);
+
+  std::thread worker([accepted_fd]() {
+    auto target = xEventLoopCreate();
+    ASSERT_NE(target, nullptr);
+    xEventLoopEnter(target);
+    std::atomic<bool> received{false};
+    auto              on_read = [](xSocket sock, xEventMask, void *arg) {
+      char byte = 0;
+      EXPECT_EQ(recv(xSocketFd(sock), &byte, 1, 0), 1);
+      EXPECT_EQ(byte, 'x');
+      static_cast<std::atomic<bool> *>(arg)->store(true);
+    };
+    auto sock = xSocketCreateFromFd(accepted_fd, xEvent_Read, on_read, &received);
+    EXPECT_NE(sock, nullptr);
+    if (sock) {
+      EXPECT_NE(fcntl(accepted_fd, F_GETFL, 0) & O_NONBLOCK, 0);
+      run_until(target, received, 2000);
+      EXPECT_TRUE(received.load());
+      xSocketDestroy(sock);
+    } else {
+      close(accepted_fd);
+    }
+    xEventLoopLeave();
+    xEventLoopDestroy(target);
+  });
+  worker.join();
+  close(client);
+}
+
+TEST_F(TcpTest, FdCallbackPausesAndResumesTheRemainingBacklog) {
+  int  first = 0;
+  auto pause = [](xTcpListener listener, int fd, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    close(fd);
+    EXPECT_EQ(xTcpListenerSetFdCallback(listener, nullptr, nullptr), xErrno_Ok);
+  };
+  auto listener = xTcpListenerCreateFd("127.0.0.1", 0, nullptr, pause, &first);
+  ASSERT_NE(listener, nullptr);
+  int clients[3];
+  ASSERT_NO_FATAL_FAILURE(fill_backlog(listener, clients));
+  run_for(loop, 15);
+  EXPECT_EQ(first, 1);
+  EXPECT_EQ(xSocketMask(xTcpListenerSocket(listener)), 0);
+  int  rest   = 0;
+  auto resume = [](xTcpListener, int fd, const sockaddr *, socklen_t, void *arg) {
+    ++*static_cast<int *>(arg);
+    close(fd);
+  };
+  ASSERT_EQ(xTcpListenerSetFdCallback(listener, resume, &rest), xErrno_Ok);
+  run_for(loop, 15);
+  EXPECT_EQ(rest, 2);
+  xTcpListenerDestroy(listener);
+  for (int client : clients)
+    close(client);
+}
+
+TEST_F(TcpTest, PlainListenerSwitchesCallbacksWithinTheAcceptBatch) {
+  struct State {
+    xTcpListenerFunc   on_conn;
+    xTcpListenerFdFunc on_fd;
+    std::string        order;
+  } state{};
+  state.on_conn = [](xTcpListener listener, xTcpConn conn, const sockaddr *, socklen_t, void *arg) {
+    auto *s = static_cast<State *>(arg);
+    s->order += 'c';
+    xTcpConnClose(conn);
+    EXPECT_EQ(xTcpListenerSetFdCallback(listener, s->on_fd, s), xErrno_Ok);
+  };
+  state.on_fd = [](xTcpListener listener, int fd, const sockaddr *, socklen_t, void *arg) {
+    auto *s = static_cast<State *>(arg);
+    s->order += 'f';
+    close(fd);
+    EXPECT_EQ(xTcpListenerSetCallback(listener, s->on_conn, s), xErrno_Ok);
+  };
+  auto listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, state.on_conn, &state);
+  ASSERT_NE(listener, nullptr);
+  int clients[3];
+  ASSERT_NO_FATAL_FAILURE(fill_backlog(listener, clients));
+  xEventLoopRun(loop, X_RUN_WAIT);
+  EXPECT_EQ(state.order, "cfc");
+  xTcpListenerDestroy(listener);
+  for (int client : clients)
+    close(client);
+}
+
+TEST_F(TcpTest, NestedFdCallbackCanDestroyTheListener) {
+  int  calls = 0;
+  auto outer = [](xTcpListener listener, int fd, const sockaddr *, socklen_t, void *arg) {
+    close(fd);
+    auto inner = [](xTcpListener listener, int fd, const sockaddr *, socklen_t, void *arg) {
+      EXPECT_EQ(xEventLoopRunDepth(), 2u);
+      ++*static_cast<int *>(arg);
+      close(fd);
+      xTcpListenerDestroy(listener);
+      xEventLoopStop(xEventLoopCurrent());
+    };
+    // Rearming can deliver the next edge after a nonblocking poll. The
+    // nested run shares the outer watchdog and must dispatch the callback.
+    ASSERT_EQ(xTcpListenerSetCallback(listener, nullptr, nullptr), xErrno_Ok);
+    EXPECT_EQ(xSocketMask(xTcpListenerSocket(listener)), 0);
+    ASSERT_EQ(xTcpListenerSetFdCallback(listener, inner, arg), xErrno_Ok);
+    xEventLoopRun(xEventLoopCurrent(), X_RUN_DEFAULT);
+    EXPECT_EQ(*static_cast<int *>(arg), 1);
+  };
+  auto listener = xTcpListenerCreateFd("127.0.0.1", 0, nullptr, outer, &calls);
+  ASSERT_NE(listener, nullptr);
+  int first = connect_loopback(listener_port(listener));
+  ASSERT_GE(first, 0);
+  int second = connect_loopback(listener_port(listener));
+  ASSERT_GE(second, 0);
+  run_for(loop, 2000);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  if (!calls) xTcpListenerDestroy(listener);
+  EXPECT_EQ(calls, 1);
+  close(first);
+  close(second);
 }
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
@@ -335,6 +503,12 @@ TEST_F(TcpTest, TlsAcceptClosesPendingHandshakesButKeepsDeliveredConnection) {
   ASSERT_NE(listen_conf.tls_ctx, nullptr);
   ASSERT_NE(connect_conf.tls_ctx, nullptr);
 
+  auto reject_fd = [](xTcpListener, int fd, const sockaddr *, socklen_t, void *) {
+    close(fd);
+    ADD_FAILURE() << "TLS listener delivered a raw fd";
+  };
+  EXPECT_EQ(xTcpListenerCreateFd("127.0.0.1", 0, &listen_conf, reject_fd, nullptr), nullptr);
+  EXPECT_EQ(errno, EINVAL);
   LoopbackCtx ctx;
   auto accepted = [](xTcpListener listener, xTcpConn conn, const sockaddr *addr, socklen_t len,
                      void *arg) {
@@ -349,6 +523,8 @@ TEST_F(TcpTest, TlsAcceptClosesPendingHandshakesButKeepsDeliveredConnection) {
   ASSERT_GE(idle, 0);
   xEventLoopRun(loop, X_RUN_WAIT);
   EXPECT_FALSE(ctx.accept_done.load());
+  EXPECT_EQ(xTcpListenerSetFdCallback(listener, reject_fd, nullptr), xErrno_InvalidArg);
+  EXPECT_EQ(xTcpListenerSetFdCallback(listener, nullptr, nullptr), xErrno_InvalidArg);
 
   auto err = xTcpConnect("localhost", port, &connect_conf, loopback_connect_cb, &ctx);
   xTlsCtxDestroy(connect_conf.tls_ctx);
@@ -471,6 +647,22 @@ TEST_F(TcpTest, ListenerNullArgs) {
   EXPECT_EQ(xTcpListenerCreate("127.0.0.1", 0, nullptr, noop, nullptr), nullptr);
   EXPECT_EQ(xTcpListenerCreate("127.0.0.1", 0, nullptr, nullptr, nullptr), nullptr);
   xEventLoopEnter(loop);
+}
+
+TEST_F(TcpTest, FdListenerRejectsInvalidArgumentsAndWrongLoop) {
+  auto accept_fd = [](xTcpListener, int fd, const sockaddr *, socklen_t, void *) { close(fd); };
+  EXPECT_EQ(xTcpListenerCreateFd("127.0.0.1", 0, nullptr, nullptr, nullptr), nullptr);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(xTcpListenerSetFdCallback(nullptr, accept_fd, nullptr), xErrno_InvalidArg);
+  auto listener = xTcpListenerCreateFd("127.0.0.1", 0, nullptr, accept_fd, nullptr);
+  ASSERT_NE(listener, nullptr);
+  xEventLoopLeave();
+  EXPECT_EQ(xTcpListenerCreateFd("127.0.0.1", 0, nullptr, accept_fd, nullptr), nullptr);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(xTcpListenerSetFdCallback(listener, nullptr, nullptr), xErrno_InvalidContext);
+  xEventLoopEnter(loop);
+  EXPECT_EQ(xSocketMask(xTcpListenerSocket(listener)), xEvent_Read);
+  xTcpListenerDestroy(listener);
 }
 
 /* ═══════════════════════════════════════════════════════════════════

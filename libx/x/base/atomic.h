@@ -55,24 +55,84 @@
 #define xAtomicCasPtrWeak(p, e, d, o)   xAtomicCasWeak(p, e, d, o)
 #define xAtomicCasPtrStrong(p, e, d, o) xAtomicCasStrong(p, e, d, o)
 
-/* ──────────── MSVC: use Interlocked* + compiler barriers ──────────── */
+/* ──────────── MSVC: use Interlocked* + acquire loads ──────────── */
 
 #elif defined(_MSC_VER)
 
 #include <intrin.h>
+#include <stdint.h>
+#ifdef __cplusplus
+#include <string.h>
+#endif
 
 /*
- * MSVC Interlocked* functions provide full memory barriers (seq-cst).
- * On x86/x64 this is essentially free, so we accept the slight
- * over-fencing on relaxed/acquire/release orders.  This keeps the
- * implementation correct and Windows 7 compatible.
+ * Stores and read-modify-write operations use fully fenced Interlocked
+ * intrinsics. Load aligned words without writing back to a potentially
+ * read-only page. Volatile forces a fresh read on each spin iteration;
+ * the barrier also supplies acquire ordering with /volatile:iso.
  *
  * Pointers passed to these macros must point to naturally-aligned
  * LONG (32-bit) or __int64 (64-bit) values.
  */
 
-#define xAtomicLoad(p, o)            (*(p))
-#define xAtomicStore(p, v, o)        (*(p) = (v))
+static inline uint64_t _xAtomicLoadBits(const volatile void *p, size_t size) {
+#if defined(_M_IX86) || defined(_M_ARM)
+  if (size == 8) return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)p, 0, 0);
+#endif
+  uint64_t bits = size == 4 ? *(const volatile uint32_t *)p : *(const volatile uint64_t *)p;
+#if defined(_M_ARM64) || defined(_M_ARM)
+  __dmb(0xB); /* inner shareable */
+#else
+  _ReadWriteBarrier();
+#endif
+  return bits;
+}
+
+/* Reject unsupported widths at compile time instead of accessing adjacent fields. */
+#define _X_ATOMIC_SIZE(p) \
+  (sizeof(*(p)) + 0 * sizeof(char[(sizeof(*(p)) == 4 || sizeof(*(p)) == 8) ? 1 : -1]))
+
+/* Preserve the type of integer flags, uintptr_t and MPSC links on both
+ * Win32 and Win64. The controlling expression of _Generic is unevaluated. */
+#ifdef __cplusplus
+template <typename T> static inline T _xAtomicLoad(const volatile T *p) {
+  uint64_t bits = _xAtomicLoadBits(p, _X_ATOMIC_SIZE(p));
+  T        value;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+#define xAtomicLoad(p, o) _xAtomicLoad(p)
+#else
+#define _X_LOAD_BITS(p) _xAtomicLoadBits((p), _X_ATOMIC_SIZE(p))
+#define xAtomicLoad(p, o)                          \
+  _Generic(*(p),                                   \
+    int: (int)_X_LOAD_BITS(p),                     \
+    unsigned: (unsigned)_X_LOAD_BITS(p),           \
+    long: (long)_X_LOAD_BITS(p),                   \
+    unsigned long: (unsigned long)_X_LOAD_BITS(p), \
+    __int64: (__int64)_X_LOAD_BITS(p),             \
+    unsigned __int64: _X_LOAD_BITS(p),             \
+    default: (void *)(uintptr_t)_X_LOAD_BITS(p))
+#endif
+
+static inline void _xInterlockedStore(volatile void *p, uint64_t bits, size_t size) {
+  if (size == 4) {
+    _InterlockedExchange((volatile long *)p, (long)bits);
+    return;
+  }
+#ifdef _M_IX86
+  volatile __int64 *dst      = (volatile __int64 *)p;
+  __int64           expected = _InterlockedCompareExchange64(dst, 0, 0);
+  for (;;) {
+    __int64 old = _InterlockedCompareExchange64(dst, (__int64)bits, expected);
+    if (old == expected) return;
+    expected = old;
+  }
+#else
+  _InterlockedExchange64((volatile __int64 *)p, (__int64)bits);
+#endif
+}
+#define xAtomicStore(p, v, o)        _xInterlockedStore((p), (uint64_t)(v), _X_ATOMIC_SIZE(p))
 
 static inline long _xInterlockedXchg(volatile long *p, long v) {
   return _InterlockedExchange(p, v);

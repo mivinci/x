@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <future>
+#include <initializer_list>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -20,6 +21,8 @@
 #include <xpp/executor.h>
 #include <xpp/fiber.h>
 #include <xpp/own.h>
+#include <xpp/rc.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/timer.h>
 #include <xpp/vec.h>
 
@@ -82,10 +85,98 @@ TEST(ExecutorTest, CompletedLocalResultNeedsNoLoop) {
   Promise<int> result;
   {
     WaitScope scope(loop);
-    result = spawn([] { return 42; });
+    result = spawn([] { return 42; }).join();
     loop.run();
   }
   EXPECT_EQ(result.await(), 42);
+}
+
+struct LocalValue {
+  explicit LocalValue(std::atomic<unsigned> &destroyed)
+      : owner(std::this_thread::get_id()), destroyed(destroyed) {}
+  ~LocalValue() {
+    EXPECT_EQ(owner, std::this_thread::get_id());
+    ++destroyed;
+  }
+  std::thread::id        owner;
+  std::atomic<unsigned> &destroyed;
+};
+
+TEST(ExecutorTest, OnlyPinnedConsumersOnTheProducingLoopCanTakeLocalValues) {
+  Runtime runtime(1);
+  auto    owner = runtime.executor();
+  auto    job   = owner.spawn([] { return Option<Rc<int>>(Rc<int>::make(42)); });
+  owner.spawn([] {}).join().await();
+  ASSERT_TRUE(job.is_finished());
+  EXPECT_THROW(job.join().await(), std::logic_error);
+
+  auto take = [&] {
+    EXPECT_TRUE(owner.is_current());
+    return job.join().then([](Option<Rc<int>> result) { return *result.take(); });
+  };
+  // Even a single-worker pool treats an unpinned consumer as migratable.
+  EXPECT_THROW(runtime.spawn(take).join().await(), std::logic_error);
+  EXPECT_EQ(owner.spawn(take).join().await(), 42);
+  EXPECT_THROW(owner.spawn(take).join().await(), std::logic_error);
+}
+
+TEST(ExecutorTest, RemoteFinalCleanupAndAbandonmentReleaseLocalValuesOnTheOwner) {
+  std::atomic<unsigned> destroyed{0};
+  Runtime               runtime(2);
+  auto                  owner = runtime.executor();
+  auto                  peer  = runtime.executor();
+  for (bool abort : {false, true}) {
+    _::TaskCleanup cleanup;
+    auto           job = owner.spawn([&] {
+      cleanup.begin();
+      return Rc<LocalValue>::make(destroyed);
+    });
+    owner.spawn([] {}).join().await();
+    ASSERT_FALSE(job.is_finished());
+    if (abort)
+      job.abort();
+    else
+      job.detach();
+    peer.spawn([&] { cleanup.finish(); }).join().await();
+    owner.spawn([] {}).join().await();
+    if (abort) EXPECT_THROW(job.join().await(), TaskCancelled);
+    EXPECT_EQ(destroyed.load(), abort ? 2u : 1u);
+  }
+}
+
+TEST(ExecutorTest, OwnerExitInvalidatesUnreadLocalResultsBeforeLateCleanup) {
+  std::atomic<unsigned> destroyed{0};
+  Runtime               runtime(1);
+  auto                  owner = runtime.executor();
+  _::TaskCleanup        cleanup;
+  auto                  unfinished = owner.spawn([&] {
+    cleanup.begin();
+    return Rc<LocalValue>::make(destroyed);
+  });
+  auto                  unread     = owner.spawn([&] { return Rc<LocalValue>::make(destroyed); });
+  owner.spawn([] {}).join().await();
+  runtime.shutdown();
+  EXPECT_EQ(destroyed.load(), 2u);
+  EXPECT_THROW(unread.join().await(), TaskCancelled);
+  EXPECT_FALSE(unfinished.is_finished());
+  cleanup.finish();
+  EXPECT_THROW(unfinished.join().await(), TaskCancelled);
+  EXPECT_EQ(destroyed.load(), 2u);
+}
+
+TEST(ExecutorTest, DroppingALockResultOnAnotherThreadUnlocksOnTheOwner) {
+  sys::Mutex<int> mutex(7);
+  Runtime         runtime(1);
+  auto            owner = runtime.executor();
+  auto            guard = owner.spawn([&] { return mutex.lock(); });
+  owner.spawn([] {}).join().await();
+  EXPECT_FALSE(mutex.try_lock());
+  EXPECT_THROW(guard.join().await(), std::logic_error);
+  guard.detach();
+  owner.spawn([] {}).join().await();
+  auto acquired = mutex.try_lock();
+  ASSERT_TRUE(acquired);
+  EXPECT_EQ(*acquired.unwrap(), 7);
 }
 
 TEST(ExecutorTest, BoundChildrenPropagateThroughChainsAndReleaseLosingBranches) {
@@ -93,8 +184,8 @@ TEST(ExecutorTest, BoundChildrenPropagateThroughChainsAndReleaseLosingBranches) 
   Promise<int> chained, racing;
   {
     WaitScope scope(loop);
-    chained = spawn([] { return 41; }).then([](int n) { return n + 1; });
-    racing  = spawn([] { return 0; });
+    chained = spawn([] { return 41; }).join().then([](int n) { return n + 1; });
+    racing  = spawn([] { return 0; }).join();
   }
   EXPECT_THROW(chained.await(), BlockingAwaitError);
   ASSERT_TRUE(chained);
@@ -115,9 +206,9 @@ TEST(ExecutorTest, RaceOnlyNeedsOneRunnableBranch) {
   Promise<int> a, b, c;
   {
     WaitScope scope(first);
-    a = spawn([] { return 1; });
-    b = spawn([] { return 2; });
-    c = spawn([] { return 3; });
+    a = spawn([] { return 1; }).join();
+    b = spawn([] { return 2; }).join();
+    c = spawn([] { return 3; }).join();
   }
   WaitScope scope(second);
   auto      winner = race(std::move(a), after(0).then([] { return 42; }));
@@ -134,8 +225,8 @@ TEST(ExecutorTest, RacePreservesOtherRequiredChildrenAndRetryProgress) {
   Promise<int> required, optional;
   {
     WaitScope scope(first);
-    required = spawn([] { return 1; });
-    optional = spawn([] { return 2; });
+    required = spawn([] { return 1; }).join();
+    optional = spawn([] { return 2; }).join();
   }
   int       calls = 0;
   WaitScope scope(second);
@@ -154,11 +245,11 @@ TEST(ExecutorTest, TaskCanObserveAnotherLoopDrivenByTheSameThread) {
   Promise<int> result, observer;
   {
     WaitScope scope(first);
-    result = spawn([] { return 42; });
+    result = spawn([] { return 42; }).join();
   }
   {
     WaitScope scope(second);
-    observer = spawn(std::move(result));
+    observer = spawn_local([&] { return std::move(result); }).join();
     second.run(RunMode::NoWait);
   }
   {
@@ -307,7 +398,7 @@ TEST(ExecutorTest, LateCleanupCannotRecreateScheduler) {
   }
   EXPECT_TRUE(cleaned);
   EXPECT_EQ(EventLoop::current(), outer.handle());
-  EXPECT_EQ(spawn([] { return 7; }).await(), 7);
+  EXPECT_EQ(spawn([] { return 7; }).join().await(), 7);
 }
 
 TEST(ExecutorTest, AbortBeforeFirstPollAndAfterSuspension) {
@@ -321,7 +412,7 @@ TEST(ExecutorTest, AbortBeforeFirstPollAndAfterSuspension) {
   EXPECT_EQ(xEventLoopNextTimeout(loop.handle()), -1);
   auto         token   = Arc<int>::make(3);
   ArcWeak<int> watch   = Arc<int>::downgrade(token);
-  auto         pending = executor.spawn([token = std::move(token)] { return after(60000); });
+  auto         pending = executor.spawn([](Arc<int> &&) { return after(60000); }, std::move(token));
   loop.run(RunMode::NoWait);
   auto result = pending.join();
   pending.abort();
@@ -413,25 +504,51 @@ TEST(ExecutorTest, FailedResultMoveSettlesThePromise) {
   EXPECT_THROW(pending.first.await(), std::logic_error);
 }
 
-TEST(ExecutorTest, RemoteSubmissionAndNestedSpawnStayOnOwner) {
+TEST(ExecutorTest, RemoteSubmissionAndNestedLocalSpawnStayOnOwner) {
   Runtime    runtime(2);
   auto       a      = runtime.executor();
   auto       b      = runtime.executor();
   auto       first  = a.spawn([a] {
     EXPECT_TRUE(a.is_current());
-    return xpp::spawn([a] {
-      return after(1).then([a] {
-        EXPECT_TRUE(a.is_current());
-        return std::this_thread::get_id();
-      });
-    });
+    return xpp::spawn_local([a] {
+             return after(1).then([a] {
+               EXPECT_TRUE(a.is_current());
+               return std::this_thread::get_id();
+             });
+           })
+      .join();
   });
   auto       second = b.spawn([] { return std::this_thread::get_id(); });
   const auto owner  = first.join().await();
   EXPECT_NE(owner, second.join().await());
   EXPECT_NE(owner, std::this_thread::get_id());
-  EXPECT_EQ(owner, runtime.spawn([] { return std::this_thread::get_id(); }).join().await());
+  EXPECT_EQ(owner, a.spawn([] { return std::this_thread::get_id(); }).join().await());
   EXPECT_FALSE(a.is_current());
+}
+
+TEST(ExecutorTest, ExecutorSnapshotPreservesOrderAndRoundRobinAcrossThreads) {
+  Vec<Executor> handles;
+  {
+    Runtime runtime(2);
+    auto    first = runtime.executor();
+    handles       = runtime.executors();
+    ASSERT_EQ(handles.len(), 2u);
+    auto check = [&runtime](size_t index) {
+      auto snapshot = runtime.executors();
+      ASSERT_EQ(snapshot.len(), 2u);
+      EXPECT_TRUE(snapshot[index].is_current());
+      EXPECT_FALSE(snapshot[1 - index].is_current());
+    };
+    auto a = first.spawn(check, 0u);
+    auto b = runtime.executor().spawn(check, 1u);
+    a.join().await();
+    b.join().await();
+    EXPECT_TRUE(runtime.executor().spawn([&] { return handles[0].is_current(); }).join().await());
+  }
+  for (const auto &handle : handles) {
+    EXPECT_TRUE(handle.is_closed());
+    EXPECT_THROW(handle.spawn([] {}).join().await(), ExecutorClosed);
+  }
 }
 
 TEST(ExecutorTest, RemoteJoinWakesLoopAndPropagatesFailure) {

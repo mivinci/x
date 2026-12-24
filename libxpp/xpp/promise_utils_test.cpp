@@ -66,8 +66,8 @@ TEST(TryNextTest, LongSequenceYieldsAndSupportsMoveOnlyResults) {
     if (++calls == attempts) return xpp::resolve(Value(ok, Own<int>(new int(value))));
     return xpp::resolve(Value(err, calls));
   })();
-  auto      trial      = xpp::spawn(std::move(candidates));
-  auto      sibling    = xpp::spawn([&] { return calls; });
+  auto      trial      = xpp::spawn_local([&] { return std::move(candidates); }).join();
+  auto      sibling    = xpp::spawn_local([&] { return calls; }).join();
   int       seen       = sibling.await();
   EXPECT_GT(seen, 1);
   EXPECT_LT(seen, attempts);

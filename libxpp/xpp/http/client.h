@@ -765,7 +765,7 @@ inline int on_data_cb(const char *data, size_t len, void *arg) try {
   auto pending    = Arc<Paused>::make(Paused{adapter->client, adapter});
   auto token      = Arc<Paused>::downgrade(pending);
   adapter->paused = std::move(pending);
-  xpp::spawn(tx.send(std::move(failure.value)).then([token, tx] {
+  xpp::_::spawn_detached(tx.send(std::move(failure.value)).then([token, tx] {
     auto active = token.upgrade();
     if (auto *request = active.as_deref()) xHttpClientResume(request->client, request->arg);
   }));
@@ -931,7 +931,7 @@ inline Promise<http::Result<Response>> Client::send(Request req) {
                                              adapter->producer);
     adapter->upload = upload;
     conf.on_read    = _::on_read_cb;
-    xpp::spawn(io::_::operation<void, _::UploadDriver>(upload));
+    xpp::_::spawn_detached(io::_::operation<void, _::UploadDriver>(upload));
   } else if (!req_body.is_empty()) {
     adapter->req_body   = req_body.into_once_bytes();
     conf.on_read        = _::on_read_cb;

@@ -71,7 +71,7 @@ int main() {
     auto answer = xpp::spawn([] {
         return xpp::after(1).then([] { return 42; });
     });
-    int value = answer.await();
+    int value = answer.join().await();
     assert(value == 42);
 }
 ```
@@ -80,6 +80,6 @@ In C++20, use `co_await` to suspend a coroutine and give control back to its pol
 
 ## Wait on the owning loop
 
-Keep the owning `WaitScope` active while waiting for a local task, fiber or timer. If polling discovers a pending result that needs another loop on the calling thread, `.await()` throws `BlockingAwaitError` before sleeping. Keep a named promise to retry after re-entering its loop. A join that has already completed can be read outside that scope. A `Runtime` worker drives its own loop, so another thread can wait for its result without entering that loop.
+Keep the owning `WaitScope` active while waiting for a local task, fiber or timer. If polling discovers a pending result that needs another loop on the calling thread, `.await()` throws `BlockingAwaitError` before sleeping. Keep a named promise to retry after re-entering its loop. A completed join with a transferable result can be read outside that scope. [Thread-bound results](executor.md#thread-bound-results) require a pinned consumer on their owning loop. A `Runtime` worker drives its own loop, so another thread can wait for its result without entering that loop.
 
 A user-supplied `async<T>()` resolver can run anywhere. Its caller must arrange for the producer to make progress. A task waiting on its own join, for example, cannot complete. See [Executors and tasks](executor.md) and [C++20 coroutines](coroutine.md).

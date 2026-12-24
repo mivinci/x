@@ -254,7 +254,7 @@ TEST(PromiseCoroutineTest, BlockingWaitRejectedBeforeAndAfterSuspension) {
     co_return 42;
   };
   EXPECT_EQ(task().await(), 42);
-  EXPECT_EQ(spawn(task).await(), 42);
+  EXPECT_EQ(spawn_local(task).join().await(), 42);
 }
 
 TEST(PromiseCoroutineTest, CanCatchTaskAndCancellationAtCoAwait) {

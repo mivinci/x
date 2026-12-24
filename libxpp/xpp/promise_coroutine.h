@@ -172,11 +172,15 @@ public:
 
 private:
   bool poll(const PromiseContext &cx) override {
+    if (!cx.has_budget()) return false;
+    unsigned   before = cx.remaining_budget();
     const bool outer = cx.m_undriven;
     try {
       m_value = m_node->poll(cx);
+      if (m_value) cx.completed(before);
       return m_value.is_some();
     } catch (...) {
+      cx.completed(before);
       // A failed child has no further dependencies, even if a sibling
       // inside its all() had already returned pending.
       cx.m_undriven = outer;

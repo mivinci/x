@@ -63,7 +63,7 @@ template <class T> struct Inbox {
   xpp::_::StreamStep<Result<T>> next(const PromiseContext &cx, xpp::_::StreamBudget &budget) {
     reader = none;
     if (count) {
-      budget.consumed();
+      budget.consumed(cx);
       auto slot  = std::move(slots[head]);
       T    value = std::move(slot).unwrap();
       head       = (head + 1) % capacity;
@@ -72,7 +72,7 @@ template <class T> struct Inbox {
       return Option<Result<T>>(Result<T>(ok, std::move(value)));
     }
     if (failure) {
-      budget.consumed();
+      budget.consumed(cx);
       return Option<Result<T>>(Result<T>(err, failure.take().unwrap()));
     }
     if (done) return Option<Result<T>>(none);

@@ -301,7 +301,7 @@ TEST_F(IoAsyncFdTest, ForeignTaskCannotDrivePendingDescriptor) {
   {
     xpp::EventLoop other;
     xpp::WaitScope nested(other);
-    auto           task = xpp::spawn(std::move(pending));
+    auto           task = xpp::spawn_local([&] { return std::move(pending); }).join();
     other.run(xpp::RunMode::NoWait);
     // Complete the original I/O if a faulty implementation left it pending.
     ASSERT_EQ(::write(sv[1], "y", 1), 1);

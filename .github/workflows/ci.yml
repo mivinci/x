@@ -176,7 +176,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
-          cmake --build build --target xquic_test quic_async_test xpp_quic_echo \
+          cmake --build build --target xquic_test quic_async_test quic_migration_test xpp_quic_echo \
             xhttp_test http_http3_test xpp_http3 -j 3
           ctest --test-dir build -R 'quic|http_http3_test' --output-on-failure --no-tests=error --timeout 120
           build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
@@ -288,6 +288,26 @@ jobs:
             ./scripts/check-exports.sh "build-shared/${lib}.so" scripts/export-allowlist.txt || FAIL=1
           done
           exit $FAIL
+
+  xpp-check:
+    name: Task migration checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang-18 llvm-18-dev libclang-18-dev \
+            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev libcurl4-openssl-dev
+      - name: Check and build the runtime cases
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_STANDARD=20 -DX_TLS_BACKEND=openssl \
+            -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 -DXPP_BUILD_CHECK=ON -DXPP_CHECK_BUILD_TESTS=ON
+          cmake --build build --target xpp_check_runtime_test xpp_runtime -j 2
+          test "$(build/libxpp/xpp_runtime < README.md)" -eq "$(wc -l < README.md)"
+      - name: Check C++11 and C++20 submissions
+        run: ctest --test-dir build -L xpp-check --no-tests=error --output-on-failure
 
   # ── clang-tidy ────────────────────────────────────────────────────────
   # Lint test files using the .clang-tidy config. Currently enforces

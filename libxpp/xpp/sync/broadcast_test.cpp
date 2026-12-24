@@ -223,8 +223,8 @@ TEST(BroadcastTest, DropAndLagWakeAlreadyRegisteredReceivers) {
   xpp::WaitScope scope(loop);
   auto [tx, rx] = channel<int>(1);
   auto other    = tx.subscribe();
-  auto first    = xpp::spawn(rx.recv());
-  auto second   = xpp::spawn(other.recv());
+  auto first    = xpp::spawn_local([&] { return rx.recv(); }).join();
+  auto second   = xpp::spawn_local([&] { return other.recv(); }).join();
   loop.run(xpp::RunMode::NoWait);
   { auto dropped = std::move(other); }
   EXPECT_EQ(second.await().unwrap_err(), RecvError::Closed);
@@ -232,7 +232,7 @@ TEST(BroadcastTest, DropAndLagWakeAlreadyRegisteredReceivers) {
   ASSERT_TRUE(tx.try_send(2).is_ok());
   EXPECT_EQ(first.await().unwrap_err(), RecvError::Lagged);
   EXPECT_EQ(rx.try_recv().unwrap(), 2);
-  auto closing = xpp::spawn(rx.recv());
+  auto closing = xpp::spawn_local([&] { return rx.recv(); }).join();
   loop.run(xpp::RunMode::NoWait);
   tx.close();
   EXPECT_EQ(closing.await().unwrap_err(), RecvError::Closed);

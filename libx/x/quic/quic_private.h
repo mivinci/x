@@ -11,6 +11,7 @@
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 
+#include <x/base/atomic.h>
 #include <x/base/list.h>
 #include <x/base/map.h>
 #include <x/base/socket.h>

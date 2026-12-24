@@ -72,6 +72,8 @@ typedef void (*xQuicNotifyFunc)(void *arg, unsigned events);
  * certificate chain and key. All configuration is consumed synchronously.
  * Use and destroy all handles on this loop's thread. Loop teardown cancels
  * outstanding operations. Destroy each returned handle exactly once.
+ * Other threads may only sample xQuicConnBuffered(), xQuicStreamBuffered()
+ * and xQuicStreamAcked(), and must keep the handle alive during the call.
  */
 XCAPI(xErrno)   xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role,
                                   const xTlsConf *tls, const xQuicOptions *options,

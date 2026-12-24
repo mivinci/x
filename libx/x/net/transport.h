@@ -82,4 +82,18 @@ XDEF_STRUCT(xTransport) {
   void *ctx; /**< Opaque transport state (e.g. SSL*, fd wrapper) */
 };
 
+/**
+ * Return the actual readiness direction of the most recent read/writev attempt.
+ *
+ * Returns xTransportResult_WantRead or xTransportResult_WantWrite after an
+ * attempt that set errno to EAGAIN because the backend needs that direction,
+ * and xTransportResult_Done after a completed attempt, an unrelated error, or
+ * for a non-TLS transport. Plain transports and builds without a TLS backend
+ * still link to this function.
+ *
+ * Retry the same buffer and parameters when the reported direction becomes
+ * ready. The direction may be the opposite of the operation attempted.
+ */
+XCAPI(int) xTransportWant(const xTransport *transport);
+
 #endif /* XNET_TRANSPORT_H */

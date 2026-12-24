@@ -24,7 +24,7 @@
  * Thread safety:
  *   Same rules as the Unix implementation — fibers are per-thread.
  *   xFiberSwitch() must only switch between fibers on the same thread.
- *   The TLS slot (tl_fiber) is per-thread via __declspec(thread).
+ *   The TLS slot (tl_fiber) tracks the active fiber on each thread.
  *
  * API mapping:
  *   xFiberMain()       → ConvertThreadToFiber(NULL)
@@ -65,8 +65,13 @@ struct xFiber_ {
 
 /* ── Thread-local current fiber ─────────────────────────────────── */
 
+#ifdef _MSC_VER
 static __declspec(thread) struct xFiber_  tl_main_fiber;
 static __declspec(thread) struct xFiber_ *tl_fiber = NULL;
+#else
+static __thread struct xFiber_  tl_main_fiber;
+static __thread struct xFiber_ *tl_fiber = NULL;
+#endif
 
 /* ── Fiber trampoline ─────────────────────────────────────────────
  * Windows CreateFiberEx calls this directly with the LPVOID arg.

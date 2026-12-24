@@ -97,6 +97,20 @@ TEST(AsyncMutexTest, CrossExecutorUpdatesAndTimedOutWaitsReleaseTheSlot) {
   EXPECT_EQ(*count.lock().await(), 128);
 }
 
+TEST(AsyncMutexTest, WithLockAppliesOneUpdatePerCall) {
+  Runtime              runtime(4);
+  Mutex<int>           count(0);
+  Vec<JoinHandle<int>> jobs;
+  for (int i = 0; i < 512; ++i)
+    jobs.push(
+      runtime.spawn([count] { return count.with_lock([](int &value) { return ++value; }); }));
+  int sum = 0;
+  for (auto &job : jobs)
+    sum += job.join().await();
+  EXPECT_EQ(sum, 512 * 513 / 2);
+  EXPECT_EQ(*count.try_lock().unwrap(), 512);
+}
+
 #if XPP_HAS_COROUTINES
 TEST(AsyncMutexTest, CoroutineKeepsGuardOverSuspension) {
   EventLoop  loop;

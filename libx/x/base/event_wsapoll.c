@@ -19,9 +19,6 @@
 
 #include "event_private.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <mswsock.h>
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -34,12 +31,7 @@ static BOOL CALLBACK wsa_init_fn(PINIT_ONCE once, PVOID param, PVOID *ctx) {
   (void)param;
   (void)ctx;
   WSADATA d;
-  WSAStartup(MAKEWORD(2, 2), &d);
-  return TRUE;
-}
-
-static void wsa_ensure_init(void) {
-  InitOnceExecuteOnce(&wsa_init_once, wsa_init_fn, NULL, NULL);
+  return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 
 /* ───────────────────── Helpers ───────────────────── */
@@ -95,6 +87,9 @@ static int wake_socket_pair(SOCKET *rfd, SOCKET *wfd) {
 
   /* Set both ends non-blocking */
   if (set_nonblock(acceptor) != 0 || set_nonblock(conn) != 0) goto fail;
+  if (!SetHandleInformation((HANDLE)acceptor, HANDLE_FLAG_INHERIT, 0) ||
+      !SetHandleInformation((HANDLE)conn, HANDLE_FLAG_INHERIT, 0))
+    goto fail;
 
   closesocket(listener);
 
@@ -117,6 +112,7 @@ struct xEventLoopWSAPoll_ {
   /* Loopback socket pair for wake (replaces pipe on POSIX) */
   SOCKET wake_rfd;
   SOCKET wake_wfd;
+  xMutex wake_lock; /* serialize send with replacement of a failed pair */
 
   /* Parallel arrays: pollfds[i] corresponds to sources.items[i],
    * except pollfds[0] is always the wake socket. */
@@ -162,7 +158,7 @@ static int pfd_rebuild(struct xEventLoopWSAPoll_ *loop) {
 static xErrno wsapoll_init(struct xEventLoop_ *loop) {
   struct xEventLoopWSAPoll_ *wl = (struct xEventLoopWSAPoll_ *)loop;
 
-  wsa_ensure_init();
+  if (!InitOnceExecuteOnce(&wsa_init_once, wsa_init_fn, NULL, NULL)) return xErrno_SysError;
 
   loop->wake_event = NULL; /* not used by WSAPoll backend */
   loop->task_group = NULL;
@@ -174,20 +170,19 @@ static xErrno wsapoll_init(struct xEventLoop_ *loop) {
   xAtomicStore(&loop->wake_pending, 0, xAtomicRelaxed);
 
   loop->timer_heap = xHeapCreate(timer_cmp, timer_set_idx, 0);
-  if (!loop->timer_heap) goto fail;
-
-  if (wake_socket_pair(&wl->wake_rfd, &wl->wake_wfd) != 0) goto fail;
-
+  if (!loop->timer_heap) return xErrno_NoMemory;
+  if (wake_socket_pair(&wl->wake_rfd, &wl->wake_wfd) != 0) {
+    xHeapDestroy(loop->timer_heap);
+    return xErrno_SysError;
+  }
+  xMutexInit(&wl->wake_lock);
   return xErrno_Ok;
+}
 
-fail:
+static void close_wake_pair(struct xEventLoopWSAPoll_ *wl) {
   if (wl->wake_rfd != INVALID_SOCKET) closesocket(wl->wake_rfd);
   if (wl->wake_wfd != INVALID_SOCKET) closesocket(wl->wake_wfd);
-  source_array_free(&loop->sources);
-  if (loop->timer_heap) {
-    xHeapDestroy(loop->timer_heap);
-  }
-  return xErrno_SysError;
+  wl->wake_rfd = wl->wake_wfd = INVALID_SOCKET;
 }
 
 static void wsapoll_destroy(struct xEventLoop_ *loop) {
@@ -202,32 +197,72 @@ static void wsapoll_destroy(struct xEventLoop_ *loop) {
   loop_cleanup_done(loop);
   event_work_pool_destroy(loop);
 
-  closesocket(wl->wake_rfd);
-  closesocket(wl->wake_wfd);
+  close_wake_pair(wl);
+  xMutexDestroy(&wl->wake_lock);
 
   source_array_free(&loop->sources);
   free(wl->pollfds);
+}
+
+static void drain_wake(struct xEventLoopWSAPoll_ *wl, short revents) {
+  if (revents & POLLIN) {
+    char buf[64];
+    for (;;) {
+      int n = recv(wl->wake_rfd, buf, sizeof(buf), 0);
+      if (n > 0) continue;
+      int error = n == SOCKET_ERROR ? WSAGetLastError() : 0;
+      if (error == WSAEINTR) continue;
+      if (error != WSAEWOULDBLOCK) revents |= POLLERR;
+      break;
+    }
+  }
+  if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    xMutexLock(&wl->wake_lock);
+    close_wake_pair(wl);
+    xMutexUnlock(&wl->wake_lock);
+  }
+  loop_record_wake(&wl->base);
+}
+
+static void repair_wake_pair(struct xEventLoopWSAPoll_ *wl) {
+  /* Only the polling thread uses the reader. Keep connect/accept outside
+   * the lock since a publisher may be holding the scheduler lock. */
+  SOCKET writer;
+  if (wake_socket_pair(&wl->wake_rfd, &writer) != 0) return;
+  xMutexLock(&wl->wake_lock);
+  wl->wake_wfd = writer;
+  xMutexUnlock(&wl->wake_lock);
 }
 
 static int wsapoll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max_events,
                         int timeout_ms) {
   struct xEventLoopWSAPoll_ *wl = (struct xEventLoopWSAPoll_ *)loop;
 
+  if (wl->wake_rfd == INVALID_SOCKET) {
+    repair_wake_pair(wl);
+    /* A producer may have published while the writer was unavailable. */
+    if (xAtomicLoad(&loop->wake_pending, xAtomicAcquire)) {
+      loop_record_wake(loop);
+      timeout_ms = 0;
+    }
+  }
   if (pfd_rebuild(wl) != 0) return -1;
 
-  int n = WSAPoll(wl->pollfds, (ULONG)wl->pfd_len, timeout_ms);
-  if (n < 0) n = 0;
+  /* Under socket exhaustion, keep dispatching I/O and retry next turn.
+   * Bound the wait because a post cannot interrupt it until repair. */
+  ULONG first = wl->wake_rfd == INVALID_SOCKET;
+  if (first && timeout_ms != 0) timeout_ms = 1;
+  if (wl->pfd_len == first) {
+    if (timeout_ms) Sleep(1);
+    return 0;
+  }
+  int n = WSAPoll(wl->pollfds + first, (ULONG)wl->pfd_len - first, timeout_ms);
+  if (n <= 0) return n;
 
   int count = 0;
 
   /* Check wake socket (slot 0) */
-  if (wl->pollfds[0].revents & POLLIN) {
-    /* Drain the wake socket */
-    char buf[64];
-    while (recv(wl->wake_rfd, buf, sizeof(buf), 0) > 0)
-      ;
-    loop_record_wake(loop);
-  }
+  if (wl->pollfds[0].revents) drain_wake(wl, wl->pollfds[0].revents);
 
   /* Check sources (slots 1..sources.len) */
   for (size_t i = 0; i < loop->sources.len && count < max_events; i++) {
@@ -256,8 +291,21 @@ static int wsapoll_read_drained(int fd) {
 static void wsapoll_wake(struct xEventLoop_ *loop) {
   struct xEventLoopWSAPoll_ *wl = (struct xEventLoopWSAPoll_ *)loop;
 
-  char c = 1;
-  send(wl->wake_wfd, &c, 1, 0);
+  xMutexLock(&wl->wake_lock);
+  if (wl->wake_wfd != INVALID_SOCKET) {
+    char c = 1;
+    int  n;
+    do {
+      n = send(wl->wake_wfd, &c, 1, 0);
+    } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+    if (n != 1) {
+      /* The wake flag already covers other publishers. Closing the writer
+       * delivers EOF to the blocked reader even if no byte was queued. */
+      closesocket(wl->wake_wfd);
+      wl->wake_wfd = INVALID_SOCKET;
+    }
+  }
+  xMutexUnlock(&wl->wake_lock);
 }
 
 static int wsapoll_fd(struct xEventLoop_ *loop) {

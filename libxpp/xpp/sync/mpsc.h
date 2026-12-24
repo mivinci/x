@@ -357,6 +357,7 @@ public:
   }
 
   Option<ValueType> poll(const PromiseContext &cx) override {
+    if (!cx.has_budget()) return none;
     m_guard.acquire(m_chan->m_receiving);
     auto v = m_chan->try_pop();
     if (v.is_none() && !m_chan->drained()) {
@@ -371,6 +372,7 @@ public:
     }
     m_guard.release();
     m_chan.release();
+    if (v) cx.consume_budget();
     return Option<ValueType>(std::move(v));
   }
 
@@ -386,9 +388,12 @@ public:
       : m_value(std::move(value)), m_writer(std::move(chan)) {}
 
   Option<Void> poll(const PromiseContext &cx) override {
-    if (!m_writer.waiting && m_writer.chan->try_push(m_value)) return Void{};
-    if (!m_writer.ready(cx)) return none;
-    if (m_writer.granted) m_writer.chan->send_reserved(m_value);
+    if (!cx.has_budget()) return none;
+    if (m_writer.waiting || !m_writer.chan->try_push(m_value)) {
+      if (!m_writer.ready(cx)) return none;
+      if (m_writer.granted) m_writer.chan->send_reserved(m_value);
+    }
+    cx.consume_budget();
     return Void{};
   }
 
@@ -445,6 +450,7 @@ public:
   explicit ReservePromiseNode(Arc<Chan<T>> chan) : m_writer(std::move(chan)) {}
 
   Option<Reservation> poll(const PromiseContext &cx) override {
+    if (!cx.has_budget()) return none;
     auto &chan = m_writer.chan;
     if (m_writer.waiting || !chan->try_reserve()) {
       if (!m_writer.ready(cx)) return none;
@@ -454,6 +460,7 @@ public:
         return Reservation(err, ReserveError::Closed);
       }
     }
+    cx.consume_budget();
     return Reservation(ok, SendPermit<T>(std::move(chan)));
   }
 

@@ -179,7 +179,7 @@ TEST(ForEachConcurrentTest, DirectWaitDrivesLoopEvenWithContinuouslyReadyWork) {
   int       items[512] = {};
   int       count      = 0;
   int       when_ran   = -1;
-  auto      other      = spawn([&] { when_ran = count; });
+  auto      other      = spawn_local([&] { when_ran = count; }).join();
   for_each_concurrent(items, 8, [&](int) {
     ++count;
     return resolve();
@@ -249,7 +249,7 @@ TEST(ForEachConcurrentTest, SpawnedBatchesGiveTheCompletionQueueTimeToDrain) {
       return resolve();
     });
   };
-  spawn(all(batch(), batch(), batch(), batch())).await();
+  spawn_local([&] { return all(batch(), batch(), batch(), batch()); }).join().await();
   EXPECT_LE(queue.peak, 4u * 64);
   loop.run();
   EXPECT_EQ(queue.outstanding, 0u);
@@ -270,7 +270,7 @@ TEST(ForEachConcurrentTest, CancellationWhileRefillIsQueuedReleasesBorrowedInput
     const int dropped = calls;
     loop.run();
     EXPECT_EQ(calls, dropped);
-    waiting = spawn(for_each_concurrent(items, 8, visit));
+    waiting = spawn_local([&] { return for_each_concurrent(items, 8, visit); }).join();
     loop.run(RunMode::Wait);
     EXPECT_GT(calls, dropped);
     EXPECT_LT(calls, dropped + 256);
