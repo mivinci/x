@@ -176,7 +176,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
-          cmake --build build --target xquic_test quic_async_test xpp_quic_echo \
+          cmake --build build --target xquic_test quic_async_test quic_migration_test xpp_quic_echo \
             xhttp_test http_http3_test xpp_http3 -j 3
           ctest --test-dir build -R 'quic|http_http3_test' --output-on-failure --no-tests=error --timeout 120
           build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
