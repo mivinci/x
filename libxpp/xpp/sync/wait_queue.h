@@ -17,7 +17,7 @@
 #include <utility>
 
 #include <xpp/option.h>
-#include <xpp/promise_waker.h>
+#include <xpp/promise/waker.h>
 
 #include <x/base/list.h>
 

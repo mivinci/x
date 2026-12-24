@@ -10,9 +10,9 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/box.h>
-#include <xpp/spawn.h>
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/task/spawn.h>
 
 namespace xpp {
 namespace {

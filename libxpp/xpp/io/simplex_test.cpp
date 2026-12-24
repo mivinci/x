@@ -11,7 +11,7 @@
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 xpp::Promise<void> do_write_then_read() {
   auto [reader, writer] = xpp::io::simplex(256);

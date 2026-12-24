@@ -10,8 +10,8 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/own.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/rwlock.h>
 #include <xpp/vec.h>
 

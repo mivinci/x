@@ -17,7 +17,7 @@
 #include <xpp/http/version.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
-#include <xpp/promise_allocator.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/string.h>
 
 #include <x/http/client.h>

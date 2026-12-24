@@ -3,12 +3,12 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_coroutine_test.cpp — Tests for C++20 coroutine support.
+ * coroutine_test.cpp — Tests for C++20 coroutine support.
  *
  * Requires C++20 coroutine support.
  */
 
-#include "promise_coroutine.h"
+#include "coroutine.h"
 
 #include <stdexcept>
 #include <string>
@@ -16,10 +16,10 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/executor.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/promise_test_helper.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/promise/test_helper.h>
+#include <xpp/runtime.h>
 
 #include <x/base/event.h>
 

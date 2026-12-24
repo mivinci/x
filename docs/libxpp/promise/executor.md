@@ -4,6 +4,8 @@
 
 Include `<xpp/task.h>` for the runtime, task handles and [scopes](structured.md). The same factories work in C++11 and C++20, with fibers enabled or disabled.
 
+For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only need an executor, use `<xpp/runtime/executor.h>`. The original `<xpp/executor.h>` still provides both types.
+
 ## Start a runtime
 
 `xpp::Runtime runtime;` creates a loop on the calling thread. `runtime.block_on(fn, args...)` runs a root task there and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. A thrown exception reaches the caller.
@@ -32,7 +34,7 @@ Create a `WaitScope` on the thread that owns the loop. `Executor::current()` cap
 
 ```cpp
 #include <cassert>
-#include <xpp/executor.h>
+#include <xpp/runtime/executor.h>
 
 int main() {
     xpp::EventLoop loop;
@@ -64,7 +66,7 @@ When a worker submits a new shared task, an idle worker can take its first poll.
 ```cpp
 #include <cassert>
 #include <thread>
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 int main() {
     xpp::Runtime runtime(2);
@@ -131,8 +133,8 @@ In C++11 a functor can own its input with [`xpp::Own`](../smart-pointers/own.md)
 #include <cassert>
 #include <utility>
 
-#include <xpp/executor.h>
 #include <xpp/own.h>
+#include <xpp/runtime/executor.h>
 
 struct ReadLater {
     xpp::Own<int> input;
@@ -173,7 +175,8 @@ Here a zero-duration [timeout](timers.md#apply-a-timeout) polls the join once. T
 
 ```cpp
 #include <cassert>
-#include <xpp/task.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/task/spawn.h>
 
 int main() {
     xpp::EventLoop loop;

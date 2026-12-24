@@ -13,7 +13,7 @@ The checker finds these calls by name:
 | --- | --- |
 | `xpp::Runtime::spawn`, `xpp::Runtime::block_on`, `xpp::Executor::spawn` | factory and every submitted argument |
 | `xpp::spawn`, `xpp::task::spawn`, `xpp::task::Scope::spawn` | same, including calls outside a checked task |
-| `xpp::JoinSet::spawn`, `xpp::JoinSet::spawn_on(executor or runtime, fn, ...)` | factory and every submitted argument |
+| `xpp::task::JoinSet::spawn`, `xpp::task::JoinSet::spawn_on(executor or runtime, fn, ...)` | factory and every submitted argument |
 | `spawn_local` on a scope, a join set or the current loop inside a checked task | child factory, arguments and result |
 | `xpp::sync::Mutex<T>::condvar(predicate)` | predicate captures and body |
 
@@ -97,7 +97,7 @@ ctest --test-dir build -L xpp-check --output-on-failure
   | `xpp::Arc<std::atomic<T>>` | arithmetic `T`, `GlobalAllocator` |
   | `xpp::net::TcpStream`, `UdpSocket` | one `net::_::OwnedSocket` member, transferred by value |
   | `xpp::io::Result<void>`, `xpp::io::Result<size_t>` | result of readiness or byte transfer |
-  | `xpp::Option<T>`, `xpp::task::Local<T>`, `xpp::JoinSet<T>` | checked contents |
+  | `xpp::Option<T>`, `xpp::task::Local<T>`, `xpp::task::JoinSet<T>` | checked contents |
   | `xpp::task::Scope` | group membership checked on each operation |
   | `xpp::Void` | empty result |
 

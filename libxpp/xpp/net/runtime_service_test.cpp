@@ -12,10 +12,10 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/stream/receiver.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sync/notify.h>

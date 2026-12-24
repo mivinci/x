@@ -12,7 +12,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/http/client.h>
 #include <xpp/http/server.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
 #include <xpp/ws.h>
 

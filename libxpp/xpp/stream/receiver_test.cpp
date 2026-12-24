@@ -13,12 +13,12 @@
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/promise_context.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/promise/context.h>
 #include <xpp/stream.h>
 #include <xpp/sync/broadcast.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/task/spawn.h>
 
 namespace xpp {
 namespace {

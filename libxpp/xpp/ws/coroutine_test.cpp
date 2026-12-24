@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <xpp/http/test/server.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/ws.h>
 
 namespace xpp {

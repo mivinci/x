@@ -23,7 +23,7 @@
 #include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 

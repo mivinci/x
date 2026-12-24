@@ -63,7 +63,7 @@ A synchronous wait occupies its caller's stack. If a producer blocks there waiti
 
 ```cpp
 #include <cassert>
-#include <xpp/spawn.h>
+#include <xpp/task/spawn.h>
 
 int main() {
     xpp::EventLoop loop;

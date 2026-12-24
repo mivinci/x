@@ -18,8 +18,8 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise_allocator.h>
-#include <xpp/promise_context.h>
+#include <xpp/promise/allocator.h>
+#include <xpp/promise/context.h>
 #include <xpp/result.h>
 #include <xpp/void.h>
 

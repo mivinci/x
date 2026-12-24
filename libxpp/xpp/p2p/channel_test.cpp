@@ -15,8 +15,8 @@
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/p2p.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/promise_node.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/promise/node.h>
 #include <xpp/result.h>
 #include <xpp/stream.h>
 #include <xpp/timer.h>

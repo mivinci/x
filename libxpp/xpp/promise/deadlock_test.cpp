@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_deadlock_test.cpp - Deferred chains and independent fiber stacks.
+ * deadlock_test.cpp - Deferred chains and independent fiber stacks.
  */
 
 #include <chrono>
@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
-#include <xpp/promise_test_helper.h>
+#include <xpp/promise/test_helper.h>
 
 #if XPP_FIBER
 #include <xpp/fiber.h>

@@ -17,7 +17,7 @@ The first call polled starts its initializer and drives the returned promise. Ot
 #include <cassert>
 
 #include <xpp/event.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/once.h>
 
 int main() {

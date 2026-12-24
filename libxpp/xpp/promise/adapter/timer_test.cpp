@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_adapter_timer_test.cpp - Tests for TimerAdapter / Promise::after()
+ * timer_test.cpp - Tests for TimerAdapter / Promise::after()
  */
 #include <chrono>
 #include <stdexcept>

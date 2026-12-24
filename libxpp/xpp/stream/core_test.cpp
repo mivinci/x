@@ -13,8 +13,8 @@
 #include <xpp/arc.h>
 #include <xpp/box.h>
 #include <xpp/own.h>
-#include <xpp/spawn.h>
 #include <xpp/stream/core.h>
+#include <xpp/task/spawn.h>
 
 namespace xpp {
 namespace {

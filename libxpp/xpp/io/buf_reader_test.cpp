@@ -16,7 +16,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/vec.h>
 
 namespace xpp {

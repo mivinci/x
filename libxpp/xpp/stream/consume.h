@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <utility>
 
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/stream/source.h>
 #include <xpp/vec.h>
 

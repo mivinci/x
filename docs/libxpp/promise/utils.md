@@ -14,7 +14,7 @@ The first candidate returns an error after a timer fires. The second succeeds, s
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise_utils.h>
+#include <xpp/promise/utils.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
 

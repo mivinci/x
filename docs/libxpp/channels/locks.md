@@ -28,9 +28,9 @@ Here each task increments the same counter. The main thread drives both tasks wi
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/mutex.h>
+#include <xpp/task/spawn.h>
 
 int main() {
   xpp::EventLoop loop;

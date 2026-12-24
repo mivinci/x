@@ -27,8 +27,8 @@ Apple Clang、C++20、`-O2 -fno-elide-constructors` 测量。每轮打乱用例�
    `.then()` 中记录完成时间，每轮分别计算 P99。
 2. 用立即完成的操作对照线程池任务，分别测量直接等待与 `spawn`，补测并发度 1 和 64。
    分段记录提交、工作线程开跑、结果发布、所属事件循环恢复和捕获对象释放的时间。
-   [WorkAdapter](../libxpp/xpp/promise_adapter_work.h) 允许先发布结果再清理捕获对象。
-3. 统计[遍历实现](../libxpp/xpp/promise_combinators.h)中 `BatchRefill` 的分配与派发次数、
+   [WorkAdapter](../libxpp/xpp/promise/adapter/work.h) 允许先发布结果再清理捕获对象。
+3. 统计[遍历实现](../libxpp/xpp/promise/combinators.h)中 `BatchRefill` 的分配与派发次数、
    每次唤醒轮询的子任务数和待清理回调峰值。按测量结果逐项做对照实验。
 
 ## 验收

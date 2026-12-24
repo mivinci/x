@@ -5,7 +5,7 @@
 
 `xpp::Stream<T>` 持有一个只能移动的游标。消费者用 `next()` 请求一项，组合器直接驱动
 上游。这样，同一个消费函数可以处理通道消息、TCP 帧和 HTTP 数据块。每个源负责自己的
-读进度和流量控制，调度、超时和任务取消复用现有 [Promise](../libxpp/xpp/promise.h)。
+读进度和流量控制，调度、超时和任务取消复用现有 [Promise](../libxpp/xpp/promise/core.h)。
 
 ## 调用方式
 
@@ -69,14 +69,14 @@ forward_chunks(xpp::Stream<xpp::io::Result<xpp::Bytes>> input, Writer &output) {
 
 - 元素由值持有，支持移动专用类型和嵌套 `Option`。用 `xpp::Void` 表示单个无载荷事件。
   `Some(Err(e))` 也占用 `take(n)` 的一项，是否还有下一项由源决定。`next_result()` 只转换
-  同一次读取的返回类型。[try_next](../libxpp/xpp/promise_utils.h) 已用于依次尝试候选项。
+  同一次读取的返回类型。[try_next](../libxpp/xpp/promise/utils.h) 已用于依次尝试候选项。
 - 调用 `next()` 时保活游标，首次 poll 才拉取。允许先创建多个请求，按实际轮询顺序取值。
   已有挂起请求时，另一请求的首次 poll 抛 `std::logic_error`，原请求仍可继续。
 - 移动或销毁流句柄后，已创建的请求仍有效。组合或消费整条流前，所有请求都须完成或释放，
   包括尚未轮询的请求。这能防止旧请求绕开后加的 `filter` 或 `take`。使用已移出的流、
   组合仍有请求的流或把同一游标传入两次，都在转移任何输入前抛 `std::logic_error`。
-- 返回 Ready 时立即解除独占并释放请求持有的游标引用。即使 [then](../libxpp/xpp/promise_node.h)
-  或 [all](../libxpp/xpp/promise_combinators.h) 仍持有已完成的节点，下游也能立刻再读。
+- 返回 Ready 时立即解除独占并释放请求持有的游标引用。即使 [then](../libxpp/xpp/promise/node.h)
+  或 [all](../libxpp/xpp/promise/combinators.h) 仍持有已完成的节点，下游也能立刻再读。
   已交付的项随外层操作一起被丢弃时，游标继续向前。挂起时丢弃请求则撤销本次等待，
   保留流已取得的进度。最后一个持有者退出时释放源及其资源。
 - 流及其请求由同一消费线程串行驱动，绑定循环的源在所属线程清理。跨线程输入交给通道。
@@ -86,24 +86,24 @@ forward_chunks(xpp::Stream<xpp::io::Result<xpp::Bytes>> input, Writer &output) {
 
 ## 内部驱动与调度
 
-公开入口用一个一次性的 [PromiseNode](../libxpp/xpp/promise_node.h)。
+公开入口用一个一次性的 [PromiseNode](../libxpp/xpp/promise/node.h)。
 内部源可反复执行 `poll_next(cx, budget) -> Option<Option<T>>`。
 外层空表示 Pending，返回前须登记唤醒、调用 `cx.reschedule()` 或向阻塞等待者报告循环不匹配。
 外层有值、内层空表示 EOF，游标随即释放源，后续读取直接给出 EOF。
 
 - [`Arc<StreamCursor<T>>`](../libxpp/xpp/stream/source.h) 固定游标地址。游标单独记录活跃请求和未完成请求数。
-  用 `Own` 持有擦除具体类型的源，沿用 [JoinSet](../libxpp/xpp/join_set.h) 的对齐分配方式。
+  用 `Own` 持有擦除具体类型的源，沿用 [JoinSet](../libxpp/xpp/task/join_set.h) 的对齐分配方式。
   组合时转移内部源，直接逐层 poll，避免每层每项都创建新的 Promise。
 - 丢弃挂起请求时先沿管线执行 `detach()`，再解除独占。销毁挂起的 `recv()` 节点即可撤销
-  [MPSC 唤醒登记](../libxpp/xpp/promise_waker.h) 或 [广播监听](../libxpp/xpp/sync/notify.h)。
+  [MPSC 唤醒登记](../libxpp/xpp/promise/waker.h) 或 [广播监听](../libxpp/xpp/sync/notify.h)。
   已入队的通知可能迟到，只能触发重新检查。跨次保留的操作需要稳定存储和可替换的 waker，
   `PromiseContext` 仅在本轮有效。
 - 每个输入分支每轮拥有独立预算，沿单输入管线共享。每轮计 64 次源操作，过滤丢弃的值和
   分帧短读也计入。耗尽后请求重新调度，同轮内即使另一侧继续出值也须等到下一轮才能补充。
   预算覆盖连续的 `co_await s.next()`。独立的同步等待和重新调度开启新一轮，
-  轮次标识在 [PromiseContext](../libxpp/xpp/promise_context.h) 内按需生成。
+  轮次标识在 [PromiseContext](../libxpp/xpp/promise/context.h) 内按需生成。
   `timeout(0, ...)` 只做一次 poll，过滤大量输入时仍可能因主动让出而到期。
-- 多输入组合复用 [RacePoll](../libxpp/xpp/promise_combinators.h) 对各分支的循环检查。
+- 多输入组合复用 [RacePoll](../libxpp/xpp/promise/combinators.h) 对各分支的循环检查。
   仅仍可推进当前操作的挂起分支参与判断。若还有本地分支可产生值、结束或报错，允许它继续。
 
 ## 背压和多输入组合

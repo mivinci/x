@@ -17,10 +17,10 @@
 
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
-#include <xpp/join_set.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/task/join_set.h>
 #include <xpp/vec.h>
 
 namespace {
@@ -132,10 +132,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "usage: xpp_file_transfer host:port file [file ...]\n");
     return 1;
   }
-  xpp::EventLoop       loop;
-  xpp::WaitScope       scope(loop);
-  Batch                batch(argv[1]);
-  xpp::JoinSet<Report> tasks;
+  xpp::EventLoop             loop;
+  xpp::WaitScope             scope(loop);
+  Batch                      batch(argv[1]);
+  xpp::task::JoinSet<Report> tasks;
   // Keep a report for every file, including those never admitted after
   // the first failure. Only the two active files need task state.
   int index = 2;

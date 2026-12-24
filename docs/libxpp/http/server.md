@@ -2,7 +2,9 @@
 
 [← HTTP](./)
 
-`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and returns one `xpp::Promise<xpp::http::Result<void>>` for the service lifetime. Pass a `Router` to serve HTTP/1.1 and cleartext HTTP/2 on the listener's loop. Pass a router factory to use [all runtime workers](#running-on-a-runtime), or supply a set of executors to [choose the workers](#one-port-on-several-workers). The snippets use `#include <xpp/http/server.h>` and `#include <utility>`.
+`xpp::http::serve` takes a bound [TCP listener](../net/tcp.md#tcplistener) and returns one `xpp::Promise<xpp::http::Result<void>>` for the service lifetime. Pass a `Router` to serve HTTP/1.1 and cleartext HTTP/2 on the listener's loop. Pass a router factory to use [all runtime workers](#running-on-a-runtime), or supply a set of executors to [choose the workers](#one-port-on-several-workers).
+
+The examples use `<xpp/http/server.h>` and `<utility>`. Include `<xpp/runtime.h>` to create a runtime and `<xpp/http/client.h>` to send requests from the same file.
 
 ## Starting a service
 
@@ -70,6 +72,7 @@ Use `runtime.block_on` to bind and serve on the same loop. Passing a router fact
 ```cpp
 #include <utility>
 #include <xpp/http/server.h>
+#include <xpp/runtime.h>
 
 xpp::http::Result<void> run_until_stopped(xpp::sync::CancellationToken stop) {
     xpp::Runtime runtime(2);
@@ -105,8 +108,8 @@ This C++11 function runs on a synchronous thread. It accepts connections on one 
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/executor.h>
 #include <xpp/http/server.h>
+#include <xpp/runtime.h>
 
 int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
     xpp::EventLoop loop;

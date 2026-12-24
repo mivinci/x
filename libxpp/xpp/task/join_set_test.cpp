@@ -8,17 +8,23 @@
 #include <cstdint>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/join_set.h>
 #include <xpp/own.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 
 namespace xpp {
 namespace {
+
+static_assert(std::is_same<JoinSet<int>, task::JoinSet<int>>::value,
+              "The compatibility header must expose the same JoinSet through both names");
 
 TEST(JoinSetTest, PublishesInCompletionOrderAndAcceptsMoreWork) {
   EventLoop    loop;

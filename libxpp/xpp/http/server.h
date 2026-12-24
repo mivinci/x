@@ -43,12 +43,10 @@
 
 #include <xpp/arc.h>
 #include <xpp/c_string.h>
-#include <xpp/http/client.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/router.h>
 #include <xpp/io/utils.h>
-#include <xpp/join_set.h>
 #include <xpp/net/accept_queue.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
@@ -56,7 +54,6 @@
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
-#include <xpp/spawn.h>
 #include <xpp/string.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
@@ -776,7 +773,7 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
   ServeOptions                                 options;
   xEventLoop                                   loop = nullptr;
   xTcpListener                                 raw  = nullptr;
-  JoinSet<Result<void>>                        jobs;
+  task::JoinSet<Result<void>>                  jobs;
   xpp::_::OwnPromiseNode<void>                 shutdown, ready;
   xpp::_::OwnPromiseNode<Option<Result<void>>> joined;
   net::_::AcceptQueue                          connections;

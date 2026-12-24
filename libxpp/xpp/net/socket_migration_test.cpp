@@ -21,14 +21,14 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/executor.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/udp.h>
 #include <xpp/operation.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
 #include <xpp/task.h>
 #include <xpp/vec.h>

@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/stream/core.h>
 
 namespace xpp {

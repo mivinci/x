@@ -12,9 +12,9 @@
 #include <utility>
 
 #include <benchmark/benchmark.h>
-#include <xpp/executor.h>
 #include <xpp/fiber.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/timer.h>
 #include <xpp/vec.h>
 

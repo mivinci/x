@@ -193,7 +193,7 @@ int main() {
 
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 xpp::Promise<xpp::io::Result<void>> resolve_pair() {
   auto a = xpp::net::lookup_host("127.0.0.1");

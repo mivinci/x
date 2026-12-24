@@ -18,7 +18,7 @@
 #include <gtest/gtest.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/promise.h>
-#include <xpp/spawn.h>
+#include <xpp/task/spawn.h>
 
 #include <x/base/event.h>
 

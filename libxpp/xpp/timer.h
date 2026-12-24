@@ -29,7 +29,7 @@
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
-#include <xpp/promise_allocator.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/result.h>
 
 #include <x/base/event.h>

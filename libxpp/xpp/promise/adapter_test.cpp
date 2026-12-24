@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_adapter_test.cpp - Tests for core adapter: PromiseResolver,
+ * adapter_test.cpp - Tests for core adapter: PromiseResolver,
  * async(), Promise::adapt()
  */
 #include <chrono>
@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
-#include <xpp/promise_test_helper.h>
+#include <xpp/promise/test_helper.h>
 #include <xpp/result.h>
 #include <xpp/timer.h>
 

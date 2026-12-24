@@ -21,8 +21,8 @@
 #include <xpp/arc.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
-#include <xpp/promise_context.h>
-#include <xpp/promise_node.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/node.h>
 #include <xpp/result.h>
 #include <xpp/sync/wait_queue.h>
 #include <xpp/sys/internal.h>

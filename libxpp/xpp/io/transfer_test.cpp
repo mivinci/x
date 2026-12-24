@@ -16,7 +16,6 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/fiber.h>
 #include <xpp/io/buf_reader.h>
 #include <xpp/io/buf_writer.h>
@@ -27,7 +26,8 @@
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime/executor.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/vec.h>
 

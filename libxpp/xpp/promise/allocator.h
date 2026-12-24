@@ -1,0 +1,130 @@
+/*
+ * Copyright 2025 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ *
+ * promise/allocator.h — Internal: arena-aware allocation for PromiseNode.
+ *
+ * KJ-style: arena ownership lives in the node (via header), not in
+ * Promise<T>. No thread-local, no guard. All PromiseNode allocations
+ * go through _::promise::allocate() or _::promise::append().
+ *
+ * A header immediately precedes each node. It identifies either the
+ * original heap block (including alignment padding) or the chain's
+ * arena. Only the tail owns the arena.
+ *
+ * Promise<T> has no m_arena — sizeof(Promise<T>) == sizeof(ptr) == 8.
+ *
+ * C++11-compatible. Header-only. Internal — not part of public API.
+ */
+
+#ifndef XPP_PROMISE_ALLOC_H
+#define XPP_PROMISE_ALLOC_H
+
+#include <cstddef>
+#include <memory>
+#include <new>
+#include <utility>
+
+#include <xpp/allocator.h>
+#include <xpp/arena.h>
+
+namespace xpp {
+namespace _ {
+
+/* ── PromiseArena: the arena size used for PromiseNode chains ─────── */
+using PromiseArena = Arena<256>;
+
+/* ── Header layout ────────────────────────────────────────────────── */
+struct alignas(std::max_align_t) PromiseNodeHeader {
+  void *storage;
+  enum Kind {
+    Heap,
+    ArenaMember,
+    ArenaOwner
+  } kind;
+};
+
+inline PromiseNodeHeader *node_header(void *ptr) {
+  return reinterpret_cast<PromiseNodeHeader *>(static_cast<char *>(ptr) -
+                                               sizeof(PromiseNodeHeader));
+}
+
+/* ── PromiseNodeAllocator: custom Allocator with header-based routing ─ */
+class PromiseNodeAllocator {
+public:
+  Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
+    // Never called through Own — nodes are created via _::promise::allocate().
+    return GlobalAllocator{}.allocate(layout);
+  }
+
+  void deallocate(void *ptr, Layout) const {
+    if (!ptr) return;
+    auto *hdr = node_header(ptr);
+    if (hdr->kind == PromiseNodeHeader::Heap)
+      ::operator delete(hdr->storage);
+    else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
+      delete static_cast<PromiseArena *>(hdr->storage);
+  }
+};
+
+namespace promise {
+
+/* ── promise::allocate: create a node with NO arena (heap-only) ───── */
+// Used for standalone nodes: resolve(), yield(), adapt(), all(), race(),
+// coroutine start. These are not part of a .then() chain.
+template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&...args) {
+  // Plain operator new in C++11 only guarantees fundamental alignment.
+  const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
+  size_t       space = sizeof(T) + extra;
+  void        *block = ::operator new(sizeof(PromiseNodeHeader) + space);
+  void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
+  if (extra) std::align(alignof(T), sizeof(T), node, space);
+  ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
+  try {
+    return ::new (node) T(std::forward<Args>(args)...);
+  } catch (...) {
+    ::operator delete(block);
+    throw;
+  }
+}
+
+/* ── promise::append: create a node in the predecessor's arena ─────── */
+// KJ-style: reads the arena from the predecessor's header, bump-allocates
+// the new node in the same arena (or heap if full/no arena), transfers
+// arena ownership from predecessor to the new node.
+//
+// pred is the predecessor's raw node pointer (from OwnPromiseNode).
+template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
+  if (sizeof(T) > PromiseArena::capacity - sizeof(PromiseNodeHeader) ||
+      alignof(T) > alignof(PromiseNodeHeader))
+    return allocate<T>(nullptr, std::forward<Args>(args)...);
+  const size_t size = sizeof(PromiseNodeHeader) + sizeof(T);
+
+  auto *pred   = node_header(pred_raw);
+  bool  extend = pred->kind == PromiseNodeHeader::ArenaOwner;
+  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new PromiseArena();
+  void *mem    = arena->allocate(size, alignof(PromiseNodeHeader));
+  if (!mem) {
+    if (!extend) delete arena;
+    return allocate<T>(nullptr, std::forward<Args>(args)...);
+  }
+
+  // Appended nodes take ownership of the predecessor before constructing
+  // the callable. A throwing move unwinds that predecessor first.
+  if (extend) pred->kind = PromiseNodeHeader::ArenaMember;
+  ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
+  try {
+    return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))
+      T(std::forward<Args>(args)...);
+  } catch (...) {
+    delete arena;
+    throw;
+  }
+}
+
+} // namespace promise
+} // namespace _
+} // namespace xpp
+
+#endif // XPP_PROMISE_ALLOC_H

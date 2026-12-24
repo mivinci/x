@@ -12,7 +12,7 @@
 #include <utility>
 
 #include <xpp/io/error.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/cancellation_token.h>
 
 #include <x/base/event.h>

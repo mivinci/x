@@ -2,13 +2,15 @@
 
 [← Promise](./)
 
-Use `xpp::JoinSet<T>` to collect independently scheduled tasks in completion order. Use `xpp::sync::Semaphore` to limit how many operations run at once. A group can contain more tasks than there are permits.
+Use `xpp::task::JoinSet<T>` to collect independently scheduled tasks in completion order. Use `xpp::sync::Semaphore` to limit how many operations run at once. A group can contain more tasks than there are permits.
 
 For a large range, [`for_each_concurrent`](combinators.md#bounded-traversal) bounds the number of resident operations, including those waiting for a permit or a retry delay. In `xpp_http_batch`, up to four URL operations share two permits. Each permit covers one GET through its final body byte. Delays between attempts use only a traversal slot.
 
 ## Collect tasks in completion order
 
-Include `<xpp/join_set.h>`. A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.
+Include `<xpp/task/join_set.h>` or `<xpp/task.h>`. Existing code can use `<xpp/join_set.h>` and `xpp::JoinSet<T>` for the same type.
+
+A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.
 
 - `spawn(fn, args...)` submits work to the current runtime. `spawn_local(fn, args...)` pins work to the submitting loop. `spawn_on(executor, fn, args...)` selects a loop and `spawn_on(runtime, fn, args...)` selects a runtime. The job owns its arguments.
 - A default-constructed set manages independent jobs. Construct `xpp::task::JoinSet<T> jobs(group)` with a [Scope](structured.md) to include each job in the submitting member's subtree. Each submission checks membership and inherits cancellation, the deadline and the current task-local bindings.
@@ -21,14 +23,14 @@ In this C++11 example the first task waits for a signal, so the second result ar
 #include <cassert>
 #include <utility>
 
-#include <xpp/join_set.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/task/join_set.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     auto signal = xpp::async<int>();
-    xpp::JoinSet<int> jobs;
+    xpp::task::JoinSet<int> jobs;
     jobs.spawn_local([](xpp::Promise<int> input) { return input; }, std::move(signal.first));
     jobs.spawn([] { return 2; });
 
@@ -61,13 +63,14 @@ In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the ope
 ```cpp
 #include <cassert>
 
-#include <xpp/join_set.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/task/join_set.h>
 
 int main() {
     xpp::Runtime runtime(2);
     xpp::sync::Semaphore slots(2);
-    xpp::JoinSet<int> jobs;
+    xpp::task::JoinSet<int> jobs;
     for (int i = 1; i <= 4; ++i) {
         jobs.spawn_on(runtime, [slots, i] {
             return slots.with_permit([i] {
@@ -100,15 +103,15 @@ A move-only `Permit` returns its slot on destruction. Keep it in a coroutine loc
 #include <cassert>
 #include <utility>
 
-#include <xpp/join_set.h>
 #include <xpp/own.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/task/join_set.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     xpp::sync::Semaphore slots(1);
-    xpp::JoinSet<int> jobs;
+    xpp::task::JoinSet<int> jobs;
     xpp::Own<int> input(new int(42));
     jobs.spawn([slots, value = std::move(input)]() -> xpp::Promise<int> {
         auto permit = co_await slots.acquire();

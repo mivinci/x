@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
 
 #include <x/quic/test_cert.h>

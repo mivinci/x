@@ -11,9 +11,9 @@
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/task/spawn.h>
 
 namespace {
 

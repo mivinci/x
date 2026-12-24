@@ -11,9 +11,9 @@
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/test/server.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sse.h>
+#include <xpp/task/spawn.h>
 #include <xpp/ws.h>
 
 namespace xpp {

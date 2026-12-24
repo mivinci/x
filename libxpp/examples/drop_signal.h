@@ -13,7 +13,7 @@
 
 #include <xpp/arc.h>
 #include <xpp/p2p.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/serde/json.h>
 #include <xpp/serde/macros.h>
 #include <xpp/ws.h>

@@ -39,7 +39,7 @@
 
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise_allocator.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/task/state.h>
 
 #if XPP_FIBER

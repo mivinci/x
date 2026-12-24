@@ -38,7 +38,7 @@ Use [`.and_then()`](then.md) when the next fallible step depends on a success. T
 ```cpp
 #include <cassert>
 #include <stdexcept>
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 int main() {
     xpp::Runtime runtime(1);
@@ -104,7 +104,7 @@ The coroutine awaiter saves an exception from polling and rethrows it in `await_
 ```cpp
 #include <cassert>
 #include <utility>
-#include <xpp/promise_utils.h>
+#include <xpp/promise/utils.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
 

@@ -17,11 +17,11 @@
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
-#include <xpp/executor.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/evil_server.h>
 #include <xpp/http/test/server.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 
 namespace xpp {
 namespace http {

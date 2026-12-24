@@ -1,0 +1,171 @@
+/*
+ * Copyright 2026 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ */
+
+#include <cstddef>
+
+#include <gtest/gtest.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
+#include <xpp/sync/mutex.h>
+#include <xpp/task/budget.h>
+#include <xpp/task/spawn.h>
+
+namespace xpp {
+namespace {
+
+struct Exhaust : _::PromiseNode<int> {
+  Option<int> poll(const PromiseContext &cx) override {
+    while (cx.remaining_budget())
+      cx.consume_budget();
+    return none;
+  }
+};
+
+TEST(TaskBudgetTest, RuntimeSharesCreditAcrossImmediatePollsAndResetsItOnYield) {
+  struct Repeating : _::PromiseNode<unsigned> {
+    Option<unsigned> poll(const PromiseContext &cx) override {
+      switch (stage) {
+      case Start:
+        // The first dispatch can be a single blocking step on an idle worker.
+        stage = Repeat;
+        cx.reschedule();
+        break;
+      case Repeat:
+        if (!polls) initial = cx.remaining_budget();
+        EXPECT_EQ(cx.remaining_budget(), initial - polls);
+        EXPECT_TRUE(cx.consume_budget());
+        if (++polls == 8) stage = Exhaust;
+        cx.waker().wake();
+        break;
+      case Exhaust:
+        EXPECT_EQ(cx.remaining_budget(), initial);
+        while (cx.remaining_budget())
+          cx.consume_budget();
+        stage = Yield;
+        cx.waker().wake();
+        break;
+      case Yield:
+        EXPECT_EQ(cx.remaining_budget(), initial);
+        EXPECT_TRUE(cx.consume_budget());
+        stage = Done;
+        cx.reschedule();
+        break;
+      case Done:
+        return cx.remaining_budget();
+      }
+      return none;
+    }
+    enum {
+      Start,
+      Repeat,
+      Exhaust,
+      Yield,
+      Done
+    } stage          = Start;
+    unsigned initial = 0, polls = 0;
+  };
+
+  Runtime runtime(1);
+  auto    job = runtime.spawn([] { return _::make_pending<unsigned, Repeating>(nullptr); });
+  EXPECT_EQ(job.join().await(), PromiseContext().remaining_budget());
+}
+
+TEST(TaskBudgetTest, RaceResumesAtTheFirstUnpolledBranch) {
+  auto work = race(_::make_pending<int, Exhaust>(nullptr), resolve(42));
+  EXPECT_EQ(work.await(), 42);
+}
+
+struct ScanState {
+  int                  polls = 0;
+  bool                 ready = false;
+  Option<PromiseWaker> wake;
+};
+
+struct Sleeper : _::PromiseNode<int> {
+  explicit Sleeper(ScanState &state) : state(state) {}
+  Option<int> poll(const PromiseContext &cx) override {
+    ++state.polls;
+    if (state.ready) return 1;
+    state.wake = cx.waker();
+    return none;
+  }
+  ScanState &state;
+};
+
+template <size_t... I> Promise<int> large_race(ScanState *states, _::IndexSequence<I...>) {
+  return race(_::make_pending<int, Sleeper>(nullptr, states[I])...);
+}
+
+TEST(TaskBudgetTest, SlicedScanRevisitsAnEarlyWakeAndSleepsAfterAnIdleSweep) {
+  EventLoop loop;
+  WaitScope wait(loop);
+  ScanState states[129];
+  auto      work  = _::_extract_node(large_race(states, _::MakeIndexSequence<129>::Type{}));
+  int       wakes = 0;
+  auto      waker =
+    PromiseWaker::create_with_wake_cb([](void *arg) { ++*static_cast<int *>(arg); }, &wakes);
+  ASSERT_FALSE(work->poll(PromiseContext(waker)));
+  EXPECT_EQ(states[127].polls, 1);
+  EXPECT_EQ(states[128].polls, 0);
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 1);
+  ASSERT_FALSE(work->poll(PromiseContext(waker)));
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 1);
+  EXPECT_EQ(states[128].polls, 1);
+
+  ASSERT_FALSE(work->poll(PromiseContext(waker)));
+  states[0].ready = true;
+  states[0].wake.unwrap().wake();
+  loop.run(RunMode::NoWait);
+  int before = wakes;
+  ASSERT_FALSE(work->poll(PromiseContext(waker)));
+  loop.run(RunMode::NoWait);
+  EXPECT_GT(wakes, before);
+  EXPECT_EQ(work->poll(PromiseContext(waker)).unwrap(), 1);
+}
+
+TEST(TaskBudgetTest, PendingAndGrantedLockOperationsChargeOnlyOnDelivery) {
+  sync::Mutex<int> mutex(7);
+  auto             held = mutex.try_lock();
+  auto             lock = _::_extract_node(mutex.lock());
+  PromiseContext   cx;
+  unsigned         initial = cx.remaining_budget();
+  ASSERT_FALSE(lock->poll(cx));
+  EXPECT_EQ(cx.remaining_budget(), initial);
+  held = none;
+  while (cx.remaining_budget())
+    cx.consume_budget();
+  ASSERT_FALSE(lock->poll(cx));
+  EXPECT_FALSE(mutex.try_lock());
+  PromiseContext next;
+  EXPECT_TRUE(lock->poll(next));
+  EXPECT_EQ(next.remaining_budget(), initial - 1);
+}
+
+#if XPP_HAS_COROUTINES
+TEST(TaskBudgetTest, CoroutineAndExplicitCheckpointsShareOneTurn) {
+  EventLoop loop;
+  WaitScope wait(loop);
+  int       steps    = 0;
+  auto      job      = task::spawn([&]() -> Promise<void> {
+    for (int i = 0; i < 300; ++i) {
+      if (i % 2)
+        co_await task::consume_budget();
+      else
+        co_await resolve();
+      ++steps;
+    }
+  });
+  auto      snapshot = task::spawn([&] { return steps; });
+  EXPECT_EQ(snapshot.join().await(), 128);
+  job.join().await();
+  EXPECT_EQ(steps, 300);
+}
+#endif
+
+} // namespace
+} // namespace xpp
