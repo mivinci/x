@@ -60,9 +60,8 @@ xpp::Promise<int> run(const char *cert, const char *key, uint16_t port) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 3 || argc > 4) return example::fail("usage: xpp_http3 cert.pem key.pem [port]");
-  auto port = example::port_number(argc == 4 ? argv[3] : "0");
-  if (!port) return example::fail("expected port 0..65535");
+  auto args = example::TlsServerArgs::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(run, argv[1], argv[2], *port);
+  return runtime.block_on(run, args->cert.c_str(), args->key.c_str(), args->port);
 }

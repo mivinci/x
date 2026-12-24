@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <x/base/flag.h>
+#include <x/base/flag_cursor.h>
 
 /* ───────────────────── Internal types ───────────────────── */
 
@@ -682,37 +683,14 @@ XCAPI(xErrno) xFlagParse(xFlagSet set_, int argc, char *const argv[], char **err
   if (!set_ || argc < 1 || !argv) return xErrno_InvalidArg;
   struct xFlagSet_ *set = (struct xFlagSet_ *)set_;
 
-  int i = 1;
-  /* Collected positional values (indexes into argv).            */
-  int *pos_idx = NULL;
-  int  pos_cnt = 0;
-  int  pos_cap = 0;
+  xFlagCursor cursor = xFlagCursorStart(argc, argv);
+  xFlagToken  token;
+  int        *pos_idx = NULL;
+  int         pos_cnt = 0;
+  int         pos_cap = 0;
 
-  while (i < argc) {
-    const char *a = argv[i];
-    if (!a) break;
-
-    /* End-of-options sentinel.                                  */
-    if (strcmp(a, "--") == 0) {
-      ++i;
-      while (i < argc) {
-        if (pos_cnt >= pos_cap) {
-          int  ncap = pos_cap ? pos_cap * 2 : 8;
-          int *p    = (int *)realloc(pos_idx, (size_t)ncap * sizeof(int));
-          if (!p) {
-            free(pos_idx);
-            return xErrno_NoMemory;
-          }
-          pos_idx = p;
-          pos_cap = ncap;
-        }
-        pos_idx[pos_cnt++] = i++;
-      }
-      break;
-    }
-
-    /* "-" alone is a positional (stdin idiom).                  */
-    if (a[0] != '-' || a[1] == '\0') {
+  while (xFlagCursorNext(&cursor, &token)) {
+    if (token.kind == xFlagToken_Word) {
       if (pos_cnt >= pos_cap) {
         int  ncap = pos_cap ? pos_cap * 2 : 8;
         int *p    = (int *)realloc(pos_idx, (size_t)ncap * sizeof(int));
@@ -723,113 +701,52 @@ XCAPI(xErrno) xFlagParse(xFlagSet set_, int argc, char *const argv[], char **err
         pos_idx = p;
         pos_cap = ncap;
       }
-      pos_idx[pos_cnt++] = i++;
+      pos_idx[pos_cnt++] = token.index;
       continue;
     }
 
-    if (a[1] == '-') {
-      /* Long option: --name or --name=value                     */
-      const char *name = a + 2;
-      const char *eq   = strchr(name, '=');
-      size_t      nlen = eq ? (size_t)(eq - name) : strlen(name);
-
-      /* Built-ins: --help / --version                           */
-      if (nlen == 4 && strncmp(name, "help", 4) == 0) {
-        xFlagPrintHelp(set, stdout);
-        free(pos_idx);
-        return xErrno_Again;
-      }
-      if (set->version && nlen == 7 && strncmp(name, "version", 7) == 0) {
-        fprintf(stdout, "%s\n", set->version);
-        free(pos_idx);
-        return xErrno_Again;
-      }
-
-      struct xFlagEntry_ *e = xFlagFindByLong(set, name, nlen);
-      if (!e) {
-        xFlagSetErr(err_out, "unknown option: --%.*s", (int)nlen, name);
-        free(pos_idx);
-        return xErrno_InvalidArg;
-      }
-
-      const char *value = NULL;
-      if (xFlagNeedsValue(e)) {
-        if (eq) {
-          value = eq + 1;
-        } else if (i + 1 < argc) {
-          value = argv[++i];
-        } else {
-          xFlagSetErr(err_out, "flag --%s requires a value", e->name);
-          free(pos_idx);
-          return xErrno_InvalidArg;
-        }
-      } else if (eq) {
-        xFlagSetErr(err_out, "flag --%s takes no value", e->name);
-        free(pos_idx);
-        return xErrno_InvalidArg;
-      }
-      xErrno rc = xFlagApplyFlag(e, value, err_out);
-      if (rc != xErrno_Ok) {
-        free(pos_idx);
-        return rc;
-      }
-      ++i;
-      continue;
+    const bool          short_option = token.kind == xFlagToken_Short;
+    struct xFlagEntry_ *entry        = short_option ? xFlagFindByShort(set, *token.name)
+                                                    : xFlagFindByLong(set, token.name, token.length);
+    if (short_option ? !entry && *token.name == 'h'
+                     : token.length == 4 && !memcmp(token.name, "help", 4)) {
+      xFlagPrintHelp(set, stdout);
+      free(pos_idx);
+      return xErrno_Again;
+    }
+    if (set->version && (short_option ? !entry && *token.name == 'V'
+                                      : token.length == 7 && !memcmp(token.name, "version", 7))) {
+      fprintf(stdout, "%s\n", set->version);
+      free(pos_idx);
+      return xErrno_Again;
     }
 
-    /* Short option(s): -a / -abc / -fvalue / -f value           */
-    const char *p             = a + 1;
-    bool        consumed_next = false;
-    while (*p) {
-      /* Built-ins: -h / -V                                      */
-      if (*p == 'h' && !xFlagFindByShort(set, 'h')) {
-        xFlagPrintHelp(set, stdout);
-        free(pos_idx);
-        return xErrno_Again;
-      }
-      if (*p == 'V' && set->version && !xFlagFindByShort(set, 'V')) {
-        fprintf(stdout, "%s\n", set->version);
-        free(pos_idx);
-        return xErrno_Again;
-      }
+    if (!entry) {
+      xFlagSetErr(err_out, "unknown option: %s%.*s", short_option ? "-" : "--", (int)token.length,
+                  token.name);
+      free(pos_idx);
+      return xErrno_InvalidArg;
+    }
 
-      struct xFlagEntry_ *e = xFlagFindByShort(set, *p);
-      if (!e) {
-        xFlagSetErr(err_out, "unknown option: -%c", *p);
+    const char *value = NULL;
+    if (xFlagNeedsValue(entry)) {
+      value = xFlagCursorValue(&cursor, &token);
+      if (!value) {
+        xFlagSetErr(err_out, "flag %s%.*s requires a value", short_option ? "-" : "--",
+                    (int)token.length, token.name);
         free(pos_idx);
         return xErrno_InvalidArg;
       }
-
-      if (xFlagNeedsValue(e)) {
-        const char *value = NULL;
-        if (*(p + 1)) {
-          value = p + 1; /* glued: -fvalue */
-        } else if (i + 1 < argc) {
-          value         = argv[++i];
-          consumed_next = true;
-        } else {
-          xFlagSetErr(err_out, "flag -%c requires a value", *p);
-          free(pos_idx);
-          return xErrno_InvalidArg;
-        }
-        xErrno rc = xFlagApplyFlag(e, value, err_out);
-        if (rc != xErrno_Ok) {
-          free(pos_idx);
-          return rc;
-        }
-        break; /* short-with-arg consumes the rest of this token */
-      }
-
-      /* No-arg short (bool / counter): keep bundling.           */
-      xErrno rc = xFlagApplyFlag(e, NULL, err_out);
-      if (rc != xErrno_Ok) {
-        free(pos_idx);
-        return rc;
-      }
-      ++p;
+    } else if (token.assigned) {
+      xFlagSetErr(err_out, "flag --%s takes no value", entry->name);
+      free(pos_idx);
+      return xErrno_InvalidArg;
     }
-    (void)consumed_next;
-    ++i;
+    xErrno rc = xFlagApplyFlag(entry, value, err_out);
+    if (rc != xErrno_Ok) {
+      free(pos_idx);
+      return rc;
+    }
   }
 
   /* Required-flag validation.                                   */

@@ -318,6 +318,88 @@ private:
   size_t  m_index;
 };
 
+namespace _ {
+
+// Look up handlers by their declared parameter, so an implicit conversion
+// (e.g. short to int) cannot silently cover a missing alternative.
+template <class R, class Arg> struct MatchSignature {
+  using Result = R;
+  using Type   = typename std::decay<Arg>::type;
+};
+
+template <class R, class C, class Arg> MatchSignature<R, Arg> match_signature(R (C::*)(Arg) const);
+template <class R, class C, class Arg> MatchSignature<R, Arg> match_signature(R (C::*)(Arg));
+template <class F>
+using MatchHandler = decltype(_::match_signature(&std::decay<F>::type::operator()));
+
+template <class T, class... F> struct MatchIndex {
+  static constexpr size_t k_value =
+    TypeIndex<0, typename std::decay<T>::type, typename MatchHandler<F>::Type...>::k_value;
+  static_assert(k_value < sizeof...(F), "match is missing a handler for this alternative type");
+};
+
+template <class... Types> struct MatchDistinct;
+template <> struct MatchDistinct<> {
+  static constexpr size_t k_count = 0;
+};
+template <class T, class... Rest> struct MatchDistinct<T, Rest...> {
+  static constexpr size_t k_count =
+    MatchDistinct<Rest...>::k_count + (TypeIndex<0, T, Rest...>::k_value == sizeof...(Rest));
+};
+
+template <class Choice, class... F> struct EnumMatch;
+template <class... Types, class... F> struct EnumMatch<Enum<Types...>, F...> {
+  // Exact coverage plus this count rules out duplicate and extra handlers.
+  static_assert(sizeof...(F) == MatchDistinct<typename std::decay<Types>::type...>::k_count,
+                "match requires one handler per distinct Enum alternative type");
+
+  using Handlers = std::tuple<F &...>;
+  using First    = typename std::tuple_element<0, Handlers>::type;
+  using Result   = typename MatchHandler<First>::Result;
+
+  template <size_t I, class E> static Result invoke(E &&value, const Handlers &handlers) {
+    // Take cv from the stored object and the value category from the Enum
+    // expression. Enum's const accessor alone would lose const rvalues.
+    auto &arg     = value.template get_unchecked<I>();
+    using T       = typename std::remove_reference<decltype(arg)>::type;
+    using Ref     = typename std::conditional<std::is_lvalue_reference<E>::value, T &, T &&>::type;
+    auto &handler = std::get<MatchIndex<T, F...>::k_value>(handlers);
+    static_assert(std::is_same<Result, typename MatchHandler<decltype(handler)>::Result>::value,
+                  "match handlers must have identical return types");
+    return handler(std::forward<Ref>(arg));
+  }
+
+  template <class E> static Result run(E &&value, const Handlers &handlers, InPlaceIndex<0>) {
+    XPP_ASSERT(value.index() == 0, "match on a valueless Enum");
+    return invoke<0>(std::forward<E>(value), handlers);
+  }
+
+  template <class E, size_t I>
+  static Result run(E &&value, const Handlers &handlers, InPlaceIndex<I>) {
+    if (value.index() == I) return invoke<I>(std::forward<E>(value), handlers);
+    return run(std::forward<E>(value), handlers, InPlaceIndex<I - 1>{});
+  }
+
+  static constexpr size_t k_last = sizeof...(Types) - 1;
+};
+
+} // namespace _
+
+/**
+ * @brief Invoke the typed unary lambda for the active Enum alternative.
+ *
+ * Supply one handler per distinct type in any order. Parameter types must
+ * match exactly apart from cv/ref qualifiers and accept the forwarded value
+ * (T&, const T&, T&& or const T&&). All handlers must return the same
+ * type, including references or void. A valueless Enum panics.
+ */
+template <class E, class... F>
+auto match(E &&value, F &&...handlers) ->
+  typename _::EnumMatch<typename std::decay<E>::type, F...>::Result {
+  using Match = _::EnumMatch<typename std::decay<E>::type, F...>;
+  return Match::run(std::forward<E>(value), std::tie(handlers...), InPlaceIndex<Match::k_last>{});
+}
+
 } // namespace xpp
 
 #endif // XPP_ENUM_H

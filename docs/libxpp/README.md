@@ -77,6 +77,8 @@ cmake --build build20 --target xpp_runtime xpp_framed_echo xpp_file_transfer xpp
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `Runtime::block_on` to run one root task on the calling thread. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
+The network examples parse [command-line arguments](cli.md) before starting the runtime. Run `xpp_http_download --help` for the download options or `xpp_quic_echo client --help` for one subcommand. Use `--` before a filename or message that starts with a dash.
+
 - `xpp_runtime < README.md` counts newline bytes. `Runtime(2)` runs two workers while `main` reads standard input and waits for results. A [JoinSet](promise/tasks.md) keeps up to four 64 KiB blocks in flight and returns counts in completion order.
 - `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
@@ -118,7 +120,7 @@ build20/libxpp/xpp_http_download --max-bytes 1048576 --timeout-ms 5000 \
   http://127.0.0.1:8000/libxpp/examples/http_download.cpp download-example.cpp
 ```
 
-Each GET requires HTTP 200. Redirects and partial responses fail. Each attempt has a 30-second deadline by default. `--timeout-ms` accepts 1 through 4294967295 milliseconds. `--max-bytes` sets an inclusive limit per file, defaulting to `UINT64_MAX`. A limit of zero accepts only empty bodies. The program prints progress to standard error at intervals of at least 1 MiB and writes a final byte and attempt count to standard output for each saved file.
+Each GET requires HTTP 200. Redirects and partial responses fail. Each attempt has a 30-second deadline by default. `--timeout-ms` (`-t`) accepts 1 through 4294967295 milliseconds. `--max-bytes` (`-m`) sets an inclusive limit per file, defaulting to `UINT64_MAX`. A limit of zero accepts only empty bodies. The program prints progress to standard error at intervals of at least 1 MiB and writes a final byte and attempt count to standard output for each saved file.
 
 Timeouts, interrupted bodies, connection or transport I/O failures and HTTP 502, 503 and 504 allow two retries after 25 and 50 ms. Each attempt starts fresh. A size violation or local file error ends that download. Other files can still complete.
 
@@ -164,7 +166,8 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [Option](option.md) — A value or nothing (Rust Option)
 - [String](string.md) — UTF-8 string (Rust String)
 - [Vec](vec.md) — Contiguous growable array (Rust Vec)
-- [Enum](enum.md) — Type-safe tagged union
+- [Enum](enum.md) — Tagged union and typed dispatch with `xpp::match`
+- [Command-line arguments](cli.md) — Bind options, positional values and subcommands to C++ members
 - [Timer](timer.md) — Callback-based timer with pause/resume
 - [Filesystem](fs.md) — Async file I/O (`File`, `stat`, `exists`, `create_dir`, `rename`)
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)

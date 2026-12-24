@@ -202,7 +202,7 @@ xpp::http::Router routes() {
   return router;
 }
 
-xpp::Promise<int> run(const char *port) {
+xpp::Promise<int> run(uint16_t port) {
   auto stop = xpp::Rc<example::Shutdown>::make();
   if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
   return example::listen(port).then([stop](xpp::io::Result<xpp::net::TcpListener> listener) {
@@ -220,7 +220,8 @@ xpp::Promise<int> run(const char *port) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc > 2) return example::fail("usage: xpp_chat [port]");
+  auto args = example::ListenArgs::parse(argc, argv);
+  if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(run, argc == 2 ? argv[1] : "0");
+  return runtime.block_on(run, args->port);
 }

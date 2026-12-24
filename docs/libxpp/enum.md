@@ -70,6 +70,30 @@ xpp::Enum<int, xpp::String> v(
 assert(v.get<xpp::String>() == "hello world");
 ```
 
+### Matching alternatives
+
+`xpp::match` calls one typed handler for the active alternative. Supply one unary lambda per distinct type, in any order. The compiler checks the declared argument types and requires identical return types across handlers, including references and `void`. An `int` handler covers only `int`, even when another alternative can convert to it.
+
+```cpp
+#include <cassert>
+#include <cstddef>
+
+#include <xpp/enum.h>
+#include <xpp/string.h>
+
+int main() {
+  const xpp::Enum<size_t, xpp::String> value(xpp::String::from_utf8("hello").unwrap());
+  size_t count = xpp::match(value,
+    [](const xpp::String &text) { return text.len(); },
+    [](size_t n) { return n; });
+  assert(count == 5);
+}
+```
+
+Matching an lvalue forwards a reference to the stored value. Use `std::move(value)` to let a handler take ownership of a move-only alternative. Both forms preserve constness. Repeated types share one handler, which receives the value at the active index. Matching a valueless `Enum` triggers a panic.
+
+For a complete dispatch example, see [CLI subcommands](cli.md#subcommands).
+
 ### Unchecked access on hot paths
 
 ```cpp
@@ -87,7 +111,7 @@ if (v.is<int>()) {
 | Empty state | Possible after a failed replacement | `valueless_by_exception` possible | None |
 | Access | `get<T>()` / `get<N>()` | `std::get<T>()` / `std::get<N>()` | Pattern matching |
 | Error on wrong type | Panic | `std::bad_variant_access` | Compile-time |
-| Visit | Not exposed (internal only) | `std::visit` | `match` |
+| Visit | `xpp::match` | `std::visit` | `match` |
 | Duplicate types | `InPlaceIndex<N>` disambiguation | `std::in_place_index<N>` | Named variants |
 
 ## Implementation Notes
