@@ -19,6 +19,8 @@
 
 #include <xpp/http/server.h>
 #include <xpp/net/dns.h>
+#include <xpp/rc.h>
+#include <xpp/runtime.h>
 
 #include <x/base/random.h>
 
@@ -118,44 +120,8 @@ xpp::Promise<void> connect_browser(xpp::ws::WebSocket socket, xpp::Arc<example::
     });
 }
 
-} // namespace
-
-int main(int argc, char **argv) {
-  Config config;
-  if (!config.parse(argc, argv))
-    return example::fail("usage: xpp_drop [--listen IPv4:port] [--send file] [--receive new-file] "
-                         "[--relay-only] [--share-turn]");
-  if (!config.servers())
-    return example::fail("Check XPP_STUN_SERVER and XPP_TURN_SERVER (host:port), "
-                         "XPP_TURN_USERNAME and XPP_TURN_PASSWORD");
-  auto address = xpp::net::SocketAddrV4::parse(config.address);
-  if (!address || address.unwrap().ip().is_unspecified())
-    return example::fail("Use a specific local IPv4 address and port");
-
-  xpp::EventLoop    loop;
-  xpp::WaitScope    scope(loop);
-  example::Shutdown stop;
-  if (!stop.install()) return example::fail("Cannot register shutdown signals");
-  auto share  = xpp::Arc<example::Share>::make();
-  auto opened = share->files.open(config.source, config.destination);
-  if (!opened) return example::fail(opened.unwrap_err().message());
-  if (config.source) {
-    const char *slash = std::strrchr(config.source, '/');
-    auto        name  = xpp::String::from_utf8(slash ? slash + 1 : config.source);
-    if (!name) return example::fail("Use a UTF-8 file name");
-    share->info.name = std::move(name).unwrap();
-    share->info.size = share->files.source_size();
-    if (share->info.size > example::Transfer::max_size) return example::fail("File too large");
-  }
-  share->info.receive = config.destination != nullptr;
-  auto bound = xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address.unwrap())).await();
-  if (!bound) return example::fail(bound.unwrap_err().message());
-  auto local = bound.unwrap().local_addr();
-  if (!local) return example::fail("Cannot get listening address");
-  char token[33];
-  if (!make_key(token)) return example::fail("Cannot generate link");
-  auto key = xpp::Bytes::from(token);
-
+xpp::http::Router routes(const xpp::Arc<example::Share> &share, const Config &config,
+                         const xpp::Bytes &key) {
   xpp::http::Router router;
   router.route("GET /", [](xpp::http::Request) {
     return xpp::http::Response::builder()
@@ -176,15 +142,57 @@ int main(int argc, char **argv) {
       options);
   });
 
-  std::printf("Open http://%s/#%s\n", local.unwrap().to_string().c_str(), token);
-  std::fflush(stdout);
-  int  status = 0;
-  auto service =
-    xpp::http::serve(std::move(bound).unwrap(), std::move(router), stop.signal.cancelled())
-      .then([&](xpp::http::Result<void> result) {
-        if (!result) status = example::fail("File share failed");
-      });
-  if (!stop.drain(std::move(service)).await())
-    std::fprintf(stderr, "Closing unfinished sessions after shutdown timeout\n");
-  return status;
+  return router;
+}
+
+xpp::Promise<int> run(xpp::net::SocketAddr address, Config config, xpp::Arc<example::Share> share) {
+  auto stop = xpp::Rc<example::Shutdown>::make();
+  if (!stop->install()) return xpp::resolve(example::fail("Cannot register shutdown signals"));
+  return xpp::net::TcpListener::bind(address).then(
+    [stop, config, share](xpp::io::Result<xpp::net::TcpListener> bound) {
+      if (!bound) return xpp::resolve(example::fail(bound.unwrap_err().message()));
+      auto local = bound->local_addr();
+      if (!local) return xpp::resolve(example::fail("Cannot get listening address"));
+      char token[33];
+      if (!make_key(token)) return xpp::resolve(example::fail("Cannot generate link"));
+      auto router = routes(share, config, xpp::Bytes::from(token));
+      std::printf("Open http://%s/#%s\n", local.unwrap().to_string().c_str(), token);
+      std::fflush(stdout);
+      auto service =
+        xpp::http::serve(std::move(bound).unwrap(), std::move(router), stop->signal.cancelled())
+          .then([](xpp::http::Result<void> result) {
+            return result ? 0 : example::fail("File share failed");
+          });
+      return stop->drain(std::move(service), "Closing unfinished sessions after shutdown timeout");
+    });
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  Config config;
+  if (!config.parse(argc, argv))
+    return example::fail("usage: xpp_drop [--listen IPv4:port] [--send file] [--receive new-file] "
+                         "[--relay-only] [--share-turn]");
+  if (!config.servers())
+    return example::fail("Check XPP_STUN_SERVER and XPP_TURN_SERVER (host:port), "
+                         "XPP_TURN_USERNAME and XPP_TURN_PASSWORD");
+  auto address = xpp::net::SocketAddrV4::parse(config.address);
+  if (!address || address.unwrap().ip().is_unspecified())
+    return example::fail("Use a specific local IPv4 address and port");
+
+  auto share  = xpp::Arc<example::Share>::make();
+  auto opened = share->files.open(config.source, config.destination);
+  if (!opened) return example::fail(opened.unwrap_err().message());
+  if (config.source) {
+    const char *slash = std::strrchr(config.source, '/');
+    auto        name  = xpp::String::from_utf8(slash ? slash + 1 : config.source);
+    if (!name) return example::fail("Use a UTF-8 file name");
+    share->info.name = std::move(name).unwrap();
+    share->info.size = share->files.source_size();
+    if (share->info.size > example::Transfer::max_size) return example::fail("File too large");
+  }
+  share->info.receive = config.destination != nullptr;
+  xpp::Runtime runtime;
+  return runtime.block_on(run, xpp::net::SocketAddr::from(*address), config, std::move(share));
 }

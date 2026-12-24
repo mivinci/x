@@ -4,7 +4,7 @@ libxpp is a header-only C++11 binding for libx. Asynchronous operations return `
 
 ## At a Glance
 
-The example uses the same worker operation and result type with both language standards. The optional fiber section runs when `XPP_FIBER` is enabled.
+A default [Runtime](promise/executor.md) drives the root task on the calling thread. Pass a function to `block_on` so the runtime starts the work on its own event loop. The optional fiber section runs when `XPP_FIBER` is enabled.
 
 ```cpp
 #include <cassert>
@@ -15,6 +15,7 @@ The example uses the same worker operation and result type with both language st
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/runtime.h>
 #include <xpp/string.h>
 
 using Count = xpp::Result<int, xpp::String>;
@@ -38,11 +39,8 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::EventLoop loop;
-    if (!loop) return 1;
-    xpp::WaitScope scope(loop);
-
-    int result = compute(fetch_value()).await();
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] { return compute(fetch_value()); });
     assert(result == 42);
     auto count = checked_count(result);
     if (count.is_err()) return 2;
@@ -50,11 +48,13 @@ int main() {
     assert(cached && *cached.as_deref() == 42);
 
 #if XPP_FIBER
-    int sum = xpp::fiber([]() -> int {
-        int a = xpp::work([] { return 10; }).await();
-        int b = xpp::work([] { return 32; }).await();
-        return a + b;
-    }).await();
+    int sum = runtime.block_on([] {
+        return xpp::fiber([]() -> int {
+            int a = xpp::work([] { return 10; }).await();
+            int b = xpp::work([] { return 32; }).await();
+            return a + b;
+        });
+    });
     assert(sum == result);
 #endif
 }
@@ -62,7 +62,7 @@ int main() {
 
 `fetch_value()` submits the worker before either version of `compute` receives its promise. The chain runs its callback once the input is ready. The coroutine starts on its first poll and suspends if it needs to wait for the input.
 
-Use synchronous `.await()` at the application entry point or directly in an independent fiber. Ordinary tasks return a promise or a `.then()` chain. Coroutines use `co_await`. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
+The root task returns a promise and `block_on` returns its result to `main`. Inside tasks, use `.then()` or `co_await`. The fiber above can call `.await()` because it has its own stack. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
 
 ## Build the example applications
 
@@ -75,9 +75,9 @@ cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
 cmake --build build20 --target xpp_runtime xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 ```
 
-The programs live in `build11/libxpp/` and `build20/libxpp/`. The servers default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
+The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `Runtime::block_on` to run one root task on the calling thread. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
-- `xpp_runtime < README.md` counts newline bytes. A [JoinSet](promise/tasks.md) transfers up to four 64 KiB blocks to two runtime workers and collects counts in completion order.
+- `xpp_runtime < README.md` counts newline bytes. `Runtime(2)` runs two workers while `main` reads standard input and waits for results. A [JoinSet](promise/tasks.md) keeps up to four 64 KiB blocks in flight and returns counts in completion order.
 - `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
@@ -85,6 +85,8 @@ The programs live in `build11/libxpp/` and `build20/libxpp/`. The servers defaul
 - `xpp_drop --send README.md --receive reply.bin` prints a [file sharing link](p2p.md#share-files-with-a-browser). The browser and the host transfer file chunks over a WebRTC DataChannel and resume after a disconnect.
 - `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and sums [body chunks](http/body.md#reading-chunks) with `fold` for streaming responses. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
+
+With the optional protocol backends enabled, build [`xpp_quic_echo`](quic.md) for bidirectional QUIC streams or [`xpp_http3`](http/server.md#http3) for a router serving HTTPS over TCP and QUIC on the same port.
 
 Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy_counted<65536>`](io/utils.md#byte-counts-and-limits) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
 

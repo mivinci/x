@@ -35,17 +35,19 @@ inline xpp::io::Result<uint16_t> port_number(const char *text) {
   return xpp::ok(static_cast<uint16_t>(value));
 }
 
-inline xpp::io::Result<xpp::net::TcpListener> listen(const char *port) {
+inline xpp::Promise<xpp::io::Result<xpp::net::TcpListener>> listen(const char *port) {
   auto number = port_number(port);
-  if (number.is_err()) return xpp::err(number.unwrap_err());
-  auto addr  = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), number.unwrap());
-  auto bound = xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(addr)).await();
-  if (bound.is_err()) return bound;
-  auto local = bound.unwrap().local_addr();
-  if (!local) return xpp::err(xpp::io::Error(xpp::io::ErrorKind::AddrNotAvailable));
-  std::printf("Listening on 127.0.0.1:%u\n", static_cast<unsigned>(local.unwrap().port()));
-  std::fflush(stdout);
-  return bound;
+  if (!number)
+    return xpp::resolve<xpp::io::Result<xpp::net::TcpListener>>(xpp::err(number.unwrap_err()));
+  auto addr = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), number.unwrap());
+  return xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(addr))
+    .and_then([](xpp::net::TcpListener listener) -> xpp::io::Result<xpp::net::TcpListener> {
+      auto local = listener.local_addr();
+      if (!local) return xpp::err(xpp::io::Error(xpp::io::ErrorKind::AddrNotAvailable));
+      std::printf("Listening on 127.0.0.1:%u\n", static_cast<unsigned>(local.unwrap().port()));
+      std::fflush(stdout);
+      return xpp::ok(std::move(listener));
+    });
 }
 
 } // namespace example

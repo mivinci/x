@@ -9,12 +9,13 @@
 #include "server.h"
 
 #include <cstdint>
-#include <cstdio>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/http/server.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/broadcast.h>
 #include <xpp/vec.h>
 #include <xpp/ws.h>
@@ -176,17 +177,7 @@ join();
 </script>
 </html>)html";
 
-} // namespace
-
-int main(int argc, char **argv) {
-  if (argc > 2) return example::fail("usage: xpp_chat [port]");
-  xpp::EventLoop    loop;
-  xpp::WaitScope    scope(loop);
-  example::Shutdown stop;
-  if (!stop.install()) return example::fail("cannot register shutdown signals");
-  auto listener = example::listen(argc == 2 ? argv[1] : "0");
-  if (!listener) return example::fail(listener.unwrap_err().message());
-
+xpp::http::Router routes() {
   auto              chat = xpp::Arc<Chat>::make();
   xpp::http::Router router;
   router.route("GET /", [](xpp::http::Request) {
@@ -208,13 +199,28 @@ int main(int argc, char **argv) {
       options);
   });
 
-  int  status = 0;
-  auto service =
-    xpp::http::serve(std::move(listener).unwrap(), std::move(router), stop.signal.cancelled())
-      .then([&](xpp::http::Result<void> result) {
-        if (!result) status = example::fail("chat server failed");
-      });
-  if (!stop.drain(std::move(service)).await())
-    std::fprintf(stderr, "Closing unfinished chat sessions after shutdown timeout\n");
-  return status;
+  return router;
+}
+
+xpp::Promise<int> run(const char *port) {
+  auto stop = xpp::Rc<example::Shutdown>::make();
+  if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
+  return example::listen(port).then([stop](xpp::io::Result<xpp::net::TcpListener> listener) {
+    if (!listener) return xpp::resolve(example::fail(listener.unwrap_err().message()));
+    auto service =
+      xpp::http::serve(std::move(listener).unwrap(), routes(), stop->signal.cancelled())
+        .then([](xpp::http::Result<void> result) {
+          return result ? 0 : example::fail("chat server failed");
+        });
+    return stop->drain(std::move(service),
+                       "Closing unfinished chat sessions after shutdown timeout");
+  });
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc > 2) return example::fail("usage: xpp_chat [port]");
+  xpp::Runtime runtime;
+  return runtime.block_on(run, argc == 2 ? argv[1] : "0");
 }

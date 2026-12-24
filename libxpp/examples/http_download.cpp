@@ -22,6 +22,8 @@
 #include <xpp/http/client.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/vec.h>
 
 namespace {
@@ -208,6 +210,53 @@ int usage() {
   return 1;
 }
 
+struct Downloads {
+  Downloads(int argc, int next, char **argv, const Options &options)
+      : argc(argc), next(next), argv(argv), options(options) {}
+
+  xpp::Promise<int> operator()() {
+    if (!stop->install()) {
+      std::fprintf(stderr, "Cannot register shutdown signals\n");
+      return xpp::resolve(1);
+    }
+    auto built = xpp::http::Client::builder().redirect(0).error_for_status(false).build();
+    if (!built) {
+      std::fprintf(stderr, "Cannot create HTTP client\n");
+      return xpp::resolve(1);
+    }
+    client         = std::move(built).unwrap();
+    auto downloads = xpp::all(worker(), worker()).then([this] {
+      for (; next < argc; next += 2)
+        std::fprintf(stderr, "%s cancelled\n", argv[next + 1]);
+      return success && !stop->signal.is_cancelled() ? 0 : 1;
+    });
+    return stop->drain(std::move(downloads),
+                       "Cancelling unfinished downloads after shutdown timeout", 1);
+  }
+
+  // Both workers share the root task's loop. Claim a pair only when a
+  // worker is free and admission is still open.
+  xpp::Promise<void> worker() {
+    return xpp::repeat_while([this] {
+      if (next == argc || stop->signal.is_cancelled()) return xpp::resolve(false);
+      const char *url  = argv[next++];
+      const char *path = argv[next++];
+      return xpp::lazy(Download(client, options, stop->signal, url, path)).then([this](bool saved) {
+        if (!saved) success = false;
+        return true;
+      });
+    });
+  }
+
+  int                        argc;
+  int                        next;
+  char                     **argv;
+  Options                    options;
+  xpp::Rc<example::Shutdown> stop = xpp::Rc<example::Shutdown>::make();
+  xpp::http::Client          client;
+  bool                       success = true;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -227,39 +276,6 @@ int main(int argc, char **argv) {
     next += 2;
   }
   if (next == argc || (argc - next) % 2) return usage();
-
-  xpp::EventLoop    loop;
-  xpp::WaitScope    scope(loop);
-  example::Shutdown stop;
-  if (!stop.install()) {
-    std::fprintf(stderr, "Cannot register shutdown signals\n");
-    return 1;
-  }
-  auto client = xpp::http::Client::builder().redirect(0).error_for_status(false).build();
-  if (!client) {
-    std::fprintf(stderr, "Cannot create HTTP client\n");
-    return 1;
-  }
-
-  // Both workers run on the same event loop. Only claim the next pair
-  // when a worker is free and admission is still open.
-  bool success = true;
-  auto worker  = [&] {
-    return xpp::repeat_while([&] {
-      if (next == argc || stop.signal.is_cancelled()) return xpp::resolve(false);
-      const char *url  = argv[next++];
-      const char *path = argv[next++];
-      return xpp::lazy(Download(*client, options, stop.signal, url, path)).then([&](bool saved) {
-        if (!saved) success = false;
-        return true;
-      });
-    });
-  };
-  if (!stop.drain(xpp::all(worker(), worker())).await()) {
-    std::fprintf(stderr, "Cancelling unfinished downloads after shutdown timeout\n");
-    return 1;
-  }
-  for (; next < argc; next += 2)
-    std::fprintf(stderr, "%s cancelled\n", argv[next + 1]);
-  return success && !stop.signal.is_cancelled() ? 0 : 1;
+  xpp::Runtime runtime;
+  return runtime.block_on(Downloads(argc, next, argv, options));
 }

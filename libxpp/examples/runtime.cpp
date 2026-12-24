@@ -12,7 +12,8 @@
 #include <cstdio>
 #include <utility>
 
-#include <xpp/task.h>
+#include <xpp/runtime.h>
+#include <xpp/task/join_set.h>
 #include <xpp/vec.h>
 
 namespace {

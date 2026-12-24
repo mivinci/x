@@ -8,7 +8,7 @@
 #define XPP_EXAMPLES_SHUTDOWN_H
 
 #include <csignal>
-#include <cstdint>
+#include <cstdio>
 #include <utility>
 
 #include <xpp/io/error.h>
@@ -19,8 +19,8 @@
 
 namespace example {
 
-// One instance per program, scoped inside its WaitScope. xSignal dispatches
-// on the event loop and borrows the token's address until unregistration.
+// The root task owns the registration. xSignal borrows the token's address
+// until the task unregisters both signals on the same loop.
 class Shutdown {
 public:
   Shutdown()                            = default;
@@ -47,9 +47,13 @@ public:
 
   // Stop admission on the first signal. Start the grace period at that
   // point, even when the service has already run for a long time.
-  xpp::Promise<bool> drain(xpp::Promise<void> service, uint64_t grace_ms = 2000) const {
-    auto expired = signal.cancelled().then([grace_ms] { return xpp::after(grace_ms); });
-    return xpp::race(service.then([] { return true; }), expired.then([] { return false; }));
+  xpp::Promise<int> drain(xpp::Promise<int> service, const char *message,
+                          int timeout_status = 0) const {
+    auto expired = signal.cancelled().then([] { return xpp::after(2000); });
+    return xpp::race(std::move(service), expired.then([message, timeout_status] {
+      std::fprintf(stderr, "%s\n", message);
+      return timeout_status;
+    }));
   }
 
   xpp::sync::CancellationToken signal;
