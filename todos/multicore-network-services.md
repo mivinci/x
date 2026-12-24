@@ -21,8 +21,8 @@ TLS 上下文。后续重点是复用这套能力实现通用 TCP 代理，以�
 
 | 层次 | 已有能力 | 单端口服务的分工 |
 | --- | --- | --- |
-| [Runtime 和 Executor](../libxpp/xpp/executor.h) | 每个 worker 驱动自己的循环，Runtime 任务可以迁移，Executor 任务固定在选定循环。 | `runtime.executors()` 按启动顺序返回全部句柄，调用方可选取其中一部分运行服务。 |
-| 服务生命周期 | [作用域](../libxpp/xpp/task/scope.h)管理服务的子任务，[JoinSet](../libxpp/xpp/join_set.h) 收集任务结果，[CancellationToken](../libxpp/xpp/sync/cancellation_token.h) 广播关停信号。 | 各循环在本地创建服务，统一报告就绪、回滚失败的启动、发出排空请求并等待退出。 |
+| [Runtime](../libxpp/xpp/runtime.h) 和 [Executor](../libxpp/xpp/runtime/executor.h) | 每个 worker 驱动自己的循环，Runtime 任务可以迁移，Executor 任务固定在选定循环。 | `runtime.executors()` 按启动顺序返回全部句柄，调用方可选取其中一部分运行服务。 |
+| 服务生命周期 | [作用域](../libxpp/xpp/task/scope.h)管理服务的子任务，[JoinSet](../libxpp/xpp/task/join_set.h) 收集任务结果，[CancellationToken](../libxpp/xpp/sync/cancellation_token.h) 广播关停信号。 | 各循环在本地创建服务，统一报告就绪、回滚失败的启动、发出排空请求并等待退出。 |
 | [xnet](../libx/x/net/tcp_listener.c) 和 [xpp::net](../libxpp/xpp/net/tcp.h) | 接收连接、注册 socket、启动可选的 TLS 握手。 | 在注册 socket 和握手前选定连接所属的循环。C 层提供接收和接管连接的能力，C++ 层负责组织多个执行器。 |
 | 协议与应用 | [HTTP](../libx/x/http/server.c) 管理请求和连接，[QUIC](../libx/x/quic/connection.c) 维护连接 ID 路由。 | 协议驱动在所属循环推进，处理任务可在其他 worker 上使用连接句柄。应用决定哪些状态在循环内独享，哪些跨线程共享。 |
 

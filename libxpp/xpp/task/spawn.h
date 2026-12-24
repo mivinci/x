@@ -1,0 +1,402 @@
+/*
+ * Copyright 2025 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ *
+ * spawn.h - Submit owned callables to the runtime or the current loop.
+ */
+
+#ifndef XPP_TASK_SPAWN_H
+#define XPP_TASK_SPAWN_H
+
+#include <atomic>
+#include <exception>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
+#include <xpp/event.h>
+#include <xpp/option.h>
+#include <xpp/promise.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/waker.h>
+#include <xpp/task/join.h>
+
+namespace xpp {
+
+namespace _ {
+
+template <class Func, class... Args>
+using TaskResult =
+  typename ReducePromise<StoredResult<Func, typename std::decay<Args>::type...>>::Type;
+
+// Arguments belong to the submitted task. Construct the promise on the
+// receiving worker, retaining the closure for the lifetime of the chain.
+template <class Func, class... Args> struct TaskCall {
+  using Return = StoredResult<Func, Args...>;
+  Func                fn;
+  std::tuple<Args...> args;
+
+  Return operator()() {
+    return invoke(typename MakeIndexSequence<sizeof...(Args)>::Type{});
+  }
+
+  template <size_t... I> Return invoke(IndexSequence<I...>) {
+    return fn(std::move(std::get<I>(args))...);
+  }
+};
+
+template <class Func> Promise<TaskResult<Func>> defer_task(Func &&fn) {
+  return xpp::lazy(std::forward<Func>(fn));
+}
+
+template <class Func, class... Args>
+Promise<TaskResult<Func, Args...>> defer_task(Func &&fn, Args &&...args) {
+  using Call      = TaskCall<typename std::decay<Func>::type, typename std::decay<Args>::type...>;
+  using Arguments = decltype(Call::args);
+  return xpp::lazy(Call{std::forward<Func>(fn), Arguments(std::forward<Args>(args)...)});
+}
+
+// The two scheduling paths share the body, context and exit barrier. Only
+// pinned tasks use the intrusive loop links. A shared task transfers poll
+// ownership to libx and can be destroyed by any worker after the last poll.
+template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, LocalRoot {
+  using Storage = TaskStorage<T>;
+  using Value   = typename Storage::Stored;
+  using Owner   = Own<SpawnState, PromiseNodeAllocator>;
+
+  SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options)
+      : node(_extract_node(std::move(promise))),
+        waker(loop ? Arc<WakeState>::make(*loop, &on_wake, nullptr) : Arc<WakeState>::make()),
+        task(options.lazy_root
+               ? Option<TaskRef>()
+               : Option<TaskRef>(TaskState::create(waker, options, this, &publish))),
+        bindings(options.parent || options.scope ? TaskContext::snapshot() : Bindings()),
+        output(std::move(out)) {
+    lazy_root = options.lazy_root;
+    if (lazy_root) {
+      wake   = waker.state();
+      lookup = [](LocalRoot *root, bool create) {
+        auto *self = static_cast<SpawnState *>(root);
+        return create ? self->track_root() : self->task.as_deref();
+      };
+      last = [](LocalRoot *root) { static_cast<SpawnState *>(root)->local_done(); };
+    }
+    dispatch = &start;
+    cancel   = &on_cancel;
+    if (loop) waker.state()->queued.store(true, std::memory_order_relaxed);
+  }
+
+  static Owner make(const LoopRef *loop, Promise<T> promise, Output out,
+                    const TaskOptions &options) {
+    return Owner(
+      promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out), options));
+  }
+
+  // Child submission, fiber creation and waiting for cancellation require
+  // a task identity. Reading local values and registering cleanup do not.
+  TaskState *track_root() {
+    if (!task) {
+      task        = TaskState::create(waker, TaskOptions{}, this, &publish);
+      auto *state = task.as_deref();
+      state->link_local();
+      if (closing_body) state->closing(error, cancelled);
+    }
+    return task.as_deref();
+  }
+
+  JoinHandle<T> handle(Arc<JoinState<T>> state) const {
+    return JoinHandle<T>(std::move(state), task, waker);
+  }
+
+  bool admit(Option<RuntimeRef> runtime) {
+    if (registration.admit(std::move(runtime), task.as_deref(), waker)) return true;
+    node.reset();
+    publish(this, std::make_exception_ptr(ExecutorClosed()));
+    return false;
+  }
+
+  void schedule(const LoopRef &loop) {
+    if (!admit(loop->runtime())) return;
+    if (!loop->enqueue(this)) finish(std::make_exception_ptr(ExecutorClosed()), false);
+  }
+
+  void schedule_shared(const RuntimeRef &runtime) {
+    if (!admit(runtime)) return;
+    // A fast worker may publish and destroy this driver before Submit
+    // returns. Hold a separate wake reference through the handoff.
+    auto      wake   = waker;
+    xRunnable handle = nullptr;
+    auto rc = xSchedulerSubmit(runtime->scheduler, &shared_poll, &shared_finish, this, &handle);
+    if (rc != xErrno_Ok) {
+      if (rc == xErrno_NoMemory)
+        finish(std::make_exception_ptr(std::bad_alloc()), false);
+      else
+        finish(std::make_exception_ptr(ExecutorClosed()), false);
+      return;
+    }
+    wake.state()->bind(handle);
+    xRunnableRelease(handle);
+  }
+
+  static void start(ReadyTask *entry, bool closing) {
+    auto *self = static_cast<SpawnState *>(entry);
+    if (closing) {
+      self->finish(nullptr, true);
+      return;
+    }
+    auto &state  = *self->waker.state();
+    state.target = self;
+    state.loop.as_deref()->track(self);
+    state.queued.exchange(false, std::memory_order_acq_rel);
+    self->poll_local();
+  }
+
+  static void on_cancel(LoopTask *entry) {
+    static_cast<SpawnState *>(entry)->finish(nullptr, true);
+  }
+
+  static void on_wake(void *arg) {
+    auto *self = static_cast<SpawnState *>(arg);
+    // Nested event-loop runs may consume our ready entry during a poll.
+    if (self->polling)
+      self->repoll = true;
+    else
+      self->poll_local();
+  }
+
+  xPoll poll_body(PromiseContext &cx) {
+    TaskContext context(task.as_deref(), this, bindings);
+    try {
+      if (task ? !task.as_deref()->may_poll()
+               : waker.state()->aborted.load(std::memory_order_acquire)) {
+        cancelled = true;
+        return xPoll_Ready;
+      }
+      Storage::store(result, node->poll(cx));
+      if (result) return xPoll_Ready;
+      return cx.m_reschedule ? xPoll_Yield : xPoll_Pending;
+    } catch (...) {
+      error = std::current_exception();
+      return xPoll_Ready;
+    }
+  }
+
+  void poll_local() {
+    polling = true;
+    PromiseContext cx(waker);
+    auto           status = poll_body(cx);
+    polling               = false;
+    if (status == xPoll_Ready) {
+      finish(error, cancelled);
+    } else if (repoll) {
+      repoll = false;
+      waker.wake();
+    }
+  }
+
+  static xPoll shared_poll(void *arg, xRunnable handle) {
+    auto *self  = static_cast<SpawnState *>(arg);
+    auto &owner = *LoopState::get(xEventLoopCurrent());
+    // A Pending poll can spend its last credit without asking for a wake.
+    // Yield only if the scheduler actually gets a notification and retries.
+    if (!owner.remaining) return xPoll_Yield;
+    self->waker.state()->bind(handle);
+    PromiseContext cx(self->waker);
+    cx.m_remaining  = owner.remaining;
+    xPoll result    = self->poll_body(cx);
+    owner.remaining = cx.m_remaining;
+    return result;
+  }
+
+  static void shared_finish(void *arg, bool aborted) {
+    auto *self = static_cast<SpawnState *>(arg);
+    self->finish(self->error, aborted || self->cancelled);
+  }
+
+  void finish(std::exception_ptr failure, bool aborted) {
+    if (waker.state()->target) {
+      waker.state()->detach();
+      xListDel(this);
+    }
+    if (task) {
+      task.as_deref()->closing(std::move(failure), aborted);
+#if XPP_FIBER
+      if (task.as_deref()->defer_body_drop(
+            [](void *arg) { static_cast<SpawnState *>(arg)->drop_body(); }))
+        return;
+#endif
+    } else {
+      error     = std::move(failure);
+      cancelled = aborted;
+      if (error || cancelled) wake->stop_requested.store(true, std::memory_order_release);
+    }
+    drop_body();
+  }
+
+  void drop_body() {
+    closing_body = true;
+    {
+      TaskContext context(task.as_deref(), this, bindings);
+      node.reset();
+    }
+    bindings = none;
+    // The task stays cancellable until publication. Release the worker
+    // when the body ends, as cleanup may need an outside loop whose
+    // owner is waiting in shutdown(). finish_drop can destroy this driver.
+    auto pool = registration.pool;
+    finish_drop();
+    if (pool) pool.as_deref()->release_worker_use();
+  }
+
+  static void discard_result(void *arg) {
+    auto       *self = static_cast<SpawnState *>(arg);
+    TaskContext context(self->task.as_deref(), self, self->bindings);
+    Storage::discard(self->result);
+  }
+
+  void finish_drop() {
+    auto discard =
+      result && !std::is_trivially_destructible<Value>::value ? &discard_result : nullptr;
+    if (waiting) {
+      // A child can join the root after the first cleanup was registered.
+      // Transfer all earlier acknowledgements to one ticket on the tree.
+      if (task) {
+        task.as_deref()->add_cleanup();
+        task.as_deref()->body_done(discard);
+      } else {
+        // An abort during the final poll preserves Ready. An abort that
+        // arrives while the finished body is awaiting cleanup cancels it.
+        watch_abort = !wake->aborted.load(std::memory_order_acquire);
+      }
+      return release();
+    }
+    if (task) return task.as_deref()->body_done(discard);
+    local_done();
+  }
+
+  void local_done() {
+    if (task) return task.as_deref()->cleanup_done();
+    if (watch_abort && wake->aborted.load(std::memory_order_acquire)) cancelled = true;
+    if (cancelled && !error) error = std::make_exception_ptr(CancelledJoin());
+    if (error && result) {
+      // Restore the driver's ticket before the value's destructor can
+      // register work or complete it on a different thread.
+      outstanding.store(1, std::memory_order_relaxed);
+      waiting = false;
+      discard_result(this);
+      return finish_drop();
+    }
+    publish(this, std::move(error));
+  }
+
+  static void publish(void *arg, std::exception_ptr failure) {
+    Owner self(static_cast<SpawnState *>(arg));
+    self->registration.retire();
+    if (self->lazy_root && self->task) self->task.as_deref()->unlink_local();
+    // A move into a JoinSet entry can itself fail. In that case the
+    // consumer must still receive exactly one completed entry.
+    try {
+      bool secondary = self->task && self->task.as_deref()->secondary_failure();
+      self->output(std::move(self->result), std::move(failure), secondary);
+    } catch (...) {
+      self->output(none, std::current_exception(), false);
+    }
+  }
+
+  OwnPromiseNode<T>  node;
+  PromiseWaker       waker;
+  Option<TaskRef>    task;
+  RuntimeEntry       registration;
+  Bindings           bindings;
+  Output             output;
+  Option<Value>      result;
+  std::exception_ptr error;
+  bool               cancelled    = false;
+  bool               lazy_root    = false;
+  bool               closing_body = false;
+  bool               watch_abort  = false;
+  bool               polling      = false;
+  bool               repoll       = false;
+};
+
+// Build the handle before publishing a runnable. Another worker may finish
+// and delete the driver before the scheduling call returns.
+template <class T>
+JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions options = {}) {
+  static_assert(!std::is_reference<T>::value, "tasks must return owned values");
+  using Driver      = SpawnState<T, JoinOutput<T>>;
+  options.lazy_root = !options.parent && !options.scope;
+  auto result       = Arc<JoinState<T>>::make(&loop);
+  auto driver =
+    Driver::make(&loop, std::move(promise), JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
+  auto handle = driver->handle(std::move(result));
+  driver.release()->schedule(loop);
+  return handle;
+}
+
+template <class T>
+JoinHandle<T> submit_shared(const RuntimeRef &runtime, Promise<T> promise,
+                            const TaskOptions &options = {}) {
+  static_assert(!std::is_reference<T>::value, "tasks must return owned values");
+  static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
+  using Driver = SpawnState<T, JoinOutput<T>>;
+  auto result  = Arc<JoinState<T>>::make(nullptr);
+  auto driver  = Driver::make(nullptr, std::move(promise),
+                              JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
+  auto handle  = driver->handle(std::move(result));
+  driver.release()->schedule_shared(runtime);
+  return handle;
+}
+
+inline const LoopRef &current_loop() {
+  auto loop = xEventLoopCurrent();
+  if (!loop) throw std::logic_error("task submission requires an event loop");
+  return LoopState::get(loop);
+}
+
+template <class T>
+JoinHandle<T> submit_current(Promise<T> promise, const TaskOptions &options = {}) {
+  const auto &loop    = current_loop();
+  auto        runtime = loop->runtime();
+  if (loop->shared()) return submit_shared(runtime.take(), std::move(promise), options);
+  return submit(loop, std::move(promise), options);
+}
+
+// Connection drivers already hold a constructed operation on their loop.
+// They have no result consumer or control handle.
+template <class T> void spawn_detached(Promise<T> promise) {
+  using Driver     = SpawnState<T, JoinOutput<T>>;
+  const auto &loop = current_loop();
+  TaskOptions options;
+  options.lazy_root = true;
+  Driver::make(&loop, std::move(promise), JoinOutput<T>{}, options).release()->schedule(loop);
+}
+
+} // namespace _
+
+namespace task {
+
+/// Submit an independent task. Its callable and owned arguments live through
+/// the returned chain, including a capturing coroutine lambda's final poll.
+template <class Func, class... Args>
+JoinHandle<_::TaskResult<Func, Args...>> spawn(Func &&fn, Args &&...args) {
+  return _::submit_current(_::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...));
+}
+
+/// Pin an independent task to the current loop, even inside a migrating task.
+template <class Func, class... Args>
+JoinHandle<_::TaskResult<Func, Args...>> spawn_local(Func &&fn, Args &&...args) {
+  return _::submit(_::current_loop(),
+                   _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...));
+}
+
+} // namespace task
+
+using task::spawn;
+using task::spawn_local;
+
+} // namespace xpp
+
+#endif // XPP_TASK_SPAWN_H

@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/ws.h>
 
 #include <x/http/ws_private.h>

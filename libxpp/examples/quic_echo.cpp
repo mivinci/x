@@ -16,7 +16,7 @@
 
 #include <xpp/event.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
 #include <xpp/vec.h>
 

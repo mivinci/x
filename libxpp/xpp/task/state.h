@@ -10,9 +10,11 @@
 #define XPP_TASK_STATE_H
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 #include <xpp/sync/cancellation_token.h>
@@ -780,6 +782,24 @@ private:
 };
 
 } // namespace _
+
+namespace task {
+
+inline bool is_cancelled() {
+  if (auto *root = _::TaskContext::local_root())
+    return root->wake->stop_requested.load(std::memory_order_acquire);
+  auto *current = _::TaskContext::task();
+  return current && current->is_cancelled();
+}
+
+/// Wait for the current task's cooperative stop signal.
+inline Promise<void> cancelled() {
+  auto *current = _::TaskContext::task();
+  if (!current) throw std::logic_error("task::cancelled requires a running task");
+  return current->cancelled();
+}
+
+} // namespace task
 } // namespace xpp
 
 #endif // XPP_TASK_STATE_H

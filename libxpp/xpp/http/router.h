@@ -47,7 +47,7 @@
 #include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>

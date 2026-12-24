@@ -3,17 +3,17 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_utils_test.cpp - Tests for xpp::try_next()
+ * utils_test.cpp - Tests for xpp::try_next()
  */
 #include <initializer_list>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
 #include <xpp/own.h>
-#include <xpp/promise_test_helper.h>
-#include <xpp/promise_utils.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/test_helper.h>
+#include <xpp/promise/utils.h>
 #include <xpp/string.h>
+#include <xpp/task/spawn.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>

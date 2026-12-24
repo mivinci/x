@@ -14,7 +14,7 @@
 #include <random>
 #include <utility>
 
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 #include <x/base/time.h>
 

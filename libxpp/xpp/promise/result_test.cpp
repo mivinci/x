@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_result_test.cpp - Result-aware Promise continuations.
+ * result_test.cpp - Result-aware Promise continuations.
  */
 
 #include <exception>
@@ -15,7 +15,7 @@
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/result.h>
 
 namespace {

@@ -32,10 +32,10 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/spawn.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sys/internal.h>
+#include <xpp/task/spawn.h>
 #include <xpp/vec.h>
 
 #include <x/base/error.h>  // xErrno

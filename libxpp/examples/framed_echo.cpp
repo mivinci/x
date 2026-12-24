@@ -16,10 +16,10 @@
 #include <utility>
 
 #include <xpp/io/utils.h>
-#include <xpp/join_set.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/task/join_set.h>
 #include <xpp/vec.h>
 
 namespace {
@@ -96,8 +96,8 @@ int main(int argc, char **argv) {
   auto listener = example::listen(argc == 2 ? argv[1] : "0");
   if (listener.is_err()) return example::fail(listener.unwrap_err().message());
 
-  xpp::JoinSet<void> sessions;
-  int                status = 0;
+  xpp::task::JoinSet<void> sessions;
+  int                      status = 0;
   // Stopping admission drops the listener. Sessions with a complete
   // header still get their own shutdown grace period below.
   auto accepting =

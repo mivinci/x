@@ -5,7 +5,7 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 namespace {
 

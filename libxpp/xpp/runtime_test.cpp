@@ -14,10 +14,10 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/executor.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task.h>
 #include <xpp/vec.h>

@@ -14,7 +14,7 @@ The [zero-duration timeout](../promise/timers.md#apply-a-timeout) polls once and
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/barrier.h>
 
 int main() {

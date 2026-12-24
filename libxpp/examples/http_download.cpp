@@ -21,7 +21,7 @@
 #include <xpp/fs/file.h>
 #include <xpp/http/client.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/vec.h>
 
 namespace {

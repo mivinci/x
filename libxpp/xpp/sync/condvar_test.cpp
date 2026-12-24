@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/vec.h>
 

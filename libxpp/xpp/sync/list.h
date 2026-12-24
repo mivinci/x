@@ -30,7 +30,7 @@
 #include <xpp/arena.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
-#include <xpp/promise_allocator.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/sys/internal.h>
 
 namespace xpp {

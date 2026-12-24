@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_adapter_work_test.cpp - Tests for WorkAdapter / Promise::work()
+ * work_test.cpp - Tests for WorkAdapter / Promise::work()
  */
 #include <chrono>
 #include <cstdint>
@@ -12,7 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 namespace xpp {
 namespace {

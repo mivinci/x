@@ -30,10 +30,10 @@
 ## 旧行为与复现
 
 基线版本 `3a2cb79` 的 Runtime 创建多个线程，每个线程驱动自己的事件循环。
-`runtime.spawn(fn)` 在提交时轮询选择一个 Executor。[SpawnState](../libxpp/xpp/spawn.h)
+`runtime.spawn(fn)` 在提交时轮询选择一个 Executor。[SpawnState](../libxpp/xpp/task/spawn.h)
 在入队前就持有绑定该循环的 waker。[LoopState](../libxpp/xpp/scheduler.h) 的就绪队列
 支持多个线程投递，所属线程独自取出任务、轮询并清理挂起链。
-[PromiseWaker](../libxpp/xpp/promise_waker.h) 把后续唤醒投回这个循环。
+[PromiseWaker](../libxpp/xpp/promise/waker.h) 把后续唤醒投回这个循环。
 
 在 macOS 上用 C++11 和 C++20 各做了一次受控实验。创建两个 worker A、B，让 A 在
 一个有超时的同步门闩上等待，然后通过 `runtime.spawn` 提交 64 个自增任务。在 B 的
@@ -109,7 +109,7 @@ record_slow_download();
 co_return co_await job;
 ```
 
-复用 [ResolveState](../libxpp/xpp/promise_adapter.h) 的结果和 waker，增加等待权状态。
+复用 [ResolveState](../libxpp/xpp/promise/adapter.h) 的结果和 waker，增加等待权状态。
 下面的原型使用现有本地任务驱动，测量从提交一个返回整数的任务到同步取值的时间。
 macOS arm64、Apple Clang 21、`-O2`，五种路径轮换顺序，每轮每项 40,000 次，取
 15 轮中位数。`operator new` 次数由单独构建预热后测量，每项 1,000 次。
@@ -133,9 +133,9 @@ macOS arm64、Apple Clang 21、`-O2`，五种路径轮换顺序，每轮每项 4
 结构化并发的入口也放在该模块。`xpp::Runtime` 和 `xpp::Executor` 保留各自的
 `spawn` 成员函数，`xpp::Promise<T>` 及其通用组合器继续位于顶层。
 
-现有 [`xpp::yield()`](../libxpp/xpp/promise.h) 继续立即完成。新代码用 `xpp::resolve()`
+现有 [`xpp::yield()`](../libxpp/xpp/promise/core.h) 继续立即完成。新代码用 `xpp::resolve()`
 表达立即就绪，用 `xpp::task::yield_now()` 表达主动让出。首版保留
-[`xpp::spawn`](../libxpp/xpp/spawn.h) 的本地执行和 `Promise<T>` 返回值。
+[`xpp::spawn`](../libxpp/xpp/task/spawn.h) 的本地执行和 `Promise<T>` 返回值。
 `xpp::task::spawn` 返回可管理取消的 `JoinHandle<T>`。顶层的 `JoinHandle` 和 `JoinSet`
 与 `task` 下的名称指向相同类型。
 
@@ -155,10 +155,10 @@ worker，其他 worker 空闲时可以接手就绪任务。依赖线程归属时
 worker 都可以负责清理。挂起的任务需要调度一次，已有调度请求的任务复用那次机会。
 正在执行的任务先完成本轮 poll。显式绑定 Executor 的任务和本地任务由所属循环清理。
 
-沿用 [JoinHandle](../libxpp/xpp/executor.h) 的 `abort()` 语义。正在进行的 poll 返回
+沿用 [JoinHandle](../libxpp/xpp/task/join.h) 的 `abort()` 语义。正在进行的 poll 返回
 Ready 或抛出异常时保留任务体的结果，返回 Pending 时响应终止。独占清理者先让迟到的
 唤醒失效，再析构任务持有的 Promise 链、协程帧和捕获对象。任务体清理完且全部子任务
-退出后，才向 [JoinHandle 和 JoinSet](../libxpp/xpp/spawn.h) 发布一次最终结果。
+退出后，才向 [JoinHandle](../libxpp/xpp/task/join.h) 和 [JoinSet](../libxpp/xpp/task/join_set.h) 发布一次最终结果。
 
 任务体、已登记的子树和必须等所属循环完成的资源撤销共享退出计数。先登记责任再
 提交清理，发布失败时由提交方完成回收。任务体在最后一个析构函数返回后交还自己的
@@ -174,7 +174,7 @@ Runtime 单独记录仍需要 worker 的任务体数量。关闭入口并发出�
 任务体已经返回值而子树仍在工作时，结果由驱动保管。若子任务失败、截止时间到达或
 清理期间发生终止，驱动在任务上下文内丢弃无法交付的值。析构器登记的异步清理也要
 等到最后一份确认后才发布异常。对应测试为
-[`DiscardedResultReleasesItsResourcesBeforeReportingTheGroupFailure`](../libxpp/xpp/task_test.cpp)。
+[`DiscardedResultReleasesItsResourcesBeforeReportingTheGroupFailure`](../libxpp/xpp/task/state_test.cpp)。
 
 ## 编译期安全目标
 
@@ -208,7 +208,7 @@ Runtime 单独记录仍需要 worker 的任务体数量。关闭入口并发出�
 ### 业务函数统一返回 `Promise<T>`
 
 新后端的 `runtime.spawn` 接收操作和参数，在生成
-[`Promise<T>`](../libxpp/xpp/promise.h) 前验证操作来源和参数。下面的 `handle` 代表
+[`Promise<T>`](../libxpp/xpp/promise/core.h) 前验证操作来源和参数。下面的 `handle` 代表
 库内提供或由检查器验证过的可调用对象，调用它会得到一个普通的 `Promise<void>`。
 
 ```cpp
@@ -438,7 +438,7 @@ macOS 和 Linux arm64 的 C++11、C++20 及 macOS C++20 ASan、TSan 各通过 40
   本地提交也要按约定唤醒外部轮询器。循环销毁期间 `xEventLoopGetScheduler()` 返回
   `NULL`，[QUIC](../libx/x/quic/endpoint.c) 和 [HTTP 客户端](../libxpp/xpp/http/client.h)
   都依赖这一约定。
-- C++ 的 [`Runtime::spawn`](../libxpp/xpp/executor.h) 切换为默认可迁移时，依赖线程局部
+- C++ 的 [`Runtime::spawn`](../libxpp/xpp/runtime.h) 切换为默认可迁移时，依赖线程局部
   状态、指定循环或析构线程的调用点要改用 `Executor::spawn` 或本地 `xpp::task::spawn`。
 
 ### 一次轮询的 C 接口
@@ -454,7 +454,7 @@ typedef void (*xFinishFunc)(void *body, bool aborted);
 - `Pending` 表示已登记等待。轮询期间收到的唤醒由当前 worker 在返回后处理。
   `Yield` 主动交还执行权并重新排队。`Ready` 表示任务体结束。C++ 驱动保存返回值或捕获的异常。
 - `self` 是本轮借用的调度句柄。跨轮次保存它要持有引用。
-  [`PromiseWaker`](../libxpp/xpp/promise_waker.h) 持有它并调用 `xRunnableWake`。
+  [`PromiseWaker`](../libxpp/xpp/promise/waker.h) 持有它并调用 `xRunnableWake`。
   指定 Executor 的任务、fiber 和逐次交付的回调仍由所属循环驱动。
 - 正常完成或响应 `abort` 时，先进入 `Closed`，再调用一次 `finish` 释放任务体。
   外部唤醒句柄可以晚于任务体和事件循环释放。迟到的通知只观察到关闭状态。
@@ -573,7 +573,7 @@ macOS C++20 下另做 12 轮配对测量，逐轮交换 FIFO 和 LIFO 的先后�
    为准。收到通知就做一次非阻塞 I/O 轮询，再按原有顺序调度。若仍需阻塞，持锁
    转入休眠链表并复查工作。先执行其他回调时，仍在进入回调前按需接力。
 
-阻塞式 [`PromiseContext::park_waiter`](../libxpp/xpp/promise_context.h) 已有一次针对
+阻塞式 [`PromiseContext::park_waiter`](../libxpp/xpp/promise/context.h) 已有一次针对
 独立生产者的短等待。接入共享调度器的循环只在调度器中申请自旋，避免两处重复等待。
 
 可控时钟实验只替换采样时钟，自旋预算沿用真实时钟。以 0 为起点，间隔 15,999 ns 和
@@ -686,12 +686,12 @@ Ready 或异常，都转到 `Closed` 并保留本次结果。
 返回 Pending 后用比较交换提交转移。若唤醒先发生，旧的 `Running → Idle` 会失败，
 重读状态后由当前 worker 负责续跑或重新入队。若休眠先发生，唤醒者负责从 `Idle` 入队。
 同一轮中的重复唤醒只触发一次后续轮询。这里的合并只适用于任务 waker，
-[`create_with_wake_cb`](../libxpp/xpp/promise_waker.h) 仍需逐次交付回调。
+[`create_with_wake_cb`](../libxpp/xpp/promise/waker.h) 仍需逐次交付回调。
 
 `Closed` 表示任务体已停止调度。析构期间发生的唤醒也会看到 `Closed`。最后一个
 外部 waker 可以晚于任务体释放。生命周期控制块独立跟踪任务体清理和子任务退出。
 等待子任务期间，父任务仍能接收取消请求并向下传递。最后一项清理结束后，通过
-[结果交付接口](../libxpp/xpp/spawn.h) 使 `join()` 或 `join_next()` 就绪。
+[结果交付接口](../libxpp/xpp/task/spawn.h) 使 `join()` 或 `join_next()` 就绪。
 
 单任务、两个 worker 的临时模型遍历了 113 个可达配置和 460 次转移，包含入队前、
 出队后、Pending 提交前和析构期间的交错。分别引入按旧状态直接休眠、关闭时拒绝
@@ -714,7 +714,7 @@ Pending 正常挂起。`X_RUN_WAIT` 的单步额度只允许一次顶层 poll。
 ### 执行预算
 
 一次调度从 worker 领取任务开始，到挂起、交还调度器或完成为止。预算由当前 worker
-在栈上持有，通过 [PromiseContext](../libxpp/xpp/promise_context.h) 传给子操作。
+在栈上持有，通过 [PromiseContext](../libxpp/xpp/promise/context.h) 传给子操作。
 同一任务的组合器、协程和直接续跑共享这份预算。首版采用下列初值。
 
 | 限制 | 初始值 | 计数范围 |
@@ -849,7 +849,7 @@ xpp::Promise<void> refresh(std::uint64_t user_id) {
 
 任务显式选择响应协作取消的位置。`read()`、`write()`、`lock()` 和 `recv()` 照常等待。
 仅在进入 `recv()` 前检查一次标志，已经挂起的接收仍会等待数据或通道关闭。要在等待中
-响应停止信号，可以用 [race](../libxpp/xpp/promise_combinators.h) 组合停止等待和可安全
+响应停止信号，可以用 [race](../libxpp/xpp/promise/combinators.h) 组合停止等待和可安全
 丢弃的操作。发送停止信号后，`flush()` 等清理操作仍可挂起和恢复。
 
 若业务要求处理完队列里已有的工作，可直接关闭 [mpsc](../libxpp/xpp/sync/mpsc.h)
@@ -860,7 +860,7 @@ xpp::Promise<void> refresh(std::uint64_t user_id) {
 ### 作用域截止时间与清理宽限期
 
 `xpp::task::scope(fn)` 返回 `Promise<T>`。`xpp::task::scope_for(ms, fn)` 增加整个
-作用域的时间限制，返回值沿用 [`timeout`](../libxpp/xpp/promise_combinators.h) 的
+作用域的时间限制，返回值沿用 [`timeout`](../libxpp/xpp/promise/combinators.h) 的
 `Promise<Option<T>>`，其中 `void` 用 `Void` 表示。成功返回 `some`，本作用域超时
 返回 `none`，任务故障仍抛出原异常。两种入口都可在末尾传入清理宽限期 `grace_ms`。
 
@@ -890,7 +890,7 @@ if (!result) report_timeout();
 
 例如请求预算为 3 秒，宽限期为 200 毫秒。到期后清理耗时 50 毫秒就可以交付超时。
 持续挂起的分支在 3.2 秒时收到终止请求，调用方等其实际退出后再复用资源。
-普通的 [`timeout(ms, op.wait())`](../libxpp/xpp/promise_combinators.h) 只结束这次等待，
+普通的 [`timeout(ms, op.wait())`](../libxpp/xpp/promise/combinators.h) 只结束这次等待，
 调用方持有的 `Operation` 仍可续等。
 
 ### 取消传播
@@ -921,8 +921,8 @@ if (!result) report_timeout();
 每个子节点在自身清理和下级退出都完成后，恰好向父节点确认一次。等待期间 worker
 可以继续调度其他任务。
 
-[JoinSet](../libxpp/xpp/join_set.h) 按完成顺序收集结果，析构时请求取消。
-[timeout 和 race](../libxpp/xpp/promise_combinators.h) 丢弃 `join()` 等待对象时，
+[JoinSet](../libxpp/xpp/task/join_set.h) 按完成顺序收集结果，析构时请求取消。
+[timeout 和 race](../libxpp/xpp/promise/combinators.h) 丢弃 `join()` 等待对象时，
 子任务继续归父节点管理。若被丢弃的是已启动的 `scope()`，对该作用域发起取消并按
 宽限期收尾。父任务仍负责等它退出。外层超时可以先于资源释放返回。需要在返回后复用资源时，
 应让作用域自己管理截止时间。
@@ -938,7 +938,7 @@ if (!result) report_timeout();
 外层组才按同样的规则处理。例如 HTTP 服务可以为每个请求建立作用域，在请求入口沿用
 [处理器的异常路径](../libxpp/xpp/http/server.h)，让其他请求继续运行。
 
-独立作业复用 [`JoinSet`](../libxpp/xpp/join_set.h) 的逐项交付语义。
+独立作业复用 [`JoinSet`](../libxpp/xpp/task/join_set.h) 的逐项交付语义。
 每项内部的子树先收尾，`join_next()` 交付这一项的结果或异常，其他项继续。
 若消费方让异常逃出自己的任务体，按消费方所属组传播。父级取消和截止时间
 覆盖显式加入该作用域的集合。
@@ -963,7 +963,7 @@ if (!result) report_timeout();
 的 C++11、C++20 以及 macOS C++20 ASan、TSan 各通过 384 次，检查唯一交付、
 原异常类型和每个分支的结果。
 另覆盖嵌套期限、时间加法溢出、迟到的定时器、提前清理及零宽限期。模型使用可控时间，
-真实定时器、跨节点取消传播和无人接收异常的日志由[任务回归](../libxpp/xpp/task_test.cpp)覆盖。
+[截止时间测试](../libxpp/xpp/task/deadline_test.cpp)覆盖真实定时器，[作用域测试](../libxpp/xpp/task/scope_test.cpp)覆盖跨节点取消传播和无人接收异常的日志。
 
 在现有单循环上让 A 等待手动信号，B 抛出带编号的异常。按提交顺序先等 A 再等 B，
 B 已经抛出时调用方仍停在 A，放行 A 后才取得 B 的异常。改用 `JoinSet`，在 A 挂起时
@@ -1041,7 +1041,7 @@ xpp::Promise<void> serve_request(std::uint64_t id) {
 观察到后续写入。绑定期间由调用方保证源数据稳定。
 
 原型用 [`Arc`](../libxpp/xpp/arc.h) 共享只读绑定链，提交时只保留链头。继承为 O(1)，
-读取按绑定深度查找。[`SpawnState`](../libxpp/xpp/spawn.h) 在轮询和清理节点时，
+读取按绑定深度查找。[`SpawnState`](../libxpp/xpp/task/spawn.h) 在轮询和清理节点时，
 [`fiber::Context`](../libxpp/xpp/fiber.h) 在恢复栈时，复用同一个 RAII 守卫安装上下文，
 退出时恢复调用者。线程局部变量只记录当前执行位置的入口。嵌套运行事件循环时通过
 [`xEventLoopRunDepth()`](../libx/x/base/event.h) 屏蔽外层绑定。同一次调度中，
@@ -1070,7 +1070,7 @@ xpp::Promise<void> serve_request(std::uint64_t id) {
 
 ### `XPP_SELECT` 表达式宏与分支处理
 
-[现有 `race()`](../libxpp/xpp/promise_combinators.h) 接受多个 `Promise<T>`，每次按参数
+[现有 `race()`](../libxpp/xpp/promise/combinators.h) 接受多个 `Promise<T>`，每次按参数
 顺序轮询，取第一个就绪的结果，释放落选分支后交给外层 `.then()`。各路输入类型和
 处理方式相同时，直接使用 `xpp::race(a.recv(), b.recv()).then(handle)`。
 
@@ -1095,7 +1095,7 @@ co_await XPP_SELECT(
   调用获选分支的处理函数一次。处理函数挂起期间只驱动它返回的 Promise，异常向外传播。
   选择只约束处理函数的执行。各输入在构造和轮询时已经产生的副作用仍然有效。
 
-临时原型用 [`.then()` 和 `lazy()`](../libxpp/xpp/promise.h) 把处理函数包装成待执行
+临时原型用 [`.then()` 和 `lazy()`](../libxpp/xpp/promise/core.h) 把处理函数包装成待执行
 的操作。`Selected` 持有这个操作，阻止 `.then()` 提前展开内部 Promise。各路输入
 就绪时都交付同一种 `Selected`，等选择器释放落选等待后再取出获选操作执行。
 
@@ -1134,7 +1134,7 @@ while (true) {
 `co_return` 和异常直接作用于调用者。带模板逗号的单参数 `XPP_CASE` 需要给表达式
 再加一层括号。首个分支前出现额外语句时，原型用静态断言拒绝该调用。
 
-C++11 中显式调用 [`.await()`](../libxpp/xpp/promise.h) 可用于普通阻塞入口和
+C++11 中显式调用 [`.await()`](../libxpp/xpp/promise/core.h) 可用于普通阻塞入口和
 [fiber](../libxpp/xpp/fiber.h)。在普通异步任务内会触发 `BlockingAwaitError`。
 表达式版返回 `Promise<R>`，两种语言版本都能直接组合异步操作。语句版仅留作实验记录。
 
@@ -1200,7 +1200,7 @@ while (running) {
 这个上界按组内获选次数计算，实际等待时间还取决于处理函数耗时和任务调度。
 
 隐式轮转原型将游标按宏展开位置存入当前协程或 `repeat_while` 实例，轮询时通过
-[`PromiseContext`](../libxpp/xpp/promise_context.h) 访问。两个循环实例共用同一段
+[`PromiseContext`](../libxpp/xpp/promise/context.h) 访问。两个循环实例共用同一段
 代码，或在一个循环内把两处宏调用写在同一行，各选 1,024 次，结果都为 512/512。
 同一循环每轮两次调用同一个辅助函数时，两次选择共用一个位置，结果分别为
 1,024/0 和 0/1,024。把选择移进每次新建的辅助协程后，游标每次从头开始，128 次
@@ -1262,7 +1262,7 @@ GCC 14 在早期 C++11 原型中对 [MPSC 接收](../libxpp/xpp/sync/mpsc.h) 返
 
 ### 落选与超时后的取消安全性
 
-沿用 [`race()` 和 `timeout()`](../libxpp/xpp/promise_combinators.h) 的所有权语义。
+沿用 [`race()` 和 `timeout()`](../libxpp/xpp/promise/combinators.h) 的所有权语义。
 `XPP_SELECT` 也消费传入的 Promise，落选时销毁这次等待。底层负责撤销登记或使其失效，
 保证迟到的回调无法访问已释放的对象。已经发生的读写仍然有效。
 
@@ -1272,7 +1272,7 @@ GCC 14 在早期 C++11 原型中对 [MPSC 接收](../libxpp/xpp/sync/mpsc.h) 返
 | --- | --- | --- |
 | 尚未发出的消息 | [`tx.reserve()`](../libxpp/xpp/sync/mpsc.h) | 调用方持有消息，获选并取得许可后才移交给 `permit.send()` |
 | 已读的半帧 | [`frames.next()`](../libxpp/xpp/io/length_delimited.h) | 分帧器保存已读字节和偏移，下一次拉取继续解码 |
-| 仍在执行的任务及其结果 | [`jobs.join_next()`](../libxpp/xpp/join_set.h) | `JoinSet` 管理任务和已发布的结果，超时只移除等待者 |
+| 仍在执行的任务及其结果 | [`jobs.join_next()`](../libxpp/xpp/task/join_set.h) | `JoinSet` 管理任务和已发布的结果，超时只移除等待者 |
 
 一次性读取超时后直接关闭连接是合理的业务选择。若要复用连接并补齐同一条消息，
 调用方需要保留已读前缀和偏移。由接口说明取消会释放什么、进度由谁保存，业务调用方
@@ -1285,7 +1285,7 @@ GCC 14 在早期 C++11 原型中对 [MPSC 接收](../libxpp/xpp/sync/mpsc.h) 返
 
 | 超时后如何继续 | 第一次取得的结果 | 左侧的 1 由谁保管 |
 | --- | --- | --- |
-| 重新创建 [`all(a.recv(), b.recv())`](../libxpp/xpp/promise_combinators.h) | (2, 10) | 旧 `all` 节点保存了 1，随超时一起销毁 |
+| 重新创建 [`all(a.recv(), b.recv())`](../libxpp/xpp/promise/combinators.h) | (2, 10) | 旧 `all` 节点保存了 1，随超时一起销毁 |
 | 再次调用同一个 [`zip`](../libxpp/xpp/stream/combine.h) 的 `next()` | (1, 10) | 流保留了 1，随后还能配对 2 和 20 |
 | 保留并继续原来的 `all` 操作 | (1, 10) | 原节点保留了 1，2 仍在队列中 |
 
@@ -1337,9 +1337,9 @@ co_return co_await read.wait();
   若写成 `op.wait().then(handle)`，进入 `handle` 时已消费了 `op` 的结果。
   已由分帧器、`zip` 或 `JoinSet` 保管进度时，直接再次调用它们的等待接口即可。
 
-操作为底层节点提供稳定的 [waker](../libxpp/xpp/promise_waker.h)，通过
+操作为底层节点提供稳定的 [waker](../libxpp/xpp/promise/waker.h)，通过
 `AtomicPromiseWaker` 转发给当前等待者。每轮 poll 更新目标，退出时恢复外层
-[`PromiseContext`](../libxpp/xpp/promise_context.h)，沿用原有的事件循环检查和执行预算。
+[`PromiseContext`](../libxpp/xpp/promise/context.h)，沿用原有的事件循环检查和执行预算。
 转发器只持有唤醒目标，避免与底层节点形成引用环。撤销前已经发出的通知仍可能触发
 额外轮询。一个仅缓存首次 waker 的测试节点在更换等待者后，64 次都唤醒了新等待者。
 
@@ -1569,7 +1569,7 @@ auto load = config.get_or_init(load_config);
 
 用 [Semaphore](../libxpp/xpp/sync/semaphore.h) 的单份许可验证了交接、失败重试与
 `Arc<const T>` 的生命周期。C++11、C++20、C++20 ASan 和 C++20 TSan 下均通过。
-在 [线程池](../libxpp/xpp/promise_adapter_work.h) 实验中，A 超时后 B 发布了 20，
+在 [线程池](../libxpp/xpp/promise/adapter/work.h) 实验中，A 超时后 B 发布了 20，
 A 已启动的工作随后返回 10。两次操作都产生了副作用，读者始终取得 20。初始化函数
 可能执行多次。[正式实现](../libxpp/xpp/sync/once.h)通过 release 和 acquire 发布值，
 后续读取直接复制已发布的句柄。[并发测试](../libxpp/xpp/sync/once_test.cpp)检查全部等待者获唤醒。
@@ -1591,9 +1591,9 @@ use_config(*cfg);
 这里的 `use_config` 同步读取配置。若它需要把配置交给独立任务，应交付拥有值的句柄。
 C++11 的 `.then()` 回调若返回异步子操作，子操作需要接管句柄，或只保存所需的独立值。
 
-用真实的 [Promise](../libxpp/xpp/promise.h) 和 `ArcWeak` 观察最后一个强引用的释放。
+用真实的 [Promise](../libxpp/xpp/promise/core.h) 和 `ArcWeak` 观察最后一个强引用的释放。
 当等待节点持有最后一份所有权时，`Promise<const T&>::await()` 返回到调用方时目标已
-析构。C++20 的 [awaiter](../libxpp/xpp/promise_coroutine.h) 也会在等待表达式结束时
+析构。C++20 的 [awaiter](../libxpp/xpp/promise/coroutine.h) 也会在等待表达式结束时
 释放节点。改为持有返回的 `Arc` 后，值可以跨挂起点存活，取消时随任务释放。
 
 同步的 [Option<const T&>](../libxpp/xpp/option.h) 只保存指针。禁止临时对象调用、
@@ -1646,7 +1646,7 @@ C++11 的 `.then()` 回调若返回异步子操作，子操作需要接管句柄
 
 在 `xpp::sync::_` 内部使用 `WaitQueue<Waiter>`。每个挂起操作内嵌一个地址稳定的
 等待节点，队列通过 [xList](../libx/x/base/list.h) 借用节点，操作持有共享状态。
-同一任务的多个 [race 分支](../libxpp/xpp/promise_combinators.h) 可以使用同一个
+同一任务的多个 [race 分支](../libxpp/xpp/promise/combinators.h) 可以使用同一个
 waker，各自保留队列位置和取消责任。调度器可以合并任务唤醒。
 
 | 操作 | 在持锁期间完成的工作 |
@@ -1796,7 +1796,7 @@ B 首次轮询，收到通知后由实验代码把同一个 Promise 节点交给
 
 另做了 32 组取消对照。用 `owner.spawn(...).join()` 转交等待时，在登记前或登记后
 丢弃 join 结果，远端任务都会继续占用读槽，下一次等待被拒绝。显式 `abort()` 并等
-所属循环处理后读槽可用。这符合 [JoinHandle](../libxpp/xpp/executor.h) 的分离语义。
+所属循环处理后读槽可用。这符合 [JoinHandle](../libxpp/xpp/task/join.h) 的分离语义。
 因此跨线程 I/O 需要由等待对象直接管理登记与撤销。
 
 #### 调度器接手重试（2026-12-23）
@@ -1819,10 +1819,10 @@ macOS 和 Linux arm64 的 C++11、C++20 以及 macOS C++20 ASan、TSan 各通过
 
 #### Promise 恢复与最后一个句柄释放（2026-12-23）
 
-第二个原型把读操作接到 [`PromiseNode`](../libxpp/xpp/promise_node.h) 和可迁移任务的
+第二个原型把读操作接到 [`PromiseNode`](../libxpp/xpp/promise/node.h) 和可迁移任务的
 `PromiseWaker` 上。把更新节点内嵌在注册对象中，借用 [`LoopState`](../libxpp/xpp/scheduler.h)
 的固定任务队列。在节点排队期间用一份 Arc 保活，所属循环出队时取回该引用。
-业务 worker 可在取消等待后释放最后一个连接句柄。使用 [`async<int>()`](../libxpp/xpp/promise.h)
+业务 worker 可在取消等待后释放最后一个连接句柄。使用 [`async<int>()`](../libxpp/xpp/promise/core.h)
 在任务体和连接清理分别确认后交付一次结果或 `TaskCancelled`。
 
 同样六种构建下，C++11 使用 `.then()`，C++20 使用 `co_await`。每种构建分别验证 TCP、

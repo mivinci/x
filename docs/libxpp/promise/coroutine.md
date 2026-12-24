@@ -40,7 +40,7 @@ The outer `.await()` drives the loop from the synchronous entry point. Inside `c
 ```cpp
 #include <cassert>
 #include <xpp/bytes.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 xpp::Promise<int> fetch_both() {
     auto [status, body] = co_await xpp::all(
@@ -92,7 +92,7 @@ A ready child lets the parent resume in the same poll. A pending child registers
 
 ```cpp
 #include <cassert>
-#include <xpp/executor.h>
+#include <xpp/runtime/executor.h>
 
 xpp::Promise<bool> observe_cancel() {
     auto task = xpp::Executor::current().spawn([] { return xpp::after(60000); });

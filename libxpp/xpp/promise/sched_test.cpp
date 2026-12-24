@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_sched_test.cpp — Scheduling correctness regressions for the
+ * sched_test.cpp — Scheduling correctness regressions for the
  * single-threaded executor: fiber wake/resume protocol, parking without
  * busy-waiting, owner-thread wake routing, spawn/work resource release.
  *
@@ -21,7 +21,7 @@
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/spawn.h>
+#include <xpp/task/spawn.h>
 #include <xpp/timer.h>
 #include <xpp/vec.h>
 

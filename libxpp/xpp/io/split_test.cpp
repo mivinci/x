@@ -7,7 +7,7 @@
 #include <xpp/net/tcp.h>
 #include <xpp/net/test_helpers.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 using xpp::net::TcpListener;
 using xpp::net::TcpStream;

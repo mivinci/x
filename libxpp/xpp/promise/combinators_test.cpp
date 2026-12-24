@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_combinators_test.cpp - Tests for xpp::all() and xpp::race()
+ * combinators_test.cpp - Tests for xpp::all() and xpp::race()
  */
 #include <chrono>
 #include <stdexcept>
@@ -13,9 +13,9 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/promise_test_helper.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/promise/test_helper.h>
+#include <xpp/task/spawn.h>
 
 #include <x/base/event.h>
 

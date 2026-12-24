@@ -12,7 +12,7 @@
 #include <utility>
 
 #include <xpp/http/client.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/sync/semaphore.h>
 
 namespace {

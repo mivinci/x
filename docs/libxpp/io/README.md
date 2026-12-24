@@ -64,7 +64,7 @@ The producer waits for all bytes to enter the buffer and then flushes it. Its fi
 #include <xpp/io/buf_writer.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
-#include <xpp/spawn.h>
+#include <xpp/task/spawn.h>
 
 int main() {
     xpp::EventLoop loop;

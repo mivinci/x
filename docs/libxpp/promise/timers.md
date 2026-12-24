@@ -6,7 +6,7 @@
 
 ## Apply a timeout
 
-`xpp::timeout(ms, operation)` in `<xpp/promise_combinators.h>` takes a duration in milliseconds and consumes a `Promise<T>`. Move a named operation into the call. The returned promise carries an `xpp::Option<T>`, or `xpp::Option<xpp::Void>` for `void`.
+`xpp::timeout(ms, operation)` in `<xpp/promise/combinators.h>` takes a duration in milliseconds and consumes a `Promise<T>`. Move a named operation into the call. The returned promise carries an `xpp::Option<T>`, or `xpp::Option<xpp::Void>` for `void`.
 
 Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. The option preserves move-only values, references and expected errors. For example, a lookup that reports a missing key returns `Some(Err(...))` when its [`Result`](error.md) is ready.
 
@@ -14,7 +14,7 @@ Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. Th
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/result.h>
 
 enum class LookupError { Missing };
@@ -82,7 +82,7 @@ A remote stop can race with expiry. The owner checks the registration ID before 
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 int main() {
     auto ready = xpp::lazy([] { return xpp::yield(); });

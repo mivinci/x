@@ -11,7 +11,7 @@
 #include <xpp/io/duplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 /* ── Write a→b, read b ─────────────────────────────────────────────── */
 

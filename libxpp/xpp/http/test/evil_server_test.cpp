@@ -16,7 +16,7 @@
 #include <xpp/http/test/server.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 namespace xpp {
 namespace http {

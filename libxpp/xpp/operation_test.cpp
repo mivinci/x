@@ -18,8 +18,8 @@
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/task/spawn.h>
 
 namespace xpp {
 namespace {

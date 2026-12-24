@@ -12,9 +12,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/result.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/barrier.h>
 #include <xpp/vec.h>
 

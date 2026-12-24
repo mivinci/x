@@ -12,7 +12,7 @@
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/server.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/ws.h>
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)

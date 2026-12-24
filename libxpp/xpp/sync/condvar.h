@@ -25,7 +25,7 @@
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise_allocator.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/sync/rwlock.h>
 #include <xpp/sync/wait_queue.h>
 #include <xpp/sys/internal.h>

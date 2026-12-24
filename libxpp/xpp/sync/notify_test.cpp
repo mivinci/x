@@ -12,8 +12,8 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise.h>
-#include <xpp/spawn.h>
 #include <xpp/sync/notify.h>
+#include <xpp/task/spawn.h>
 
 // ── N-1: basic notify_one → notified resolves ──────────────────────
 

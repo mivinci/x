@@ -11,9 +11,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 
 #include <x/quic/test_cert.h>
 

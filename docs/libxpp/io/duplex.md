@@ -105,7 +105,7 @@ so both sides can free space. `xpp::all` returns a tuple with a separate
 #include <xpp/event.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise_combinators.h>
+#include <xpp/promise/combinators.h>
 
 xpp::Promise<xpp::io::Result<void>> exchange(char (&request)[4], char (&reply)[4]) {
   auto [client, server] = xpp::io::duplex(2);

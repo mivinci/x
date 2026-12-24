@@ -12,11 +12,11 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
 #include <xpp/http/test/server.h>
 #include <xpp/net/tcp.h>
+#include <xpp/runtime.h>
 
 namespace xpp {
 namespace {

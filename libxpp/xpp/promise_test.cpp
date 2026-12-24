@@ -17,8 +17,8 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/promise.h>
-#include <xpp/promise_test_helper.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/test_helper.h>
+#include <xpp/task/spawn.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>

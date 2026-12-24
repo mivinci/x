@@ -3,35 +3,12 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise_test_helper.h — Shared helpers for Promise tests.
+ * Compatibility header for code using <xpp/promise_test_helper.h>.
  */
-#ifndef XPP_PROMISE_TEST_HELPER_H_
-#define XPP_PROMISE_TEST_HELPER_H_
 
-#include <utility>
+#ifndef XPP_COMPAT_PROMISE_TEST_HELPER_H
+#define XPP_COMPAT_PROMISE_TEST_HELPER_H
 
-#include <xpp/promise.h>
-#include <xpp/timer.h>
+#include <xpp/promise/test_helper.h>
 
-namespace xpp {
-
-/** Schedule a one-shot timer that resolves a PromiseResolver<T> with a value. */
-template <class T> Timer schedule_resolve(PromiseResolver<T> &r, T value, uint64_t delay_ms) {
-  struct Resolve {
-    PromiseResolver<T> &resolver;
-    T                   value;
-    void                operator()() {
-      resolver.resolve(std::move(value));
-    }
-  };
-  return Timer(delay_ms, 0, Resolve{r, std::move(value)});
-}
-
-/** Void overload — no value parameter. */
-inline Timer schedule_resolve(PromiseResolver<void> &r, uint64_t delay_ms) {
-  return Timer(delay_ms, 0, [&r]() { r.resolve(); });
-}
-
-} // namespace xpp
-
-#endif // XPP_PROMISE_TEST_HELPER_H_
+#endif // XPP_COMPAT_PROMISE_TEST_HELPER_H

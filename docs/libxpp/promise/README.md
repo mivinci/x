@@ -6,6 +6,8 @@
 
 Write the asynchronous API once, returning `xpp::Promise<T>`. A C++11 caller chains the next operation with `.then()`. A C++20 caller can use `co_await` on the same return type. Either implementation can call the other and return a promise to its caller.
 
+Include `<xpp/promise.h>` for `Promise<T>` and `<xpp/promise/combinators.h>` for [combinators](combinators.md) such as `all` and `race`. You can also include `<xpp/operation.h>` for `Operation<T>` or `<xpp/select.h>` for `select`.
+
 Both versions of `compute` take ownership of a `Promise<int>`, wait for it and double its value. The examples use a ready input. You can also pass a pending promise from an asynchronous operation.
 
 ### C++11 with `.then()`

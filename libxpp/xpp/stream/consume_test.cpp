@@ -10,10 +10,10 @@
 
 #include <gtest/gtest.h>
 #include <xpp/own.h>
-#include <xpp/promise_combinators.h>
-#include <xpp/spawn.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/task/spawn.h>
 
 #include <x/base/event.h>
 

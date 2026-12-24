@@ -1,7 +1,5 @@
 # xpp — C++ binding core + submodules (header-only)
 
-file(GLOB_RECURSE XPP_HEADERS "*.h")
-
 option(XPP_FIBER "Enable fiber scheduling for Promise::await() (requires xbase fiber)" ON)
 
 # ── Header-only library target ──────────────────────────────────────
@@ -25,97 +23,69 @@ endif()
 # ── Tests ────────────────────────────────────────────────────────────
 option(XPP_BUILD_TESTS "Build libxpp tests" ${X_BUILD_TESTS})
 if(XPP_BUILD_TESTS)
-  file(GLOB_RECURSE XPP_TEST_SOURCES "*_test.cpp")
-  foreach(test_src ${XPP_TEST_SOURCES})
-    get_filename_component(test_name ${test_src} NAME_WE)
-    if(NOT XPP_FIBER AND test_name STREQUAL "fiber_test")
+  # Keep language requirements local to a source. For example, task/join_test.cpp
+  # and io/join_test.cpp exercise unrelated APIs with different minimum standards.
+  set(xpp_cxx17_tests
+    io/join_test.cpp
+    sync/list_test.cpp
+  )
+  set(xpp_cxx20_tests
+    fs/file_coroutine_test.cpp
+    http/body_test.cpp
+    io/buf_reader_test.cpp
+    io/buf_writer_test.cpp
+    io/duplex_test.cpp
+    io/simplex_test.cpp
+    io/sink_test.cpp
+    io/split_test.cpp
+    io/take_test.cpp
+    io/utils_test.cpp
+    p2p/coroutine_test.cpp
+    promise/coroutine_test.cpp
+    sse/coroutine_test.cpp
+    sync/broadcast_test.cpp
+    sync/mpsc_test.cpp
+    sync/notify_test.cpp
+    sync/oneshot_test.cpp
+    sync/watch_test.cpp
+    ws/coroutine_test.cpp
+  )
+
+  file(GLOB_RECURSE XPP_TEST_SOURCES CONFIGURE_DEPENDS
+    RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*_test.cpp")
+  foreach(test_src IN LISTS XPP_TEST_SOURCES)
+    if(NOT XPP_FIBER AND test_src STREQUAL "fiber_test.cpp")
+      continue()
+    endif()
+    if(test_src MATCHES "^quic/" AND NOT TARGET xquic)
       continue()
     endif()
 
-    # Derive a globally-unique target name from the source file's parent
-    # directory (relative to this CMakeLists.txt): `http/body_test.cpp` →
-    # target `http_body_test`, `io/error_test.cpp` → target `io_error_test`,
-    # `bytes_test.cpp` (top level) → target `bytes_test`. Avoids collisions
-    # like the earlier `error_test` clash between `io/` and `http/`.
-    file(RELATIVE_PATH test_rel ${CMAKE_CURRENT_SOURCE_DIR} ${test_src})
-    get_filename_component(test_dir ${test_rel} DIRECTORY)
-    if(test_dir STREQUAL "quic" AND NOT TARGET xquic)
+    set(test_standard 11)
+    if(test_src IN_LIST xpp_cxx20_tests)
+      set(test_standard 20)
+    elseif(test_src IN_LIST xpp_cxx17_tests)
+      set(test_standard 17)
+    endif()
+    if(DEFINED CMAKE_CXX_STANDARD AND CMAKE_CXX_STANDARD LESS test_standard)
       continue()
     endif()
-    if(NOT test_dir STREQUAL "")
-      string(REPLACE "/" "_" module_name ${test_dir})
-      set(target_name "${module_name}_${test_name}")
-    else()
-      set(target_name "${test_name}")
-    endif()
 
-    # When C++ standard < 20, skip tests that use co_await
-    # (match on the bare test_name, not the target_name — the C++20
-    #  requirement is a property of the source file, not the target.)
-    if(DEFINED CMAKE_CXX_STANDARD AND CMAKE_CXX_STANDARD VERSION_LESS 20)
-      if(test_name MATCHES "coroutine" OR
-         test_name STREQUAL "list_test" OR
-         test_name STREQUAL "utils_test" OR
-         test_name STREQUAL "buf_reader_test" OR
-         test_name STREQUAL "buf_writer_test" OR
-         test_name STREQUAL "take_test" OR
-         test_name STREQUAL "sink_test" OR
-         test_name STREQUAL "duplex_test" OR
-         test_name STREQUAL "simplex_test" OR
-         test_name STREQUAL "join_test" OR
-         test_name STREQUAL "split_test" OR
-         test_name STREQUAL "oneshot_test" OR
-         test_name STREQUAL "mpsc_test" OR
-         test_name STREQUAL "notify_test" OR
-         test_name STREQUAL "broadcast_test" OR
-         test_name STREQUAL "watch_test" OR
-         test_name STREQUAL "body_test")
-        continue()
-      endif()
-    endif()
-
-    add_executable(${target_name} ${test_src})
+    # Include the module path to distinguish names such as io/error and http/error.
+    string(REGEX REPLACE "[.]cpp$" "" target_name "${test_src}")
+    string(REPLACE "/" "_" target_name "${target_name}")
+    add_executable(${target_name} "${test_src}")
     target_link_libraries(${target_name} PRIVATE xpp GTest::gtest_main)
+    target_compile_features(${target_name} PRIVATE cxx_std_${test_standard})
     set_target_properties(${target_name} PROPERTIES FOLDER "libxpp")
     add_test(NAME ${target_name} COMMAND ${target_name})
     set_tests_properties(${target_name} PROPERTIES LABELS "xpp")
-
-    # Coroutine tests require C++20
-    if(test_name MATCHES "coroutine")
-      target_compile_features(${target_name} PRIVATE cxx_std_20)
-      set_tests_properties(${target_name} PROPERTIES LABELS "xpp;needs-cxx20")
-      # GCC < 12 needs -fcoroutines flag
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
-        target_compile_options(${target_name} PRIVATE -fcoroutines)
-      endif()
+    if(test_standard GREATER 11)
+      set_property(TEST ${target_name} APPEND PROPERTY LABELS "needs-cxx${test_standard}")
     endif()
-
-    # Tests that use co_await (C++20) but don't have "coroutine" in the filename
-    if(test_name STREQUAL "utils_test" OR
-       test_name STREQUAL "buf_reader_test" OR
-       test_name STREQUAL "buf_writer_test" OR
-       test_name STREQUAL "take_test" OR
-       test_name STREQUAL "sink_test" OR
-       test_name STREQUAL "duplex_test" OR
-       test_name STREQUAL "simplex_test" OR
-       test_name STREQUAL "join_test" OR
-       test_name STREQUAL "split_test" OR
-       test_name STREQUAL "oneshot_test" OR
-       test_name STREQUAL "mpsc_test" OR
-       test_name STREQUAL "notify_test" OR
-       test_name STREQUAL "broadcast_test" OR
-       test_name STREQUAL "watch_test" OR
-       test_name STREQUAL "body_test")
-      target_compile_features(${target_name} PRIVATE cxx_std_20)
-      set_tests_properties(${target_name} PROPERTIES LABELS "xpp;needs-cxx20")
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
-        target_compile_options(${target_name} PRIVATE -fcoroutines)
-      endif()
-    endif()
-    # Structured bindings (C++17)
-    if(test_name STREQUAL "list_test")
-      target_compile_features(${target_name} PRIVATE cxx_std_17)
-      set_tests_properties(${target_name} PROPERTIES LABELS "xpp;needs-cxx20")
+    if(test_standard EQUAL 20 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+       AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+      target_compile_options(${target_name} PRIVATE -fcoroutines)
     endif()
   endforeach()
 endif()
@@ -127,7 +97,7 @@ option(XPP_BUILD_BENCHMARKS "Build libxpp benchmarks" OFF)
 if(XPP_BUILD_BENCHMARKS)
   find_package(benchmark REQUIRED)
 
-  file(GLOB_RECURSE bench_files "*_bench.cpp")
+  file(GLOB_RECURSE bench_files CONFIGURE_DEPENDS "*_bench.cpp")
   foreach(bench_file ${bench_files})
     get_filename_component(bench_name ${bench_file} NAME_WE)
     # xbase also provides mpsc_bench. Keep the existing standalone names.

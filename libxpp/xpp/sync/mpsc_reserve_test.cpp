@@ -11,8 +11,8 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/executor.h>
 #include <xpp/own.h>
+#include <xpp/runtime/executor.h>
 #include <xpp/sync/mpsc.h>
 
 namespace xpp {
