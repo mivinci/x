@@ -41,7 +41,7 @@ Rust 的 `Future` trait 是蓝图：一个异步操作就是一个状态机，�
 
 在 libxpp 里，`Promise<T>` 持有一个类型擦除的节点。协程帧、适配器和回调链都通过节点的 `poll(context)` 推进。`context` 提供可复制的 `PromiseWaker`。节点在等待期间保存它，等 I/O 完成、定时器触发或通道收到消息后再通知调用方。
 
-每个事件循环都有一个就绪队列。`Executor` 绑定一个循环，`Runtime` 管理多个工作线程，每个线程驱动自己的循环。其他线程可以提交任务和发出唤醒通知，任务的轮询、恢复和销毁都由归属线程执行。详见 [执行器与任务](libxpp/promise/executor.md)。
+默认构造的 `Runtime` 在调用线程上驱动一个事件循环。`Runtime(2)` 会启动两个工作线程，每个线程驱动自己的循环。用 `Executor` 可以把任务提交到指定循环。详见 [执行器与任务](libxpp/promise/executor.md)。
 
 ## 如何使用
 
@@ -53,6 +53,7 @@ Rust 的 `Future` trait 是蓝图：一个异步操作就是一个状态机，�
 #include <cassert>
 
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 
 xpp::Promise<int> fetch_value() {
     return xpp::after(1).then([] { return 21; });
@@ -63,9 +64,8 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-    int result = compute(fetch_value()).await();
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] { return compute(fetch_value()); });
     assert(result == 42);
 }
 ```
@@ -79,6 +79,7 @@ int main() {
 #include <utility>
 
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 
 xpp::Promise<int> fetch_value() {
     return xpp::after(1).then([] { return 21; });
@@ -90,9 +91,8 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-    int result = compute(fetch_value()).await();
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] { return compute(fetch_value()); });
     assert(result == 42);
 }
 ```
@@ -101,7 +101,7 @@ int main() {
 
 ### 同步入口和 fiber 中的 `.await()`
 
-上面的 `main()` 在同步入口驱动事件循环。普通任务、事件回调、线程池工作函数、`.then()` 回调和协程调用同步 `.await()` 时，即使结果已经就绪，也会在首次轮询前抛出 `xpp::BlockingAwaitError`，具名 Promise 仍可交给合法的调用方等待。详见 [等待 Promise](libxpp/promise/await.md)。
+上面两个例子都在 `main()` 里把函数传给 `runtime.block_on`。运行时在事件循环中调用这个函数，驱动它返回的 Promise 直到完成。普通任务、事件回调、线程池工作函数、`.then()` 回调和协程调用同步 `.await()` 时，即使结果已经就绪，也会在首次轮询前抛出 `xpp::BlockingAwaitError`，具名 Promise 仍可交给合法的调用方等待。详见 [等待 Promise](libxpp/promise/await.md)。
 
 启用 `XPP_FIBER` 后，`xpp::fiber()` 会在独立的栈上立即开始执行。遇到挂起的 `.await()` 时，控制权交还给本次恢复它的调用方。生产者发出唤醒通知后，归属循环会从就绪队列中取出这个 fiber，继续执行原来的栈。
 
@@ -109,18 +109,17 @@ int main() {
 #include <cassert>
 
 #include <xpp/fiber.h>
+#include <xpp/runtime.h>
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-
-    auto total = xpp::fiber([] {
-        int a = xpp::after(1).then([] { return 20; }).await();
-        int b = xpp::after(1).then([] { return 22; }).await();
-        return a + b;
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] {
+        return xpp::fiber([] {
+            int a = xpp::after(1).then([] { return 20; }).await();
+            int b = xpp::after(1).then([] { return 22; }).await();
+            return a + b;
+        });
     });
-
-    int result = total.await();
     assert(result == 42);
 }
 ```

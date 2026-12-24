@@ -18,6 +18,8 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/join_set.h>
 #include <xpp/vec.h>
@@ -85,39 +87,52 @@ struct Session {
   xpp::Vec<uint8_t>            frame;
 };
 
+struct EchoServer {
+  using Peer = xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>>;
+
+  xpp::Promise<void> accept(Peer peer) {
+    if (!peer) {
+      status = example::fail(peer.unwrap_err().message());
+      return xpp::resolve();
+    }
+    sessions.spawn_local(Session(std::move(peer->first), stop->signal));
+    if (sessions.size() < 64) return xpp::resolve();
+    return sessions.join_next().discard();
+  }
+
+  xpp::Promise<int> drain() {
+    if (status) return xpp::resolve(status);
+    auto remaining = xpp::repeat_while([this] {
+      return sessions.join_next().then([](xpp::Option<xpp::Void> next) { return next.is_some(); });
+    });
+    return stop->drain(remaining.then([] { return 0; }),
+                       "Closing unfinished frames after shutdown timeout");
+  }
+
+  xpp::Promise<int> operator()(const char *port) {
+    if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
+    return example::listen(port).then([this](xpp::io::Result<xpp::net::TcpListener> listener) {
+      if (!listener) return xpp::resolve(example::fail(listener.unwrap_err().message()));
+      auto accepting = xpp::net::incoming(std::move(listener).unwrap()).for_each([this](Peer peer) {
+        return accept(std::move(peer));
+      });
+      // Dropping the listener stops admission. Sessions with a complete
+      // header still get their own shutdown grace period.
+      return xpp::race(stop->signal.cancelled(), std::move(accepting)).then([this] {
+        return drain();
+      });
+    });
+  }
+
+  xpp::Rc<example::Shutdown> stop = xpp::Rc<example::Shutdown>::make();
+  xpp::task::JoinSet<void>   sessions;
+  int                        status = 0;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
   if (argc > 2) return example::fail("usage: xpp_framed_echo [port]");
-  xpp::EventLoop    loop;
-  xpp::WaitScope    scope(loop);
-  example::Shutdown stop;
-  if (stop.install().is_err()) return example::fail("cannot register shutdown signals");
-  auto listener = example::listen(argc == 2 ? argv[1] : "0");
-  if (listener.is_err()) return example::fail(listener.unwrap_err().message());
-
-  xpp::task::JoinSet<void> sessions;
-  int                      status = 0;
-  // Stopping admission drops the listener. Sessions with a complete
-  // header still get their own shutdown grace period below.
-  auto accepting =
-    xpp::net::incoming(std::move(listener).unwrap())
-      .for_each([&](xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>> peer)
-                  -> xpp::Promise<void> {
-        if (!peer) {
-          status = example::fail(peer.unwrap_err().message());
-          return xpp::resolve();
-        }
-        sessions.spawn_local(Session(std::move(peer->first), stop.signal));
-        if (sessions.size() < 64) return xpp::resolve();
-        return sessions.join_next().then([](xpp::Option<xpp::Void>) {});
-      });
-  xpp::race(stop.signal.cancelled(), std::move(accepting)).await();
-  if (status) return status;
-  auto remaining = xpp::repeat_while([&] {
-    return sessions.join_next().then([](xpp::Option<xpp::Void> next) { return next.is_some(); });
-  });
-  if (!stop.drain(std::move(remaining)).await())
-    std::fprintf(stderr, "Closing unfinished frames after shutdown timeout\n");
-  return 0;
+  xpp::Runtime runtime;
+  return runtime.block_on(EchoServer{}, argc == 2 ? argv[1] : "0");
 }

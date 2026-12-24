@@ -19,6 +19,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/join_set.h>
 #include <xpp/vec.h>
@@ -99,15 +100,24 @@ struct Transfer {
 struct Report {
   const char                            *path;
   xpp::Option<xpp::io::Result<uint64_t>> outcome; // None means a sibling failed first.
+
+  void print() const {
+    if (!outcome) {
+      std::fprintf(stderr, "%s cancelled\n", path);
+    } else if (outcome.unwrap().is_err()) {
+      std::fprintf(stderr, "%s failed: %s\n", path, outcome.unwrap().unwrap_err().message());
+    } else {
+      std::printf("%s verified=%" PRIu64 "\n", path, *outcome.unwrap());
+    }
+  }
 };
 
-struct Batch {
-  explicit Batch(const char *address) : address(address) {}
-
+struct FileJob {
   const char                  *address;
+  const char                  *path;
   xpp::sync::CancellationToken stop;
 
-  xpp::Promise<Report> run(const char *path) {
+  xpp::Promise<Report> operator()() {
     auto cancelled =
       stop.cancelled().then([] { return xpp::Option<xpp::io::Result<uint64_t>>(xpp::none); });
     auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address, path)))
@@ -119,10 +129,39 @@ struct Batch {
                         return result;
                       });
     return xpp::race(std::move(cancelled), std::move(admitted))
-      .then([path](xpp::Option<xpp::io::Result<uint64_t>> result) {
+      .then([this](xpp::Option<xpp::io::Result<uint64_t>> result) {
         return Report{path, std::move(result)};
       });
   }
+};
+
+struct Batch {
+  Batch(int argc, char **argv) : argc(argc), argv(argv) {}
+
+  xpp::Promise<bool> step() {
+    while (index < argc && tasks.size() < 2 && !stop.is_cancelled()) {
+      tasks.spawn_local(FileJob{argv[1], argv[index++], stop});
+    }
+    if (tasks.empty()) return xpp::resolve(false);
+    return tasks.join_next().then([](xpp::Option<Report> next) {
+      next.unwrap().print();
+      return true;
+    });
+  }
+
+  xpp::Promise<int> operator()() {
+    return xpp::repeat_while([this] { return step(); }).then([this] {
+      for (; index < argc; ++index)
+        std::fprintf(stderr, "%s cancelled\n", argv[index]);
+      return stop.is_cancelled() ? 1 : 0;
+    });
+  }
+
+  int                          argc;
+  char                       **argv;
+  int                          index = 2;
+  xpp::sync::CancellationToken stop;
+  xpp::task::JoinSet<Report>   tasks;
 };
 
 } // namespace
@@ -132,31 +171,6 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "usage: xpp_file_transfer host:port file [file ...]\n");
     return 1;
   }
-  xpp::EventLoop             loop;
-  xpp::WaitScope             scope(loop);
-  Batch                      batch(argv[1]);
-  xpp::task::JoinSet<Report> tasks;
-  // Keep a report for every file, including those never admitted after
-  // the first failure. Only the two active files need task state.
-  int index = 2;
-  for (;;) {
-    while (index < argc && tasks.size() < 2 && !batch.stop.is_cancelled()) {
-      const char *path = argv[index++];
-      tasks.spawn_local([&batch, path] { return batch.run(path); });
-    }
-    if (tasks.empty()) break;
-    auto        next   = tasks.join_next().await();
-    const auto &report = next.unwrap();
-    if (!report.outcome) {
-      std::fprintf(stderr, "%s cancelled\n", report.path);
-    } else if (report.outcome.unwrap().is_err()) {
-      std::fprintf(stderr, "%s failed: %s\n", report.path,
-                   report.outcome.unwrap().unwrap_err().message());
-    } else {
-      std::printf("%s verified=%" PRIu64 "\n", report.path, *report.outcome.unwrap());
-    }
-  }
-  for (; index < argc; ++index)
-    std::fprintf(stderr, "%s cancelled\n", argv[index]);
-  return batch.stop.is_cancelled() ? 1 : 0;
+  xpp::Runtime runtime;
+  return runtime.block_on(Batch(argc, argv));
 }

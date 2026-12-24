@@ -13,6 +13,7 @@
 
 #include <xpp/http/client.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 
 namespace {
@@ -81,6 +82,28 @@ struct Fetch {
   }
 };
 
+struct Batch {
+  xpp::Promise<int> operator()(int argc, char **argv) {
+    auto built = xpp::http::Client::builder().redirect(0).build();
+    if (built.is_err()) {
+      std::fprintf(stderr, "cannot create HTTP client\n");
+      return xpp::resolve(1);
+    }
+    client = std::move(built).unwrap();
+    // Allow two more URLs to make progress while other URLs are backing off.
+    auto requests = xpp::for_each_concurrent(argv + 1, argv + argc, 4, [this](const char *url) {
+      return xpp::lazy(Fetch{client, slots, url, 0}).then([this](bool ok) {
+        if (!ok) success = false;
+      });
+    });
+    return requests.then([this] { return success ? 0 : 1; });
+  }
+
+  xpp::http::Client    client;
+  xpp::sync::Semaphore slots{2};
+  bool                 success = true;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -88,21 +111,6 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "usage: xpp_http_batch URL [URL ...]\n");
     return 1;
   }
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           built = xpp::http::Client::builder().redirect(0).build();
-  if (built.is_err()) {
-    std::fprintf(stderr, "cannot create HTTP client\n");
-    return 1;
-  }
-  auto                 client = std::move(built).unwrap();
-  xpp::sync::Semaphore slots(2);
-  // Allow two more URLs to make progress while other URLs are backing off.
-  bool success = true;
-  xpp::for_each_concurrent(argv + 1, argv + argc, 4, [&](const char *url) {
-    return xpp::lazy(Fetch{client, slots, url, 0}).then([&](bool ok) {
-      if (!ok) success = false;
-    });
-  }).await();
-  return success ? 0 : 1;
+  xpp::Runtime runtime;
+  return runtime.block_on(Batch{}, argc, argv);
 }

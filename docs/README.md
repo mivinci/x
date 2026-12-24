@@ -42,7 +42,7 @@ Rust's `Future` trait is the blueprint: an async operation is a state machine th
 
 C++ doesn't have this trait as a language feature, but it gives us the tools to build it. Our `Promise<T>` is a concrete template with the polling interface `poll(context) → Option<T>` — the context carries a cloneable `PromiseWaker` and the parking policy. It holds a type-erased node (coroutine frame, adapter, or chain), but from the user's perspective, `Promise<T>` is always fully typed and the compiler checks every call site.
 
-Both a chain and a coroutine poll their current input with the caller's waker. When the input becomes ready, the chain invokes its callback or the coroutine resumes at the `co_await` expression. Each event loop has a ready queue. An `Executor` submits tasks to one loop, and a `Runtime` manages a set of loop threads. Other threads can submit work and send wake notifications. The owning thread polls, resumes and destroys its tasks. See [Executors and tasks](libxpp/promise/executor.md).
+Both a chain and a coroutine poll their current input with the caller's waker. When the input becomes ready, the chain invokes its callback or the coroutine resumes at the `co_await` expression. A default `Runtime` drives one event loop on the calling thread. `Runtime(2)` starts two workers, each with its own loop. An `Executor` submits tasks to a specific loop. See [Executors and tasks](libxpp/promise/executor.md).
 
 ## How to Use It
 
@@ -54,6 +54,7 @@ An asynchronous library function returns a single `Promise<T>` type. Both progra
 #include <cassert>
 
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 
 xpp::Promise<int> fetch_value() {
     return xpp::after(1).then([] { return 21; });
@@ -64,9 +65,8 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-    int result = compute(fetch_value()).await();
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] { return compute(fetch_value()); });
     assert(result == 42);
 }
 ```
@@ -80,6 +80,7 @@ int main() {
 #include <utility>
 
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 
 xpp::Promise<int> fetch_value() {
     return xpp::after(1).then([] { return 21; });
@@ -91,9 +92,8 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-    int result = compute(fetch_value()).await();
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] { return compute(fetch_value()); });
     assert(result == 42);
 }
 ```
@@ -102,7 +102,7 @@ int main() {
 
 ### Synchronous entry points and fibers
 
-Both programs use `.await()` in `main()` to drive the loop. Calling it in an ordinary task, continuation, event callback, worker function or coroutine throws `xpp::BlockingAwaitError` before the first poll, even for an immediately ready value. A named promise remains available to a valid caller. See [Waiting for a promise](libxpp/promise/await.md).
+In both programs, `main()` passes a function to `runtime.block_on`. The runtime calls it on the loop and drives the returned promise to completion. Calling `.await()` in an ordinary task, continuation, event callback, worker function or coroutine throws `xpp::BlockingAwaitError` before the first poll, even for an immediately ready value. A named promise remains available to a valid caller. See [Waiting for a promise](libxpp/promise/await.md).
 
 With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack. A pending `.await()` suspends that fiber and returns control to its resumer. The owner loop resumes the stack when the producer wakes it.
 
@@ -110,18 +110,17 @@ With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack.
 #include <cassert>
 
 #include <xpp/fiber.h>
+#include <xpp/runtime.h>
 
 int main() {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-
-    auto total = xpp::fiber([] {
-        int a = xpp::after(1).then([] { return 20; }).await();
-        int b = xpp::after(1).then([] { return 22; }).await();
-        return a + b;
+    xpp::Runtime runtime;
+    int result = runtime.block_on([] {
+        return xpp::fiber([] {
+            int a = xpp::after(1).then([] { return 20; }).await();
+            int b = xpp::after(1).then([] { return 22; }).await();
+            return a + b;
+        });
     });
-
-    int result = total.await();
     assert(result == 42);
 }
 ```
@@ -149,7 +148,7 @@ If you want to dive into the details behind each piece:
 - **[Promise Model](libxpp/promise/)** — how `.then()` and `co_await` share a poll-and-waker state machine, how errors and cancellation propagate, and where synchronous `.await()` is allowed.
 - **[Async I/O](libxpp/io/)** — the layering from raw `AsyncFd` up through `BufReader`/`BufWriter` to type-safe `TcpStream` and `File`, plus utilities like `io::copy` and in-process `Duplex`/`Simplex` pipes.
 - **[Channels](libxpp/channels/)** — the full Tokio-aligned suite: `oneshot`, `mpsc` (bounded via lock-free ring buffer, unbounded via lock-free linked list), `broadcast` with lag recovery, `watch` with version-tracked "seen" semantics, and `Notify` as a reusable wake primitive.
-- **[Threading Model](libxpp/promise/executor.md)** — `Executor` and `Runtime` pin tasks to their owning event loops. Use [`Arc<T>` and `sys::Mutex<T>`](libxpp/smart-pointers/shared.md) to share mutable state across threads. Tasks can wait asynchronously on [channels](libxpp/channels/) and [semaphores](libxpp/promise/tasks.md).
+- **[Threading Model](libxpp/promise/executor.md)** — `spawn` distributes work across a runtime's pool and `spawn_local` pins a task to the current loop. Use [`Arc<T>` and `sys::Mutex<T>`](libxpp/smart-pointers/shared.md) to share mutable state across threads. Tasks can wait asynchronously on [channels](libxpp/channels/) and [semaphores](libxpp/promise/tasks.md).
 - **[Network](libxpp/net/)** — async TCP, UDP, DNS, and TLS, all built on the same `Promise<T>` foundation.
 - **[Filesystem](libxpp/fs.md)** — async file I/O with cursor tracking, `stat`, and directory operations.
 - **[Timers and timeouts](libxpp/promise/timers.md)** — use `after()` for a delay and `race()` to set a deadline.

@@ -14,10 +14,11 @@
 #include <tuple>
 #include <utility>
 
-#include <xpp/event.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
+#include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/vec.h>
 
 namespace {
@@ -43,65 +44,89 @@ xpp::Promise<void> handle(const xpp::quic::Result<xpp::quic::Connection> &peer) 
   return peer->incoming_bi().for_each_concurrent(16, echo);
 }
 
-int serve(const char *cert, const char *key, uint16_t port) {
-  example::Shutdown stop;
-  if (!stop.install()) return example::fail("Cannot register shutdown signals");
+xpp::Promise<int> serve(const char *cert, const char *key, uint16_t port) {
+  auto stop = xpp::Rc<example::Shutdown>::make();
+  if (!stop->install()) return xpp::resolve(example::fail("Cannot register shutdown signals"));
   auto tls    = xpp::net::TlsConfig::server(cert, key).with_alpn(protocols());
   auto server = xpp::quic::Endpoint::server("127.0.0.1", port, tls);
-  if (!server) return example::fail(xstrerror(server.unwrap_err().status));
+  if (!server) return xpp::resolve(example::fail(xstrerror(server.unwrap_err().status)));
   std::printf("Listening on 127.0.0.1:%u\n", static_cast<unsigned>(server->port()));
   std::fflush(stdout);
   auto sessions = server->incoming().for_each_concurrent(64, handle);
-  xpp::race(stop.signal.cancelled(), std::move(sessions)).await();
-  return 0;
+  return xpp::race(stop->signal.cancelled(), std::move(sessions)).then([stop] { return 0; });
 }
 
-int request(const char *ca, uint16_t port, const char *text) {
+// Keep both read buffers and the stream alive until the peer's FIN.
+struct Exchange {
+  Exchange(xpp::quic::BiStream stream, const char *text) : stream(std::move(stream)), text(text) {
+    reply.resize(std::strlen(text), 0);
+  }
+
+  xpp::Promise<int> operator()() {
+    auto sending =
+      xpp::io::write_all(stream, text, reply.len()).then([this](xpp::io::Result<void> result) {
+        return result && stream.finish();
+      });
+    auto reading   = xpp::io::read_exact(stream, reply.data(), reply.len());
+    using Transfer = std::tuple<bool, xpp::io::Result<void>>;
+    return xpp::timeout(10000, xpp::all(std::move(sending), std::move(reading)))
+      .then([this](xpp::Option<Transfer> result) {
+        if (!result || !std::get<0>(result.unwrap()) || !std::get<1>(result.unwrap()))
+          return xpp::resolve(example::fail("Transfer failed or timed out"));
+        return verify();
+      });
+  }
+
+  xpp::Promise<int> verify() {
+    return xpp::timeout(3000, stream.read(&extra, 1))
+      .then([this](xpp::Option<xpp::io::Result<size_t>> eof) {
+        if (!eof || !eof.unwrap() || *eof.unwrap() ||
+            (!reply.empty() && std::memcmp(reply.data(), text, reply.len())))
+          return example::fail("Expected the original message followed by FIN");
+        if (!reply.empty()) std::fwrite(reply.data(), 1, reply.len(), stdout);
+        std::putchar('\n');
+        return 0;
+      });
+  }
+
+  xpp::quic::BiStream stream;
+  const char         *text;
+  xpp::Vec<uint8_t>   reply;
+  char                extra = 0;
+};
+
+xpp::Promise<int> request(const char *ca, uint16_t port, const char *text) {
   auto tls    = xpp::net::TlsConfig::client().with_ca(ca).with_alpn(protocols());
   auto client = xpp::quic::Endpoint::client("127.0.0.1", 0, tls);
-  if (!client) return example::fail(xstrerror(client.unwrap_err().status));
-  auto connection = client->connect("127.0.0.1", port, "localhost").await();
-  if (!connection) {
-    const auto &error = connection.unwrap_err();
-    if (error.kind != xQuicError_Tls) return example::fail(xstrerror(error.status));
-    std::fprintf(stderr, "TLS handshake failed (QUIC error 0x%llx)\n",
-                 static_cast<unsigned long long>(error.code));
-    return 1;
-  }
-  auto opened = connection->open_bi().await();
-  if (!opened) return example::fail(xstrerror(opened.unwrap_err().status));
-  auto             &stream = opened.unwrap();
-  size_t            size   = std::strlen(text);
-  xpp::Vec<uint8_t> reply;
-  reply.resize(size, 0);
-  auto sending = xpp::io::write_all(stream, text, size).then([&](xpp::io::Result<void> result) {
-    return result && stream.finish();
-  });
-  auto reading = xpp::io::read_exact(stream, reply.data(), size);
-  auto result  = xpp::timeout(10000, xpp::all(std::move(sending), std::move(reading))).await();
-  if (!result || !std::get<0>(result.unwrap()) || !std::get<1>(result.unwrap()))
-    return example::fail("Transfer failed or timed out");
-  char extra;
-  auto eof = xpp::timeout(3000, stream.read(&extra, 1)).await();
-  if (!eof || !eof.unwrap() || *eof.unwrap() || (size && std::memcmp(reply.data(), text, size)))
-    return example::fail("Expected the original message followed by FIN");
-  if (size) std::fwrite(reply.data(), 1, size, stdout);
-  std::putchar('\n');
-  return 0;
+  if (!client) return xpp::resolve(example::fail(xstrerror(client.unwrap_err().status)));
+  return client->connect("127.0.0.1", port, "localhost")
+    .then([text](xpp::quic::Result<xpp::quic::Connection> connection) {
+      if (!connection) {
+        const auto &error = connection.unwrap_err();
+        if (error.kind != xQuicError_Tls)
+          return xpp::resolve(example::fail(xstrerror(error.status)));
+        std::fprintf(stderr, "TLS handshake failed (QUIC error 0x%llx)\n",
+                     static_cast<unsigned long long>(error.code));
+        return xpp::resolve(1);
+      }
+      return connection->open_bi().then([text](xpp::quic::Result<xpp::quic::BiStream> opened) {
+        if (!opened) return xpp::resolve(example::fail(xstrerror(opened.unwrap_err().status)));
+        return xpp::lazy(Exchange(std::move(opened).unwrap(), text));
+      });
+    });
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
+  xpp::Runtime runtime;
   if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "server") == 0) {
     auto port = example::port_number(argc == 5 ? argv[4] : "0");
-    if (port) return serve(argv[2], argv[3], *port);
+    if (port) return runtime.block_on(serve, argv[2], argv[3], *port);
   }
   if (argc == 5 && std::strcmp(argv[1], "client") == 0) {
     auto port = example::port_number(argv[3]);
-    if (port && *port) return request(argv[2], *port, argv[4]);
+    if (port && *port) return runtime.block_on(request, argv[2], *port, argv[4]);
   }
   return example::fail("usage: xpp_quic_echo server CERT KEY [PORT] | client CA PORT TEXT");
 }
