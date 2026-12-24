@@ -7,9 +7,6 @@
  *
  * Implements xHttpClientGetSse() using the W3C SSE specification:
  * https://html.spec.whatwg.org/multipage/server-sent-events.html
- *
- * Shares the same curl multi handle as the regular HTTP client via
- * the xHttpReqVtable mechanism in client_private.h.
  */
 
 #include "client_private.h"
@@ -21,9 +18,10 @@
 /* ───────────────────── SSE parser ───────────────────────────────────── */
 
 XDEF_STRUCT(xSseParser_) {
-  xBuffer buf;   /* raw incoming data                    */
-  size_t  pos;   /* parse position within buf            */
-  int     error; /* allocation failure occurred          */
+  xBuffer buf;     /* raw incoming data                    */
+  size_t  pos;     /* parse position within buf            */
+  int     skip_lf; /* previous line ended with CR          */
+  int     error;   /* allocation failure occurred          */
 
   /* Current event fields (reset after each dispatch) */
   char *event_type; /* "message" by default                 */
@@ -128,9 +126,6 @@ static void parse_sse_field(struct xSseParser_ *p, char *line, size_t len) {
   /* Unknown fields are ignored per spec */
 }
 
-/* Forward declaration */
-XDEF_STRUCT(xSseReq_);
-
 /*
  * Feed raw data into the parser. Dispatches complete events via on_event.
  * Returns 0 to continue, non-zero if the user callback requested close.
@@ -148,6 +143,15 @@ static int sse_parser_feed(struct xSseParser_ *p, const char *data, size_t len,
   size_t      buf_len  = xBufferLen(p->buf);
 
   while (p->pos < buf_len) {
+    /* CR ends a line immediately. Its optional LF may arrive in the next chunk. */
+    if (p->skip_lf) {
+      p->skip_lf = 0;
+      if (buf_data[p->pos] == '\n') {
+        ++p->pos;
+        continue;
+      }
+    }
+
     const char *start     = buf_data + p->pos;
     size_t      remaining = buf_len - p->pos;
 
@@ -163,9 +167,8 @@ static int sse_parser_feed(struct xSseParser_ *p, const char *data, size_t len,
       line[line_len] = '\0';
     }
 
-    /* Advance past the line terminator (\r\n counts as one) */
     p->pos += line_len + 1;
-    if (*eol == '\r' && p->pos < buf_len && buf_data[p->pos] == '\n') p->pos++;
+    p->skip_lf = *eol == '\r';
 
     if (line_len == 0) {
       /* Empty line — dispatch accumulated event */
@@ -202,177 +205,60 @@ static int sse_parser_feed(struct xSseParser_ *p, const char *data, size_t len,
 /* ───────────────────── SSE request ──────────────────────────────────── */
 
 XDEF_STRUCT(xSseReq_) {
-  struct xHttpReq_   base;
-  xSseEventFunc      on_event;
-  xSseDoneFunc       on_done;
-  struct xSseParser_ parser;
-  struct curl_slist *sse_headers;
+  xSseParser_   parser;
+  xSseEventFunc event;
+  xSseDoneFunc  done;
+  xHttpReadFunc read;
+  void         *arg;
 };
 
-/* ── Vtable ── */
-
-static void sse_on_done(struct xHttpReq_ *req_, CURLcode result);
-static void sse_on_cleanup(struct xHttpReq_ *req_);
-
-static const struct xHttpReqVtable sse_vtable = {
-  .on_done    = sse_on_done,
-  .on_cleanup = sse_on_cleanup,
-};
-
-/* ── curl write callback ── */
-
-static size_t sse_write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
-  struct xSseReq_ *req   = (struct xSseReq_ *)userdata;
-  size_t           total = size * nmemb;
-
-  if (!xHttpProtocolMatches(&req->base)) return 0;
-  int r = sse_parser_feed(&req->parser, ptr, total, req->on_event, req->base.arg);
-  if (r != 0) {
-    /* User requested close — return 0 to signal error to curl */
-    return 0;
-  }
-  return total;
+static int sse_data(const char *data, size_t len, void *arg) {
+  xSseReq_ *req = arg;
+  return sse_parser_feed(&req->parser, data, len, req->event, req->arg) ? -1 : 0;
 }
 
-/* ── Completion ── */
-
-static void sse_on_done(struct xHttpReq_ *req_, CURLcode result) {
-  struct xSseReq_ *req = xContainerOf(req_, struct xSseReq_, base);
-
-  /* The client releases the request after on_done returns. */
-  if (req->on_done) req->on_done((int)result, req->base.arg);
+static size_t sse_read(char *buf, size_t size, void *arg) {
+  xSseReq_ *req = arg;
+  return req->read(buf, size, req->arg);
 }
 
-static void sse_on_cleanup(struct xHttpReq_ *req_) {
-  struct xSseReq_ *req = xContainerOf(req_, struct xSseReq_, base);
-  if (req->sse_headers) curl_slist_free_all(req->sse_headers);
-  if (req->base.post_data) free(req->base.post_data);
-  sse_parser_free(&req->parser);
-}
-
-/* ── Public API ── */
-
-xErrno xHttpClientGetSse(xHttpClient client_, const char *url, xSseEventFunc on_event,
-                         xSseDoneFunc on_done, void *arg) {
-  xHttpRequestConf config;
-  memset(&config, 0, sizeof(config));
-  config.url    = url;
-  config.method = xHttpMethod_GET;
-  return xHttpClientDoSse(client_, &config, on_event, on_done, arg);
-}
-
-/* ── Public API: DoSse (generic SSE request) ─────────────────────────── */
-
-xErrno xHttpClientDoSse(xHttpClient client_, const xHttpRequestConf *config, xSseEventFunc on_event,
-                        xSseDoneFunc on_done, void *arg) {
-  if (!client_ || !config || !config->url || !on_event) return xErrno_InvalidArg;
-
-  struct xHttpClient_ *c = (struct xHttpClient_ *)client_;
-  if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
-  if (c->closing) return xErrno_InvalidState;
-
-  struct xSseReq_ *req = (struct xSseReq_ *)calloc(1, sizeof(*req));
-  if (!req) return xErrno_NoMemory;
-
-  req->base.vt     = &sse_vtable;
-  req->base.client = c;
-  req->base.arg    = arg;
-  req->on_event    = on_event;
-  req->on_done     = on_done;
-  sse_parser_init(&req->parser);
-
-  xErrno rc   = xErrno_SysError;
-  CURL  *easy = curl_easy_init();
-  if (!easy) goto fail;
-  req->base.easy = easy;
-
-  /* SSE-specific headers */
-  req->sse_headers = curl_slist_append(NULL, "Accept: text/event-stream");
-  req->sse_headers = curl_slist_append(req->sse_headers, "Cache-Control: no-cache");
-  if (!req->sse_headers) goto fail_easy;
-
-  /* Merge user-provided headers */
-  if (config->headers) {
-    for (const char **h = config->headers; *h; h++) {
-      req->sse_headers = curl_slist_append(req->sse_headers, *h);
-    }
-  }
-
-  curl_easy_setopt(easy, CURLOPT_URL, config->url);
-
-  /* Method */
-  switch (config->method) {
-  case xHttpMethod_POST:
-    xHttpSetPost(easy, config->on_read);
-    break;
-  case xHttpMethod_PUT:
-    curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, "PUT");
-    break;
-  case xHttpMethod_DELETE:
-    curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, "DELETE");
-    break;
-  case xHttpMethod_PATCH:
-    curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, "PATCH");
-    break;
-  case xHttpMethod_HEAD:
-    curl_easy_setopt(easy, CURLOPT_NOBODY, 1L);
-    break;
-  default: /* GET */
-    curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);
-    break;
-  }
-
-  /* Body — wire up streaming upload via on_read (like client.c).
-   * Don't set CURLOPT_UPLOAD — it forces PUT.  Instead, rely on the
-   * method setting (POST/PUT/etc.) + CURLOPT_READFUNCTION. */
-  req->base.on_read = config->on_read;
-  if (config->on_read) {
-    curl_easy_setopt(easy, CURLOPT_READFUNCTION, xHttpReadUpload);
-    curl_easy_setopt(easy, CURLOPT_READDATA, &req->base);
-    if (config->content_length > 0) {
-      curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)config->content_length);
-    }
-  }
-
-  /* SSE is a long-lived streaming protocol — CURLOPT_TIMEOUT_MS caps the
-   * *total* transfer time and will kill the connection even while data
-   * is still flowing.  For SSE we split the timeout into:
-   *
-   *   1. CURLOPT_CONNECTTIMEOUT_MS — connection phase (TCP + TLS)
-   *   2. CURLOPT_LOW_SPEED_TIME + CURLOPT_LOW_SPEED_LIMIT — detect a
-   *      dead connection where the server stops sending data.
-   *
-   * The original timeout_ms is repurposed as the connect timeout.
-   * A 30-second low-speed window with a 1 byte/s threshold catches
-   * stalled connections without penalising slow-but-steady streams. */
-  if (config->timeout_ms > 0) {
-    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, config->timeout_ms);
-  }
-  curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 30L);
-  curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
-
-  curl_easy_setopt(easy, CURLOPT_HTTPHEADER, req->sse_headers);
-  curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, sse_write_callback);
-  curl_easy_setopt(easy, CURLOPT_WRITEDATA, req);
-
-  /* HTTP 4xx/5xx must not be handed to the SSE parser as if it were
-   * event data — the body will be a JSON/HTML error page that the
-   * parser silently drops, after which libcurl reports the transfer
-   * as successful and the caller has no way to tell that its request
-   * was rejected. FAILONERROR makes libcurl abort such transfers
-   * with CURLE_HTTP_RETURNED_ERROR so on_done surfaces a real error. */
-  curl_easy_setopt(easy, CURLOPT_FAILONERROR, 1L);
-
-  rc = xHttpSubmitTransfer(&req->base, config);
-  if (rc == xErrno_Ok) return rc;
-
-fail_easy:
-  curl_easy_cleanup(easy);
-  req->base.easy = NULL;
-fail:
-  if (req->base.post_data) free(req->base.post_data);
-  if (req->sse_headers) curl_slist_free_all(req->sse_headers);
+static void sse_done(xHttpCtx *ctx, void *arg) {
+  xSseReq_ *req = arg;
+  if (req->done) req->done(ctx->curl_code, req->arg);
   sse_parser_free(&req->parser);
   free(req);
+}
+
+xErrno xHttpClientGetSse(xHttpClient client, const char *url, xSseEventFunc on_event,
+                         xSseDoneFunc on_done, void *arg) {
+  xHttpRequestConf config = {0};
+  config.url              = url;
+  return xHttpClientDoSse(client, &config, on_event, on_done, arg);
+}
+
+xErrno xHttpClientDoSse(xHttpClient client, const xHttpRequestConf *config, xSseEventFunc on_event,
+                        xSseDoneFunc on_done, void *arg) {
+  if (!client || !config || !config->url || !on_event) return xErrno_InvalidArg;
+  xSseReq_ *req = calloc(1, sizeof(*req));
+  if (!req) return xErrno_NoMemory;
+  sse_parser_init(&req->parser);
+  if (!req->parser.buf) {
+    free(req);
+    return xErrno_NoMemory;
+  }
+  req->event            = on_event;
+  req->done             = on_done;
+  req->arg              = arg;
+  req->read             = config->on_read;
+  xHttpRequestConf conf = *config;
+  conf.on_data          = sse_data;
+  conf.on_read          = req->read ? sse_read : NULL;
+  conf.on_response      = NULL;
+  conf.on_done          = sse_done;
+  xErrno rc             = xClientSubmitSse(client, &conf, req, arg);
+  if (rc != xErrno_Ok) {
+    sse_parser_free(&req->parser);
+    free(req);
+  }
   return rc;
 }

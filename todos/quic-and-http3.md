@@ -8,20 +8,21 @@
 
 沿用[早期 HTTP/3 草案](../libx/x/http/TODO.md#http3-support)中复用路由和响应写入的思路。
 QUIC 会话可独立承载自定义 ALPN、双向流和单向流。一个只用 QUIC 的回显程序应能单独链接
-`xquic`，依赖中无需包含 HTTP 解析器、nghttp3 或 libcurl。
+`xquic`，依赖中无需包含 HTTP 解析器或 nghttp3。
 
 | 模块 | 负责的状态和操作 |
 | --- | --- |
 | `xquic` | 独立 C99 模块，与 `xnet`、`xp2p` 同级。用 ngtcp2 驱动 QUIC v1，用 ngtcp2_crypto_ossl 接入 TLS 1.3，持有端点、连接、流、计时器和重传缓冲。 |
 | `xpp::quic` | 包装 C 句柄，提供连接与流的异步操作、资源所有权和取消语义。 |
 | `xhttp` 服务端 | 在 `xquic` 上用 nghttp3 实现 H3 控制流、SETTINGS、QPACK、请求和响应，复用现有 HTTP 分派。 |
-| `xpp::http` | 在已有 ServerBuilder 和 ClientBuilder 上选择协议。客户端首版沿用 libcurl。 |
+| `xhttp` 客户端 | 用 nghttp3 管理 HTTP 流，用 xquic 建立连接。重定向、取消、超时和连接池与 H1/H2 共用。 |
+| `xpp::http` | 在 ServerBuilder 和 ClientBuilder 上选择协议。同一 Runtime 内的 worker 可以把请求转交给持有 H3 连接的循环。 |
 
 `X_QUIC` 默认关闭。`X_HTTP3` 默认关闭，开启时需要 nghttp3 1.12 及以上版本和 TCP TLS 后端。服务端 H3 依赖 QUIC，QUIC 可单独开启。
 CMake 对显式请求的功能做编译和链接探测，缺依赖时报告具体组件。常规 TCP/TLS 后端继续由
 `X_TLS_BACKEND` 选择。首个 QUIC 后端单独探测 OpenSSL 与 ngtcp2 的适配库，复用证书、密钥、
 信任根和验证策略，另建 QUIC TLS 会话。C 公开头只暴露项目类型，保留替换后端的空间。
-客户端 H3 能力取决于所链接的 libcurl，可独立于服务端开关使用。
+`X_HTTP3` 同时启用客户端与服务端。运行时用 `xHttpClientSupportsHttp3()` 查询构建能力。
 
 ## 端点、连接与流
 
@@ -105,17 +106,16 @@ xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router r
 
 ## HTTP 客户端
 
-[xHttpVersion](../libx/x/http/client.h)、[libcurl 选项映射](../libx/x/http/client.c)
+[xHttpVersion](../libx/x/http/client.h)、[连接池](../libx/x/http/client_pool.c)
 和 [ClientBuilder](../libxpp/xpp/http/client.h) 均遵循请求级配置优先于客户端默认值的规则。
 
 | 策略 | 行为 |
 | --- | --- |
-| `.http3()` | HTTPS 优先尝试 `CURL_HTTP_VERSION_3`，允许 libcurl 回退到 H2 或 H1。缺少 H3 能力时沿用默认协商。 |
-| `.http3_only()` | 要求 HTTPS 和 `CURL_HTTP_VERSION_3ONLY`。缺少能力、重定向降级或协商失败时返回错误。 |
+| `.http3()` | HTTPS 优先尝试 QUIC，允许回退到 H2 或 H1。缺少 H3 能力或代理只支持 TCP 时使用 TCP。证书校验失败直接返回错误。 |
+| `.http3_only()` | 每一跳都要求 HTTPS 和 H3。缺少能力、代理无法承载 QUIC、重定向降级或协商失败时返回错误。 |
 
-同时检查编译期头文件、运行时版本和 `CURL_VERSION_HTTP3`，传递设置选项的失败。
-严格模式在发送前隔离低版本连接的复用，逐跳检查重定向策略，交付响应前核实实际协议。
-覆盖已经预热的 H1/H2 连接池和一次性流式上传，防止应用层重发已消费的请求体。
+严格模式只从池中选择 H3 连接。优先模式允许 QUIC 和 TCP 竞争建连，只有胜出的
+连接会读取上传源和发送请求。连接额度只剩一个时顺序尝试，避免突破连接上限。
 
 ## 验收范围
 
@@ -125,7 +125,7 @@ xpp::http::Result<void> serve_https(xpp::net::TlsConfig tls, xpp::http::Router r
    顺序与资源释放。用可控丢包、重排、延迟 ACK 和停读测量峰值缓冲，验证其他流仍有进展。
 3. **H3 服务端**。用支持 H3 的 curl 严格模式和浏览器验证实际协议、Alt-Svc 发现、
    相同路由的 H1/H2/H3 并发访问、流式上传下载、请求取消、端口冲突回滚和优雅停机。
-4. **客户端与发布**。验证优先与严格策略及缺少 H3 的 libcurl。覆盖 macOS、Linux、
+4. **客户端与发布**。验证优先与严格策略及关闭 `X_HTTP3` 时的行为。覆盖 macOS、Linux、
    C++11、C++20、ASan、TSan，回归关闭新功能时的 OpenSSL 和 mbedTLS 构建。
    提供独立 QUIC 回显、同端口 HTTPS 示例与接口手册。
 
@@ -137,8 +137,8 @@ HTTP/3 已用 curl 和 aioquic 验证流式传输、并发请求和取消，并�
 ## 后续触发条件
 
 当应用确有低延迟恢复需求并定义了重放策略时再评估 0-RTT。有网络切换需求时评估主动迁移，
-有不可靠消息或浏览器双向会话需求时评估 QUIC DATAGRAM 与 WebTransport。原生 H3 客户端
-留待 libcurl 无法满足连接复用或流控需求时再评估。
+有不可靠消息或浏览器双向会话需求时评估 QUIC DATAGRAM 与 WebTransport。
+[原生 HTTP 客户端](native-http-client.md)记录了多线程连接复用、流控和协议回退的验证结果。
 
 QUIC 传输、TLS 与丢包恢复见 RFC 9000、9001、9002。HTTP/3、QPACK 与
 Alt-Svc 见 RFC 9114、9204、7838。

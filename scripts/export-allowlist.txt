@@ -187,13 +187,18 @@ xHttpClientCancel
 xHttpClientCreate
 xHttpClientDestroy
 xHttpClientDo
+xHttpClientDoBytes
 xHttpClientDoSse
 xHttpClientGet
 xHttpClientGetSse
+xHttpClientInspect
+xHttpClientPoolWake
 xHttpClientPost
 xHttpClientResume
 xHttpClientResumeUpload
+xHttpClientSetPoolHooks
 xHttpClientSupportsHttp3
+xHttpClientTrySession
 xHttpCtxAbortStream
 xHttpCtxEndStream
 xHttpCtxPauseBody
@@ -385,6 +390,7 @@ xQuicEndpointBind
 xQuicEndpointClose
 xQuicEndpointConnect
 xQuicEndpointDestroy
+xQuicEndpointPinPeer
 xQuicEndpointPort
 xQuicEndpointSetNotify
 xQuicStreamAcked
@@ -562,6 +568,7 @@ xTcpConnRecv
 xTcpConnSend
 xTcpConnSendIov
 xTcpConnSocket
+xTcpConnStartTls
 xTcpConnTakeSocket
 xTcpConnTakeTransport
 xTcpConnTransport
@@ -581,6 +588,7 @@ xThreadJoin
 xTimerStart
 xTimerStartManaged
 xTimerStop
+xTlsClientCtxCreate
 xTlsCtxCreate
 xTlsCtxDestroy
 xTlsCtxReload

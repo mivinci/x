@@ -78,7 +78,7 @@ run_http() {
   local server_bin="$BUILD_DIR/libx/bench/http_bench_server"
 
   if [ ! -x "$server_bin" ]; then
-    error "HTTP bench server not found. Build with -DX_BUILD_BENCHMARKS=ON and libcurl"
+    error "HTTP bench server not found. Build with -DX_BUILD_BENCHMARKS=ON"
     return 1
   fi
 

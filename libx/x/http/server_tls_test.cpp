@@ -53,6 +53,8 @@ TEST_F(HttpServerTest, ListenTLS_NullKeyFileReturnsError) {
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <x/quic/test_cert.h>
+
 /**
  * @brief Test fixture for TLS integration tests.
  *
@@ -68,8 +70,7 @@ protected:
   uint16_t    port     = 0;
   uint16_t    tls_port = 0;
 
-  std::string cert_path;
-  std::string key_path;
+  quic_test::Certificate certificate;
 
   std::atomic<bool> loop_running{false};
   std::thread       loop_thread;
@@ -90,19 +91,7 @@ protected:
     server = xHttpServerCreate(&conf);
     ASSERT_NE(server, nullptr);
 
-    port     = find_free_port();
-    tls_port = find_free_port();
-    ASSERT_NE(port, 0);
-    ASSERT_NE(tls_port, 0);
-    ASSERT_NE(port, tls_port);
-
-    cert_path = "/tmp/xhttp_test_cert.pem";
-    key_path  = "/tmp/xhttp_test_key.pem";
-
-    std::string cmd = "openssl req -x509 -newkey rsa:2048 -keyout " + key_path + " -out " +
-                      cert_path + " -days 1 -nodes -subj '/CN=localhost' 2>/dev/null";
-    int ret = system(cmd.c_str());
-    ASSERT_EQ(ret, 0) << "Failed to generate self-signed certificate";
+    ASSERT_TRUE(certificate.create());
   }
 
   void TearDown() override {
@@ -111,9 +100,6 @@ protected:
     if (mux) xHttpMuxDestroy(mux);
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
-
-    unlink(cert_path.c_str());
-    unlink(key_path.c_str());
   }
 
   void route(const char *pattern, xHttpDoneFunc on_done) {
@@ -142,14 +128,21 @@ protected:
   }
 
   /** Start TLS listening and start the event loop thread. */
-  void listen_tls_and_start() {
+  void listen_tls_and_start(bool with_plain = false) {
     xTlsConf config    = {};
-    config.cert        = cert_path.c_str();
-    config.key         = key_path.c_str();
+    config.cert        = certificate.cert;
+    config.key         = certificate.key;
     config.skip_verify = 1;
 
-    xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &config);
-    ASSERT_EQ(err, xErrno_Ok) << "Failed to listen TLS on port " << tls_port;
+    ASSERT_EQ(xHttpServerListenTls(server, "127.0.0.1", 0, &config), xErrno_Ok);
+    tls_port = xHttpServerPort(server);
+    ASSERT_NE(tls_port, 0);
+    if (with_plain) {
+      ASSERT_EQ(xHttpServerListen(server, "127.0.0.1", 0), xErrno_Ok);
+      port = xHttpServerPort(server);
+      ASSERT_NE(port, 0);
+      ASSERT_NE(port, tls_port);
+    }
     start_loop();
     /* Give the loop a moment to start processing */
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -281,7 +274,7 @@ static void tls_hello_handler(xHttpCtx *ctx, void *arg) {
 
 TEST_F(HttpServerTlsTest, BasicTlsConnection) {
   route("GET /hello", tls_hello_handler);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   TlsConn conn = connect_tls("http/1.1");
   ASSERT_NE(conn.ssl, nullptr) << "TLS handshake failed";
@@ -300,7 +293,7 @@ TEST_F(HttpServerTlsTest, BasicTlsConnection) {
 
 TEST_F(HttpServerTlsTest, AlpnNegotiatesH1) {
   route("GET /alpn", tls_hello_handler);
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start());
 
   TlsConn conn = connect_tls("http/1.1");
   ASSERT_NE(conn.ssl, nullptr) << "TLS handshake failed";
@@ -323,7 +316,7 @@ TEST_F(HttpServerTlsTest, AlpnNegotiatesH1) {
 TEST_F(HttpServerTlsTest, InvalidCertPathReturnsError) {
   xTlsConf config    = {};
   config.cert        = "/nonexistent/cert.pem";
-  config.key         = key_path.c_str();
+  config.key         = certificate.key;
   config.skip_verify = 1;
 
   xErrno err = xHttpServerListenTls(server, "127.0.0.1", tls_port, &config);
@@ -332,7 +325,7 @@ TEST_F(HttpServerTlsTest, InvalidCertPathReturnsError) {
 
 TEST_F(HttpServerTlsTest, InvalidKeyPathReturnsError) {
   xTlsConf config    = {};
-  config.cert        = cert_path.c_str();
+  config.cert        = certificate.cert;
   config.key         = "/nonexistent/key.pem";
   config.skip_verify = 1;
 
@@ -345,12 +338,7 @@ TEST_F(HttpServerTlsTest, InvalidKeyPathReturnsError) {
 TEST_F(HttpServerTlsTest, SimultaneousHttpAndHttps) {
   route("GET /dual", tls_hello_handler);
 
-  /* Start plain HTTP */
-  xErrno err = xHttpServerListen(server, "127.0.0.1", port);
-  ASSERT_EQ(err, xErrno_Ok);
-
-  /* Start HTTPS and event loop */
-  listen_tls_and_start();
+  ASSERT_NO_FATAL_FAILURE(listen_tls_and_start(true));
 
   /* Test plain HTTP */
   int plain_fd = connect_to(port);

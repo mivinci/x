@@ -418,6 +418,30 @@ TEST(BodyChannelTest, TransferFailureAfterDataIsNotEof) {
   }
 }
 
+TEST(BodyChannelTest, CollectAfterPartialReadPreservesSlicesAndDrainNotifications) {
+  auto   channel = sync::mpsc::channel<Bytes>(128);
+  size_t drained = 0;
+  auto   body    = Body::from_channel(std::move(channel.second), [&] { ++drained; });
+  channel.first.try_send(Bytes::from("prefix")).unwrap();
+  char first[3];
+  ASSERT_EQ(body.read(first, sizeof(first)).await().unwrap(), sizeof(first));
+  EXPECT_EQ(std::memcmp(first, "pre", sizeof(first)), 0);
+  for (uint8_t i = 0; i < 96; ++i) {
+    if (i % 4 == 0) channel.first.try_send(Bytes{}).unwrap();
+    channel.first.try_send(Bytes::from(&i, 1)).unwrap();
+  }
+  channel.first.close();
+
+  auto pending = body.bytes();
+  EXPECT_TRUE(body.is_empty());
+  auto result = pending.await().unwrap();
+  ASSERT_EQ(result.size(), 99u);
+  EXPECT_EQ(std::memcmp(result.data(), "fix", 3), 0);
+  for (uint8_t i = 0; i < 96; ++i)
+    EXPECT_EQ(result.data()[3 + i], i);
+  EXPECT_EQ(drained, 121u);
+}
+
 TEST(BodyChannelTest, CountedCopyPreservesTimeoutAfterPartialResponse) {
   auto channel = sync::mpsc::channel<Bytes>(1);
   auto error   = Arc<Option<Error>>::make();

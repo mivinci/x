@@ -1465,19 +1465,28 @@ xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t por
   xTlsConf tcp    = *config;
   tcp.alpn        = NULL;
   tcp.skip_verify = config->skip_verify || !config->ca;
-  xErrno rc       = xHttpServerListenTls(server, host, port, &tcp);
-  if (rc != xErrno_Ok) return rc;
-  /* A separate plain HTTP listener, if present, owns xHttpServerPort(). */
-  uint16_t bound = listener_port(s->tls_listener);
-  rc = bound ? xHttpProtoH3Listen(s, host ? host : "0.0.0.0", bound, config) : xErrno_SysError;
-  if (rc != xErrno_Ok) {
+  /* The kernel chooses ephemeral TCP and UDP ports independently. When
+   * TCP picks an occupied UDP port, try another pair before publishing it. */
+  for (unsigned attempt = 1;; ++attempt) {
+    xErrno rc = xHttpServerListenTls(server, host, port, &tcp);
+    if (rc != xErrno_Ok) return rc;
+    /* A separate plain HTTP listener, if present, owns xHttpServerPort(). */
+    uint16_t bound = listener_port(s->tls_listener);
+    errno          = 0;
+    rc = bound ? xHttpProtoH3Listen(s, host ? host : "0.0.0.0", bound, config) : xErrno_SysError;
+    if (rc == xErrno_Ok) {
+      snprintf(s->alt_svc, sizeof(s->alt_svc), "h3=\":%u\"", (unsigned)bound);
+      return xErrno_Ok;
+    }
+    int saved = errno;
     stop_https(s);
     xTlsCtxDestroy(s->tls_ctx);
     s->tls_ctx = NULL;
-    return rc;
+    if (port || attempt == 8 || rc != xErrno_SysError || saved != EADDRINUSE) {
+      errno = saved;
+      return rc;
+    }
   }
-  snprintf(s->alt_svc, sizeof(s->alt_svc), "h3=\":%u\"", (unsigned)bound);
-  return xErrno_Ok;
 #else
   (void)host;
   (void)port;

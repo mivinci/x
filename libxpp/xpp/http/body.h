@@ -16,7 +16,7 @@
  *   - channel close reports EOF or a recorded transfer failure.
  *
  * Convenience aggregators:
- *   bytes() → Promise<Result<Bytes>>   — io::read_all + Bytes::from
+ *   bytes() → Promise<Result<Bytes>>   — collect complete chunks into Bytes
  *   text()  → Promise<Result<String>> — bytes() + Bytes::to_string
  *
  * Mirrors hyper::Body. C++11-compatible. Header-only.
@@ -36,6 +36,7 @@
 #include <xpp/bytes.h>
 #include <xpp/enum.h>
 #include <xpp/http/error.h>
+#include <xpp/io/utils.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/stream/core.h>
@@ -44,9 +45,6 @@
 #include <xpp/sys/internal.h>
 #include <xpp/vec.h>
 
-// For io::read_all and io::copy — body.h needs them to implement bytes().
-// They are templates and will be instantiated with Body as R.
-#include <xpp/io/utils.h>
 
 namespace xpp {
 namespace http {
@@ -266,36 +264,11 @@ public:
   /**
    * @brief Consume the entire body into a single Bytes.
    *
-   * Uses io::read_all internally and returns the recorded body error
-   * if the stream failed before EOF.
+   * Drains whole chunks and returns the recorded body error on failure.
    *
    * After this call, the Body is consumed (reads will return 0).
    */
-  Promise<http::Result<Bytes>> bytes() {
-    if (!is_channel()) return xpp::resolve(http::Result<Bytes>(xpp::ok, into_once_bytes()));
-    if (m_storage.unwrap().is<ClosedChannel>()) {
-      m_storage  = none;
-      m_consumer = none;
-      if (const auto *error = transfer_error())
-        return xpp::resolve(http::Result<Bytes>(xpp::err, *error));
-      return xpp::resolve(http::Result<Bytes>(xpp::ok, std::move(m_pending)));
-    }
-    // read_all borrows its reader. Keep even a temporary response body alive
-    // until the last read finishes or the caller drops the promise.
-    auto self = Arc<Body>::make(std::move(*this));
-    return io::read_all(*self).then([self](io::Result<Vec<uint8_t>> bytes) {
-      if (bytes) return http::Result<Bytes>(xpp::ok, Bytes::from(std::move(bytes).unwrap()));
-      // Only EOF synchronizes with the producer's final error publication.
-      if (self->m_storage.unwrap().is<ClosedChannel>()) {
-        if (const auto *error = self->transfer_error())
-          return http::Result<Bytes>(xpp::err, *error);
-      }
-      return http::Result<Bytes>(
-        xpp::err,
-        Error(Error::Kind::Body,
-              String::from_utf8(io::error_kind_message(bytes.unwrap_err().kind())).unwrap()));
-    });
-  }
+  Promise<http::Result<Bytes>> bytes();
 
   /**
    * @brief Consume the entire body and decode as UTF-8.
@@ -337,7 +310,7 @@ public:
    *
    * Returns an empty Bytes for an Empty body, and an empty Bytes for a
    * Channel body (which must be drained asynchronously via read()/bytes()).
-   * Used by Client::send to feed libcurl's synchronous upload callback.
+   * Used by Client::send to feed the protocol encoder on the connection's loop.
    */
   Bytes into_once_bytes() noexcept {
     if (m_storage.is_none()) return Bytes();
@@ -355,6 +328,7 @@ private:
   // An incoming body may reach EOF before the reader starts. Preserve
   // channel semantics for forwarding, partial reads and into_once_bytes().
   struct ClosedChannel {};
+  struct ChunkSource;
   using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>, ClosedChannel>;
 
   static Body closed_channel(Bytes remaining, Arc<Option<Error>> error) {
@@ -481,55 +455,92 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
   return io::_::operation<Count, Read>(*this, buf, len);
 }
 
-inline Stream<Result<Bytes>> Body::into_stream() && {
+struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
   using Item = Result<Bytes>;
-  struct BodySource final : xpp::_::StreamSource<Item> {
-    explicit BodySource(Body &&input) : body(std::move(input)) {
-      // A moved-from std::function can retain a copy of a small callback.
-      input.m_on_drain = nullptr;
-    }
+  explicit ChunkSource(Body &&input) : body(std::move(input)) {
+    // A moved-from std::function can retain a copy of a small callback.
+    input.m_on_drain = nullptr;
+  }
 
-    xpp::_::StreamStep<Item> poll_next(const xpp::PromiseContext &cx,
-                                       xpp::_::StreamBudget      &budget) override {
-      while (body.m_storage) {
-        if (!budget.allow(cx)) return none;
-        auto &source = body.m_storage.unwrap();
-        if (source.is<Bytes>()) {
-          budget.consumed(cx);
-          return Option<Item>(Item(ok, body.into_once_bytes()));
-        }
-        if (!body.m_pending.empty()) {
-          budget.consumed(cx);
-          auto chunk     = std::move(body.m_pending);
-          body.m_pending = Bytes();
-          return Option<Item>(Item(ok, std::move(chunk)));
-        }
-        if (source.is<ClosedChannel>()) {
-          const auto *error = body.transfer_error();
-          if (!error) break;
-          Item failure(err, *error);
-          body = Body();
-          return Option<Item>(std::move(failure));
-        }
-        auto item = body.poll_channel(cx, pending);
-        if (!item) return none;
-        if (!item.unwrap()) continue;
-        auto chunk = std::move(item).unwrap().unwrap();
+  xpp::_::StreamStep<Item> poll_next(const xpp::PromiseContext &cx,
+                                     xpp::_::StreamBudget      &budget) override {
+    while (body.m_storage) {
+      if (!budget.allow(cx)) return none;
+      auto &source = body.m_storage.unwrap();
+      if (source.is<Bytes>()) {
         budget.consumed(cx);
-        if (!chunk.empty()) return Option<Item>(Item(ok, std::move(chunk)));
+        return Option<Item>(Item(ok, body.into_once_bytes()));
       }
-      return Option<Item>(none);
+      if (!body.m_pending.empty()) {
+        budget.consumed(cx);
+        auto chunk     = std::move(body.m_pending);
+        body.m_pending = Bytes();
+        return Option<Item>(Item(ok, std::move(chunk)));
+      }
+      if (source.is<ClosedChannel>()) {
+        const auto *error = body.transfer_error();
+        if (!error) break;
+        Item failure(err, *error);
+        body = Body();
+        return Option<Item>(std::move(failure));
+      }
+      auto item = body.poll_channel(cx, pending);
+      if (!item) return none;
+      if (!item.unwrap()) continue;
+      auto chunk = std::move(item).unwrap().unwrap();
+      budget.consumed(cx);
+      if (!chunk.empty()) return Option<Item>(Item(ok, std::move(chunk)));
+    }
+    return Option<Item>(none);
+  }
+
+  void detach() noexcept override {
+    pending.reset();
+  }
+
+  Body         body;
+  PendingChunk pending;
+};
+
+inline Stream<Result<Bytes>> Body::into_stream() && {
+  return xpp::_::make_stream<Result<Bytes>, ChunkSource>(std::move(*this));
+}
+
+inline Promise<http::Result<Bytes>> Body::bytes() {
+  if (!is_channel()) return xpp::resolve(http::Result<Bytes>(xpp::ok, into_once_bytes()));
+  if (m_storage.unwrap().is<ClosedChannel>()) {
+    m_storage  = none;
+    m_consumer = none;
+    if (const auto *error = transfer_error())
+      return xpp::resolve(http::Result<Bytes>(xpp::err, *error));
+    return xpp::resolve(http::Result<Bytes>(xpp::ok, std::move(m_pending)));
+  }
+
+  // Share the stream's cancellation, drain notifications and poll budget.
+  // Copy directly out of the owned chunks, with no intermediate read buffer.
+  struct Collect final : xpp::_::PromiseNode<Result<Bytes>> {
+    explicit Collect(Body &&body) : source(std::move(body)) {}
+
+    Option<Result<Bytes>> poll(const PromiseContext &cx) override {
+      while (true) {
+        auto next = source.poll_next(cx, budget);
+        if (!next) return none;
+        auto &item = next.unwrap();
+        if (!item) return Result<Bytes>(ok, Bytes::from(std::move(output)));
+        auto &chunk = item.unwrap();
+        if (!chunk) return Result<Bytes>(err, std::move(chunk).unwrap_err());
+        if (!io::_::append_bytes(output, chunk->data(), chunk->size())) {
+          const char *message = io::error_kind_message(io::ErrorKind::OutOfMemory);
+          return Result<Bytes>(err, Error(Error::Kind::Body, String::from_utf8(message).unwrap()));
+        }
+      }
     }
 
-    void detach() noexcept override {
-      pending.reset();
-    }
-
-    Body         body;
-    PendingChunk pending;
+    ChunkSource          source;
+    xpp::_::StreamBudget budget;
+    Vec<uint8_t>         output;
   };
-
-  return xpp::_::make_stream<Item, BodySource>(std::move(*this));
+  return io::_::operation<Result<Bytes>, Collect>(std::move(*this));
 }
 
 } // namespace http

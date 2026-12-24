@@ -116,8 +116,9 @@ static xErrno session_init(xQuicConn c, const char *name, const ngtcp2_pkt_hd *i
   ngtcp2_settings_default(&settings);
   settings.initial_ts              = xMonoNs();
   settings.handshake_timeout       = o->handshake_timeout_ms * NGTCP2_MILLISECONDS;
-  settings.max_tx_udp_payload_size = sizeof(c->packet);
-  settings.no_pmtud                = 1;
+  settings.max_tx_udp_payload_size =
+    c->ep->peer_len ? sizeof(c->packet) : NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+  settings.no_pmtud = !c->ep->peer_len;
 
   ngtcp2_transport_params params;
   ngtcp2_transport_params_default(&params);
@@ -246,10 +247,18 @@ static xErrno send_datagram(xQuicConn c) {
   const ngtcp2_addr *peer = &c->path.path.remote;
   ssize_t            n;
   do {
-    n = xSocketSendTo(c->ep->socket, c->packet, c->packet_len, peer->addr, peer->addrlen);
+    if (c->ep->peer_len)
+      n = send(xSocketFd(c->ep->socket), c->packet, c->packet_len, 0);
+    else
+      n = xSocketSendTo(c->ep->socket, c->packet, c->packet_len, peer->addr, peer->addrlen);
   } while (n < 0 && errno == EINTR);
   c->blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
   if (c->blocked) return xErrno_Again;
+  /* A local MTU limit can reject a discovery probe before it goes on the
+   * wire. Let ngtcp2 time out that probe at the current working size. */
+  if (n < 0 && errno == EMSGSIZE && c->quic &&
+      c->packet_len > ngtcp2_conn_get_path_max_tx_udp_payload_size2(c->quic))
+    return xErrno_Ok;
   return n == (ssize_t)c->packet_len ? xErrno_Ok : xErrno_SysError;
 }
 

@@ -86,7 +86,6 @@ work transparently with both protocols.
 Implemented in [proto_h3.c](proto_h3.c) with nghttp3 and the standalone
 [xquic transport](../../../docs/libx/quic.md). The [paired listener](../../../docs/libx/http/server.md#http3)
 runs one router on TCP and UDP. The [client](../../../docs/libx/http/client.md#http-version-configuration)
-uses libcurl for preferred and strict HTTP/3 requests.
-
-Revisit a native client when applications need direct control over QUIC
-session reuse or flow control. See the [design and deferred work](../../../todos/quic-and-http3.md).
+uses [client_h3.c](client_h3.c) for preferred and strict HTTP/3 requests. See
+the [client design](../../../todos/native-http-client.md) for connection reuse, flow control
+and fallback.

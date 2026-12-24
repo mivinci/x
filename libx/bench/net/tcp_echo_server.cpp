@@ -23,8 +23,7 @@
 
 static xEventLoop g_loop = nullptr;
 
-static void on_readable(int fd, xEventMask mask, void *arg) {
-  (void)fd;
+static void on_readable(xSocket, xEventMask mask, void *arg) {
   (void)mask;
   xTcpConn conn = static_cast<xTcpConn>(arg);
   char     buf[65536];
@@ -41,12 +40,12 @@ static void on_readable(int fd, xEventMask mask, void *arg) {
       }
     } else if (n == 0) {
       // EOF
-      xTcpConnClose(g_loop, conn);
+      xTcpConnClose(conn);
       return;
     } else {
       // EAGAIN or error
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-      xTcpConnClose(g_loop, conn);
+      xTcpConnClose(conn);
       return;
     }
   }
@@ -59,10 +58,7 @@ static void on_accept(xTcpListener listener, xTcpConn conn, const struct sockadd
   (void)addrlen;
   (void)arg;
 
-  xSocket sock = xTcpConnSocket(conn);
-  int     fd   = xSocketFd(sock);
-
-  xEventAdd(xEvent_Read, on_readable, conn);
+  if (xSocketSetCallback(xTcpConnSocket(conn), on_readable, conn) != xErrno_Ok) xTcpConnClose(conn);
 }
 
 int main(int argc, char *argv[]) {
@@ -75,16 +71,17 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  // Watch SIGINT to stop gracefully
-  xSignal(g_loop, SIGINT, [](int, void *) { xEventLoopStop(g_loop); }, nullptr);
+  xEventLoopEnter(g_loop);
+  xSignal(SIGINT, [](int, void *) { xEventLoopStop(g_loop); }, nullptr);
 
   xTcpListenerConf conf;
   memset(&conf, 0, sizeof(conf));
   conf.reuseport = 1;
 
-  xTcpListener listener = xTcpListenerCreate(g_loop, "0.0.0.0", port, &conf, on_accept, nullptr);
+  xTcpListener listener = xTcpListenerCreate("0.0.0.0", port, &conf, on_accept, nullptr);
   if (!listener) {
     fprintf(stderr, "Failed to listen on port %u\n", port);
+    xEventLoopLeave();
     xEventLoopDestroy(g_loop);
     return 1;
   }
@@ -95,6 +92,7 @@ int main(int argc, char *argv[]) {
   xEventLoopRun(g_loop, X_RUN_DEFAULT);
 
   xTcpListenerDestroy(listener);
+  xEventLoopLeave();
   xEventLoopDestroy(g_loop);
   return 0;
 }

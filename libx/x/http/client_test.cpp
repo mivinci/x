@@ -288,7 +288,7 @@ TEST_F(HttpClientTest, StrictHttp3RejectsPlaintextForRegularAndSseRequests) {
 }
 
 TEST_F(HttpClientTest, UnavailableStrictHttp3RejectsHttpsBeforeReadingUpload) {
-  if (xHttpClientSupportsHttp3()) GTEST_SKIP() << "libcurl supports strict HTTP/3";
+  if (xHttpClientSupportsHttp3()) GTEST_SKIP() << "HTTP/3 enabled in this build";
   xHttpRequestConf conf = {};
   conf.url              = "https://127.0.0.1/";
   conf.http_version     = xHttpVersion_H3Only;
@@ -324,6 +324,77 @@ TEST_F(HttpClientTest, PostRequest) {
   EXPECT_EQ(ctx.curl_code, 0);
   EXPECT_EQ(ctx.status_code, 200);
   EXPECT_NE(ctx.body.find("hello"), std::string::npos);
+}
+
+TEST_F(HttpClientTest, KnownLengthDoesNotMakeAReaderReplayable) {
+  xHttpRouteConf route = {};
+  route.pattern        = "POST /redirect";
+  route.on_done        = [](xHttpCtx *ctx, void *) {
+    xHttpCtxSetStatus(ctx, 307);
+    xHttpCtxSetHeader(ctx, "lOcAtIoN", "/target");
+    xHttpCtxSend(ctx, nullptr, 0);
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+
+  int requests     = 0;
+  route.pattern    = "/target";
+  route.arg        = &requests;
+  route.on_request = [](xHttpCtx *, void *arg) {
+    ++*static_cast<int *>(arg);
+    return 0;
+  };
+  route.on_done = [](xHttpCtx *ctx, void *) { xHttpCtxSend(ctx, nullptr, 0); };
+  ASSERT_EQ(xHttpMuxHandle(mux, &route), xErrno_Ok);
+
+  ResponseCtx source;
+  source.upload_data    = "one pass";
+  const auto       path = url("/redirect");
+  xHttpRequestConf conf = {};
+  conf.url              = path.c_str();
+  conf.timeout_ms       = 2000;
+  conf.on_done          = on_response;
+  conf.content_length   = source.upload_data.size();
+  conf.on_read          = on_read_provide;
+  ASSERT_EQ(xHttpClientPost(client, &conf, &source), xErrno_Ok);
+  run_until(loop, source.done);
+  ASSERT_TRUE(source.done);
+  EXPECT_EQ(source.upload_offset, source.upload_data.size());
+  EXPECT_EQ(source.curl_code, xHttpClientError_Replay);
+  EXPECT_EQ(requests, 0);
+}
+
+TEST_F(HttpClientTest, BorrowedBytesRejectAmbiguousSourcesAndPreserveBinaryData) {
+  const char       bytes[] = {'a', '\0', 'b'};
+  ResponseCtx      ctx;
+  auto             path = url("/post");
+  xHttpRequestConf conf = {};
+  conf.url              = path.c_str();
+  conf.method           = xHttpMethod_POST;
+  conf.on_done          = on_response;
+  conf.on_data          = on_data_collect;
+  EXPECT_EQ(xHttpClientDoBytes(client, &conf, nullptr, sizeof(bytes), &ctx), xErrno_InvalidArg);
+#if SIZE_MAX > INT64_MAX
+  EXPECT_EQ(xHttpClientDoBytes(client, &conf, bytes, SIZE_MAX, &ctx), xErrno_InvalidArg);
+#endif
+  conf.on_read = on_read_provide;
+  EXPECT_EQ(xHttpClientDoBytes(client, &conf, bytes, sizeof(bytes), &ctx), xErrno_InvalidArg);
+  conf.on_read        = nullptr;
+  conf.content_length = sizeof(bytes) + 1;
+  EXPECT_EQ(xHttpClientDoBytes(client, &conf, bytes, sizeof(bytes), &ctx), xErrno_InvalidArg);
+  conf.content_length = 0;
+  ASSERT_EQ(xHttpClientDoBytes(client, &conf, bytes, sizeof(bytes), &ctx), xErrno_Ok);
+  run_until(loop, ctx.done);
+  ASSERT_TRUE(ctx.done);
+  EXPECT_EQ(ctx.curl_code, 0);
+  EXPECT_EQ(ctx.body, std::string(bytes, sizeof(bytes)));
+  echo_body.body.clear();
+  ResponseCtx empty;
+  ASSERT_EQ(xHttpClientDoBytes(client, &conf, nullptr, 0, &empty), xErrno_Ok);
+  run_until(loop, empty.done);
+  ASSERT_TRUE(empty.done);
+  EXPECT_EQ(empty.curl_code, 0);
+  EXPECT_EQ(empty.status_code, 200);
+  EXPECT_TRUE(empty.body.empty());
 }
 
 TEST_F(HttpClientTest, PostWithoutAReaderSendsAnEmptyBodyForHttpAndSse) {
@@ -838,7 +909,7 @@ static void pause_done(xHttpCtx *ctx, void *arg) {
 }
 
 /* Server handler: echo the request body back. Records the method so tests
- * can verify which HTTP method curl actually sent.
+ * can verify which HTTP method the client sent.
  *
  * The new API delivers the body via on_data (no req->body), so we collect
  * it into EchoState::body and echo it back from on_done. */
@@ -996,9 +1067,9 @@ TEST_F(HttpServerTest, StreamingResponseClient) {
   EXPECT_EQ(ctx.body_acc, body);
 }
 
-/* 2. Streaming abort: on_data returns 1 → curl aborts with non-zero curl_code. */
+/* A negative on_data result aborts the transfer. */
 TEST_F(HttpServerTest, StreamingAbort) {
-  /* 64KB exceeds curl's 16KB write buffer, guaranteeing multiple chunks so
+  /* 64 KiB exceeds the 16 KiB TCP read buffer, guaranteeing multiple chunks so
    * the abort fires before the full body has been delivered. */
   std::string body(65536, 'x');
   route("GET /big", send_body_handler, &body);
@@ -1068,18 +1139,14 @@ TEST_F(HttpServerTest, HeaderStreaming) {
   EXPECT_EQ(ctx.body_acc, "body");
 }
 
-/* 4. Streaming upload with known Content-Length (content_length > 0).
- *
- * NOTE: When on_read is set, client.c sets CURLOPT_UPLOAD which makes
- * libcurl use PUT (overriding CURLOPT_POST). The route is registered
- * without a method prefix so it matches any method. */
+/* 4. Streaming POST with a known Content-Length. */
 TEST_F(HttpServerTest, StreamingUpload) {
   EchoCtx   echo;
   EchoState state;
   state.ctx = &echo;
   {
     xHttpRouteConf rc = {};
-    rc.pattern        = "/echo";
+    rc.pattern        = "POST /echo";
     rc.on_data        = echo_on_data;
     rc.on_done        = echo_handler;
     rc.arg            = &state;
@@ -1305,18 +1372,13 @@ TEST_F(HttpServerTest, BackwardCompat) {
 
 /* 8. on_response abort: client rejects based on status code.
  *    Server returns 404 with a body.  Client's on_response sees 404,
- *    returns 1 → write_callback aborts → on_data never called. */
+ *    returns 1 and the client skips on_data. */
 static int reject_non_200(xHttpCtx *ctx, void *arg) {
   auto *c               = static_cast<StreamCtx *>(arg);
   c->on_response_called = true;
-  /* curl_easy_getinfo may not have the status code yet during write_callback,
-   * so check the raw headers for the status line. */
-  if (ctx->headers && ctx->headers_len > 0) {
-    c->headers.assign(ctx->headers, ctx->headers_len);
-    /* Look for "HTTP/1.1 200" or "HTTP/2 200" */
-    if (c->headers.find(" 200 ") != std::string::npos) return 0; /* OK — continue */
-  }
-  return 1; /* non-200 → abort */
+  if (ctx->headers) c->headers.assign(ctx->headers, ctx->headers_len);
+  EXPECT_EQ(ctx->status_code, 404);
+  return ctx->status_code != 200;
 }
 
 TEST_F(HttpServerTest, OnResponseAbort) {
@@ -1416,14 +1478,11 @@ TEST_F(HttpServerTest, ServerOnDataAbort413) {
   /* on_done should NOT have been called (413 aborts before completion) */
   EXPECT_FALSE(lc.on_done_called.load())
     << "Server on_done should not be called after on_data abort";
-  /* Client should receive 413 or a curl error (connection closed during
-   * upload).  curl_easy_getinfo may not have the response code if the
-   * TLS/backend layer tore down the connection before curl processed
-   * the 413 response. */
+  /* The peer can close during upload before the client receives the 413. */
   if (ctx.status_code != 0) {
     EXPECT_EQ(ctx.status_code, 413);
   } else {
-    EXPECT_NE(ctx.curl_code, 0) << "Expected either 413 or a curl error";
+    EXPECT_NE(ctx.curl_code, 0) << "Expected either 413 or a transport error";
   }
 }
 
@@ -1706,7 +1765,7 @@ TEST_F(HttpServerTest, FullLifecycleOrder) {
  * follow_location / max_redirects, and the new xHttpMethod_OPTIONS.
  *
  * Each test builds a fresh client with a specific xHttpClientConf (the
- * fixture's default client is destroyed first) and verifies the curl-level
+ * fixture's default client is destroyed first) and verifies the client
  * behavior end-to-end via a local xHttpServer route. */
 
 /* Server handler: echo back the User-Agent the client sent. */

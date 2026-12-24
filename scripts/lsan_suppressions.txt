@@ -1,7 +1,7 @@
 # LSAN suppression file for known third-party library leaks
 # Usage: LSAN_OPTIONS=suppressions=scripts/lsan_suppressions.txt
 #
-# These suppressions cover OpenSSL/libcurl internal state that leaks when
+# These suppressions cover OpenSSL internal state that leaks when
 # TLS handshakes fail or error queues are not fully released.
 
 # OpenSSL error queue / thread-local state
@@ -12,10 +12,6 @@ leak:OSSL_STORE_LOADER
 # OpenSSL internal allocations during SSL_CTX / SSL setup
 leak:SSL_CTX_new
 leak:SSL_new
-
-# libcurl SSL backend allocations
-leak:Curl_ssl_setup_conn
-leak:Curl_ossl_
 
 # HTTPS test callback paths through OpenSSL error state
 leak:oneshot_on_done

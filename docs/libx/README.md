@@ -31,7 +31,7 @@ libx groups core primitives, async networking, filesystem I/O, crypto and DNS in
 | **[xnet](net/)** | Networking primitives — URL parser, async DNS resolution, TCP, shared TLS configuration types |
 | **[xquic](quic.md)** | Optional QUIC v1 transport with TLS 1.3, multiplexed streams and flow control |
 | **[xlog](log/)** | Async logging — MPSC queue, timer/pipe flush, log rotation |
-| **[xhttp](http/)** | Async HTTP client & server — libcurl multi-socket client with SSE streaming, HTTP/1.1 & HTTP/2 async server with TLS, WebSocket server & client |
+| **[xhttp](http/)** | Async HTTP client and server with HTTP/1.1, HTTP/2, optional HTTP/3, streaming bodies, SSE and WebSockets |
 | **[xdns](dns/)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |
 | **[xp2p](p2p/)** | P2P connectivity — ICE agent, STUN/TURN client, SDP codec, NAT traversal |
 | **[xfs](fs/)** | Async filesystem I/O — open, close, read, write, stat, mkdir, rmdir, unlink, rename via thread pool offload with dual async/sync modes |

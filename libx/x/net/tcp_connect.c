@@ -349,6 +349,9 @@ xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *
   if (out) *out = NULL;
   xEventLoop loop = xEventLoopCurrent();
   if (!loop || !host || !callback) return xErrno_InvalidArg;
+#if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
+  if (conf && (conf->tls_ctx || conf->tls)) return xErrno_NotSupported;
+#endif
 
   xTcpConnector_ *c = (xTcpConnector_ *)calloc(1, sizeof(xTcpConnector_));
   if (!c) return xErrno_NoMemory;
@@ -374,7 +377,7 @@ xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *
     if (conf->tls_ctx) {
       c->conf.tls_ctx = xTlsCtxRetain(conf->tls_ctx);
     } else if (conf->tls) {
-      c->conf.tls_ctx = xTlsCtxCreate(conf->tls);
+      c->conf.tls_ctx = xTlsClientCtxCreate(conf->tls);
       if (!c->conf.tls_ctx) {
         connector_destroy(c);
         return xErrno_SysError;

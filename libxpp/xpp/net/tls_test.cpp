@@ -21,6 +21,12 @@ using xpp::Vec;
 using xpp::net::TlsConfig;
 using xpp::net::TlsContext;
 
+#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+constexpr bool has_tls = true;
+#else
+constexpr bool has_tls = false;
+#endif
+
 // Run first so the workers exercise TLS initialization in a fresh process.
 TEST(TlsContextTest, ConcurrentFirstUse) {
   constexpr unsigned    count = 4;
@@ -32,18 +38,17 @@ TEST(TlsContextTest, ConcurrentFirstUse) {
       while (ready.load() != count)
         std::this_thread::yield();
       TlsContext context(TlsConfig::client());
-      EXPECT_TRUE(context.is_valid());
+      EXPECT_EQ(context.is_valid(), has_tls);
     });
   }
   for (auto &worker : workers)
     worker.join();
 }
 
-TEST(TlsContextTest, ClientContextIsValid) {
-  // Client config (system CA, no cert) should construct successfully.
+TEST(TlsContextTest, ClientContextReflectsBackendAvailability) {
   TlsContext ctx(TlsConfig::client());
-  EXPECT_TRUE(ctx.is_valid());
-  EXPECT_TRUE(static_cast<bool>(ctx));
+  EXPECT_EQ(ctx.is_valid(), has_tls);
+  EXPECT_EQ(static_cast<bool>(ctx), has_tls);
 }
 
 TEST(TlsContextTest, ServerContextMissingCertFails) {
@@ -54,24 +59,24 @@ TEST(TlsContextTest, ServerContextMissingCertFails) {
 
 TEST(TlsContextTest, MoveSemantics) {
   TlsContext ctx(TlsConfig::client());
-  ASSERT_TRUE(ctx.is_valid());
+  ASSERT_EQ(ctx.is_valid(), has_tls);
 
   TlsContext moved = std::move(ctx);
-  EXPECT_TRUE(moved.is_valid());
+  EXPECT_EQ(moved.is_valid(), has_tls);
   EXPECT_FALSE(ctx.is_valid()); // moved-from is invalid
 }
 
 TEST(TlsContextTest, MoveAssignmentTransfersHandleAndResetsSource) {
   TlsContext source(TlsConfig::client());
-  ASSERT_TRUE(source.is_valid());
+  ASSERT_EQ(source.is_valid(), has_tls);
   xTlsCtx handle = source.raw();
 
   TlsContext target(TlsConfig::client_insecure());
-  ASSERT_TRUE(target.is_valid());
+  ASSERT_EQ(target.is_valid(), has_tls);
   target = std::move(source);
 
   EXPECT_EQ(target.raw(), handle);
-  EXPECT_TRUE(target.is_valid());
+  EXPECT_EQ(target.is_valid(), has_tls);
   EXPECT_FALSE(source.is_valid());
   EXPECT_EQ(source.raw(), nullptr);
 }
@@ -142,13 +147,13 @@ TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
   EXPECT_STREQ(conf.raw()->alpn[0], "h2");
   EXPECT_STREQ(conf.raw()->alpn[1], "http/1.1");
   EXPECT_EQ(conf.raw()->alpn[2], nullptr);
-  EXPECT_TRUE(TlsContext(conf).is_valid());
+  EXPECT_EQ(TlsContext(conf).is_valid(), has_tls);
 
   Vec<String> native;
   native.push(String::from_utf8("h3").unwrap());
   native.push(String::from_utf8("h2").unwrap());
   conf.with_alpn(native);
-  EXPECT_TRUE(TlsContext(conf).is_valid());
+  EXPECT_EQ(TlsContext(conf).is_valid(), has_tls);
 
   // Keep an empty string distinct from the terminator when moving storage.
   // An empty protocol name cannot be used for ALPN negotiation.

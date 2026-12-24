@@ -140,7 +140,9 @@ xErrno xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role, const 
   if (!err) err = bind_socket(ep, host, port);
   if (!err && !arm(ep, UINT64_MAX)) err = xErrno_NoMemory;
   if (err) {
+    int saved = errno;
     free_endpoint(ep);
+    errno = saved;
     return err;
   }
   *out = ep;
@@ -157,6 +159,25 @@ xErrno quic_endpoint_status(xQuicEndpoint ep) {
   return ep->loop == xEventLoopCurrent() ? xErrno_Ok : xErrno_InvalidContext;
 }
 
+static bool same_peer(xQuicEndpoint ep, const struct sockaddr_storage *peer, socklen_t len) {
+  return len == ep->peer_len && !memcmp(peer, &ep->peer, len);
+}
+
+xErrno xQuicEndpointPinPeer(xQuicEndpoint ep, const char *host, uint16_t port) {
+  xErrno err = quic_endpoint_status(ep);
+  if (err) return err;
+  if (ep->server) return xErrno_InvalidState;
+  struct sockaddr_storage peer;
+  socklen_t               len = parse_address(&peer, host, port);
+  if (!port || !len || peer.ss_family != ep->local.ss_family) return xErrno_InvalidArg;
+  if (ep->peer_len) return same_peer(ep, &peer, len) ? xErrno_Ok : xErrno_Busy;
+  if (ep->count) return xErrno_Busy;
+  if (connect(xSocketFd(ep->socket), (struct sockaddr *)&peer, len)) return xErrno_SysError;
+  ep->peer     = peer;
+  ep->peer_len = len;
+  return xErrno_Ok;
+}
+
 xErrno xQuicEndpointConnect(xQuicEndpoint ep, const char *host, uint16_t port,
                             const char *server_name, xQuicConn *out) {
   if (!out) return xErrno_InvalidArg;
@@ -168,6 +189,7 @@ xErrno xQuicEndpointConnect(xQuicEndpoint ep, const char *host, uint16_t port,
   struct sockaddr_storage peer;
   socklen_t               len = parse_address(&peer, host, port);
   if (!len || peer.ss_family != ep->local.ss_family) return xErrno_InvalidArg;
+  if (ep->peer_len && !same_peer(ep, &peer, len)) return xErrno_Busy;
   return quic_connect(ep, (struct sockaddr *)&peer, len, server_name ? server_name : host, NULL,
                       out);
 }

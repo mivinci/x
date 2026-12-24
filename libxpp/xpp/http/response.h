@@ -229,8 +229,8 @@ public:
   /**
    * @brief Set the final URL after redirects (None for direct responses).
    *
-   * Filled by `Client::send` from curl's effective URL; server-side
-   * responses typically leave it unset.
+   * `Client::send` records the effective request URL here. Server responses
+   * typically leave it unset.
    */
   ResponseBuilder &url(String u) {
     m_final_url = xpp::some(std::move(u));

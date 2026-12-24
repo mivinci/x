@@ -15,6 +15,11 @@
 #include "transport.h"
 #include "transport_private.h"
 
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -224,17 +229,27 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   SSL *ssl = SSL_new(ssl_ctx);
   if (!ssl) return -1;
 
-  SSL_set_fd(ssl, fd);
+  if (SSL_set_fd(ssl, fd) != 1) {
+    SSL_free(ssl);
+    return -1;
+  }
   SSL_set_connect_state(ssl);
 
-  /* SNI + hostname verification */
-  int skip_verify = (SSL_CTX_get_verify_mode(ssl_ctx) == SSL_VERIFY_NONE);
-  if (hostname && !skip_verify) {
-    SSL_set_tlsext_host_name(ssl, hostname);
-    SSL_set1_host(ssl, hostname);
-  } else if (hostname) {
-    /* Set SNI even when skipping verify (some servers need it) */
-    SSL_set_tlsext_host_name(ssl, hostname);
+  if (hostname) {
+    unsigned char address[16];
+    int           numeric =
+      inet_pton(AF_INET, hostname, address) == 1 || inet_pton(AF_INET6, hostname, address) == 1;
+    int ok = numeric || SSL_set_tlsext_host_name(ssl, hostname) == 1;
+    if (ok && SSL_CTX_get_verify_mode(ssl_ctx) != SSL_VERIFY_NONE) {
+      X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+      X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+      ok = numeric ? X509_VERIFY_PARAM_set1_ip_asc(param, hostname)
+                   : X509_VERIFY_PARAM_set1_host(param, hostname, 0);
+    }
+    if (ok != 1) {
+      SSL_free(ssl);
+      return -1;
+    }
   }
 
   /* Allocate per-connection state */

@@ -85,11 +85,18 @@ static SSL_CTX *new_ssl_ctx(const SSL_METHOD *method) {
   return SSL_CTX_new(method);
 }
 
-xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
-  if (!conf) return NULL;
+static int copy_password(char *buf, int size, int writing, void *arg) {
+  (void)writing;
+  if (!arg || size <= 0) return 0;
+  const char *password = arg;
+  size_t      len      = strlen(password);
+  if (len >= (size_t)size) return 0;
+  memcpy(buf, password, len + 1);
+  return (int)len;
+}
 
-  /* Determine mode: server if cert+key provided, client otherwise */
-  int is_server = (conf->cert && conf->key) ? 1 : 0;
+static xTlsCtx create_context(const xTlsConf *conf, int is_server) {
+  if (!conf || !!conf->cert != !!conf->key) return NULL;
 
   SSL_CTX *ssl_ctx = new_ssl_ctx(is_server ? TLS_server_method() : TLS_client_method());
   if (!ssl_ctx) {
@@ -100,74 +107,25 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
   /* Set minimum TLS version to 1.2 */
   SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
 
-  if (is_server) {
-    /* ── Server mode ── */
-
-    /* Load certificate */
-    if (SSL_CTX_use_certificate_chain_file(ssl_ctx, conf->cert) != 1) {
-      xLog(false, "xnet: failed to load certificate: %s", conf->cert);
-      goto fail;
-    }
-
-    /* Load private key */
-    if (SSL_CTX_use_PrivateKey_file(ssl_ctx, conf->key, SSL_FILETYPE_PEM) != 1) {
-      xLog(false, "xnet: failed to load private key: %s", conf->key);
-      goto fail;
-    }
-
-    /* Verify private key matches certificate */
-    if (SSL_CTX_check_private_key(ssl_ctx) != 1) {
-      xLog(false, "xnet: private key does not match certificate");
-      goto fail;
-    }
-
-    /* Load CA certificate for client verification (optional) */
-    if (conf->ca) {
-      if (SSL_CTX_load_verify_locations(ssl_ctx, conf->ca, NULL) != 1) {
-        xLog(false, "xnet: failed to load CA certificate: %s", conf->ca);
-        goto fail;
-      }
-    }
-
-    /* Peer verification mode */
-    if (conf->skip_verify) {
-      SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
-    } else {
-      SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-    }
-  } else {
-    /* ── Client mode ── */
-
-    if (!conf->skip_verify) {
-      /* Load CA certificates */
-      if (conf->ca) {
-        if (SSL_CTX_load_verify_locations(ssl_ctx, conf->ca, NULL) != 1) {
-          xLog(false, "xnet: failed to load CA: %s", conf->ca);
-          goto fail;
-        }
-      } else {
-        /* Use system default CA store */
-        SSL_CTX_set_default_verify_paths(ssl_ctx);
-      }
-      SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
-    } else {
-      SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
-    }
-
-    /* Load client certificate for mTLS (optional) */
-    if (conf->cert) {
-      if (SSL_CTX_use_certificate_chain_file(ssl_ctx, conf->cert) != 1) {
-        xLog(false, "xnet: failed to load client cert: %s", conf->cert);
-        goto fail;
-      }
-    }
-    if (conf->key) {
-      if (SSL_CTX_use_PrivateKey_file(ssl_ctx, conf->key, SSL_FILETYPE_PEM) != 1) {
-        xLog(false, "xnet: failed to load client key: %s", conf->key);
-        goto fail;
-      }
-    }
+  if (conf->cert) {
+    if (SSL_CTX_use_certificate_chain_file(ssl_ctx, conf->cert) != 1) goto fail;
+    /* Load keys without interactive password prompts. The configuration
+     * and passphrase are borrowed only during context creation. */
+    SSL_CTX_set_default_passwd_cb(ssl_ctx, copy_password);
+    SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, (void *)conf->key_password);
+    int ok = SSL_CTX_use_PrivateKey_file(ssl_ctx, conf->key, SSL_FILETYPE_PEM);
+    SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, NULL);
+    if (ok != 1 || SSL_CTX_check_private_key(ssl_ctx) != 1) goto fail;
   }
+  if (conf->ca && (is_server || !conf->skip_verify)) {
+    if (SSL_CTX_load_verify_locations(ssl_ctx, conf->ca, NULL) != 1) goto fail;
+  } else if (!is_server && !conf->skip_verify) {
+    if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) goto fail;
+  }
+  int verify = SSL_VERIFY_NONE;
+  if (!conf->skip_verify)
+    verify = SSL_VERIFY_PEER | (is_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
+  SSL_CTX_set_verify(ssl_ctx, verify, NULL);
 
   /* Allocate wrapper */
   xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)calloc(1, sizeof(xTlsCtxOpenSSL_));
@@ -215,6 +173,14 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
 fail:
   SSL_CTX_free(ssl_ctx);
   return NULL;
+}
+
+xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
+  return create_context(conf, conf && conf->cert && conf->key);
+}
+
+xTlsCtx xTlsClientCtxCreate(const xTlsConf *conf) {
+  return create_context(conf, 0);
 }
 
 xTlsCtx xTlsCtxRetain(xTlsCtx raw) {

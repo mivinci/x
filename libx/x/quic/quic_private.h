@@ -19,7 +19,9 @@
 #include <x/quic/quic.h>
 
 #define QUIC_CID_LEN     16
-#define QUIC_PACKET_SIZE 1200
+/* Enough room for the UDP payload of a 1500-byte IPv6 packet. The path
+ * always starts at 1200 bytes and only grows after a successful probe. */
+#define QUIC_PACKET_SIZE 1452
 
 /* The ready list lets observers release any handle without invalidating a
  * protocol callback or a traversal of the endpoint's connection list. */
@@ -35,6 +37,8 @@ struct xQuicEndpoint_ {
   xSocket                 socket;
   struct sockaddr_storage local;
   socklen_t               local_len;
+  struct sockaddr_storage peer;
+  socklen_t               peer_len; /**< Nonzero for a connected client UDP socket. */
   uint16_t                port;
   xQuicOptions            options;
   bool                    server;

@@ -233,6 +233,26 @@ struct BufferedIo final : xpp::_::PromiseNode<Result<size_t>> {
   PendingIo  pending;
 };
 
+// The source must be independent of the destination since reserve can move it.
+inline bool append_bytes(Vec<uint8_t> &result, const uint8_t *data, size_t len) {
+  if (!len) return true;
+  const size_t start = result.len();
+  if (len > SIZE_MAX - start) return false;
+  const size_t end = start + len;
+  if (end > result.capacity()) {
+    // Doubling capacity keeps short reads at frame boundaries from shifting
+    // each growth point and forcing a full copy just before the final byte.
+    size_t target = result.capacity() ? result.capacity() : 1;
+    while (target < end && target <= SIZE_MAX / 2)
+      target *= 2;
+    if (target < end) target = end;
+    if (result.try_reserve(target - start).is_err()) return false;
+  }
+  result.resize(end, 0);
+  std::memcpy(result.data() + start, data, len);
+  return true;
+}
+
 template <class R> struct ReadAll final : xpp::_::PromiseNode<Result<Vec<uint8_t>>> {
   explicit ReadAll(R &reader) : reader(reader) {}
 
@@ -243,15 +263,8 @@ template <class R> struct ReadAll final : xpp::_::PromiseNode<Result<Vec<uint8_t
       auto &count = n.unwrap();
       if (!count) return Result<Vec<uint8_t>>(err, count.unwrap_err());
       if (!*count) return Result<Vec<uint8_t>>(ok, std::move(result));
-      const size_t start = result.len();
-      if (*count > result.capacity() - start) {
-        // Reserve geometrically even when a reader only returns one byte.
-        const size_t grow = start > *count ? start : *count;
-        if (result.try_reserve(grow).is_err())
-          return Result<Vec<uint8_t>>(err, Error::from_xerrno(xErrno_NoMemory));
-      }
-      result.resize(start + *count, 0);
-      std::memcpy(result.data() + start, data, *count);
+      if (!append_bytes(result, data, *count))
+        return Result<Vec<uint8_t>>(err, Error::from_xerrno(xErrno_NoMemory));
     }
   }
 

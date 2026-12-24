@@ -69,15 +69,12 @@ XDEF_STRUCT(xTlsCtxMbedTLS_) {
   const char **alpn_list;
 };
 
-xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
-  if (!config) return NULL;
+static xTlsCtx create_context(const xTlsConf *config, int is_server) {
+  if (!config || !!config->cert != !!config->key) return NULL;
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
   /* Certificate parsing also requires PSA when xnet is used on its own. */
   if (psa_crypto_init() != PSA_SUCCESS) return NULL;
 #endif
-
-  /* Determine mode: server if cert+key provided, client otherwise */
-  int is_server = (config->cert && config->key) ? 1 : 0;
 
   xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)calloc(1, sizeof(xTlsCtxMbedTLS_));
   if (!ctx) return NULL;
@@ -120,8 +117,7 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
   /* Set minimum TLS version to 1.2 */
   X_MBEDTLS_SET_MIN_TLS12(&ctx->conf);
 
-  if (is_server) {
-    /* ── Server mode ── */
+  if (config->cert) {
 
     /* Load certificate */
     ret = mbedtls_x509_crt_parse_file(&ctx->cert, config->cert);
@@ -132,12 +128,12 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
 
     /* Load private key */
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
-    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, NULL);
+    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, config->key_password);
 #elif MBEDTLS_VERSION_NUMBER >= 0x03000000
-    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, NULL, mbedtls_ctr_drbg_random,
-                                   &ctx->ctr_drbg);
+    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, config->key_password,
+                                   mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
 #else
-    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, NULL);
+    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, config->key_password);
 #endif
     if (ret != 0) {
       xLog(false, "xnet: failed to load private key: %s (ret=-0x%04x)", config->key, -ret);
@@ -150,7 +146,9 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
       xLog(false, "xnet: mbedtls_ssl_conf_own_cert failed: -0x%04x", -ret);
       goto fail;
     }
+  }
 
+  if (is_server) {
     /* Load CA certificate for client verification (optional) */
     if (config->ca) {
       ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, config->ca);
@@ -173,7 +171,6 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
 
     if (!config->skip_verify) {
       /* Load CA certificates */
-      mbedtls_x509_crt_init(&ctx->ca_cert);
       if (config->ca) {
         ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, config->ca);
         if (ret != 0) {
@@ -192,17 +189,18 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
         int loaded = 0;
         for (int i = 0; ca_paths[i]; i++) {
           ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, ca_paths[i]);
-          if (ret == 0) {
+          if (ret >= 0 && ctx->ca_cert.raw.p) {
             loaded = 1;
             break;
           }
         }
         if (!loaded) {
           ret = mbedtls_x509_crt_parse_path(&ctx->ca_cert, "/etc/ssl/certs");
-          if (ret == 0) loaded = 1;
+          if (ret >= 0 && ctx->ca_cert.raw.p) loaded = 1;
         }
         if (!loaded) {
           xLog(false, "xnet: no system CA bundle found for mbedTLS client");
+          goto fail;
         }
       }
       mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
@@ -210,35 +208,6 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
       mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     } else {
       mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
-    }
-
-    /* Load client certificate for mTLS (optional) */
-    if (config->cert && config->key) {
-      ret = mbedtls_x509_crt_parse_file(&ctx->cert, config->cert);
-      if (ret != 0) {
-        xLog(false, "xnet: failed to load client cert: %s (ret=-0x%04x)", config->cert, -ret);
-        goto fail;
-      }
-
-      const char *pwd = config->key_password;
-#if MBEDTLS_VERSION_NUMBER >= 0x04000000
-      ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, pwd);
-#elif MBEDTLS_VERSION_NUMBER >= 0x03000000
-      ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, pwd, mbedtls_ctr_drbg_random,
-                                     &ctx->ctr_drbg);
-#else
-      ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, pwd);
-#endif
-      if (ret != 0) {
-        xLog(false, "xnet: failed to load client key: %s (ret=-0x%04x)", config->key, -ret);
-        goto fail;
-      }
-
-      ret = mbedtls_ssl_conf_own_cert(&ctx->conf, &ctx->cert, &ctx->pkey);
-      if (ret != 0) {
-        xLog(false, "xnet: mbedtls_ssl_conf_own_cert failed: -0x%04x", -ret);
-        goto fail;
-      }
     }
   }
 
@@ -266,6 +235,14 @@ xTlsCtx xTlsCtxCreate(const xTlsConf *config) {
 fail:
   xTlsCtxDestroy(ctx);
   return NULL;
+}
+
+xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
+  return create_context(conf, conf && conf->cert && conf->key);
+}
+
+xTlsCtx xTlsClientCtxCreate(const xTlsConf *conf) {
+  return create_context(conf, 0);
 }
 
 xTlsCtx xTlsCtxRetain(xTlsCtx raw) {
@@ -313,12 +290,12 @@ int xTlsCtxReload(xTlsCtx raw, const xTlsConf *config) {
   mbedtls_pk_context new_pkey;
   mbedtls_pk_init(&new_pkey);
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
-  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, NULL);
+  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password);
 #elif MBEDTLS_VERSION_NUMBER >= 0x03000000
-  ret =
-    mbedtls_pk_parse_keyfile(&new_pkey, config->key, NULL, mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
+  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password,
+                                 mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
 #else
-  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, NULL);
+  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password);
 #endif
   if (ret != 0) {
     xLog(false, "xnet: reload: failed to load private key: %s (ret=-0x%04x)", config->key, -ret);

@@ -265,6 +265,13 @@ public:
         auto r = grow_for_value(new_len, source);
         if (r.is_err()) return r;
       }
+      // A trivial fill can publish its length once. Updating it for each
+      // byte prevents a bulk fill when the input may alias this vector.
+      if (std::is_trivially_copy_constructible<T>::value) {
+        std::uninitialized_fill_n(ptr() + len(), new_len - len(), *source);
+        len_() = new_len;
+        return ok;
+      }
       while (len() < new_len) {
         ::new (ptr() + len()) T(*source);
         ++len_();

@@ -54,6 +54,8 @@ int main(void) {
 
 Every endpoint binds a numeric IPv4 or IPv6 address on the current [event loop](base/event.md). Port zero assigns an ephemeral port. Read it with `xQuicEndpointPort`. All destinations must use the socket's address family. A client endpoint can make several connections. A server endpoint demultiplexes incoming packets by destination connection ID.
 
+For a client that always sends to one numeric address and port, call `xQuicEndpointPinPeer(endpoint, host, port)` before the first connection. This connects the UDP socket to that peer, lets the kernel cache its route, and enables path MTU discovery. Every handshake still checks its own server identity. Repeating the same destination succeeds. Changing it or pinning an endpoint with existing unpinned sessions returns `xErrno_Busy`.
+
 `xQuicEndpointBind` consumes the [TLS configuration](net/tls.md) synchronously. Supply a NULL-terminated list of nonempty ALPN strings, each up to 255 bytes. The server selects the first protocol in its list that the client offers. A server requires a PEM certificate chain and key. An encrypted key uses `key_password`. Clients verify the server against the system trust roots or `ca` by default. Supplying a CA on a verifying server requires a trusted client certificate as well. Set `cert` and `key` on that client. Only fully authenticated sessions enter the server's accept queue.
 
 ## Drive a connection

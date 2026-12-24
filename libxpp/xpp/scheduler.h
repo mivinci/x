@@ -113,6 +113,14 @@ public:
     return m_owner == std::this_thread::get_id();
   }
 
+  static bool available() noexcept {
+    auto *scheduler = xEventLoopGetScheduler(xEventLoopCurrent());
+    if (!scheduler) return false;
+    if (!scheduler->context) return true;
+    return scheduler->run == &run &&
+           (*static_cast<LoopRef *>(scheduler->context))->is_current_loop();
+  }
+
   bool is_current_loop() const {
     return is_owner() && !stopping() && m_loop == xEventLoopCurrent();
   }
@@ -158,6 +166,19 @@ public:
     xListAddTail(&m_tasks, task);
   }
 
+  // One instance per type and event loop. A thread may enter several loops
+  // in succession or nest them. Only the loop owner touches this list.
+  template <class T> T &local() {
+    XPP_ASSERT(is_current_loop(), "loop-local value accessed outside its loop");
+    static const char key = 0;
+    for (auto *entry = m_locals; entry; entry = entry->next)
+      if (entry->key == &key) return static_cast<LocalValue<T> *>(entry)->value;
+    auto *entry = new LocalValue<T>(&key);
+    entry->next = m_locals;
+    m_locals    = entry;
+    return entry->value;
+  }
+
   void track_fiber(LoopTask *task) {
     // Unwind child stacks before their parents and any spawning closures.
     xListAddHead(&m_tasks, task);
@@ -198,6 +219,18 @@ public:
   }
 
 private:
+  struct Local {
+    explicit Local(const void *key) : key(key) {}
+    virtual ~Local() = default;
+    const void *key;
+    Local      *next;
+  };
+
+  template <class T> struct LocalValue final : Local {
+    explicit LocalValue(const void *key) : Local(key) {}
+    T value{};
+  };
+
   static bool ready(void *arg) {
     auto &state = **static_cast<LoopRef *>(arg);
     return !state.stopping() &&
@@ -271,6 +304,11 @@ private:
       auto *task = static_cast<LoopTask *>(state.m_tasks.next);
       task->cancel(task);
     }
+    while (state.m_locals) {
+      auto *entry    = state.m_locals;
+      state.m_locals = entry->next;
+      delete entry;
+    }
     while (auto *node = xMpscPop(&state.m_head, &state.m_tail)) {
       auto *task = static_cast<ReadyTask *>(node);
       task->dispatch(task, true);
@@ -290,6 +328,7 @@ private:
   xMpsc                *m_head = nullptr;
   xMpsc                *m_tail = nullptr;
   xList                 m_tasks;
+  Local                *m_locals = nullptr;
 };
 
 inline void RuntimeState::release_worker_use() {

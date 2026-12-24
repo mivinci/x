@@ -18,7 +18,7 @@ include(cmake/Functions.cmake)
 option(X_BUILD_STATIC     "Build libx as static libraries"           OFF)
 option(X_BUILD_TESTS      "Build libx tests"                          ON)
 option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
-option(X_HTTP3            "Serve HTTP/3 over the QUIC transport"      OFF)
+option(X_HTTP3            "Enable HTTP/3 clients and servers over QUIC" OFF)
 
 # X_BUILD_SHARED: When ON, enables symbol-visibility control (POSIX
 # -fvisibility=hidden) and Windows dllexport/dllimport machinery.
@@ -91,7 +91,6 @@ if(X_BUILD_TESTS)
 endif()
 
 # ── External dependencies ─────────────────────────────────────────────
-find_package(Libcurl REQUIRED)
 find_package(benchmark QUIET)
 
 # Promote IMPORTED targets to GLOBAL so sibling subdirs can link against them.
@@ -110,24 +109,6 @@ if(benchmark_FOUND)
       endif()
     endif()
   endforeach()
-endif()
-find_package(benchmark QUIET)
-
-# Filter non-existent paths from Libcurl::Libcurl's include directories.
-# Homebrew's curl cmake config may reference an Xcode SDK path that
-# doesn't exist on the current runner (different Xcode version).
-if(TARGET Libcurl::Libcurl)
-  get_target_property(_curl_inc Libcurl::Libcurl INTERFACE_INCLUDE_DIRECTORIES)
-  if(_curl_inc)
-    set(_filtered "")
-    foreach(_dir ${_curl_inc})
-      if(EXISTS "${_dir}")
-        list(APPEND _filtered "${_dir}")
-      endif()
-    endforeach()
-    set_target_properties(Libcurl::Libcurl PROPERTIES
-      INTERFACE_INCLUDE_DIRECTORIES "${_filtered}")
-  endif()
 endif()
 
 # ── Modules ───────────────────────────────────────────────────────────
