@@ -18,10 +18,10 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/executor.h>
 #include <xpp/fiber.h>
 #include <xpp/own.h>
 #include <xpp/rc.h>
+#include <xpp/runtime.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/timer.h>
 #include <xpp/vec.h>
@@ -435,17 +435,17 @@ TEST(ExecutorTest, MovedFromAbortAndEmptyCallableResult) {
 }
 
 TEST(ExecutorTest, NestedRunDefersAbortUntilActivePollReturns) {
-  EventLoop         loop;
-  WaitScope         scope(loop);
-  auto              gate   = xpp::async<void>();
-  JoinHandle<void> *handle = nullptr;
-  auto              task   = Executor::current().spawn([&] {
+  EventLoop               loop;
+  WaitScope               scope(loop);
+  auto                    gate   = xpp::async<void>();
+  task::JoinHandle<void> *handle = nullptr;
+  auto                    task   = Executor::current().spawn([&] {
     handle->abort();
     loop.run(RunMode::NoWait);
     EXPECT_TRUE(gate.second.is_pending());
     return std::move(gate.first);
   });
-  handle                   = &task;
+  handle                         = &task;
   loop.run(RunMode::NoWait);
   EXPECT_FALSE(gate.second.is_pending());
   gate.second.resolve();

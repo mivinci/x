@@ -286,11 +286,11 @@ private:
 
 struct DialRequest : Request {
   DialRequest(const char *host, uint16_t port, const char *name)
-      : host(xpp::_::copy_c_string(host)), port(port), name(xpp::_::copy_c_string(name)) {}
+      : host(host), port(port), name(xpp::_::optional_c_string(name)) {}
 
-  Vec<char>            host;
+  CString              host;
   uint16_t             port;
-  Vec<char>            name;
+  Option<CString>      name;
   Option<Ref<Session>> session;
 };
 
@@ -369,8 +369,8 @@ struct Socket final : Resident<Socket, xQuicEndpoint> {
 
   xErrno dial(DialRequest &request) {
     xQuicConn raw    = nullptr;
-    auto      result = xQuicEndpointConnect(handle, request.host.data(), request.port,
-                                       request.name.empty() ? nullptr : request.name.data(), &raw);
+    auto      result = xQuicEndpointConnect(handle, request.host.c_str(), request.port,
+                                            xpp::_::c_str(request.name), &raw);
     if (!result) request.session = wrap(raw);
     return result;
   }

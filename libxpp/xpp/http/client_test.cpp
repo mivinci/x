@@ -14,6 +14,9 @@
  */
 
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -23,8 +26,13 @@
 #include <xpp/http/server.h>
 #include <xpp/http/test/evil_server.h>
 #include <xpp/http/test/server.h>
+#include <xpp/path.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+
+#if !defined(_WIN32) && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+#include <x/quic/test_cert.h>
+#endif
 
 namespace xpp {
 namespace http {
@@ -77,9 +85,127 @@ TEST(ClientTest, BuilderValidatesHeadersAndOptionsBeforeEnteringALoop) {
   EXPECT_TRUE(Client::builder().proxy(embedded).build().is_err());
   EXPECT_TRUE(Client::builder().no_proxy(embedded).build().is_err());
   EXPECT_TRUE(Client::builder().tls(embedded).build().is_err());
+  auto options = Client::builder();
+  EXPECT_TRUE(options.user_agent(embedded).proxy(embedded).build().is_err());
+  EXPECT_TRUE(options.user_agent("ok").build().is_err());
+  EXPECT_TRUE(options.proxy("").build().is_ok());
   EXPECT_TRUE(Client::builder().proxy("").header("X-Note", "a\tb").build().is_ok());
   EXPECT_TRUE(Request::builder().url("http://localhost/").header("Bad: name", "x").body().is_err());
 }
+
+TEST(ClientTest, TlsNullAndEmptyValuesKeepTheirDistinctSemantics) {
+  const xpp::OsChar nul_units[] = {'/', 't', 'm', 'p', '/', 'b', 'a', 'd', 0, 'c', 'a'};
+  const Path        invalid_path(nul_units, sizeof(nul_units) / sizeof(xpp::OsChar));
+  auto              builder = Client::builder();
+
+  auto rejected = builder.tls(invalid_path).build();
+  ASSERT_TRUE(rejected.is_err());
+  EXPECT_EQ(rejected.unwrap_err().kind(), Error::Kind::Protocol);
+  EXPECT_TRUE(builder.tls(Path()).build().is_ok());
+
+  EXPECT_TRUE(builder.tls(invalid_path).build().is_err());
+  EXPECT_TRUE(builder.tls(nullptr).build().is_ok());
+}
+
+TEST(ClientTest, TlsPathValidationDoesNotUseHeaderRules) {
+  const xpp::OsChar tab_units[] = {'/', 't', 'm', 'p', '/', 'c', 'a', '\t', '.', 'p', 'e', 'm'};
+  EXPECT_TRUE(Client::builder()
+                .tls(Path(tab_units, sizeof(tab_units) / sizeof(xpp::OsChar)))
+                .build()
+                .is_ok());
+  const xpp::OsChar slash_units[] = {'/', 't', 'm', 'p', '/', 'c', 'r', '\n', 'p', 'e', 'm'};
+  EXPECT_TRUE(Client::builder()
+                .tls(Path(slash_units, sizeof(slash_units) / sizeof(xpp::OsChar)))
+                .build()
+                .is_ok());
+}
+
+#ifdef _WIN32
+TEST(ClientTest, TlsRejectsBadWindowsPathsAndRecoversAfterReplacement) {
+  const xpp::OsChar good[]  = {'C', ':', '\\', 'c', 'a', '.', 'p', 'e', 'm'};
+  const xpp::OsChar bad[]   = {static_cast<xpp::OsChar>(0xd800), L'c', L'a'};
+  auto              builder = Client::builder();
+  auto              invalid = builder.tls(Path(bad, sizeof(bad) / sizeof(xpp::OsChar))).build();
+  ASSERT_TRUE(invalid.is_err());
+  EXPECT_EQ(invalid.unwrap_err().kind(), Error::Kind::Protocol);
+  EXPECT_TRUE(builder.tls(Path(good, sizeof(good) / sizeof(xpp::OsChar))).build().is_ok());
+}
+#endif
+
+#if !defined(_WIN32) && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+struct TemporaryFile {
+  std::string path;
+  ~TemporaryFile() {
+    if (!path.empty()) std::remove(path.c_str());
+  }
+  bool remove() {
+    if (path.empty()) return true;
+    if (std::remove(path.c_str()) != 0) return false;
+    path.clear();
+    return true;
+  }
+};
+
+static void runHttpsHandshake(const quic_test::Certificate &cert, const ClientBuilder &builder) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  auto      server =
+    Server::builder()
+      .bind("127.0.0.1", 0)
+      .tls(net::TlsConfig::server(Path(cert.cert), Path(cert.key)).with_skip_verify(true))
+      .route("GET /", [](Request) { return Response::ok("secure"); })
+      .build()
+      .unwrap();
+  auto running = server.serve();
+  ASSERT_NE(server.port(), 0);
+  auto client = builder.build().unwrap();
+  char url[64];
+  std::snprintf(url, sizeof(url), "https://127.0.0.1:%u/", static_cast<unsigned>(server.port()));
+
+  auto response = client.get(url).await();
+  ASSERT_TRUE(response.is_ok()) << response.unwrap_err().message();
+  EXPECT_EQ(response.unwrap().text().await().unwrap(), "secure");
+  client = Client();
+  server.stop();
+  auto stopped = timeout(4000, std::move(running)).await();
+  ASSERT_TRUE(stopped);
+  EXPECT_TRUE(stopped.unwrap());
+}
+
+TEST(ClientTest, TemporaryCaPathIsCopiedBeforeHttpsHandshake) {
+  quic_test::Certificate cert;
+  ASSERT_TRUE(cert.create());
+  PathBuf ca      = PathBuf::from_string(String::from_utf8(cert.cert).unwrap());
+  auto    builder = Client::builder();
+  builder.tls(ca.as_path()).no_proxy("*").timeout(4000).http1_only();
+  ca = PathBuf::from_string(String::from_utf8("/tmp/mutated-ca.pem").unwrap());
+  runHttpsHandshake(cert, builder);
+}
+
+TEST(ClientTest, UnixControlCharacterCaNameCompletesHttps) {
+  quic_test::Certificate cert;
+  ASSERT_TRUE(cert.create());
+  std::string ca_name = std::string(cert.dir) + "/ca-\t\n中";
+#ifdef __linux__
+  ca_name.push_back(static_cast<char>(0xff));
+#endif
+  ca_name += ".pem";
+  {
+    std::ifstream source(cert.cert, std::ios::binary);
+    std::ofstream target(ca_name.c_str(), std::ios::binary);
+    ASSERT_TRUE(source);
+    ASSERT_TRUE(target);
+    target << source.rdbuf();
+  }
+  TemporaryFile cleanup{ca_name};
+  PathBuf       ca(ca_name.data(), ca_name.size());
+  auto          builder = Client::builder();
+  builder.tls(ca).no_proxy("*").timeout(4000).http1_only();
+  ca = PathBuf::from_string(String::from_utf8("/tmp/mutated-ca.pem").unwrap());
+  runHttpsHandshake(cert, builder);
+  ASSERT_TRUE(cleanup.remove());
+}
+#endif
 
 TEST(ClientTest, NestedAndReenteredLoopsKeepSeparateRequestBudgets) {
   auto                   client = Client::builder().max_requests(1).timeout(3000).build().unwrap();

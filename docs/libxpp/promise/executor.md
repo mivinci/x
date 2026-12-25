@@ -4,7 +4,7 @@
 
 Include `<xpp/task.h>` for the runtime, task handles and [scopes](structured.md). The same factories work in C++11 and C++20, with fibers enabled or disabled.
 
-For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only need an executor, use `<xpp/runtime/executor.h>`. The original `<xpp/executor.h>` still provides both types.
+For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only need an executor, use `<xpp/runtime/executor.h>`.
 
 ## Start a runtime
 
@@ -100,7 +100,7 @@ Use `xpp::work(fn)` for a blocking operation. Its function runs on a separate ta
 
 ## Choose a submission API
 
-Every task submission takes a callable and optional owned arguments. It queues work immediately and returns a move-only `JoinHandle<T>`. The callable runs on the destination loop. A worker may finish before the caller receives the handle. `xpp::spawn` and `xpp::spawn_local` re-export the functions in `xpp::task`.
+Every task submission takes a callable and optional owned arguments. It queues work immediately and returns a move-only `xpp::task::JoinHandle<T>`. The callable runs on the destination loop. A worker may finish before the caller receives the handle. `xpp::spawn` and `xpp::spawn_local` are the shortcuts for the functions in `xpp::task`.
 
 | Call | Execution | Lifetime |
 | --- | --- | --- |
@@ -121,11 +121,11 @@ Use `spawn_local` for a result such as `Rc<T>`, `Weak<T>`, `io::AsyncFd` or a th
 
 Dropping an unread handle elsewhere requests disposal on the owner. Loop teardown destroys unread values there. A later join waits for outstanding cleanup and reports `TaskCancelled`. A task that uses local state internally can return a transferable value such as a count.
 
-The C++ headers recognize known local types nested in typed wrappers, including `Option`, `Result` and `JoinSet`. Checking the fields of application-defined records, lambda captures and coroutine locals requires the optional `xpp-check` tool.
+The C++ headers recognize known local types nested in typed wrappers, including `Option`, `Result` and `xpp::task::JoinSet`. Checking the fields of application-defined records, lambda captures and coroutine locals requires the optional `xpp-check` tool.
 
 ## Move-only callbacks
 
-`.then()`, `xpp::lazy`, `xpp::work`, `xpp::fiber` (when enabled), the callable forms of `spawn`, `JoinSet::spawn_on` and `Semaphore::with_permit` store callbacks by value. They copy lvalues and move rvalues. Pass a temporary or use `std::move` on a named move-only callback. The stored object is invoked as an lvalue, so it can define `operator() &`.
+`.then()`, `xpp::lazy`, `xpp::work`, `xpp::fiber` (when enabled), the callable forms of `spawn`, `xpp::task::JoinSet::spawn_on` and `Semaphore::with_permit` store callbacks by value. They copy lvalues and move rvalues. Pass a temporary or use `std::move` on a named move-only callback. The stored object is invoked as an lvalue, so it can define `operator() &`.
 
 In C++11 a functor can own its input with [`xpp::Own`](../smart-pointers/own.md). Here the task keeps the functor alive while its returned promise waits on the timer. The continuation can read the input through `this` after suspension.
 
@@ -175,7 +175,7 @@ Here a zero-duration [timeout](timers.md#apply-a-timeout) polls the join once. T
 
 ```cpp
 #include <cassert>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/task/spawn.h>
 
 int main() {

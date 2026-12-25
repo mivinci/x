@@ -117,6 +117,8 @@ template <class T, bool Timed> class ScopeNode;
 
 } // namespace _
 
+namespace task {
+
 /// A move-only task handle. Dropping it releases the result and control
 /// rights. The task keeps its original runtime or scope membership.
 template <class T> class JoinHandle {
@@ -171,9 +173,7 @@ template <class T> PromiseAwaiter<T> operator co_await(const JoinHandle<T> &job)
 }
 #endif
 
-namespace task {
-using xpp::JoinHandle;
-}
+} // namespace task
 
 } // namespace xpp
 

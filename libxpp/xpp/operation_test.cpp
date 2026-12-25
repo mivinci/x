@@ -4,8 +4,6 @@
  * found in the LICENSE file.
  */
 
-#include "operation.h"
-
 #include <cstddef>
 #include <exception>
 #include <stdexcept>
@@ -19,6 +17,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/operation.h>
 #include <xpp/task/spawn.h>
 
 namespace xpp {

@@ -23,6 +23,7 @@
 #include <x/base/list.h>
 
 namespace xpp {
+namespace task {
 
 /// A single consumer can add tasks and await the next completion. Tasks
 /// run on their selected executors. Destroying the set requests abort
@@ -152,7 +153,7 @@ template <class T> class JoinSet {
 
 public:
   JoinSet() = default;
-  explicit JoinSet(task::Scope scope) : m_scope(std::move(scope)) {}
+  explicit JoinSet(Scope scope) : m_scope(std::move(scope)) {}
   JoinSet(JoinSet &&) noexcept = default;
   JoinSet &operator=(JoinSet &&other) noexcept {
     if (this != &other) {
@@ -262,13 +263,11 @@ private:
     return m_state;
   }
 
-  Option<task::Scope> m_scope;
-  Arc<State>          m_state = Arc<State>::make();
+  Option<Scope> m_scope;
+  Arc<State>    m_state = Arc<State>::make();
 };
 
-namespace task {
-using xpp::JoinSet;
-}
+} // namespace task
 
 } // namespace xpp
 

@@ -18,12 +18,20 @@
 #ifndef XPP_NET_TLS_H
 #define XPP_NET_TLS_H
 
+#include <climits>
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
+#if defined(_WIN32) && defined(X_HAS_MBEDTLS)
+#include <windows.h>
+#endif
+
 #include <xpp/c_string.h>
 #include <xpp/handle.h>
+#include <xpp/option.h>
+#include <xpp/path.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
@@ -32,6 +40,51 @@
 
 namespace xpp {
 namespace net {
+
+namespace _ {
+
+// OpenSSL uses UTF-8 for narrow paths on Windows; Unix backends consume
+// native bytes directly. mbedTLS on Windows uses the process ANSI code page,
+// so convert strictly and prove that the result decodes back to the original
+// UTF-16 path. Reject NULs because the C backends accept NUL-terminated paths.
+inline Option<CString> cert_path_c_string(Path path) {
+#if defined(_WIN32) && defined(X_HAS_MBEDTLS)
+  const auto native = path.as_os_str().as_native();
+  if (path.as_os_str().contains_nul()) return none;
+  if (native.empty() || GetACP() == CP_UTF8) return path.to_c_string();
+  if (native.size() > static_cast<size_t>(INT_MAX)) return none;
+  BOOL      used_default = FALSE;
+  const int length =
+    WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, native.data(),
+                        static_cast<int>(native.size()), nullptr, 0, nullptr, &used_default);
+  if (length <= 0 || used_default) return none;
+  Vec<char> bytes;
+  bytes.resize(static_cast<size_t>(length), '\0');
+  used_default = FALSE;
+  if (WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, native.data(),
+                          static_cast<int>(native.size()), bytes.data(), length, nullptr,
+                          &used_default) != length ||
+      used_default)
+    return none;
+  auto converted = CString::from_bytes(bytes.data(), bytes.len());
+  if (!converted) return none;
+  const int check =
+    MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), length, nullptr, 0);
+  if (check <= 0 || check != static_cast<int>(native.size())) return none;
+  Vec<OsChar> roundtrip;
+  roundtrip.resize(static_cast<size_t>(check), OsChar{});
+  if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), length, roundtrip.data(),
+                          check) != check)
+    return none;
+  const Span<const OsChar> decoded = roundtrip.as_span();
+  if (decoded != native) return none;
+  return some(std::move(*converted));
+#else
+  return path.to_c_string();
+#endif
+}
+
+} // namespace _
 
 /* ── TlsConfig ────────────────────────────────────────────────────── */
 
@@ -84,6 +137,21 @@ public:
     return c;
   }
 
+  /** @brief Server config with native borrowed certificate and key paths. */
+  static TlsConfig server(Path cert_path, Path key_path) {
+    TlsConfig c;
+    c.with_cert(cert_path);
+    c.with_key(key_path);
+    return c;
+  }
+
+  /** @brief Server config with native paths and an optional CA (mTLS). */
+  static TlsConfig server(Path cert_path, Path key_path, Path ca_path) {
+    TlsConfig c = server(cert_path, key_path);
+    c.with_ca(ca_path);
+    return c;
+  }
+
   TlsConfig()  = default;
   ~TlsConfig() = default;
 
@@ -117,38 +185,74 @@ public:
 
   /** @brief Set the certificate (PEM) file path. */
   TlsConfig &with_cert(const char *path) & {
-    m_cert      = xpp::_::copy_c_string(path);
-    m_conf.cert = c_str(m_cert);
+    m_cert      = xpp::_::optional_c_string(path);
+    m_conf.cert = xpp::_::c_str(m_cert);
     return *this;
   }
   TlsConfig &&with_cert(const char *path) && {
     with_cert(path);
     return std::move(*this);
   }
+  /** @brief Set the certificate (PEM) file path from native path bytes. */
+  TlsConfig &with_cert(Path path) & {
+    auto text = net::_::cert_path_c_string(path);
+    if (!text) throw std::invalid_argument("certificate path contains invalid native characters");
+    m_cert      = std::move(text).unwrap();
+    m_conf.cert = xpp::_::c_str(m_cert);
+    return *this;
+  }
+  TlsConfig &&with_cert(Path path) && {
+    with_cert(path);
+    return std::move(*this);
+  }
   /** @brief Set the private key (PEM) file path. */
   TlsConfig &with_key(const char *path) & {
-    m_key      = xpp::_::copy_c_string(path);
-    m_conf.key = c_str(m_key);
+    m_key      = xpp::_::optional_c_string(path);
+    m_conf.key = xpp::_::c_str(m_key);
     return *this;
   }
   TlsConfig &&with_key(const char *path) && {
     with_key(path);
     return std::move(*this);
   }
+  /** @brief Set the private key (PEM) file path from native path bytes. */
+  TlsConfig &with_key(Path path) & {
+    auto text = net::_::cert_path_c_string(path);
+    if (!text) throw std::invalid_argument("private key path contains invalid native characters");
+    m_key      = std::move(text).unwrap();
+    m_conf.key = xpp::_::c_str(m_key);
+    return *this;
+  }
+  TlsConfig &&with_key(Path path) && {
+    with_key(path);
+    return std::move(*this);
+  }
   /** @brief Set the CA certificate (PEM) file path. */
   TlsConfig &with_ca(const char *path) & {
-    m_ca      = xpp::_::copy_c_string(path);
-    m_conf.ca = c_str(m_ca);
+    m_ca      = xpp::_::optional_c_string(path);
+    m_conf.ca = xpp::_::c_str(m_ca);
     return *this;
   }
   TlsConfig &&with_ca(const char *path) && {
     with_ca(path);
     return std::move(*this);
   }
+  /** @brief Set the CA certificate (PEM) file path from native path bytes. */
+  TlsConfig &with_ca(Path path) & {
+    auto text = net::_::cert_path_c_string(path);
+    if (!text) throw std::invalid_argument("CA path contains invalid native characters");
+    m_ca      = std::move(text).unwrap();
+    m_conf.ca = xpp::_::c_str(m_ca);
+    return *this;
+  }
+  TlsConfig &&with_ca(Path path) && {
+    with_ca(path);
+    return std::move(*this);
+  }
   /** @brief Set the password for the private key. */
   TlsConfig &with_key_password(const char *password) & {
-    m_key_password      = xpp::_::copy_c_string(password);
-    m_conf.key_password = c_str(m_key_password);
+    m_key_password      = xpp::_::optional_c_string(password);
+    m_conf.key_password = xpp::_::c_str(m_key_password);
     return *this;
   }
   TlsConfig &&with_key_password(const char *password) && {
@@ -211,33 +315,31 @@ public:
   }
 
 private:
-  Vec<char>         m_cert;
-  Vec<char>         m_key;
-  Vec<char>         m_ca;
-  Vec<char>         m_key_password;
-  Vec<Vec<char>>    m_alpn;
+  Option<CString>   m_cert;
+  Option<CString>   m_key;
+  Option<CString>   m_ca;
+  Option<CString>   m_key_password;
+  Vec<CString>      m_alpn;
   Vec<const char *> m_alpn_ptrs;
   xTlsConf          m_conf{};
 
-  static const char *c_str(const Vec<char> &storage) noexcept {
-    return storage.empty() ? nullptr : storage.data();
+  static Result<CString, NulError> copy_protocol(const std::string &protocol) {
+    return CString::from_bytes(protocol.data(), protocol.size());
   }
-
-  static Vec<char> copy_protocol(const std::string &protocol) {
-    return xpp::_::copy_c_string(protocol.data(), protocol.size());
-  }
-  static Vec<char> copy_protocol(const String &protocol) {
-    return xpp::_::copy_c_string(protocol);
+  static Result<CString, NulError> copy_protocol(const String &protocol) {
+    return CString::from_string(protocol);
   }
 
   template <class Protocol> void set_alpn(const Vec<Protocol> &protocols) {
-    Vec<Vec<char>>    owned(protocols.len());
+    Vec<CString>      owned(protocols.len());
     Vec<const char *> pointers;
     if (!protocols.empty()) {
       pointers.reserve(protocols.len() + 1);
       for (const auto &protocol : protocols) {
-        owned.push(copy_protocol(protocol));
-        pointers.push(owned.last().unwrap().data());
+        auto text = copy_protocol(protocol);
+        if (!text) throw std::invalid_argument("ALPN protocol contains a NUL byte");
+        owned.push(std::move(*text));
+        pointers.push(owned.last().unwrap().c_str());
       }
       pointers.push(nullptr);
     }
@@ -247,10 +349,10 @@ private:
   }
 
   void fixup_ptrs() noexcept {
-    m_conf.cert         = c_str(m_cert);
-    m_conf.key          = c_str(m_key);
-    m_conf.ca           = c_str(m_ca);
-    m_conf.key_password = c_str(m_key_password);
+    m_conf.cert         = xpp::_::c_str(m_cert);
+    m_conf.key          = xpp::_::c_str(m_key);
+    m_conf.ca           = xpp::_::c_str(m_ca);
+    m_conf.key_password = xpp::_::c_str(m_key_password);
     m_conf.alpn         = m_alpn_ptrs.empty() ? nullptr : m_alpn_ptrs.data();
   }
 };

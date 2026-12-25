@@ -193,12 +193,6 @@ public:
     }
   }
 
-  /// @deprecated Use await() instead.
-  XPP_DEPRECATED("use await() instead")
-  ValueType wait() {
-    return await();
-  }
-
 private:
   template <class Op, class Func> _::ResultPromise<Op> result_continuation(Func &&func);
 

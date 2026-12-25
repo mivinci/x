@@ -1,7 +1,7 @@
 #include <atomic>
 
 #include <xpp/arc.h>
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 int releases;
 namespace xpp {

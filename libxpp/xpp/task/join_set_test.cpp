@@ -13,23 +13,20 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/join_set.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/task/join_set.h>
 
 namespace xpp {
 namespace {
 
-static_assert(std::is_same<JoinSet<int>, task::JoinSet<int>>::value,
-              "The compatibility header must expose the same JoinSet through both names");
-
 TEST(JoinSetTest, PublishesInCompletionOrderAndAcceptsMoreWork) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  JoinSet<int> jobs;
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> jobs;
   EXPECT_FALSE(jobs.join_next().await());
   auto slow = async<int>();
   jobs.spawn([&] { return std::move(slow.first); });
@@ -46,10 +43,10 @@ TEST(JoinSetTest, PublishesInCompletionOrderAndAcceptsMoreWork) {
 }
 
 TEST(JoinSetTest, CancelledNextDoesNotLoseAResultOrAbortItsProducer) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  JoinSet<int> jobs;
-  auto         signal = async<int>();
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> jobs;
+  auto               signal = async<int>();
   jobs.spawn([&] { return std::move(signal.first); });
   EXPECT_FALSE(timeout(1, jobs.join_next()).await());
   EXPECT_TRUE(signal.second.is_pending());
@@ -58,13 +55,13 @@ TEST(JoinSetTest, CancelledNextDoesNotLoseAResultOrAbortItsProducer) {
 }
 
 TEST(JoinSetTest, ReplacedAndDroppedWakersCanObserveTheSet) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  JoinSet<int> jobs;
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> jobs;
   jobs.spawn([] { return 7; });
   struct Observer {
-    JoinSet<int> &jobs;
-    int           releases;
+    task::JoinSet<int> &jobs;
+    int                 releases;
   } observer{jobs, 0};
   auto next = _::_extract_node(jobs.join_next());
   for (int i = 0; i < 2; ++i) {
@@ -86,10 +83,10 @@ TEST(JoinSetTest, ReplacedAndDroppedWakersCanObserveTheSet) {
 }
 
 TEST(JoinSetTest, ASecondWaitCannotStealTheFirstOne) {
-  EventLoop     loop;
-  WaitScope     scope(loop);
-  JoinSet<void> jobs;
-  auto          signal = async<void>();
+  EventLoop           loop;
+  WaitScope           scope(loop);
+  task::JoinSet<void> jobs;
+  auto                signal = async<void>();
   jobs.spawn([&] { return std::move(signal.first); });
   auto first = spawn_local([&] { return jobs.join_next(); });
   loop.run(RunMode::NoWait);
@@ -100,9 +97,9 @@ TEST(JoinSetTest, ASecondWaitCannotStealTheFirstOne) {
 }
 
 TEST(JoinSetTest, AFailedTaskConsumesOnlyItsEntry) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  JoinSet<int> jobs;
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> jobs;
   jobs.spawn([]() -> int { throw std::domain_error("bad request"); });
   jobs.spawn([] { return Promise<int>(); });
   jobs.spawn([] { return 7; });
@@ -123,8 +120,8 @@ TEST(JoinSetTest, FailedConstructionAndRejectedSubmissionLeaveNoOrphanedEntry) {
     }
   };
 
-  Runtime      runtime(1);
-  JoinSet<int> jobs;
+  Runtime            runtime(1);
+  task::JoinSet<int> jobs;
   EXPECT_THROW(jobs.spawn_on(runtime, Job()), std::bad_alloc);
   EXPECT_TRUE(jobs.empty());
   jobs.spawn_on(runtime, [] { return 7; });
@@ -140,10 +137,10 @@ TEST(JoinSetTest, FailedConstructionAndRejectedSubmissionLeaveNoOrphanedEntry) {
 }
 
 TEST(JoinSetTest, AbortBeforeStartAndAfterSuspensionRetainsCompletions) {
-  EventLoop     loop;
-  WaitScope     scope(loop);
-  JoinSet<void> jobs;
-  bool          started = false;
+  EventLoop           loop;
+  WaitScope           scope(loop);
+  task::JoinSet<void> jobs;
+  bool                started = false;
   jobs.spawn([] {});
   jobs.spawn([] { return after(60000); });
   loop.run(RunMode::NoWait);
@@ -164,7 +161,7 @@ TEST(JoinSetTest, DroppingParentCancelsChildrenAndReturnsPermits) {
   sync::Semaphore limit(1);
   auto            pending = async<void>();
   auto            parent  = Executor::current().spawn([&] {
-    auto jobs = Arc<JoinSet<void>>::make();
+    auto jobs = Arc<task::JoinSet<void>>::make();
     jobs->spawn([&] { return limit.with_permit([&] { return std::move(pending.first); }); });
     jobs->spawn([&] { return limit.with_permit([] { return after(60000); }); });
     return jobs->join_next().then([jobs](Option<Void>) {});
@@ -179,10 +176,10 @@ TEST(JoinSetTest, DroppingParentCancelsChildrenAndReturnsPermits) {
 }
 
 TEST(JoinSetTest, MoveAssignmentAbortsOldGroupAndTransfersNewGroup) {
-  EventLoop    loop;
-  WaitScope    scope(loop);
-  JoinSet<int> old;
-  JoinSet<int> replacement;
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> old;
+  task::JoinSet<int> replacement;
   old.spawn([] { return 5; });
   auto outstanding = old.join_next();
   replacement.spawn([] { return 7; });
@@ -202,9 +199,9 @@ TEST(JoinSetTest, QueuesOverAlignedMoveOnlyResults) {
       EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % alignof(Payload), 0u);
     }
   };
-  EventLoop        loop;
-  WaitScope        scope(loop);
-  JoinSet<Payload> jobs;
+  EventLoop              loop;
+  WaitScope              scope(loop);
+  task::JoinSet<Payload> jobs;
   for (int i = 0; i < 64; ++i)
     jobs.spawn([] { return Payload(); });
   while (!jobs.empty())
@@ -215,7 +212,7 @@ TEST(JoinSetTest, DroppingGroupsRacingWithCompletionReleasesEveryCapture) {
   Runtime runtime(4);
   auto    owner = Arc<int>::make(42);
   for (int i = 0; i < 32; ++i) {
-    JoinSet<int> jobs;
+    task::JoinSet<int> jobs;
     for (int j = 0; j < 32; ++j) {
       jobs.spawn_on(runtime.executor(), [owner, j] {
         if (j % 2) return resolve(*owner);
@@ -230,10 +227,10 @@ TEST(JoinSetTest, DroppingGroupsRacingWithCompletionReleasesEveryCapture) {
 }
 
 TEST(JoinSetTest, WrongLoopCanRetryAndATaskOnAnotherThreadCanWin) {
-  EventLoop    owner;
-  WaitScope    scope(owner);
-  Runtime      runtime(1);
-  JoinSet<int> jobs;
+  EventLoop          owner;
+  WaitScope          scope(owner);
+  Runtime            runtime(1);
+  task::JoinSet<int> jobs;
   jobs.spawn([] { return 1; });
   auto pending = jobs.join_next();
   {
@@ -248,9 +245,9 @@ TEST(JoinSetTest, WrongLoopCanRetryAndATaskOnAnotherThreadCanWin) {
 }
 
 TEST(JoinSetTest, WrongLocalConsumerPreservesTheEntryAndClosedOwnersDoNotBlockTheQueue) {
-  EventLoop        owner;
-  WaitScope        scope(owner);
-  JoinSet<Rc<int>> jobs;
+  EventLoop              owner;
+  WaitScope              scope(owner);
+  task::JoinSet<Rc<int>> jobs;
   jobs.spawn_local([] { return Rc<int>::make(1); });
   owner.run(RunMode::NoWait);
   {
@@ -273,9 +270,9 @@ TEST(JoinSetTest, WrongLocalConsumerPreservesTheEntryAndClosedOwnersDoNotBlockTh
 }
 
 TEST(JoinSetTest, CrossThreadCompletionsAndShutdownSettleEveryEntry) {
-  Runtime           runtime(3);
-  JoinSet<Own<int>> jobs;
-  const int         count = 300;
+  Runtime                 runtime(3);
+  task::JoinSet<Own<int>> jobs;
+  const int               count = 300;
   for (int i = 0; i < count; ++i) {
     jobs.spawn_on(runtime.executor(), [i] { return Own<int>(new int(i)); });
   }
@@ -296,7 +293,7 @@ TEST(JoinSetTest, CoroutineDrainsAndReleasesWorkers) {
   EventLoop loop;
   WaitScope scope(loop);
   auto      sum = []() -> Promise<int> {
-    JoinSet<int> jobs;
+    task::JoinSet<int> jobs;
     for (int i = 1; i <= 8; ++i) {
       jobs.spawn([i]() -> Promise<int> {
         co_await after(1);

@@ -16,6 +16,10 @@
 
 namespace xpp {
 
+namespace task {
+template <class T> class JoinSet;
+}
+
 /// Copyable handle to one loop. Only its owner polls and destroys tasks.
 class Executor {
 public:
@@ -34,7 +38,7 @@ public:
   /// The callable is copied or moved at submission. Construct timers, I/O
   /// and other loop-bound promises inside it on the destination thread.
   template <class Func, class... Args>
-  JoinHandle<_::TaskResult<Func, Args...>> spawn(Func &&fn, Args &&...args) const {
+  task::JoinHandle<_::TaskResult<Func, Args...>> spawn(Func &&fn, Args &&...args) const {
     return _::submit(m_loop, _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...));
   }
 
@@ -61,7 +65,7 @@ private:
   explicit Executor(_::LoopRef loop) : m_loop(std::move(loop)) {}
   _::LoopRef m_loop;
   friend class Runtime;
-  template <class T> friend class JoinSet;
+  template <class T> friend class task::JoinSet;
 };
 
 } // namespace xpp

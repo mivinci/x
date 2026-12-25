@@ -26,9 +26,6 @@ For a task that needs to wait for a message or a permit, use a
 [channel](../channels/) or [`xpp::sync::Semaphore`](../promise/tasks.md).
 Their asynchronous waits return promises, so the executor can poll other tasks.
 
-Existing code that includes `<xpp/loom/mutex.h>` can keep using `xpp::loom::Mutex`
-and `xpp::loom::MutexGuard`. The header aliases `xpp::loom` to `xpp::sys`.
-
 ## Captures and cancellation
 
 A `.then()` chain owns its stored callable. A coroutine can own its inputs by taking them by value. In both cases, passing a reference requires the referenced object to survive every suspension that uses it. When a coroutine lambda captures state, pass the callable itself to `spawn` so the task keeps its closure alive.

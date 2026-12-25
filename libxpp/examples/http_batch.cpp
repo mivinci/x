@@ -13,7 +13,7 @@
 
 #include <xpp/cli.h>
 #include <xpp/http/client.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/vec.h>
@@ -21,7 +21,7 @@
 namespace {
 
 struct Args : xpp::cli::Parser<Args> {
-  xpp::Vec<xpp::cli::OsString> urls;
+  xpp::Vec<xpp::CString> urls;
 
   static void cli(Command &cmd) {
     cmd.arg("URL", &Args::urls).positional().help("Fetch one or more URLs concurrently");
@@ -101,7 +101,7 @@ struct Batch {
     }
     client = std::move(built).unwrap();
     // Allow two more URLs to make progress while other URLs are backing off.
-    auto requests = xpp::for_each_concurrent(args.urls, 4, [this](const xpp::cli::OsString &url) {
+    auto requests = xpp::for_each_concurrent(args.urls, 4, [this](const xpp::CString &url) {
       return xpp::lazy(Fetch{client, slots, url.c_str(), 0}).then([this](bool ok) {
         if (!ok) success = false;
       });

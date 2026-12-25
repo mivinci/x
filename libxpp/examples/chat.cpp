@@ -13,7 +13,7 @@
 
 #include <xpp/arc.h>
 #include <xpp/http/server.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/broadcast.h>

@@ -2,7 +2,7 @@
 
 [← Promise](./)
 
-Use `<xpp/promise/combinators.h>` to poll several inputs in one chain. Choose `all` to collect every value, `race` to take the first ready input, `timeout` to limit a wait or `repeat_while` to run steps in sequence. Use `for_each_concurrent` to process a range with a fixed number of active operations. For a changing set of independently scheduled tasks, use [`JoinSet`](tasks.md).
+Include `<xpp/promise.h>` for `all()` to collect every value, `race()` to take the first ready input, `timeout()` to limit a wait, `repeat_while()` to run steps in sequence and `for_each_concurrent()` to process a range with a fixed number of active operations. For a changing set of independently scheduled tasks, use [`JoinSet`](tasks.md).
 
 ## `xpp::all(Promise<Ts>...)`
 
@@ -14,7 +14,7 @@ If every input has type `Promise<void>`, the result is a single `Promise<void>`.
 #include <cassert>
 #include <tuple>
 
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/string.h>
 
 int main() {
@@ -46,7 +46,7 @@ All inputs must have the same value type, which can be `void`. Here the second p
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
     auto a = xpp::async<int>();
@@ -92,8 +92,7 @@ Use `std::move(promise).into_operation()` when losing a selection or reaching a 
 
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
-#include <xpp/operation.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
     auto pipe = xpp::io::simplex(2);
@@ -120,7 +119,7 @@ Use `repeat_while` for a C++11 loop that could run for an arbitrary number of fr
 
 ```cpp
 #include <cassert>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
     xpp::EventLoop loop;
@@ -150,7 +149,7 @@ This C++11 example schedules two delays at a time. Each callback updates its own
 
 ```cpp
 #include <cassert>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/result.h>
 
 enum class Failure { InvalidDelay };

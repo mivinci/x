@@ -114,10 +114,10 @@ TEST(SemaphoreTest, MoveOnlyFactoryAndResult) {
 }
 
 TEST(SemaphoreTest, CapacityIsSharedAcrossWorkerLoops) {
-  Runtime              runtime(4);
-  Semaphore            limit(2);
-  std::atomic<int>     running{0};
-  Vec<JoinHandle<int>> jobs;
+  Runtime                    runtime(4);
+  Semaphore                  limit(2);
+  std::atomic<int>           running{0};
+  Vec<task::JoinHandle<int>> jobs;
   for (int i = 0; i < 64; ++i) {
     jobs.push(runtime.spawn([limit, &running] {
       return limit.with_permit([&running] {
@@ -179,10 +179,10 @@ TEST(SemaphoreTest, RaceBranchesKeepSeparatePlacesInTheQueue) {
 }
 
 TEST(SemaphoreTest, ContendedCancellationReturnsEveryPermit) {
-  Runtime               runtime(4);
-  Semaphore             limit(3);
-  std::atomic<int>      running{0};
-  Vec<JoinHandle<void>> jobs;
+  Runtime                     runtime(4);
+  Semaphore                   limit(3);
+  std::atomic<int>            running{0};
+  Vec<task::JoinHandle<void>> jobs;
   for (int i = 0; i < 2048; ++i) {
     jobs.push(runtime.spawn([limit, i, &running]() -> Promise<void> {
       auto work = [&running] {

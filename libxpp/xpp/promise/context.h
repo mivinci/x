@@ -38,6 +38,10 @@
 
 namespace xpp {
 
+namespace task {
+template <class T> class JoinSet;
+}
+
 /// A synchronous wait would reenter a callback or block its own event loop.
 struct BlockingAwaitError : std::logic_error {
   BlockingAwaitError()
@@ -204,7 +208,7 @@ public:
 private:
   template <class T> friend class Promise;
   template <class T> friend class PromiseAwaiter;
-  template <class T> friend class JoinSet;
+  template <class T> friend class task::JoinSet;
   template <class Node> friend class _::LoopBoundNode;
   template <class T> friend class _::JoinWait;
   friend class _::RacePoll;

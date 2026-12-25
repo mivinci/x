@@ -16,7 +16,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <xpp/promise.h>
+#include <xpp/promise/core.h>
+#include <xpp/promise/node.h>
 
 namespace xpp {
 

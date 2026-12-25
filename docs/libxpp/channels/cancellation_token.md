@@ -17,7 +17,7 @@ Each call to `cancelled()` creates an independent wait. A pending wait registers
 #include <thread>
 
 #include <xpp/event.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/sync/cancellation_token.h>
 
 int main() {
@@ -47,7 +47,7 @@ A signal is cooperative. To stop a pending operation, race a wait against it. Bo
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/sync/cancellation_token.h>
 
 xpp::Promise<bool> wait_or_stop(xpp::sync::CancellationToken stop) {

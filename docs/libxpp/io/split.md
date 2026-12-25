@@ -27,7 +27,7 @@ count before using either buffer.
 #include <xpp/event.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/split.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 bool transferred(const xpp::io::Result<size_t> &result, size_t expected) {
   return result.is_ok() && *result == expected;

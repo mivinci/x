@@ -3,20 +3,27 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * promise.h - Promise values, operations and coroutine support.
+ * promise.h - Promise values, operations, combinators, utilities and
+ * coroutine support.
  */
 
 #ifndef XPP_PROMISE_H
 #define XPP_PROMISE_H
 
 #include <xpp/compiler.h>
+
+// IWYU pragma: begin_exports
+#include <xpp/event.h>
+#include <xpp/promise/adapter.h>
+#include <xpp/promise/combinators.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/operation.h>
+#include <xpp/promise/utils.h>
 
 #if XPP_HAS_COROUTINES
-// C++20 callers have always had access to the combinators through this header.
-#include <xpp/promise/combinators.h>
 #include <xpp/promise/coroutine.h>
 #endif
+
+// IWYU pragma: end_exports
 
 #endif // XPP_PROMISE_H

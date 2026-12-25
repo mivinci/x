@@ -7,15 +7,21 @@
  */
 
 #include <atomic>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/net/tls.h>
+#include <xpp/path.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
+using xpp::Path;
+using xpp::PathBuf;
 using xpp::String;
 using xpp::Vec;
 using xpp::net::TlsConfig;
@@ -136,6 +142,22 @@ TEST(TlsConfigTest, NullAndEmptyStringsKeepPointerIdentityAcrossMoves) {
   EXPECT_STREQ(server.raw()->key, "");
 }
 
+TEST(TlsConfigTest, EmbeddedNulRejectsWholeAlpnUpdate) {
+  TlsConfig        conf;
+  Vec<std::string> protocols;
+  protocols.push("h2");
+  conf.with_alpn(protocols);
+  const auto previous = conf.raw()->alpn;
+  protocols.push(std::string("h3\0hidden", 9));
+  EXPECT_THROW(conf.with_alpn(protocols), std::invalid_argument);
+  Vec<String> native;
+  native.push(String::from_utf8("h3\0hidden", 9).unwrap());
+  EXPECT_THROW(conf.with_alpn(native), std::invalid_argument);
+  EXPECT_EQ(conf.raw()->alpn, previous);
+  EXPECT_STREQ(conf.raw()->alpn[0], "h2");
+  EXPECT_EQ(conf.raw()->alpn[1], nullptr);
+}
+
 TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
   TlsConfig        conf;
   Vec<std::string> legacy;
@@ -193,3 +215,136 @@ TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
   assigned.with_alpn(empty);
   EXPECT_EQ(assigned.raw()->alpn, nullptr);
 }
+
+TEST(TlsConfigTest, NativePathOverloadsUseTypedValuesAndPreserveQualifiers) {
+  static_assert(std::is_same<decltype(std::declval<TlsConfig &>().with_cert(std::declval<Path>())),
+                             TlsConfig &>::value,
+                "lvalue certificate setter returns TlsConfig&");
+  static_assert(
+    std::is_same<decltype(std::move(std::declval<TlsConfig>()).with_cert(std::declval<Path>())),
+                 TlsConfig &&>::value,
+    "rvalue certificate setter returns TlsConfig&&");
+  static_assert(std::is_same<decltype(std::declval<TlsConfig &>().with_key(std::declval<Path>())),
+                             TlsConfig &>::value,
+                "lvalue key setter returns TlsConfig&");
+  static_assert(
+    std::is_same<decltype(std::move(std::declval<TlsConfig>()).with_key(std::declval<Path>())),
+                 TlsConfig &&>::value,
+    "rvalue key setter returns TlsConfig&&");
+  static_assert(std::is_same<decltype(std::declval<TlsConfig &>().with_ca(std::declval<Path>())),
+                             TlsConfig &>::value,
+                "lvalue CA setter returns TlsConfig&");
+  static_assert(
+    std::is_same<decltype(std::move(std::declval<TlsConfig>()).with_ca(std::declval<Path>())),
+                 TlsConfig &&>::value,
+    "rvalue CA setter returns TlsConfig&&");
+
+  PathBuf   cert_buf = PathBuf::from_string(String::from_utf8("/tmp/native-cert.pem").unwrap());
+  PathBuf   key_buf  = PathBuf::from_string(String::from_utf8("/tmp/native-key.pem").unwrap());
+  PathBuf   ca_buf   = PathBuf::from_string(String::from_utf8("/tmp/native-ca.pem").unwrap());
+  Path      cert_path(cert_buf);
+  Path      key_path(key_buf);
+  TlsConfig conf = TlsConfig::server(cert_path, key_path, ca_buf.as_path());
+  EXPECT_STREQ(conf.cert(), "/tmp/native-cert.pem");
+  EXPECT_STREQ(conf.key(), "/tmp/native-key.pem");
+  EXPECT_STREQ(conf.ca(), "/tmp/native-ca.pem");
+
+  auto moved = TlsConfig::client().with_cert(cert_buf).with_key(key_buf).with_ca(ca_buf);
+  EXPECT_STREQ(moved.raw()->cert, "/tmp/native-cert.pem");
+  EXPECT_STREQ(moved.raw()->key, "/tmp/native-key.pem");
+  EXPECT_STREQ(moved.raw()->ca, "/tmp/native-ca.pem");
+}
+
+TEST(TlsConfigTest, NativePathsCopyBytesAndSurviveTemporaryStorage) {
+  TlsConfig conf;
+  {
+    PathBuf cert_buf = PathBuf::from_string(String::from_utf8("/tmp/temp-cert.pem").unwrap());
+    PathBuf key_buf  = PathBuf::from_string(String::from_utf8("/tmp/temp-key.pem").unwrap());
+    PathBuf ca_buf   = PathBuf::from_string(String::from_utf8("/tmp/temp-ca.pem").unwrap());
+    conf.with_cert(cert_buf.as_path()).with_key(key_buf.as_path()).with_ca(ca_buf.as_path());
+  }
+  EXPECT_STREQ(conf.raw()->cert, "/tmp/temp-cert.pem");
+  EXPECT_STREQ(conf.raw()->key, "/tmp/temp-key.pem");
+  EXPECT_STREQ(conf.raw()->ca, "/tmp/temp-ca.pem");
+  const char *cert_storage = conf.raw()->cert;
+  TlsConfig   moved(std::move(conf));
+  EXPECT_EQ(moved.raw()->cert, cert_storage);
+  EXPECT_STREQ(moved.raw()->cert, "/tmp/temp-cert.pem");
+}
+
+TEST(TlsConfigTest, EmbeddedNulInNativePathsThrowsWithoutMutation) {
+  TlsConfig         conf         = TlsConfig::server("old-cert.pem", "old-key.pem", "old-ca.pem");
+  const char       *old_cert     = conf.raw()->cert;
+  const char       *old_key      = conf.raw()->key;
+  const char       *old_ca       = conf.raw()->ca;
+  const xpp::OsChar cert_units[] = {'b', 'a', 'd', 0, 'p', 'e', 'm'};
+  const xpp::OsChar key_units[]  = {'b', 'a', 'd', 0, 'k', 'e', 'y'};
+  const xpp::OsChar ca_units[]   = {'b', 'a', 'd', 0, 'c', 'a'};
+
+  EXPECT_THROW(conf.with_cert(Path(cert_units, sizeof(cert_units) / sizeof(xpp::OsChar))),
+               std::invalid_argument);
+  EXPECT_THROW(conf.with_key(Path(key_units, sizeof(key_units) / sizeof(xpp::OsChar))),
+               std::invalid_argument);
+  EXPECT_THROW(conf.with_ca(Path(ca_units, sizeof(ca_units) / sizeof(xpp::OsChar))),
+               std::invalid_argument);
+  EXPECT_EQ(conf.raw()->cert, old_cert);
+  EXPECT_EQ(conf.raw()->key, old_key);
+  EXPECT_EQ(conf.raw()->ca, old_ca);
+  EXPECT_STREQ(conf.raw()->cert, "old-cert.pem");
+  EXPECT_STREQ(conf.raw()->key, "old-key.pem");
+  EXPECT_STREQ(conf.raw()->ca, "old-ca.pem");
+}
+
+TEST(TlsConfigTest, NativePathBytesAreCopiedForBackendConsumption) {
+  TlsConfig conf;
+  {
+    xpp::OsChar units[] = {'/', 't', 'm', 'p', '/', 'l', 'i', 'f', 'e', 't', 'i',
+                           'm', 'e', '-', 'c', 'e', 'r', 't', '.', 'p', 'e', 'm'};
+    Path        path(units, sizeof(units) / sizeof(xpp::OsChar));
+    conf.with_cert(path);
+    units[0] = 'x';
+  }
+  EXPECT_STREQ(conf.raw()->cert, "/tmp/lifetime-cert.pem");
+  const char *storage = conf.raw()->cert;
+  TlsConfig   moved(std::move(conf));
+  EXPECT_EQ(moved.raw()->cert, storage);
+  EXPECT_STREQ(moved.raw()->cert, "/tmp/lifetime-cert.pem");
+}
+
+#ifndef _WIN32
+TEST(TlsConfigTest, UnixNativePathsPreserveArbitraryNonUtf8Bytes) {
+  const char units[] = {'/', 't', 'm', 'p', '/', static_cast<char>(0xff), '.', 'p', 'e', 'm'};
+  Path       path(units, sizeof(units));
+  auto       text = path.to_c_string();
+  ASSERT_TRUE(text);
+  EXPECT_EQ(text.unwrap().len(), sizeof(units));
+  EXPECT_EQ(std::memcmp(text.unwrap().c_str(), units, sizeof(units)), 0);
+
+  TlsConfig conf = TlsConfig::client().with_ca(path);
+  ASSERT_NE(conf.raw()->ca, nullptr);
+  EXPECT_EQ(std::memcmp(conf.raw()->ca, units, sizeof(units)), 0);
+  EXPECT_EQ(conf.raw()->ca[sizeof(units)], '\0');
+}
+#endif
+
+#ifdef _WIN32
+TEST(TlsConfigTest, WindowsRejectsUnpairedSurrogatesBeforeReplacingConfig) {
+  TlsConfig         conf     = TlsConfig::client().with_cert("old-cert.pem");
+  const char       *old_cert = conf.raw()->cert;
+  const xpp::OsChar bad[]    = {static_cast<xpp::OsChar>(0xd800), L'a',
+                                static_cast<xpp::OsChar>(0xdc00)};
+  EXPECT_THROW(conf.with_cert(Path(bad, 3)), std::invalid_argument);
+  EXPECT_EQ(conf.raw()->cert, old_cert);
+  EXPECT_STREQ(conf.raw()->cert, "old-cert.pem");
+}
+
+#if defined(X_HAS_MBEDTLS)
+TEST(TlsConfigTest, WindowsMbedTlsRejectsUnroundtrippableAnsiPath) {
+  if (GetACP() == CP_UTF8) return;
+  TlsConfig         conf  = TlsConfig::client().with_cert("old-cert.pem");
+  const xpp::OsChar bad[] = {static_cast<xpp::OsChar>(0xd83e), static_cast<xpp::OsChar>(0xdd80)};
+  EXPECT_THROW(conf.with_cert(Path(bad, 2)), std::invalid_argument);
+  EXPECT_STREQ(conf.raw()->cert, "old-cert.pem");
+}
+#endif
+#endif

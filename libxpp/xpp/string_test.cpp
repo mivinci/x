@@ -442,6 +442,42 @@ TEST(StringFind, EndsWithLonger) {
  *  Mutation — push / push_str / pop
  * ─────────────────────────────────────────────────────────────────── */
 
+TEST(StringTest, BorrowedAppendRebindsAfterGrowth) {
+    auto text = xpp::String::from_utf8("a雪b").unwrap();
+    auto view = text.as_str().substr(1, 3);
+    text.push_str(view);
+    EXPECT_EQ(text, "a雪b雪");
+    ASSERT_TRUE(text.try_push_str(text));
+    EXPECT_EQ(text, "a雪b雪a雪b雪");
+    text.push_str(text.as_str());
+    EXPECT_EQ(text, "a雪b雪a雪b雪a雪b雪a雪b雪");
+    EXPECT_TRUE(xpp::Str().substr(0).empty());
+}
+
+TEST(StringTest, InsertOwnTextPreservesOriginalValues) {
+    auto text = xpp::String::from_utf8("a雪b").unwrap();
+    text.insert_str(1, text);
+    EXPECT_EQ(text, "aa雪b雪b");
+    auto single = xpp::String::from_utf8("x").unwrap();
+    single.insert_str(0, single);
+    EXPECT_EQ(single, "xx");
+}
+
+TEST(StringTest, RejectsInvalidCStringWithoutMutatingDestination) {
+    const char truncated[] = "x\xe2\x82";
+    auto       text        = xpp::String::from_utf8("ok").unwrap();
+    EXPECT_DEATH(text.push_str(truncated), "");
+    EXPECT_EQ(text, "ok");
+}
+
+TEST(StringTest, LossyTextPreservesNulAndValidRuns) {
+    const char raw[] = "x\0雪\xff" "a\xe2\x82";
+    const auto text = xpp::String::from_utf8_lossy(raw, sizeof(raw) - 1);
+    EXPECT_EQ(text.char_len(), 7u);
+    EXPECT_EQ(text.substr(1, 1).as_bytes()[0], 0);
+    EXPECT_EQ(text.substr(2), "雪\uFFFDa\uFFFD\uFFFD");
+}
+
 TEST(StringMutation, PushAscii) {
     String s;
     s.push('a');

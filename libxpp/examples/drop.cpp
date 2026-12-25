@@ -21,6 +21,7 @@
 #include <xpp/http/server.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/dns.h>
+#include <xpp/path.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 
@@ -39,10 +40,10 @@ namespace {
 
 struct Args : xpp::cli::Parser<Args> {
   xpp::net::SocketAddrV4 address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), 0);
-  xpp::Option<xpp::cli::OsString> source;
-  xpp::Option<xpp::cli::OsString> destination;
-  bool                            relay_only = false;
-  bool                            share_turn = false;
+  xpp::Option<xpp::PathBuf> source;
+  xpp::Option<xpp::PathBuf> destination;
+  bool                      relay_only = false;
+  bool                      share_turn = false;
 
   static void cli(Command &cmd) {
     cmd.arg("listen", &Args::address).help("Specific local IPv4:port (default 127.0.0.1:0)");
@@ -186,20 +187,18 @@ int main(int argc, char **argv) {
   if (!config.servers())
     return example::fail("Check XPP_STUN_SERVER and XPP_TURN_SERVER (host:port), "
                          "XPP_TURN_USERNAME and XPP_TURN_PASSWORD");
-  const char *source      = args->source ? args->source.unwrap().c_str() : nullptr;
-  const char *destination = args->destination ? args->destination.unwrap().c_str() : nullptr;
-  auto        share       = xpp::Arc<example::Share>::make();
-  auto        opened      = share->files.open(source, destination);
+  auto share  = xpp::Arc<example::Share>::make();
+  auto opened = share->files.open(args->source, args->destination);
   if (!opened) return example::fail(opened.unwrap_err().message());
-  if (source) {
-    const char *slash = std::strrchr(source, '/');
-    auto        name  = xpp::String::from_utf8(slash ? slash + 1 : source);
+  if (args->source) {
+    auto name = args->source.unwrap().as_path().file_name().and_then(
+      [](xpp::OsStr value) { return value.to_string(); });
     if (!name) return example::fail("Use a UTF-8 file name");
     share->info.name = std::move(name).unwrap();
     share->info.size = share->files.source_size();
     if (share->info.size > example::Transfer::max_size) return example::fail("File too large");
   }
-  share->info.receive = destination != nullptr;
+  share->info.receive = args->destination.is_some();
   xpp::Runtime runtime;
   return runtime.block_on(run, xpp::net::SocketAddr::from(args->address), config, std::move(share));
 }

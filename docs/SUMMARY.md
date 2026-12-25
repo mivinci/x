@@ -18,6 +18,7 @@
   - [Result](libxpp/result.md)
   - [Option](libxpp/option.md)
   - [String](libxpp/string.md)
+  - [Native strings and paths](libxpp/path.md)
   - [Enum](libxpp/enum.md)
   - [Vec](libxpp/vec.md)
   - [Command-line arguments](libxpp/cli.md)

@@ -1,7 +1,7 @@
 // expect: cannot verify the task body
 #include <utility>
 
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 #include <xpp_check/annotations.h>
 
 // An annotation does not make a user's forwarding wrapper trusted.

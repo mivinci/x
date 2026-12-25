@@ -15,7 +15,6 @@
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
-#include <xpp/promise/combinators.h>
 #include <xpp/result.h>
 
 namespace {

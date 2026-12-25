@@ -82,10 +82,10 @@ TEST(AsyncMutexTest, CancellingQueuedAndGrantedWaitersPreservesFifo) {
 }
 
 TEST(AsyncMutexTest, CrossExecutorUpdatesAndTimedOutWaitsReleaseTheSlot) {
-  Runtime               runtime(4);
-  Mutex<int>            count;
-  Vec<JoinHandle<void>> jobs;
-  auto                  held = count.try_lock();
+  Runtime                     runtime(4);
+  Mutex<int>                  count;
+  Vec<task::JoinHandle<void>> jobs;
+  auto                        held = count.try_lock();
   EXPECT_FALSE(timeout(0, count.lock()).await());
   for (int i = 0; i < 128; ++i) {
     jobs.push(runtime.spawn(
@@ -98,9 +98,9 @@ TEST(AsyncMutexTest, CrossExecutorUpdatesAndTimedOutWaitsReleaseTheSlot) {
 }
 
 TEST(AsyncMutexTest, WithLockAppliesOneUpdatePerCall) {
-  Runtime              runtime(4);
-  Mutex<int>           count(0);
-  Vec<JoinHandle<int>> jobs;
+  Runtime                    runtime(4);
+  Mutex<int>                 count(0);
+  Vec<task::JoinHandle<int>> jobs;
   for (int i = 0; i < 512; ++i)
     jobs.push(
       runtime.spawn([count] { return count.with_lock([](int &value) { return ++value; }); }));

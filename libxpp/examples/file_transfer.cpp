@@ -19,7 +19,8 @@
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/path.h>
+#include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/join_set.h>
@@ -30,8 +31,8 @@ namespace {
 constexpr size_t kFrameSize = 64 * 1024;
 
 struct Args : xpp::cli::Parser<Args> {
-  xpp::cli::OsString           address;
-  xpp::Vec<xpp::cli::OsString> files;
+  xpp::CString           address;
+  xpp::Vec<xpp::PathBuf> files;
 
   static void cli(Command &cmd) {
     cmd.arg("HOST:PORT", &Args::address).positional().help("Address of xpp_framed_echo");
@@ -42,7 +43,7 @@ struct Args : xpp::cli::Parser<Args> {
 // xpp::io::copy_counted owns the input buffer until write() settles. Reuse a single
 // frame for the request and reply, and compare it with that original input.
 struct Transfer {
-  Transfer(const char *address, const char *path) : address(address), path(path) {}
+  Transfer(const xpp::CString &address, const xpp::PathBuf &path) : address(address), path(path) {}
 
   xpp::io::Result<size_t> verify(const void *data, size_t len) {
     uint32_t size;
@@ -80,17 +81,17 @@ struct Transfer {
 
   xpp::Promise<xpp::io::Result<uint64_t>> operator()() {
 #if XPP_HAS_COROUTINES
-    auto opened = co_await xpp::fs::File::open(path);
+    auto opened = co_await xpp::fs::File::open(path.as_path());
     if (!opened) co_return xpp::err(opened.unwrap_err());
-    auto connected = co_await xpp::net::TcpStream::connect(address);
+    auto connected = co_await xpp::net::TcpStream::connect(address.c_str());
     if (!connected) co_return xpp::err(connected.unwrap_err());
     peer = std::move(connected).unwrap();
     co_return co_await xpp::io::copy_counted<kFrameSize>(*opened, *this);
 #else
-    return xpp::fs::File::open(path)
+    return xpp::fs::File::open(path.as_path())
       .and_then([this](xpp::fs::File opened) {
         file = std::move(opened);
-        return xpp::net::TcpStream::connect(address);
+        return xpp::net::TcpStream::connect(address.c_str());
       })
       .and_then([this](xpp::net::TcpStream connected) {
         peer = std::move(connected);
@@ -99,8 +100,8 @@ struct Transfer {
 #endif
   }
 
-  const char *address;
-  const char *path;
+  xpp::CString address;
+  xpp::PathBuf path;
 #if !XPP_HAS_COROUTINES
   xpp::fs::File file;
 #endif
@@ -109,30 +110,36 @@ struct Transfer {
 };
 
 struct Report {
-  xpp::cli::OsString                     path;
+  xpp::PathBuf                           path;
   xpp::Option<xpp::io::Result<uint64_t>> outcome; // None means a sibling failed first.
 
   void print() const {
-    if (!outcome) {
-      std::fprintf(stderr, "%s cancelled\n", path.c_str());
-    } else if (outcome.unwrap().is_err()) {
-      std::fprintf(stderr, "%s failed: %s\n", path.c_str(),
-                   outcome.unwrap().unwrap_err().message());
-    } else {
-      std::printf("%s verified=%" PRIu64 "\n", path.c_str(), *outcome.unwrap());
+    if (outcome && outcome.unwrap().is_ok()) {
+      const auto native = path.as_path().as_native();
+      if (!native.empty()) std::fwrite(native.data(), 1, native.size(), stdout);
+      std::printf(" verified=%" PRIu64 "\n", *outcome.unwrap());
+      return;
     }
+    auto        display = path.to_string_lossy();
+    const int   length  = static_cast<int>(display.len());
+    const char *text    = length ? reinterpret_cast<const char *>(display.as_bytes().data()) : "";
+    if (!outcome)
+      std::fprintf(stderr, "%.*s cancelled\n", length, text);
+    else
+      std::fprintf(stderr, "%.*s failed: %s\n", length, text,
+                   outcome.unwrap().unwrap_err().message());
   }
 };
 
 struct FileJob {
-  xpp::cli::OsString           address;
-  xpp::cli::OsString           path;
+  xpp::CString                 address;
+  xpp::PathBuf                 path;
   xpp::sync::CancellationToken stop;
 
   xpp::Promise<Report> operator()() {
     auto cancelled =
       stop.cancelled().then([] { return xpp::Option<xpp::io::Result<uint64_t>>(xpp::none); });
-    auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address.c_str(), path.c_str())))
+    auto admitted = xpp::timeout(5000, xpp::lazy(Transfer(address, path)))
                       .then([this](xpp::Option<xpp::io::Result<uint64_t>> result) {
                         if (!result)
                           result = xpp::io::Result<uint64_t>(
@@ -164,7 +171,7 @@ struct Batch {
   xpp::Promise<int> operator()() {
     return xpp::repeat_while([this] { return step(); }).then([this] {
       for (; index < args.files.len(); ++index)
-        std::fprintf(stderr, "%s cancelled\n", args.files[index].c_str());
+        Report{std::move(args.files[index]), xpp::none}.print();
       return stop.is_cancelled() ? 1 : 0;
     });
   }

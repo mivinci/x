@@ -497,6 +497,28 @@ TEST(VecInt, AsSpan) {
   EXPECT_EQ(cs.size(), 2u);
 }
 
+TEST(VecGrowth, ExtendFromSliceHandlesSelfSubsliceAcrossReallocation) {
+  Vec<int> values(4);
+  values.push(1);
+  values.push(2);
+  values.push(3);
+  ASSERT_EQ(values.capacity(), 4u);
+
+  auto slice = static_cast<const Vec<int> &>(values).as_span().subspan(1, 2);
+  EXPECT_TRUE(values.try_extend_from_slice(slice).is_ok());
+  EXPECT_EQ(values.len(), 5u);
+  EXPECT_EQ(values[0], 1);
+  EXPECT_EQ(values[1], 2);
+  EXPECT_EQ(values[2], 3);
+  EXPECT_EQ(values[3], 2);
+  EXPECT_EQ(values[4], 3);
+
+  values.extend_from_slice(static_cast<const Vec<int> &>(values).as_span());
+  EXPECT_EQ(values.len(), 10u);
+  for (size_t i = 5; i < values.len(); ++i)
+    EXPECT_EQ(values[i], values[i - 5]);
+}
+
 TEST(VecInt, Data) {
   Vec<int> v;
   v.push(42);
@@ -770,6 +792,27 @@ TEST(VecGrowth, CopiesAndMovesFromAnElementAcrossReallocation) {
   EXPECT_EQ(*values[1], 42);
 }
 
+TEST(VecGrowth, ExtendFromSliceRejectsOversizedLength) {
+  Vec<uint8_t> values;
+  values.push(7);
+  auto   *before          = values.data();
+  size_t  capacity_before = values.capacity();
+  uint8_t byte            = 8;
+
+  EXPECT_TRUE(values.try_extend_from_slice(Span<const uint8_t>(&byte, SIZE_MAX)).is_err());
+  EXPECT_EQ(values.data(), before);
+  EXPECT_EQ(values.capacity(), capacity_before);
+  EXPECT_EQ(values.len(), 1u);
+  EXPECT_EQ(values[0], 7);
+
+  Vec<uint16_t> wide;
+  uint16_t      unit  = 9;
+  auto          overs = Span<const uint16_t>(&unit, SIZE_MAX / sizeof(uint16_t) + 1);
+  EXPECT_TRUE(wide.try_extend_from_slice(overs).is_err());
+  EXPECT_EQ(wide.len(), 0u);
+  EXPECT_EQ(wide.capacity(), 0u);
+}
+
 TEST(VecGrowth, ThrowingCallbackCopyReleasesPartialBuffer) {
   struct Callback {
     xpp::Option<xpp::Arc<int>> token;
@@ -782,11 +825,18 @@ TEST(VecGrowth, ThrowingCallbackCopyReleasesPartialBuffer) {
   };
   auto                       token = xpp::Arc<int>::make(42);
   Vec<std::function<void()>> callbacks;
+  Vec<std::function<void()>> source;
+  source.push(Callback(token));
+  source.push(Callback(none));
   callbacks.push(Callback(token));
-  callbacks.push(Callback(none));
-  EXPECT_EQ(token.strong_count(), 2);
-  EXPECT_THROW(auto copy = callbacks, std::runtime_error);
-  EXPECT_EQ(token.strong_count(), 2);
+  EXPECT_EQ(token.strong_count(), 3);
+  EXPECT_EQ(callbacks.len(), 1u);
+  auto source_slice = static_cast<const Vec<std::function<void()>> &>(source).as_span();
+  EXPECT_THROW(callbacks.try_extend_from_slice(source_slice), std::runtime_error);
+  EXPECT_EQ(callbacks.len(), 1u);
+  EXPECT_EQ(token.strong_count(), 3);
+  EXPECT_THROW(auto copy = source, std::runtime_error);
+  EXPECT_EQ(token.strong_count(), 3);
 }
 
 TEST(VecGrowth, OversizedReservePreservesStorage) {
@@ -802,8 +852,8 @@ TEST(VecGrowth, OversizedReservePreservesStorage) {
 
 TEST(VecGrowth, MoveAssignmentPreservesAllocatorAndDestroysSourceOnce) {
   struct AllocatorState {
-    mutable int          allocs = 0;
-    mutable int          frees  = 0;
+    mutable int allocs = 0;
+    mutable int frees  = 0;
   };
   struct Alloc {
     AllocatorState *state;
@@ -985,6 +1035,15 @@ TEST(VecEdge, MoveEmpty) {
   Vec<int> a;
   Vec<int> b(std::move(a));
   EXPECT_TRUE(b.empty());
+}
+
+TEST(VecEdge, ExtendEmptySpanDoesNotTouchNullStorage) {
+  Vec<int> values;
+  EXPECT_TRUE(values.try_extend_from_slice(Span<const int>()).is_ok());
+  values.extend_from_slice(Span<const int>());
+  EXPECT_EQ(values.len(), 0u);
+  EXPECT_EQ(values.capacity(), 0u);
+  EXPECT_EQ(values.data(), nullptr);
 }
 
 TEST(VecEdge, AppendToEmpty) {

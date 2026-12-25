@@ -1,6 +1,6 @@
 # Command-line arguments
 
-Include `<xpp/cli.h>` and bind argument names to data members. The field type determines how the parser reads each value. A call to `Args::parse(argc, argv)` returns `xpp::Result<Args, xpp::cli::Exit>`. Handle help and errors before starting a [Runtime](promise/executor.md).
+Include `<xpp/cli.h>` and bind argument names to data members. The field type determines how the parser reads each value. A call to `Args::parse(argc, argv)` returns `xpp::Result<Args, xpp::cli::Exit>`. Handle help and errors before starting a [Runtime](promise/executor.md). Use `xpp::PathBuf` for filesystem paths, `xpp::CString` for byte values and `xpp::OsString` for other native OS names.
 
 With the project added to your CMake build, use `target_link_libraries(batch PRIVATE xpp)`. The `xpp` target supplies the include paths and links `xbase` for assertion reporting.
 
@@ -14,11 +14,12 @@ This C++11 program prints the destinations in a batch of `URL FILE` pairs. Run i
 #include <utility>
 
 #include <xpp/cli.h>
+#include <xpp/path.h>
 
 struct Args : xpp::cli::Parser<Args> {
   bool verbose = false;
   uint32_t timeout_ms = 30000;
-  xpp::Vec<std::pair<xpp::String, xpp::cli::OsString>> files;
+  xpp::Vec<std::pair<xpp::String, xpp::PathBuf>> files;
 
   static void cli(Command &cmd) {
     cmd.arg("verbose", &Args::verbose).short_name('v').help("Print the timeout");
@@ -34,8 +35,12 @@ int main(int argc, char **argv) {
 
   if (args->verbose)
     std::printf("Timeout %lu ms\n", static_cast<unsigned long>(args->timeout_ms));
-  for (const auto &file : args->files)
-    std::puts(file.second.c_str());
+  for (const auto &file : args->files) {
+    auto text = file.second.to_string_lossy();
+    auto bytes = text.as_bytes();
+    std::fwrite(bytes.data(), 1, bytes.size(), stdout);
+    std::putchar('\n');
+  }
 }
 ```
 
@@ -62,7 +67,9 @@ Options:
 | `bool` | A named switch. Each occurrence sets the field to `true`. |
 | Unsigned integer | Decimal digits within the type's range. Leading zeroes count toward `.max_digits(n)`. |
 | [`xpp::String`](string.md) | One UTF-8 word. Invalid input produces a usage error. |
-| `xpp::cli::OsString` | One word with the original bytes, useful for file paths. `c_str()` exposes a NUL-terminated view and `len()` counts bytes before the terminator. |
+| [`xpp::PathBuf`](path.md) | One path word converted into native path units. Use `as_path()` for filesystem calls, `to_string_lossy()` for display, and `to_c_string()` only when a C API needs a narrow NUL-terminated path. |
+| [`xpp::OsString`](path.md) | One native OS word. On Unix it keeps raw bytes. On Windows it decodes UTF-8/WTF-8 into native UTF-16 units and can preserve isolated surrogates. |
+| `xpp::CString` | One argument word copied as bytes with a trailing NUL. `c_str()` exposes the terminator and `len()` excludes it. On Windows it keeps the UTF-8/WTF-8 byte form produced by `wmain`. CLI words cannot contain interior NULs, so `CString` is the only CLI field with `c_str()`. |
 | [`xpp::Option<T>`](option.md) | An optional value. The default state distinguishes absence from an explicitly supplied empty string. |
 | [`xpp::Vec<T>`](vec.md) | One value per occurrence, appended in input order. A positional vector consumes the remaining positional words. |
 | `xpp::Vec<std::pair<A, B>>` | A final positional argument that consumes pairs. An incomplete pair is a usage error. |
@@ -79,7 +86,9 @@ For unsigned values, `.min(n)` sets an inclusive lower bound and `.max_digits(n)
 - Options can appear between positional words, including between a URL and its file. A standalone `--` makes all later words literal, so `batch URL -- --help` uses `--help` as a filename. A lone `-` is a positional word.
 - An option expecting a value consumes the next word even when it spells `--`, `--help` or a command name.
 
-The parser borrows `argv` only during the call. Built-in values and diagnostics own their contents. Move the parsed object into a task if the task needs it after the caller returns. A pointer from `OsString::c_str()` borrows that particular string.
+The parser borrows `argv` only during the call. Built-in values and diagnostics own their contents. Move the parsed object into a task if the task needs it after the caller returns. A pointer from `CString::c_str()` borrows that particular string. New native owners (`PathBuf`, `OsString`, `String`) do not guarantee NUL termination.
+
+On Windows, `wmain(int argc, wchar_t **argv)` can pass its wide argument list to the same `parse` overload. Prefer it for file paths. The parser transports each wide word through an internal WTF-8 byte cursor. `PathBuf` and `OsString` fields decode UTF-8 and WTF-8 and reconstruct the original native UTF-16 units, including isolated surrogates. A `CString` field stores that internal byte sequence with a trailing NUL. `String` fields require strict UTF-8. An unpaired surrogate is reported as an invalid value. Narrow `main` input reaches the parser as bytes without ANSI code page conversion. `String` strictly validates those bytes as UTF-8. `PathBuf` and `OsString` decode UTF-8/WTF-8 and reject invalid bytes. `CString` keeps the original bytes. The narrow entry point cannot represent every Unicode path name. Use `wmain` when filenames must cover the full Windows Unicode range.
 
 ## Subcommands
 

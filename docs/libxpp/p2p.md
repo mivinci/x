@@ -65,7 +65,7 @@ This C++11 program uses host candidates gathered during offer and answer creatio
 
 #include <xpp/event.h>
 #include <xpp/p2p.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
   xpp::EventLoop loop;

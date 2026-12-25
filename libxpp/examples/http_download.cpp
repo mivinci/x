@@ -22,7 +22,8 @@
 #include <xpp/fs/file.h>
 #include <xpp/http/client.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/path.h>
+#include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/vec.h>
@@ -33,7 +34,7 @@ struct Args : xpp::cli::Parser<Args> {
   uint64_t max_bytes  = UINT64_MAX;
   uint32_t timeout_ms = 30000;
 
-  xpp::Vec<std::pair<xpp::cli::OsString, xpp::cli::OsString>> files;
+  xpp::Vec<std::pair<xpp::CString, xpp::PathBuf>> files;
 
   static void cli(Command &cmd) {
     cmd.arg("max-bytes", &Args::max_bytes).short_name('m').help("Size limit per file in bytes");
@@ -56,14 +57,15 @@ struct PartialFile {
       std::fprintf(stderr, "Cannot remove %s (errno %d)\n", name.data(), errno);
   }
 
-  static xpp::io::Result<PartialFile> create(const char *path) {
-    const char    *slash    = std::strrchr(path, '/');
-    const size_t   prefix   = slash ? static_cast<size_t>(slash + 1 - path) : 0;
-    constexpr char suffix[] = ".xpp-download-XXXXXX";
-    xpp::Vec<char> name;
+  static xpp::io::Result<PartialFile> create(const xpp::CString &path) {
+    const char       *text     = path.c_str();
+    const char       *slash    = std::strrchr(text, '/');
+    const size_t      prefix   = slash ? static_cast<size_t>(slash + 1 - text) : 0;
+    static const char suffix[] = ".xpp-download-XXXXXX";
+    xpp::Vec<char>    name;
     if (name.try_resize(prefix + sizeof(suffix), '\0').is_err())
       return xpp::err(xpp::io::Error(xpp::io::ErrorKind::OutOfMemory));
-    std::memcpy(name.data(), path, prefix);
+    std::memcpy(name.data(), text, prefix);
     std::memcpy(name.data() + prefix, suffix, sizeof(suffix));
     int fd = ::mkstemp(name.data());
     if (fd < 0) return xpp::err(xpp::io::Error::from_errno(errno));
@@ -81,16 +83,16 @@ enum class Step {
 };
 
 struct Save {
-  Save(const xpp::cli::OsString &path, int attempt, uint64_t limit, xpp::http::Body body)
+  Save(const xpp::CString &path, int attempt, uint64_t limit, xpp::http::Body body)
       : path(path), attempt(attempt), limit(limit), body(std::move(body)) {}
 
-  const xpp::cli::OsString &path;
-  int                       attempt;
-  uint64_t                  limit;
-  xpp::http::Body           body;
-  xpp::Option<PartialFile>  output;
-  uint64_t                  reported    = 0;
-  bool                      interrupted = false;
+  const xpp::CString      &path;
+  int                      attempt;
+  uint64_t                 limit;
+  xpp::http::Body          body;
+  xpp::Option<PartialFile> output;
+  uint64_t                 reported    = 0;
+  bool                     interrupted = false;
 
   // A failed body read can be retried. A file error must reach the caller
   // even when both failures map to the same I/O error kind.
@@ -104,7 +106,7 @@ struct Save {
   xpp::Promise<Step> operator()() {
     // Copy the destination into the worker in case it outlives the root task.
     const auto &destination = path;
-    return xpp::work([destination] { return PartialFile::create(destination.c_str()); })
+    return xpp::work([destination] { return PartialFile::create(destination); })
       .and_then([this](PartialFile file) {
         output = xpp::some(std::move(file));
         return xpp::io::copy_counted<65536>(*this, output.unwrap().file, limit, [this](uint64_t n) {
@@ -136,14 +138,14 @@ struct Save {
 
 struct Download {
   Download(xpp::http::Client &client, const Args &args, const xpp::sync::CancellationToken &stop,
-           const xpp::cli::OsString &url, const xpp::cli::OsString &path)
-      : client(client), args(args), stop(stop), url(url), path(path) {}
+           const xpp::CString &url, xpp::CString path)
+      : client(client), args(args), stop(stop), url(url), path(std::move(path)) {}
 
   xpp::http::Client                  &client;
   const Args                         &args;
   const xpp::sync::CancellationToken &stop;
-  const xpp::cli::OsString           &url;
-  const xpp::cli::OsString           &path;
+  const xpp::CString                 &url;
+  xpp::CString                        path;
   int                                 attempts = 0;
 
   xpp::Promise<Step> attempt() {
@@ -222,8 +224,12 @@ struct Downloads {
     }
     client         = std::move(built).unwrap();
     auto downloads = xpp::all(worker(), worker()).then([this] {
-      for (; next < args.files.len(); ++next)
-        std::fprintf(stderr, "%s cancelled\n", args.files[next].second.c_str());
+      for (; next < args.files.len(); ++next) {
+        auto        display = args.files[next].second.to_string_lossy();
+        const char *text =
+          display.empty() ? "" : reinterpret_cast<const char *>(display.as_bytes().data());
+        std::fprintf(stderr, "%.*s cancelled\n", static_cast<int>(display.len()), text);
+      }
       return success && !stop->signal.is_cancelled() ? 0 : 1;
     });
     return stop->drain(std::move(downloads),
@@ -235,8 +241,15 @@ struct Downloads {
   xpp::Promise<void> worker() {
     return xpp::repeat_while([this] {
       if (next == args.files.len() || stop->signal.is_cancelled()) return xpp::resolve(false);
-      const auto &file = args.files[next++];
-      return xpp::lazy(Download(client, args, stop->signal, file.first, file.second))
+      const auto &file        = args.files[next++];
+      auto        destination = file.second.as_path().to_c_string();
+      if (!destination) {
+        std::fprintf(stderr, "invalid destination path\n");
+        success = false;
+        return xpp::resolve(true);
+      }
+      return xpp::lazy(
+               Download(client, args, stop->signal, file.first, std::move(destination).unwrap()))
         .then([this](bool saved) {
           if (!saved) success = false;
           return true;

@@ -105,7 +105,7 @@ the reader with a shorter message, so check both results.
 #include <xpp/event.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 xpp::Promise<xpp::io::Result<void>> send_message(xpp::io::SimplexWriter &writer) {
   auto result = co_await xpp::io::write_all(writer, "hello world", 11);

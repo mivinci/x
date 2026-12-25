@@ -17,7 +17,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>

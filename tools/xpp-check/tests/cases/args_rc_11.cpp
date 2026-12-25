@@ -1,6 +1,6 @@
 // expect: task argument contains thread-bound xpp::Rc
-#include <xpp/executor.h>
 #include <xpp/rc.h>
+#include <xpp/runtime.h>
 
 void take(xpp::Rc<int>) {}
 

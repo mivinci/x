@@ -25,9 +25,9 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/udp.h>
-#include <xpp/operation.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/operation.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
 #include <xpp/task.h>
@@ -111,7 +111,7 @@ protected:
 
   // Dispatch the first poll on this loop. Only the socket can queue the next
   // turn. Observe the wake without running the retry or touching its buffer.
-  JoinHandle<Transfer> start_read() {
+  task::JoinHandle<Transfer> start_read() {
     auto task = Executor::current().spawn([this] { return read_one(socket, byte); });
     loop.run(RunMode::NoWait);
     return task;

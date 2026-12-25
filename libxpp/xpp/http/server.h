@@ -178,17 +178,17 @@ public:
     return rc;
   }
 
-  xHttpServer                           m_server = nullptr;
-  xEventLoop                            m_loop   = nullptr;
-  Vec<char>                             m_host;
-  uint16_t                              m_port            = 0;
-  uint16_t                              m_bound_port      = 0;
-  uint64_t                              m_idle_timeout_ms = 60000;
-  Router                                m_router; ///< all routing + middleware
-  xHttpRouteInfo                        m_route = {};
-  Option<net::TlsConfig>                m_tls;
-  bool                                  m_http3  = false;
-  Arc<ServerLifetime>                   lifetime = Arc<ServerLifetime>::make();
+  xHttpServer            m_server = nullptr;
+  xEventLoop             m_loop   = nullptr;
+  CString                m_host;
+  uint16_t               m_port            = 0;
+  uint16_t               m_bound_port      = 0;
+  uint64_t               m_idle_timeout_ms = 60000;
+  Router                 m_router; ///< all routing + middleware
+  xHttpRouteInfo         m_route = {};
+  Option<net::TlsConfig> m_tls;
+  bool                   m_http3  = false;
+  Arc<ServerLifetime>    lifetime = Arc<ServerLifetime>::make();
 };
 
 /* ── Response writing (handler completed) ──────────────────────────── */
@@ -888,9 +888,9 @@ public:
     xErrno rc;
     if (impl.m_tls) {
       auto listen = impl.m_http3 ? xHttpServerListenHttp3 : xHttpServerListenTls;
-      rc = listen(impl.m_server, impl.m_host.data(), impl.m_port, impl.m_tls.unwrap().raw());
+      rc = listen(impl.m_server, impl.m_host.c_str(), impl.m_port, impl.m_tls.unwrap().raw());
     } else {
-      rc = xHttpServerListen(impl.m_server, impl.m_host.data(), impl.m_port);
+      rc = xHttpServerListen(impl.m_server, impl.m_host.c_str(), impl.m_port);
     }
     if (rc != xErrno_Ok) return xpp::resolve(Result<void>(xpp::err, err_listen()));
     impl.m_bound_port = xHttpServerPort(impl.m_server);
@@ -976,7 +976,7 @@ public:
 
   /** @brief Listen address (default 127.0.0.1:8080). Port 0 = kernel-assigned. */
   ServerBuilder &bind(const char *host, uint16_t port) {
-    m_host = xpp::_::copy_c_string(host);
+    m_host = xpp::_::optional_c_string(host);
     m_port = port;
     return *this;
   }
@@ -1004,7 +1004,7 @@ public:
    * listen — call Server::serve().
    */
   Result<Server> build() {
-    if (m_host.empty())
+    if (!m_host)
       return err(Error(Error::Kind::Io, String::from_utf8("missing listen address").unwrap()));
     if (m_http3) {
       if (!Server::supports_http3())
@@ -1017,7 +1017,7 @@ public:
                 String::from_utf8("HTTP/3 requires a valid TLS certificate and key").unwrap()));
     }
     auto impl               = Own<_::ServerImpl>(new _::ServerImpl());
-    impl->m_host            = m_host;
+    impl->m_host            = m_host.unwrap();
     impl->m_port            = m_port;
     impl->m_idle_timeout_ms = m_idle_timeout_ms;
 
@@ -1033,10 +1033,10 @@ public:
   }
 
 private:
-  Vec<char> m_host            = xpp::_::copy_c_string("127.0.0.1");
-  uint16_t m_port            = 8080;
-  uint64_t m_idle_timeout_ms = 60000;
-  Router   m_router;
+  Option<CString>        m_host            = CString("127.0.0.1");
+  uint16_t               m_port            = 8080;
+  uint64_t               m_idle_timeout_ms = 60000;
+  Router                 m_router;
   Option<net::TlsConfig> m_tls;
   bool                   m_http3 = false;
 };

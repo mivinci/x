@@ -91,7 +91,8 @@ ctest --test-dir build -L xpp-check --output-on-failure
 
   | Type | Condition |
   | --- | --- |
-  | `xpp::String`, `xpp::Vec<T>` | owned values, `GlobalAllocator` and checked elements for `Vec` |
+  | `xpp::String`, `xpp::Vec<T>` | owned values; existing member rule applies and `Vec` checks `GlobalAllocator` and elements |
+  | `xpp::CString`, `xpp::OsString`, `xpp::PathBuf` | owned values; default/copy/move construction and `len`/`empty` only |
   | `std::basic_string`, `std::vector` | standard traits and allocator |
   | `std::atomic<T>` | arithmetic `T` |
   | `xpp::Arc<std::atomic<T>>` | arithmetic `T`, `GlobalAllocator` |
@@ -101,8 +102,15 @@ ctest --test-dir build -L xpp-check --output-on-failure
   | `xpp::task::Scope` | group membership checked on each operation |
   | `xpp::Void` | empty result |
 
-  References, pointers, `Rc`, `Weak`, other `Arc`, lock guards, erased
-  promises, custom allocators and deleters are rejected. Exception objects
+  The existing allowlist for genuine `xpp::String` and `xpp::Vec<T>` methods is
+  unchanged: by name it accepts `len`, `size`, `empty`, `capacity`, `char_len`
+  and `operator[]`. The added `xpp::CString`, `xpp::OsString` and
+  `xpp::PathBuf` accept only `len` and `empty`, plus default/copy/move
+  construction. References, pointers, borrowed `Str`, `CStr`, `OsStr`, `Path`,
+  `Rc`, `Weak`, other `Arc`, lock guards, erased promises, custom allocators and
+  deleters are rejected. Other constructors and all borrowed-view or converting
+  members (`as_str`, `as_c_str`, `as_os_str`, `as_path`, `as_bytes`, `as_native`,
+  `c_str`, `to_*`) are rejected. Exception objects
   can reach the consumer of `join()`, so their fields and special members
   must pass the same checks. A bare rethrow has no verifiable object type.
 - **Calls** to user functions need a definition visible in the same translation

@@ -1,5 +1,5 @@
 // expect: has unverified type xpp::Vec
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 #include <xpp/vec.h>
 
 struct Allocator : xpp::GlobalAllocator {};

@@ -22,7 +22,9 @@ All timeouts use milliseconds. `timeout` runs from submission through queueing, 
 
 `redirect(1)` enables redirects and `redirect(0)` disables them. The builder follows up to ten redirects by default. Use `max_redirects` for a different positive limit. A request header overrides a default of the same name, with case-insensitive matching. On a change of origin the client drops credentials, cookies and any custom Host header.
 
-Use `proxy` for an HTTP, SOCKS5 or SOCKS5h proxy and `no_proxy` for a comma-separated bypass list. The defaults come from the environment. Set `proxy("")` to connect directly. HTTPS through an HTTP proxy uses CONNECT and verifies the origin certificate. Use `tls(ca_path)` to trust a custom CA.
+Use `proxy` for an HTTP, SOCKS5 or SOCKS5h proxy and `no_proxy` for a comma-separated bypass list. The defaults come from the environment. Set `proxy("")` to connect directly. HTTPS through an HTTP proxy uses CONNECT and verifies the origin certificate. Use `tls(ca_path)` to trust a custom CA. `ca_path` accepts `xpp::Path`, `xpp::PathBuf` or a C string.
+
+`tls(Path)` converts the native path for the linked TLS backend at the setter call. Conversion can fail for an interior NUL or a Windows mbedTLS path that cannot round-trip through the process ANSI code page. The builder remembers the error and `build()` returns `http::Error::Kind::Protocol`. Passing a null C string clears the custom CA. See [native strings and paths](../path.md#c-boundary-rules) and [TLS](../net/tls.md#server-credentials).
 
 ## Sharing a client
 
@@ -187,7 +189,7 @@ The client can replay an in-memory `Bytes` body across redirects such as 307 and
 
 ## Error types
 
-Connection, DNS and timeout errors can fail the request before a response is available. A later transfer failure reaches the body reader. See [error.h](../../api/xpp/html/http_2error_8h_source.html) for the full list.
+Connection, DNS and timeout errors can fail the request before a response is available. A later transfer failure reaches the body reader. `Error::Kind` covers connection, DNS, timeout, URL, protocol, body and TLS failures. Inspect it before reading the message or status.
 
 ## Related
 

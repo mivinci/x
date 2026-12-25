@@ -8,9 +8,9 @@ For a large range, [`for_each_concurrent`](combinators.md#bounded-traversal) bou
 
 ## Collect tasks in completion order
 
-Include `<xpp/task/join_set.h>` or `<xpp/task.h>`. Existing code can use `<xpp/join_set.h>` and `xpp::JoinSet<T>` for the same type.
+Include `<xpp/task/join_set.h>` or `<xpp/task.h>`.
 
-A move-only `JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `JoinSet<void>` for completion alone.
+A move-only `xpp::task::JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `xpp::task::JoinSet<void>` for completion alone.
 
 - `spawn(fn, args...)` submits work to the current runtime. `spawn_local(fn, args...)` pins work to the submitting loop. `spawn_on(executor, fn, args...)` selects a loop and `spawn_on(runtime, fn, args...)` selects a runtime. The job owns its arguments.
 - A default-constructed set manages independent jobs. Construct `xpp::task::JoinSet<T> jobs(group)` with a [Scope](structured.md) to include each job in the submitting member's subtree. Each submission checks membership and inherits cancellation, the deadline and the current task-local bindings.
@@ -23,7 +23,7 @@ In this C++11 example the first task waits for a signal, so the second result ar
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/task/join_set.h>
 
 int main() {
@@ -52,7 +52,7 @@ Use one consumer. Polling another `join_next()` while one wait is pending raises
 
 Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. Give tasks ownership of data they may still need. Each job isolates failures within its own subtree. For a set attached to a scope, cancellation reaches the jobs and the [parent join](structured.md#joining-a-subtree) waits for cleanup. To let children run to completion after the body returns, use `group.spawn` directly.
 
-For expected errors, use [`JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
+For expected errors, use [`xpp::task::JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
 
 ## Limit concurrency with a semaphore
 
