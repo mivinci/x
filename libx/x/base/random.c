@@ -12,8 +12,9 @@
 #include <x/base/random.h>
 
 #ifdef _WIN32
-#include <bcrypt.h>
 #include <windows.h>
+/* BCrypt needs the SDK types declared by windows.h. */
+#include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #else
 #include <fcntl.h>
@@ -35,7 +36,8 @@ xErrno xRandomBytes(void *buf, size_t len) {
   if (!BCRYPT_SUCCESS(status)) return xErrno_SysError;
   return xErrno_Ok;
 
-#elif defined(__linux__) && defined(SYS_getrandom)
+#else
+#if defined(__linux__) && defined(SYS_getrandom)
   /* getrandom() — Linux 3.17+ */
   {
     char  *p   = (char *)buf;
@@ -77,4 +79,5 @@ xErrno xRandomBytes(void *buf, size_t len) {
     close(fd);
     return (rem == 0) ? xErrno_Ok : xErrno_SysError;
   }
+#endif
 }

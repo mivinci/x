@@ -11,10 +11,14 @@
 add_subdirectory(xpp)
 
 # Build an example explicitly with --target xpp_<name>.
-foreach(example chat drop file_transfer framed_echo http_batch http_download runtime stream_proxy)
+foreach(example chat drop file_transfer framed_echo http_batch http_download process runtime stream_proxy)
   add_executable(xpp_${example} EXCLUDE_FROM_ALL examples/${example}.cpp)
   target_link_libraries(xpp_${example} PRIVATE xpp)
 endforeach()
+
+if(MINGW)
+  target_link_options(xpp_process PRIVATE -municode)
+endif()
 
 if(X_HTTP3)
   add_executable(xpp_http3 EXCLUDE_FROM_ALL examples/http3.cpp)

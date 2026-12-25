@@ -376,6 +376,13 @@ xPeerConnectionGetState
 xPeerConnectionSetLocalDescription
 xPeerConnectionSetRemoteDescription
 xPrintBacktraceOnCrash
+xProcessClosePipe
+xProcessDestroy
+xProcessPid
+xProcessRead
+xProcessSpawn
+xProcessTerminate
+xProcessWrite
 xQuicConnAccept
 xQuicConnAlpn
 xQuicConnBuffered

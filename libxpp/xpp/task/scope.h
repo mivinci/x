@@ -18,6 +18,10 @@
 
 namespace xpp {
 
+namespace process {
+class Command;
+}
+
 namespace task {
 template <class T> class JoinSet;
 class Scope;
@@ -47,6 +51,23 @@ public:
                      _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...), options);
   }
 
+  /// Stop the service and its descendants once the submitting task's body
+  /// and ordinary children finish. The scope's grace period applies.
+  template <class Func, class... Args>
+  JoinHandle<_::TaskResult<Func, Args...>> spawn_service(Func &&fn, Args &&...args) const {
+    auto options = child(true);
+    return _::submit_current(_::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
+                             options);
+  }
+
+  /// Pin a service to the submitting worker's event loop.
+  template <class Func, class... Args>
+  JoinHandle<_::TaskResult<Func, Args...>> spawn_local_service(Func &&fn, Args &&...args) const {
+    auto options = child(true);
+    return _::submit(_::current_loop(),
+                     _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...), options);
+  }
+
   void cancel() const {
     member()->scope()->request_cancel();
   }
@@ -71,14 +92,16 @@ private:
     throw std::logic_error("caller is not a member of this task scope");
   }
 
-  _::TaskOptions child() const {
+  _::TaskOptions child(bool service = false) const {
     _::TaskOptions options;
-    options.parent = member();
+    options.parent  = member();
+    options.service = service;
     return options;
   }
 
   ArcWeak<_::TaskState> m_group;
-  friend Scope          _::root_scope(const PromiseWaker &);
+  friend class process::Command;
+  friend Scope _::root_scope(const PromiseWaker &);
   template <class Func> friend struct _::ScopeCall;
   template <class T> friend class JoinSet;
 };
