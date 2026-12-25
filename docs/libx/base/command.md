@@ -428,3 +428,78 @@ Calling `xCommandExecutorSubmit()` while a command is running returns `xErrno_Bu
 The executor enters the idle state before invoking `on_done`. The callback may
 submit the next command or destroy the executor. Copy any captured output you
 need first. Reusing or destroying the executor releases the previous buffers.
+
+## Direct child processes
+
+Use `<x/base/process.h>` to manage a child on the current event loop and choose how to buffer its streams. The POSIX backend shares its per-child exit watcher with the command executor. It leaves unrelated children and the application's `SIGCHLD` handler alone.
+
+Enter the owning loop before calling `xProcessSpawn()` and use the handle on that loop's thread. Supply both callbacks. The function borrows the configuration until it returns, sets the handle to `NULL` on failure and sets `errno` for `xErrno_SysError`. On success, `xProcessPid()` identifies the direct child.
+
+- `program` supplies the executable and `argv[0]`. `args` is a NULL-terminated list of additional arguments. Use native bytes on POSIX and UTF-16 on Windows.
+- `cwd` selects the working directory. A NULL `env` inherits the environment. A NULL-terminated array of `NAME=value` entries replaces it, or overrides matching names if `extend_env` is set.
+- Each stream defaults to `xProcessStdio_Null`. Use `xProcessStdio_Inherit` for a parent stream or `xProcessStdio_Piped` for explicit I/O. A missing inherited stream uses the null device.
+
+`xProcessWrite()` writes stdin. `xProcessRead()` reads stdout or stderr. Advance by the returned count, which may be short. Buffers are borrowed only during the call. `xErrno_Again` arms one readiness notification for that pipe. Retry at the same offset in `on_ready`. A successful nonempty read request returning zero bytes means EOF. Use `xProcessClosePipe()` to release a pipe or send EOF on stdin.
+
+`on_exit` reports the direct child's exit once, after spawn returns. Check `status->error` for a collection error, then `signal` for a POSIX signal or `code` for the exit code. At exit the backend closes stdin, stops readiness notifications and makes the remaining output available as a finite snapshot. Drain it in `on_exit` even if a descendant still holds a writer.
+
+`xProcessTerminate(process, 0)` sends SIGTERM to the POSIX process group or requests a Windows console break when available. A nonzero force argument sends SIGKILL or terminates the Windows job. Keep driving the loop until exit. Either callback may call `xProcessDestroy()`. Destroying a live process suppresses callbacks and synchronously terminates and reaps it. Release the handle before destroying the loop.
+
+### Read stdout on POSIX
+
+```c
+#include <stdio.h>
+
+#include <x/base/event.h>
+#include <x/base/process.h>
+
+struct Run {
+  xEventLoop loop;
+  int failed;
+};
+
+static void drain(xProcess child, xProcessPipe pipe, void *arg) {
+  struct Run *run = arg;
+  char bytes[4096];
+  for (;;) {
+    size_t n;
+    xErrno rc = xProcessRead(child, pipe, bytes, sizeof(bytes), &n);
+    if (rc == xErrno_Again) return;
+    if (rc != xErrno_Ok || fwrite(bytes, 1, n, stdout) != n) {
+      run->failed = 1;
+      xProcessClosePipe(child, pipe);
+      return;
+    }
+    if (!n) return;
+  }
+}
+
+static void exited(xProcess child, const xProcessStatus *status, void *arg) {
+  struct Run *run = arg;
+  if (!run->failed) drain(child, xProcessPipe_Stdout, run);
+  if (status->error || status->signal || status->code) run->failed = 1;
+  xProcessDestroy(child);
+  xEventLoopStop(run->loop);
+}
+
+int main(void) {
+  struct Run run = {xEventLoopCreate(), 0};
+  if (!run.loop) return 1;
+  xEventLoopEnter(run.loop);
+  const char *args[] = {"%s\n", "hello", NULL};
+  xProcessConf conf = {0};
+  conf.program = "printf";
+  conf.args = args;
+  conf.out = xProcessStdio_Piped;
+  xProcess child;
+  if (xProcessSpawn(&conf, drain, exited, &run, &child) == xErrno_Ok) {
+    drain(child, xProcessPipe_Stdout, &run);
+    xEventLoopRun(run.loop, X_RUN_DEFAULT);
+  } else {
+    run.failed = 1;
+  }
+  xEventLoopLeave();
+  xEventLoopDestroy(run.loop);
+  return run.failed;
+}
+```

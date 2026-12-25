@@ -38,6 +38,43 @@ The body can return a value while a child is still running. If a failure, cancel
 
 `handle.detach()` discards a handle while preserving the lifetime chosen at submission. Use `xpp::task::JoinSet<T> jobs(group)` for completion-order results with per-job failure isolation and the group's cancellation and cleanup guarantees.
 
+## Companion services
+
+Use `group.spawn_service(fn, args...)` for work that should run alongside its parent, such as a heartbeat or a temporary server. `group.spawn_local_service` pins the service to the submitting loop. Both return the same `JoinHandle<T>` as ordinary tasks.
+
+A service belongs to the task that submitted it. When that task's body and all its ordinary child subtrees finish, the runtime stops every remaining direct service and its descendants. A nested service can therefore stop while a sibling of its parent continues running. The parent publishes its result after all services and their cleanup finish.
+
+With a positive grace period, services first receive a cooperative stop. At the end of grace the runtime aborts any that are still running. Zero grace requests an immediate abort, which can skip a queued factory. A scope deadline also applies while services are stopping. An early return from a service leaves ordinary work running. An exception follows the group's usual failure rules.
+
+Signal readiness explicitly when ordinary work depends on startup. Here the body waits for the service to start, then returns 42. The service observes cancellation and records its cleanup before `block_on` returns.
+
+```cpp
+#include <atomic>
+#include <cassert>
+#include <utility>
+
+#include <xpp/arc.h>
+#include <xpp/task.h>
+
+int main() {
+    xpp::Runtime runtime(2);
+    auto stopped = xpp::Arc<std::atomic<bool>>::make(false);
+    int result = runtime.block_on([stopped] {
+        return xpp::task::scope([stopped](xpp::task::Scope group) {
+            auto ready = xpp::async<void>();
+            group.spawn_service([stopped](xpp::PromiseResolver<void> notify) {
+                notify.resolve();
+                return xpp::task::cancelled().then([stopped] { *stopped = true; });
+            }, std::move(ready.second)).detach();
+            return ready.first.then([] { return 42; });
+        }, 1000);
+    });
+    assert(result == 42 && stopped->load());
+}
+```
+
+Joining a long-running service in the body keeps the body pending. Wait for a readiness signal and let the scope stop the service, or call `cancel()` before joining. [Child processes](../process.md#companion-processes) follow the same rules.
+
 ## Cancellation
 
 - `group.cancel()` and `group.abort()` signal every member. `group.is_cancelled()` reads the group signal. Use a child handle to stop only its subtree.

@@ -16,21 +16,19 @@
 /* Windows implementation is in command_windows.c */
 #else /* POSIX implementation */
 
-#ifdef X_HAS_KQUEUE
-#include "event_private.h"
-#elif defined(__linux__)
-#include <sys/syscall.h>
-#endif
-
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <x/base/process_private.h>
 #include <x/base/string.h>
 
 #ifdef X_HAS_PTY
@@ -117,9 +115,7 @@ struct xCommandExecutor_ {
   int child_exited;
 
   /* The owning loop watches this child independently of all other loops. */
-  xEventSource exit_src;
-  int          exit_fd;
-  xTimer       exit_timer;
+  xChildWatch watch;
 };
 
 /* ───────────────────── Forward declarations ───────────────────── */
@@ -129,8 +125,7 @@ static void on_stderr_readable(int fd, xEventMask mask, void *arg);
 #ifdef X_HAS_PTY
 static void on_pty_readable(int fd, xEventMask mask, void *arg);
 #endif
-static xErrno watch_child(struct xCommandExecutor_ *exec);
-static void   stop_watching_child(struct xCommandExecutor_ *exec);
+static void on_child_exit(void *arg, const xProcessStatus *status);
 static void on_timeout(void *arg);
 static void on_cancel_grace(void *arg);
 static void cmd_check_completion(struct xCommandExecutor_ *exec);
@@ -152,8 +147,8 @@ static xErrno submit_pipe(struct xCommandExecutor_ *exec, const xCommandConf *co
  */
 static int pipe_cloexec_nonblock(int fds[2]) {
 #if defined(__linux__) && defined(__NR_pipe2)
+  /* Prefer atomic flags and fall back to fcntl when pipe2 fails. */
   if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) return 0;
-  /* Fall through to manual approach on pipe2 failure */
 #endif
 
   if (pipe(fds) != 0) return -1;
@@ -199,7 +194,6 @@ xCommandExecutor xCommandExecutorCreate(xEventLoop loop) {
 
   exec->loop           = loop;
   exec->child_pid      = -1;
-  exec->exit_fd        = -1;
   exec->stdout_pipe[0] = -1;
   exec->stdout_pipe[1] = -1;
   exec->stderr_pipe[0] = -1;
@@ -326,7 +320,9 @@ xErrno xCommandExecutorSubmit(xCommandExecutor exec_, const xCommandConf *conf,
   }
   free((void *)exec_argv);
 
-  if (err == xErrno_Ok) err = watch_child(exec);
+  if (err == xErrno_Ok &&
+      xChildWatchStart(&exec->watch, exec->child_pid, on_child_exit, exec) != xErrno_Ok)
+    err = xErrno_SysError;
   if (err == xErrno_Ok && conf->timeout_ms > 0) {
     exec->timeout_timer = xTimerStart(on_timeout, exec, NULL, conf->timeout_ms, 0);
     if (!exec->timeout_timer) err = xErrno_SysError;
@@ -753,36 +749,11 @@ static void on_cancel_grace(void *arg) {
 
 /* ───────────────────── Child exit ───────────────────── */
 
-static void stop_watching_child(struct xCommandExecutor_ *exec) {
-  if (exec->exit_src) {
-    xEventDel(exec->exit_src);
-    exec->exit_src = NULL;
-  }
-  if (exec->exit_fd >= 0) {
-    close(exec->exit_fd);
-    exec->exit_fd = -1;
-  }
-  if (exec->exit_timer) {
-    xTimerStop(exec->exit_timer);
-    exec->exit_timer = NULL;
-  }
-}
-
-static void collect_child(struct xCommandExecutor_ *exec, int options) {
-  int   status;
-  pid_t pid;
-  do {
-    pid = waitpid(exec->child_pid, &status, options);
-  } while (pid < 0 && errno == EINTR);
-  if (pid == 0) return;
-  stop_watching_child(exec);
-  if (pid == exec->child_pid) {
-    if (WIFEXITED(status))
-      exec->result.exit_code = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status))
-      exec->result.signaled = WTERMSIG(status);
-  }
-  exec->child_exited = 1;
+static void on_child_exit(void *arg, const xProcessStatus *status) {
+  struct xCommandExecutor_ *exec = arg;
+  exec->result.exit_code         = status->code;
+  exec->result.signaled          = status->signal;
+  exec->child_exited             = 1;
 #ifdef X_HAS_PTY
   if (exec->input_mode == xCommandInput_Pty && !exec->stdout_eof) {
     on_pty_readable(exec->pty_master_fd, xEvent_Read, exec);
@@ -790,43 +761,6 @@ static void collect_child(struct xCommandExecutor_ *exec, int options) {
   }
 #endif
   cmd_check_completion(exec);
-}
-
-#if defined(X_HAS_KQUEUE) || defined(SYS_pidfd_open)
-static void on_child_exit(int fd, xEventMask mask, void *arg) {
-  (void)fd;
-  (void)mask;
-  /* NOTE_EXIT and a readable pidfd both report a terminated child. */
-  collect_child(arg, 0);
-}
-#endif
-
-static void check_child_exit(void *arg) {
-  collect_child(arg, WNOHANG);
-}
-
-static xErrno watch_child(struct xCommandExecutor_ *exec) {
-  /* A process-wide SIGCHLD handler cannot route simultaneous completions
-   * to independent loops. Keep a per-child watch even with no output fds. */
-#ifdef X_HAS_KQUEUE
-  exec->exit_src = kq_watch_child(exec->loop, exec->child_pid, on_child_exit, exec);
-#elif defined(SYS_pidfd_open)
-  int fd = (int)syscall(SYS_pidfd_open, exec->child_pid, 0);
-  if (fd >= 0) {
-    exec->exit_src = xEventAdd(fd, xEvent_Read, on_child_exit, exec);
-    if (exec->exit_src)
-      exec->exit_fd = fd;
-    else
-      close(fd);
-  }
-#endif
-  if (exec->exit_src) return xErrno_Ok;
-
-  /* Registration can race a fast exit. Check on the very next turn and
-   * keep polling on systems without child notifications. Even the first
-   * completion must run after Submit returns. */
-  exec->exit_timer = xTimerStart(check_child_exit, exec, NULL, 0, 10);
-  return exec->exit_timer ? xErrno_Ok : xErrno_SysError;
 }
 
 /* ───────────────────── Completion check ───────────────────── */
@@ -874,7 +808,7 @@ static void cmd_fire_done(struct xCommandExecutor_ *exec) {
 /* ───────────────────── Cleanup ───────────────────── */
 
 static void cmd_cleanup(struct xCommandExecutor_ *exec) {
-  stop_watching_child(exec);
+  xChildWatchStop(&exec->watch);
   /* Cancel any pending timers */
   if (exec->timeout_timer) {
     xTimerStop(exec->timeout_timer);

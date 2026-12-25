@@ -44,6 +44,7 @@ if(XPP_BUILD_TESTS)
     io/take_test.cpp
     io/utils_test.cpp
     p2p/coroutine_test.cpp
+    process/coroutine_test.cpp
     promise/coroutine_test.cpp
     sse/coroutine_test.cpp
     sync/broadcast_test.cpp
@@ -94,6 +95,10 @@ if(XPP_BUILD_TESTS)
       target_compile_options(${target_name} PRIVATE -fcoroutines)
     endif()
   endforeach()
+  if(MINGW)
+    # The command test launches itself and checks the child's native argv.
+    target_link_options(process_command_test PRIVATE -municode)
+  endif()
 endif()
 
 # ── Benchmarks ────────────────────────────────────────────────────────

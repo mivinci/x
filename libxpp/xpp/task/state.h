@@ -51,6 +51,7 @@ struct TaskOptions {
   bool       lazy_root  = false;
   bool       isolated   = false;
   bool       scope      = false;
+  bool       service    = false;
   uint64_t   timeout_ms = UINT64_MAX;
   uint64_t   grace_ms   = 0;
 };
@@ -129,7 +130,7 @@ public:
       : m_waker(waker),
         m_tree(options.parent ? options.parent->m_tree : Arc<TaskTree>::make(options.clock)),
         m_boundary(!options.parent || options.scope || options.isolated),
-        m_grace(options.grace_ms) {
+        m_service(options.service), m_grace(options.grace_ms) {
     xListInit(&m_children);
 #if XPP_FIBER
     xListInit(&m_fibers);
@@ -400,7 +401,12 @@ private:
     if (auto *parent = m_parent.as_deref()) {
       sys::_::Lock lock(m_tree->gate);
       if (!parent->m_accepting) return false;
-      xListAddTail(&parent->m_children, this);
+      if (m_service) {
+        parent->m_services_pending = true;
+        xListAddHead(&parent->m_children, this);
+      } else {
+        xListAddTail(&parent->m_children, this);
+      }
     }
     // Give a pinned producer a bounded head start even if it is submitting
     // independent work. Scheduling locality is separate from cancellation.
@@ -455,6 +461,27 @@ private:
     return now ? 0 : m_abort_at;
   }
 
+  // The parent has closed admission and only direct service branches remain.
+  // Cancel each whole branch, including work started by the service itself.
+  void mark_services_locked(Request level, Notices &notices) {
+    for (auto *it = m_children.next; it != &m_children; it = it->next)
+      static_cast<TaskState *>(it)->mark_locked(level, notices);
+  }
+
+  void expire_services(uint64_t deadline = 0) {
+    Notices      notices;
+    sys::_::Lock lock(m_tree->gate);
+    m_service_timer = nullptr;
+    if (m_settled || m_request == Abort) return;
+    if (deadline && m_tree->clock.now() < deadline) {
+      lock.unlock();
+      return arm(deadline, true);
+    }
+    mark_services_locked(Abort, notices);
+    lock.unlock();
+    notices.send();
+  }
+
   void expire(bool fired) {
     Notices  notices;
     uint64_t due = 0;
@@ -479,14 +506,18 @@ private:
   // A scope owns its timer on the loop it was started on. A child may
   // report failure on another worker, so changing the timer is a loop job.
   struct Alarm : ReadyTask {
-    Alarm(TaskRef task, uint64_t deadline) : task(std::move(task)), deadline(deadline) {
+    Alarm(TaskRef task, uint64_t deadline, bool services)
+        : task(std::move(task)), deadline(deadline), services(services) {
       dispatch = &start;
     }
     static void start(ReadyTask *entry, bool closing) {
       Own<Alarm> alarm(static_cast<Alarm *>(entry));
       auto      &task = *alarm->task;
       if (closing) {
-        task.request_abort();
+        if (alarm->services)
+          task.expire_services();
+        else
+          task.request_abort();
         return;
       }
       sys::_::Lock lock(task.m_tree->gate);
@@ -500,24 +531,32 @@ private:
                                                 delta / 1000000 + (delta % 1000000 != 0), 0);
       if (!timer) {
         lock.unlock();
-        task.alarm_failed();
+        if (alarm->services)
+          task.expire_services();
+        else
+          task.alarm_failed();
         return;
       }
+      auto &slot = alarm->services ? task.m_service_timer : task.m_timer;
       alarm.release();
-      xTimer old   = task.m_timer;
-      task.m_timer = timer;
+      xTimer old = slot;
+      slot       = timer;
       lock.unlock();
       if (old) xTimerStop(old);
     }
     static void fire(void *arg) {
       Own<Alarm> alarm(static_cast<Alarm *>(arg));
-      alarm->task->expire(true);
+      if (alarm->services)
+        alarm->task->expire_services(alarm->deadline);
+      else
+        alarm->task->expire(true);
     }
     static void cancel(void *arg) {
       delete static_cast<Alarm *>(arg);
     }
     TaskRef  task;
     uint64_t deadline;
+    bool     services;
   };
 
   void alarm_failed() {
@@ -532,12 +571,25 @@ private:
     notices.send();
   }
 
-  void arm(uint64_t due) {
-    auto *owner = m_waker.state()->loop.as_deref();
+  void arm(uint64_t due, bool services = false) {
+    // A migrating parent borrows the pinned scope's reactor. Take a strong
+    // reference before the last service can unlink this parent from the tree.
+    Option<LoopRef> scope_loop;
+    auto           *owner = m_waker.state()->loop.as_deref();
+    if (services) {
+      sys::_::Lock lock(m_tree->gate);
+      if (m_settled || m_request == Abort) return;
+      scope_loop = m_scope->m_waker.state()->loop;
+      owner      = scope_loop.as_deref();
+    }
+    if (!owner && services) return expire_services();
     XPP_ASSERT(owner, "a scope timer needs an owning loop");
-    auto *alarm = new (std::nothrow) Alarm(ref(), due);
+    auto *alarm = new (std::nothrow) Alarm(ref(), due, services);
     if (!alarm) {
-      alarm_failed();
+      if (services)
+        expire_services();
+      else
+        alarm_failed();
     } else if (owner->is_current_loop()) {
       Alarm::start(alarm, false);
     } else if (!owner->enqueue(alarm)) {
@@ -555,8 +607,24 @@ private:
         task.m_body_done = true;
         finish_body      = false;
       }
-      if (task.m_settled || !task.m_body_done || task.m_cleanup || !xListEmpty(&task.m_children))
+      if (task.m_settled || !task.m_body_done) return;
+      if (!xListEmpty(&task.m_children)) {
+        // Ordinary children go at the tail, services at the head. The last
+        // ordinary subtree to leave starts one grace period for all services.
+        if (!task.m_services_pending || task.m_request == Abort ||
+            !static_cast<TaskState *>(task.m_children.prev)->m_service)
+          return;
+        task.m_services_pending = false;
+        auto    grace           = task.m_scope->m_grace;
+        auto    due             = grace ? deadline_after(task.m_tree->clock.now(), grace) : 0;
+        Notices notices;
+        task.mark_services_locked(grace ? Cancel : Abort, notices);
+        lock.unlock();
+        notices.send();
+        if (due && due != UINT64_MAX) task.arm(due, true);
         return;
+      }
+      if (task.m_cleanup) return;
       if (!task.m_failure && task.m_deadline_owner == &task &&
           task.m_tree->clock.now() >= task.m_deadline)
         task.m_expired = true;
@@ -578,8 +646,10 @@ private:
       bool expired   = task.m_expired;
       bool cancelled = task.m_cancelled;
       auto timer     = task.m_timer;
+      auto services  = task.m_service_timer;
       lock.unlock();
       if (timer) xTimerStop(timer);
+      if (services) xTimerStop(services);
       if (expired)
         error = std::make_exception_ptr(ScopeExpired());
       else if (!error && cancelled)
@@ -612,6 +682,8 @@ private:
   void (*m_discard_result)(void *)              = nullptr;
 
   bool m_boundary;
+  bool m_service;
+  bool m_services_pending  = false;
   bool m_accepting         = true;
   bool m_body_done         = false;
   bool m_settled           = false;
@@ -622,17 +694,18 @@ private:
   TaskState         *m_deadline_owner = nullptr;
   bool               m_polled         = false;
   bool               m_expired        = false;
-  size_t             m_cleanup        = 0;
   Request            m_request        = None;
+  size_t             m_cleanup        = 0;
   TaskState         *m_next           = nullptr;
   Option<TaskRef>    m_notice;
   std::exception_ptr m_error;
   std::exception_ptr m_failure;
 
   uint64_t m_grace;
-  uint64_t m_deadline = UINT64_MAX;
-  uint64_t m_abort_at = UINT64_MAX;
-  xTimer   m_timer    = nullptr;
+  uint64_t m_deadline      = UINT64_MAX;
+  uint64_t m_abort_at      = UINT64_MAX;
+  xTimer   m_timer         = nullptr;
+  xTimer   m_service_timer = nullptr;
 };
 
 inline bool RuntimeEntry::admit(Option<RuntimeRef> runtime, TaskState *state,

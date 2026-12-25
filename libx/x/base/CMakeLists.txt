@@ -4,10 +4,10 @@ file(GLOB_RECURSE XBASE_SOURCES "*.c")
 # ── Exclude POSIX-only sources on Windows ──
 if(WIN32)
   list(FILTER XBASE_SOURCES EXCLUDE REGEX
-    "event_epoll\\.c$|event_kqueue\\.c$|event_poll\\.c$|fiber\\.c$")
+    "event_epoll\\.c$|event_kqueue\\.c$|event_poll\\.c$|fiber\\.c$|process_posix\\.c$")
 else()
   list(FILTER XBASE_SOURCES EXCLUDE REGEX
-    "fiber_win\\.c$")
+    "fiber_win\\.c$|process_windows\\.c$")
 endif()
 
 # On Windows, always build as static library to simplify linking with tests
@@ -22,7 +22,27 @@ set_target_properties(xbase PROPERTIES FOLDER "libx")
 
 if(WIN32)
   target_compile_definitions(xbase PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS)
-  target_link_libraries(xbase PRIVATE kernel32 ws2_32)
+  target_link_libraries(xbase PRIVATE kernel32 ws2_32 bcrypt)
+elseif(NOT APPLE)
+  # Spawn extensions vary by libc, including across Linux distributions.
+  include(CheckSymbolExists)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+  check_symbol_exists(posix_spawn_file_actions_addchdir "spawn.h" X_HAS_SPAWN_CHDIR)
+  if(X_HAS_SPAWN_CHDIR)
+    target_compile_definitions(xbase PRIVATE X_HAS_SPAWN_CHDIR)
+  else()
+    check_symbol_exists(posix_spawn_file_actions_addchdir_np "spawn.h" X_HAS_SPAWN_CHDIR_NP)
+    if(X_HAS_SPAWN_CHDIR_NP)
+      target_compile_definitions(xbase PRIVATE X_HAS_SPAWN_CHDIR_NP)
+    endif()
+  endif()
+  check_symbol_exists(posix_spawn_file_actions_addclosefrom_np "spawn.h" X_HAS_SPAWN_CLOSEFROM_NP)
+  if(X_HAS_SPAWN_CLOSEFROM_NP)
+    target_compile_definitions(xbase PRIVATE X_HAS_SPAWN_CLOSEFROM_NP)
+  endif()
+  cmake_pop_check_state()
 endif()
 
 # ── Event backend detection (kqueue → epoll → poll fallback) ──

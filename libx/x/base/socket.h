@@ -9,8 +9,17 @@
 #ifndef XBASE_SOCKET_H
 #define XBASE_SOCKET_H
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#if defined(_MSC_VER) && !defined(_SSIZE_T_DEFINED)
+#define _SSIZE_T_DEFINED
+typedef SSIZE_T ssize_t;
+#endif
+#else
 #include <sys/socket.h> /* struct sockaddr, socklen_t, sendto, recvfrom */
 #include <sys/types.h>
+#endif
 
 #include <x/base/base.h>
 #include <x/base/error.h>
