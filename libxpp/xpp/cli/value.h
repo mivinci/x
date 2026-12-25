@@ -8,34 +8,20 @@
 #define XPP_CLI_VALUE_H
 
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/c_string.h>
+#include <xpp/os_string.h>
+#include <xpp/path.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
 namespace xpp {
 namespace cli {
-
-/** An owned, NUL-terminated argv value, including non-UTF-8 path bytes. */
-class OsString {
-public:
-  OsString() = default;
-  explicit OsString(const char *text) : m_bytes(xpp::_::copy_c_string(text)) {}
-
-  const char *c_str() const noexcept {
-    return m_bytes.empty() ? "" : m_bytes.data();
-  }
-
-  size_t len() const noexcept {
-    return m_bytes.empty() ? 0 : m_bytes.len() - 1;
-  }
-
-private:
-  Vec<char> m_bytes;
-};
 
 /**
  * Specialize Value<T> to parse a single word. The input is borrowed for
@@ -78,9 +64,40 @@ template <> struct Value<String> {
   }
 };
 
-template <> struct Value<OsString> {
-  static bool read(const char *text, OsString &out) {
-    out = OsString(text);
+template <> struct Value<CString> {
+  static bool read(const char *text, CString &out) {
+    out = CString(text);
+    return true;
+  }
+};
+
+template <> struct Value<xpp::OsString> {
+  static bool read(const char *text, xpp::OsString &out) {
+#ifdef _WIN32
+    // The byte cursor uses WTF-8 so that even isolated surrogates from wmain
+    // round-trip. Value<String> continues to require strict UTF-8.
+    const auto  *bytes = reinterpret_cast<const uint8_t *>(text);
+    const size_t len   = std::strlen(text);
+    if (xpp::_::validate_utf8(bytes, len, true) != SIZE_MAX) return false;
+    Vec<OsChar> units(len);
+    for (size_t pos = 0; pos < len;) {
+      size_t consumed;
+      xpp::_::push_wide(units, xpp::_::decode_one(bytes + pos, &consumed));
+      pos += consumed;
+    }
+    out = xpp::OsString(std::move(units));
+#else
+    out = xpp::OsString(text);
+#endif
+    return true;
+  }
+};
+
+template <> struct Value<xpp::PathBuf> {
+  static bool read(const char *text, xpp::PathBuf &out) {
+    xpp::OsString native;
+    if (!Value<xpp::OsString>::read(text, native)) return false;
+    out = xpp::PathBuf(std::move(native));
     return true;
   }
 };

@@ -2,7 +2,7 @@
 #include <cstdint>
 
 #include <xpp/arc.h>
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 xpp::sys::Mutex<int> counter(0);
 

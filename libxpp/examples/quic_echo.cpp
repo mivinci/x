@@ -16,7 +16,8 @@
 
 #include <xpp/cli.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/path.h>
+#include <xpp/promise.h>
 #include <xpp/quic.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
@@ -25,9 +26,9 @@
 namespace {
 
 struct ClientArgs : xpp::cli::Parser<ClientArgs> {
-  xpp::cli::OsString ca;
-  uint16_t           port = 0;
-  xpp::cli::OsString text;
+  xpp::PathBuf ca;
+  uint16_t     port = 0;
+  xpp::CString text;
 
   static void cli(Command &cmd) {
     cmd.arg("CA", &ClientArgs::ca).positional().help("PEM certificate to trust");
@@ -57,7 +58,7 @@ xpp::Promise<void> handle(const xpp::quic::Result<xpp::quic::Connection> &peer) 
   return peer->incoming_bi().for_each_concurrent(16, echo);
 }
 
-xpp::Promise<int> serve(const char *cert, const char *key, uint16_t port) {
+xpp::Promise<int> serve(const xpp::PathBuf &cert, const xpp::PathBuf &key, uint16_t port) {
   auto stop = xpp::Rc<example::Shutdown>::make();
   if (!stop->install()) return xpp::resolve(example::fail("Cannot register shutdown signals"));
   auto tls    = xpp::net::TlsConfig::server(cert, key).with_alpn(protocols());
@@ -71,15 +72,15 @@ xpp::Promise<int> serve(const char *cert, const char *key, uint16_t port) {
 
 // Keep both read buffers and the stream alive until the peer's FIN.
 struct Exchange {
-  Exchange(xpp::quic::BiStream stream, const char *text) : stream(std::move(stream)), text(text) {
-    reply.resize(std::strlen(text), 0);
+  Exchange(xpp::quic::BiStream stream, xpp::CString text)
+      : stream(std::move(stream)), text(std::move(text)) {
+    reply.resize(this->text.len(), 0);
   }
 
   xpp::Promise<int> operator()() {
     auto sending =
-      xpp::io::write_all(stream, text, reply.len()).then([this](xpp::io::Result<void> result) {
-        return result && stream.finish();
-      });
+      xpp::io::write_all(stream, text.as_bytes().data(), reply.len())
+        .then([this](xpp::io::Result<void> result) { return result && stream.finish(); });
     auto reading   = xpp::io::read_exact(stream, reply.data(), reply.len());
     using Transfer = std::tuple<bool, xpp::io::Result<void>>;
     return xpp::timeout(10000, xpp::all(std::move(sending), std::move(reading)))
@@ -94,7 +95,7 @@ struct Exchange {
     return xpp::timeout(3000, stream.read(&extra, 1))
       .then([this](xpp::Option<xpp::io::Result<size_t>> eof) {
         if (!eof || !eof.unwrap() || *eof.unwrap() ||
-            (!reply.empty() && std::memcmp(reply.data(), text, reply.len())))
+            (!reply.empty() && std::memcmp(reply.data(), text.as_bytes().data(), reply.len())))
           return example::fail("Expected the original message followed by FIN");
         if (!reply.empty()) std::fwrite(reply.data(), 1, reply.len(), stdout);
         std::putchar('\n');
@@ -103,12 +104,12 @@ struct Exchange {
   }
 
   xpp::quic::BiStream stream;
-  const char         *text;
+  xpp::CString        text;
   xpp::Vec<uint8_t>   reply;
   char                extra = 0;
 };
 
-xpp::Promise<int> request(const char *ca, uint16_t port, const char *text) {
+xpp::Promise<int> request(const xpp::PathBuf &ca, uint16_t port, const xpp::CString &text) {
   auto tls    = xpp::net::TlsConfig::client().with_ca(ca).with_alpn(protocols());
   auto client = xpp::quic::Endpoint::client("127.0.0.1", 0, tls);
   if (!client) return xpp::resolve(example::fail(xstrerror(client.unwrap_err().status)));
@@ -142,9 +143,9 @@ int main(int argc, char **argv) {
   return xpp::match(
     *args,
     [&runtime](const example::TlsServerArgs &server) {
-      return runtime.block_on(serve, server.cert.c_str(), server.key.c_str(), server.port);
+      return runtime.block_on(serve, server.cert, server.key, server.port);
     },
     [&runtime](const ClientArgs &client) {
-      return runtime.block_on(request, client.ca.c_str(), client.port, client.text.c_str());
+      return runtime.block_on(request, client.ca, client.port, client.text);
     });
 }

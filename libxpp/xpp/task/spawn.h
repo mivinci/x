@@ -18,7 +18,6 @@
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
-#include <xpp/promise/combinators.h>
 #include <xpp/promise/context.h>
 #include <xpp/promise/waker.h>
 #include <xpp/task/join.h>
@@ -106,8 +105,8 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     return task.as_deref();
   }
 
-  JoinHandle<T> handle(Arc<JoinState<T>> state) const {
-    return JoinHandle<T>(std::move(state), task, waker);
+  task::JoinHandle<T> handle(Arc<JoinState<T>> state) const {
+    return task::JoinHandle<T>(std::move(state), task, waker);
   }
 
   bool admit(Option<RuntimeRef> runtime) {
@@ -324,7 +323,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 // Build the handle before publishing a runnable. Another worker may finish
 // and delete the driver before the scheduling call returns.
 template <class T>
-JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions options = {}) {
+task::JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope;
@@ -337,8 +336,8 @@ JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions option
 }
 
 template <class T>
-JoinHandle<T> submit_shared(const RuntimeRef &runtime, Promise<T> promise,
-                            const TaskOptions &options = {}) {
+task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Promise<T> promise,
+                                  const TaskOptions &options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
   using Driver = SpawnState<T, JoinOutput<T>>;
@@ -357,7 +356,7 @@ inline const LoopRef &current_loop() {
 }
 
 template <class T>
-JoinHandle<T> submit_current(Promise<T> promise, const TaskOptions &options = {}) {
+task::JoinHandle<T> submit_current(Promise<T> promise, const TaskOptions &options = {}) {
   const auto &loop    = current_loop();
   auto        runtime = loop->runtime();
   if (loop->shared()) return submit_shared(runtime.take(), std::move(promise), options);

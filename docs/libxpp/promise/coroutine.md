@@ -40,7 +40,7 @@ The outer `.await()` drives the loop from the synchronous entry point. Inside `c
 ```cpp
 #include <cassert>
 #include <xpp/bytes.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 xpp::Promise<int> fetch_both() {
     auto [status, body] = co_await xpp::all(

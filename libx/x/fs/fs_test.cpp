@@ -15,7 +15,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #define XFS_CLOSE(fd) close(fd)
-#define XFS_FD(file)  xFsFileFd(file)
 #define XFS_UNLINK(p) unlink(p)
 #define XFS_RMDIR(p)  rmdir(p)
 #define XFS_TMPDIR    "/tmp"
@@ -24,7 +23,6 @@
 #include <io.h>
 #include <sys/stat.h>
 #define XFS_CLOSE(fd) _close(fd)
-#define XFS_FD(file)  static_cast<int>(reinterpret_cast<intptr_t>(file))
 #define XFS_UNLINK(p) _unlink(p)
 #define XFS_RMDIR(p)  _rmdir(p)
 #define XFS_TMPDIR    "."
@@ -61,7 +59,7 @@ TEST_F(FsTest, OpenCloseAsync) {
   r.cb     = [](xFsReq *r) {
     EXPECT_EQ(r->result, xErrno_Ok);
     EXPECT_NE(r->out_file, nullptr);
-    XFS_CLOSE(XFS_FD(r->out_file));
+    XFS_CLOSE(xFsFileFd(r->out_file));
     XFS_UNLINK(XFS_TMPDIR "/__xfs_test_open.tmp");
     xEventLoopStop(xEventLoopCurrent());
   };
@@ -161,7 +159,7 @@ TEST_F(FsTest, OpenCloseSync) {
   r.mode   = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
   ASSERT_NE(r.out_file, nullptr);
-  XFS_CLOSE(XFS_FD(r.out_file));
+  XFS_CLOSE(xFsFileFd(r.out_file));
   XFS_UNLINK(XFS_TMPDIR "/__xfs_test_sync.tmp");
 }
 
@@ -198,7 +196,7 @@ TEST_F(FsTest, WriteRead) {
   r.cb     = [](xFsReq *r) {
     EXPECT_EQ(r->result, xErrno_Ok);
     EXPECT_EQ(memcmp(r->buf, "hello async fs!", r->retval), 0);
-    XFS_CLOSE((int)(intptr_t)r->file);
+    XFS_CLOSE(xFsFileFd(r->file));
     XFS_UNLINK(XFS_TMPDIR "/__xfs_test_rw.tmp");
     xEventLoopStop(xEventLoopCurrent());
   };
@@ -240,7 +238,7 @@ TEST_F(FsTest, UnlinkFile) {
   r.flags  = O_CREAT | O_RDWR;
   r.mode   = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
-  XFS_CLOSE(XFS_FD(r.out_file));
+  XFS_CLOSE(xFsFileFd(r.out_file));
 
   r.op = xFsOpUnlink;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
@@ -252,7 +250,6 @@ TEST_F(FsTest, NullReqReturnsInvalidArg) {
   EXPECT_EQ(xFsReqSubmit(nullptr), xErrno_InvalidArg);
 }
 
-#ifndef _WIN32
 TEST_F(FsTest, FileDescriptorZeroIsDistinctFromAbsentHandle) {
   EXPECT_EQ(xFsFileFd(nullptr), -1);
   EXPECT_EQ(xFsFileFromFd(-1), nullptr);
@@ -260,6 +257,63 @@ TEST_F(FsTest, FileDescriptorZeroIsDistinctFromAbsentHandle) {
   EXPECT_EQ(xFsFileFd(xFsFileFromFd(0)), 0);
   EXPECT_EQ(xFsFileFd(xFsFileFromFd(123)), 123);
 }
+
+#ifdef _WIN32
+TEST_F(FsTest, WidePathRelativeRoundTrip) {
+  wchar_t     source[] = L".\\__xfs_test_wide_\u00e4.tmp";
+  wchar_t     target[] = L".\\__xfs_test_wide_\u00f6.tmp";
+  const char *msg      = "hello wide fs!";
+  char        buf[32]  = {0};
+
+  xFsReq r    = {};
+  r.op        = xFsOpOpen;
+  r.wide_path = source;
+  r.flags     = O_CREAT | O_RDWR | O_TRUNC;
+  r.mode      = 0644;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  EXPECT_EQ(r.result, xErrno_Ok);
+  ASSERT_NE(r.out_file, nullptr);
+  xFile file = r.out_file;
+
+  r        = {};
+  r.op     = xFsOpWrite;
+  r.file   = file;
+  r.buf    = const_cast<char *>(msg);
+  r.len    = strlen(msg);
+  r.offset = 4;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  EXPECT_EQ(r.retval, static_cast<ssize_t>(strlen(msg)));
+
+  r        = {};
+  r.op     = xFsOpRead;
+  r.file   = file;
+  r.buf    = buf;
+  r.len    = sizeof(buf);
+  r.offset = 4;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  ASSERT_EQ(r.retval, static_cast<ssize_t>(strlen(msg)));
+  EXPECT_EQ(memcmp(buf, msg, r.retval), 0);
+
+  r           = {};
+  r.op        = xFsOpRename;
+  r.wide_path = source;
+  r.buf       = target;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  EXPECT_EQ(r.result, xErrno_Ok);
+
+  r      = {};
+  r.op   = xFsOpClose;
+  r.file = file;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  EXPECT_EQ(r.result, xErrno_Ok);
+
+  r           = {};
+  r.op        = xFsOpUnlink;
+  r.wide_path = target;
+  ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
+  EXPECT_EQ(r.result, xErrno_Ok);
+}
+#endif
 
 TEST_F(FsTest, WorkerErrnoIsDeliveredAndClearedOnReuse) {
   xFsReq req = {};
@@ -277,7 +331,6 @@ TEST_F(FsTest, WorkerErrnoIsDeliveredAndClearedOnReuse) {
   ASSERT_EQ(xFsReqSubmit(&req), xErrno_Ok);
   EXPECT_EQ(req.os_error, 0);
 }
-#endif
 
 TEST_F(FsTest, OpenNonexistent) {
   xFsReq r = {};
@@ -325,7 +378,7 @@ TEST_F(FsTest, RmdirNonEmptyDirFails) {
   r.flags = O_CREAT | O_RDWR;
   r.mode  = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
-  XFS_CLOSE(XFS_FD(r.out_file));
+  XFS_CLOSE(xFsFileFd(r.out_file));
 
   /* Rmdir should fail — directory not empty */
   r      = {};
@@ -361,7 +414,7 @@ TEST_F(FsTest, RmdirOnFileFails) {
   r.flags = O_CREAT | O_RDWR;
   r.mode  = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
-  XFS_CLOSE(XFS_FD(r.out_file));
+  XFS_CLOSE(xFsFileFd(r.out_file));
 
   /* Rmdir on a file should fail */
   r      = {};

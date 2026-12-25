@@ -1,6 +1,6 @@
 #include <xpp/task.h>
 
-void submit(xpp::Runtime &runtime, xpp::task::Scope group, xpp::JoinSet<int> &jobs) {
+void submit(xpp::Runtime &runtime, xpp::task::Scope group, xpp::task::JoinSet<int> &jobs) {
   int n = 0;
   // expect-error: borrowed capture in a migratable task
   runtime.block_on([&n] { ++n; });

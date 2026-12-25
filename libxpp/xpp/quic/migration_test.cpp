@@ -19,8 +19,8 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
-#include <xpp/operation.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/operation.h>
 #include <xpp/quic.h>
 #include <xpp/runtime.h>
 #include <xpp/sys/internal.h>

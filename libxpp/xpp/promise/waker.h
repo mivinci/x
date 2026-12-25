@@ -28,6 +28,11 @@
 
 namespace xpp {
 
+namespace task {
+template <class T> class JoinHandle;
+template <class T> class JoinSet;
+} // namespace task
+
 class PromiseContext; // forward — friend declaration
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -262,8 +267,8 @@ private:
   template <class T, class Output> friend struct _::SpawnState;
   friend class _::TaskState;
   friend struct _::WaitRelay;
-  template <class T> friend class JoinHandle;
-  template <class T> friend class JoinSet;
+  template <class T> friend class task::JoinHandle;
+  template <class T> friend class task::JoinSet;
 
   friend class PromiseContext;
   friend class AtomicPromiseWaker;
@@ -330,9 +335,9 @@ inline void PromiseWaker::wake() const {
  * without a mutex. Modeled after Tokio's AtomicWaker.
  *
  * State transitions:
- *   WAITING (00) ──CAS──→ REGISTERING (01)    register acquires
- *   WAITING (00) ──fetch_or──→ WAKING (10)    wake acquires
- *   REGISTERING | WAKING (11)                 race: registerer self-wakes
+ *   kWaiting (00) ──CAS──→ kRegistering (01)    register acquires
+ *   kWaiting (00) ──fetch_or──→ kWaking (10)    wake acquires
+ *   kRegistering | kWaking (11)                 race: registerer self-wakes
  */
 class AtomicPromiseWaker {
 public:
@@ -350,22 +355,22 @@ public:
    * lost wakes.
    */
   void register_by_ref(const PromiseWaker &w) {
-    uint8_t expected = WAITING;
-    if (m_state.compare_exchange_strong(expected, REGISTERING, std::memory_order_acquire,
+    uint8_t expected = kWaiting;
+    if (m_state.compare_exchange_strong(expected, kRegistering, std::memory_order_acquire,
                                         std::memory_order_relaxed)) {
       m_waker           = w;
-      uint8_t expected2 = REGISTERING;
-      if (!m_state.compare_exchange_strong(expected2, WAITING, std::memory_order_acq_rel,
+      uint8_t expected2 = kRegistering;
+      if (!m_state.compare_exchange_strong(expected2, kWaiting, std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
-        // A wake() raced with us (state is REGISTERING|WAKING) and left
+        // A wake() raced with us (state is kRegistering|kWaking) and left
         // delivery to the registerer. Take the waker out *before*
-        // releasing the cell (as tokio does): once the state is WAITING
+        // releasing the cell (as tokio does): once the state is kWaiting
         // again, a second wake() may take m_waker concurrently.
         Option<PromiseWaker> taken = m_waker.take();
-        m_state.store(WAITING, std::memory_order_release);
+        m_state.store(kWaiting, std::memory_order_release);
         if (taken.is_some()) taken.unwrap().wake();
       }
-    } else if (expected == WAKING) {
+    } else if (expected == kWaking) {
       w.wake();
     }
   }
@@ -381,10 +386,10 @@ public:
    * released, so a re-registration from inside wake() is safe.
    */
   void wake() {
-    uint8_t prev = m_state.fetch_or(WAKING, std::memory_order_acq_rel);
-    if (prev == WAITING) {
+    uint8_t prev = m_state.fetch_or(kWaking, std::memory_order_acq_rel);
+    if (prev == kWaiting) {
       Option<PromiseWaker> taken = m_waker.take();
-      m_state.store(WAITING, std::memory_order_release);
+      m_state.store(kWaiting, std::memory_order_release);
       if (taken.is_some()) taken.unwrap().wake();
     }
   }
@@ -401,22 +406,22 @@ public:
    * as usual — a spurious re-poll of a node that already succeeded).
    */
   Option<PromiseWaker> take_waker() {
-    uint8_t expected = WAITING;
-    if (!m_state.compare_exchange_strong(expected, REGISTERING, std::memory_order_acquire,
+    uint8_t expected = kWaiting;
+    if (!m_state.compare_exchange_strong(expected, kRegistering, std::memory_order_acquire,
                                          std::memory_order_relaxed)) {
-      return none; // WAKING in flight (REGISTERING impossible: single poller)
+      return none; // kWaking in flight (kRegistering impossible: single poller)
     }
     Option<PromiseWaker> w = m_waker.take();
-    m_state.store(WAITING, std::memory_order_release);
+    m_state.store(kWaiting, std::memory_order_release);
     return w;
   }
 
 private:
-  static constexpr uint8_t WAITING     = 0;
-  static constexpr uint8_t REGISTERING = 1;
-  static constexpr uint8_t WAKING      = 2;
+  static constexpr uint8_t kWaiting     = 0;
+  static constexpr uint8_t kRegistering = 1;
+  static constexpr uint8_t kWaking      = 2;
 
-  std::atomic<uint8_t> m_state{WAITING};
+  std::atomic<uint8_t> m_state{kWaiting};
   Option<PromiseWaker> m_waker;
 };
 

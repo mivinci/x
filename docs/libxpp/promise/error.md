@@ -104,7 +104,8 @@ The coroutine awaiter saves an exception from polling and rethrows it in `await_
 ```cpp
 #include <cassert>
 #include <utility>
-#include <xpp/promise/utils.h>
+
+#include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
 

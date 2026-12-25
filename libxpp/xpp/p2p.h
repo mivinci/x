@@ -56,8 +56,9 @@ public:
     return ok;
   }
   Result<void> set_remote_description(const String &sdp) const {
-    if (has_nul(sdp)) return err(Error::InvalidDescription);
-    return set_remote_description(xpp::_::copy_c_string(sdp).data());
+    auto text = CString::from_string(sdp);
+    if (!text) return err(Error::InvalidDescription);
+    return set_remote_description(text->c_str());
   }
 
   Result<void> add_ice_candidate(const char *candidate) const {
@@ -68,8 +69,9 @@ public:
     return ok;
   }
   Result<void> add_ice_candidate(const String &candidate) const {
-    if (has_nul(candidate)) return err(Error::InvalidCandidate);
-    return add_ice_candidate(xpp::_::copy_c_string(candidate).data());
+    auto text = CString::from_string(candidate);
+    if (!text) return err(Error::InvalidCandidate);
+    return add_ice_candidate(text->c_str());
   }
 
   Stream<Result<String>> local_candidates() const {
@@ -108,8 +110,9 @@ public:
   }
   Promise<Result<DataChannel>> open_channel(const String         &label,
                                             const ChannelOptions &options = {}) const {
-    if (has_nul(label)) return xpp::resolve(Result<DataChannel>(err, Error::InvalidArgument));
-    return open_channel(xpp::_::copy_c_string(label).data(), options);
+    auto text = CString::from_string(label);
+    if (!text) return xpp::resolve(Result<DataChannel>(err, Error::InvalidArgument));
+    return open_channel(text->c_str(), options);
   }
 
   Stream<Result<DataChannel>> incoming_channels() const {
@@ -146,9 +149,6 @@ private:
   }
   void check_handle() const {
     if (!m_peer) throw std::logic_error("PeerConnection was moved");
-  }
-  static bool has_nul(const String &text) {
-    return text.len() && std::memchr(text.as_bytes().data(), 0, text.len());
   }
   template <size_t N> static bool copy_text(char (&dst)[N], const char *src) {
     if (!src) return false;

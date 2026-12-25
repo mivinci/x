@@ -1,5 +1,5 @@
 // expect: indirect use of a migratable entry
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 void leaf() {}
 

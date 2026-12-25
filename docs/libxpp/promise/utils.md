@@ -2,7 +2,7 @@
 
 [← Promise](./)
 
-`xpp::try_next(items, fn)` returns a single-use callable. Invoke it with `()` to start the first attempt. Each call to `fn(item)` returns a `Promise<Result<T, E>>`. The first `Ok` completes the operation. If every attempt returns `Err`, the last error becomes the result. An exception stops the sequence and propagates to the caller.
+Include `<xpp/promise.h>` for `xpp::try_next(items, fn)`. It returns a single-use callable. Invoke it with `()` to start the first attempt. Each call to `fn(item)` returns a `Promise<Result<T, E>>`. The first `Ok` completes the operation. If every attempt returns `Err`, the last error becomes the result. An exception stops the sequence and propagates to the caller.
 
 The input needs `size()` and indexing. Calling the operation with an empty sequence throws `std::invalid_argument` before invoking `fn`. Check for an empty sequence first if your application has a specific error for that case.
 
@@ -14,7 +14,7 @@ The first candidate returns an error after a timer fires. The second succeeds, s
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise/utils.h>
+#include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
 

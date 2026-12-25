@@ -20,9 +20,9 @@
 /** File handle (returned by xFsOpOpen). */
 XDEF_HANDLE(xFile);
 
-#ifndef _WIN32
 /* Keep the existing representation of positive POSIX descriptors. Reserve
- * one non-descriptor value for fd 0 so NULL remains an absent handle. */
+ * one non-descriptor value for fd 0 so NULL remains an absent handle. The
+ * Windows backend uses the same encoding for CRT descriptors. */
 XCAPI_INLINE(xFile) xFsFileFromFd(int fd) {
   if (fd < 0) return NULL;
   intptr_t value = fd == 0 ? INTPTR_MIN : fd;
@@ -43,7 +43,6 @@ XCAPI_INLINE(int) xFsFileFd(xFile file) {
   return value == INTPTR_MIN ? 0 : (int)value;
 #endif
 }
-#endif
 
 /** Filesystem operation type. */
 XDEF_ENUM(xFsOp){
@@ -79,13 +78,18 @@ struct xFsReq {
   xErrno  result;
   ssize_t retval;
   bool    done;     /* streaming: true = last chunk */
-  int     os_error; /* POSIX errno captured by the worker, zero when unavailable */
+  int     os_error; /* POSIX errno or Windows-mapped errno, zero when unavailable */
   xFsStat stat;
   xFile   out_file; /* xFsOpOpen result */
 
   /* Internal */
   void *_work;
   void *_private;
+#ifdef _WIN32
+  /* Zero-initialize Windows requests. path takes precedence over wide_path;
+   * xFsOpRename requires buf in the same encoding. */
+  const wchar_t *wide_path;
+#endif
 };
 
 /* ───────────────────── API ───────────────────── */
@@ -103,9 +107,11 @@ struct xFsReq {
  *   Unlink: path, cb
  *   Rename: path (old), buf (new path), cb
  *
- * On POSIX, use xFsFileFromFd and xFsFileFd to convert descriptors.
+ * Use xFsFileFromFd and xFsFileFd to convert descriptors.
+ * On Windows, a request with path == NULL and wide_path != NULL uses the
+ * wide path; xFsOpRename then takes its target from buf as a wchar_t *.
  * Check result before using out_file.
- * On a system error os_error contains the worker's errno on POSIX.
+ * On a system error os_error contains the worker's errno.
  *
  * Read/write complete once with @p done=true. All callbacks run on
  * the event loop thread. A failed submission schedules no callback.

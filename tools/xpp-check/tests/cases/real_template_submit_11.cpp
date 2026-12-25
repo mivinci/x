@@ -1,5 +1,5 @@
 // expect: borrowed capture
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 template <class R> void submit_to(R &runtime) {
   int count = 0;

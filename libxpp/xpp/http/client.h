@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -31,8 +32,10 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
+#include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
@@ -286,31 +289,31 @@ public:
 
   /** @brief Default `User-Agent` header for all requests. */
   ClientBuilder &user_agent(String ua) {
-    m_user_agent = ua.empty() ? Vec<char>() : xpp::_::copy_c_string(ua);
+    m_user_agent.set(ua);
     return *this;
   }
   ClientBuilder &user_agent(const char *ua) {
-    if (ua) m_user_agent = *ua ? xpp::_::copy_c_string(ua) : Vec<char>();
+    if (ua) m_user_agent.set(ua);
     return *this;
   }
 
   /** @brief Proxy URL (e.g. "http://host:port", "socks5://host:port"). */
   ClientBuilder &proxy(String url) {
-    m_proxy = xpp::_::copy_c_string(url);
+    m_proxy.set(url);
     return *this;
   }
   ClientBuilder &proxy(const char *url) {
-    if (url) m_proxy = xpp::_::copy_c_string(url);
+    if (url) m_proxy.set(url);
     return *this;
   }
 
   /** @brief Comma-separated host patterns that bypass the proxy. */
   ClientBuilder &no_proxy(String hosts) {
-    m_no_proxy = xpp::_::copy_c_string(hosts);
+    m_no_proxy.set(hosts);
     return *this;
   }
   ClientBuilder &no_proxy(const char *hosts) {
-    if (hosts) m_no_proxy = xpp::_::copy_c_string(hosts);
+    if (hosts) m_no_proxy.set(hosts);
     return *this;
   }
 
@@ -355,7 +358,22 @@ public:
 
   /** @brief CA cert file path for TLS verification. */
   ClientBuilder &tls(String ca_path) {
-    m_tls_ca = ca_path.empty() ? Vec<char>() : xpp::_::copy_c_string(ca_path);
+    m_tls_ca.set(ca_path);
+    return *this;
+  }
+  /** @brief CA cert file path for TLS verification (narrow C string). */
+  ClientBuilder &tls(const char *ca_path) {
+    m_tls_ca.set(ca_path);
+    return *this;
+  }
+  /** @brief CA cert file path for TLS verification (nullptr clears it). */
+  ClientBuilder &tls(std::nullptr_t) {
+    m_tls_ca.set(static_cast<const char *>(nullptr));
+    return *this;
+  }
+  /** @brief CA cert file path for TLS verification (native path bytes). */
+  ClientBuilder &tls(Path ca_path) {
+    m_tls_ca.set(ca_path);
     return *this;
   }
 
@@ -389,17 +407,18 @@ public:
 
   /// Build an independent client. The first submission opens its local pool.
   http::Result<Client> build() const {
-    if (m_invalid_header || !valid_option(m_user_agent))
+    if (m_invalid_header || !m_user_agent.valid())
       return err(
         Error(Error::Kind::Protocol, String::from_utf8("invalid default header").unwrap()));
-    if (!valid_option(m_proxy) || !valid_option(m_no_proxy) || !valid_option(m_tls_ca))
+    if (!m_proxy.valid() || !m_no_proxy.valid() || m_tls_ca.invalid)
       return err(Error(Error::Kind::Protocol, String::from_utf8("invalid client option").unwrap()));
-    auto state              = Arc<_::ClientState>::make();
-    state->headers          = m_default_headers;
-    state->user_agent       = m_user_agent;
-    state->proxy            = m_proxy;
-    state->no_proxy         = m_no_proxy;
-    state->ca               = m_tls_ca;
+    auto state     = Arc<_::ClientState>::make();
+    state->headers = m_default_headers;
+    if (m_user_agent.value && !m_user_agent.value.unwrap().empty())
+      state->user_agent = m_user_agent.value;
+    state->proxy    = m_proxy.value;
+    state->no_proxy = m_no_proxy.value;
+    if (m_tls_ca.value && !m_tls_ca.value.unwrap().empty()) state->ca = m_tls_ca.value;
     state->error_for_status = m_error_for_status;
 
     auto &conf              = state->config;
@@ -413,22 +432,42 @@ public:
     conf.max_connections_per_origin = m_per_origin ? m_per_origin : X_HTTP_DEFAULT_PER_ORIGIN;
     conf.max_concurrent_streams     = m_max_streams;
     conf.idle_timeout_ms            = m_idle_timeout;
-    conf.user_agent                 = state->user_agent.data();
-    conf.proxy                      = state->proxy.data();
-    conf.no_proxy                   = state->no_proxy.data();
+    conf.user_agent                 = xpp::_::c_str(state->user_agent);
+    conf.proxy                      = xpp::_::c_str(state->proxy);
+    conf.no_proxy                   = xpp::_::c_str(state->no_proxy);
     conf.http_version               = m_http_version;
-    if (m_tls_skip_verify || !state->ca.empty()) {
+    if (m_tls_skip_verify || state->ca) {
       state->tls.skip_verify = m_tls_skip_verify;
-      state->tls.ca          = state->ca.data();
+      state->tls.ca          = xpp::_::c_str(state->ca);
       conf.tls               = &state->tls;
     }
     return ok(Client(std::move(state)));
   }
 
 private:
-  static bool valid_option(const Vec<char> &value) {
-    return value.empty() || xHttpValidFieldValue(value.data(), value.len() - 1);
-  }
+  // An unset proxy consults the environment. An explicit empty proxy disables it.
+  // Keep conversion errors until build(), allowing a later setter to replace them.
+  struct TextOption {
+    Option<CString> value;
+    bool            invalid = false;
+
+    void set(const String &text) {
+      value   = CString::from_string(text).ok();
+      invalid = !value;
+    }
+    void set(const char *text) {
+      value   = xpp::_::optional_c_string(text);
+      invalid = false;
+    }
+    void set(Path path) {
+      value   = net::_::cert_path_c_string(path);
+      invalid = !value;
+    }
+    bool valid() const {
+      return !invalid &&
+             (!value || xHttpValidFieldValue(value.unwrap().c_str(), value.unwrap().len()));
+    }
+  };
 
   static long milliseconds(uint64_t ms) {
     return ms > static_cast<uint64_t>(LONG_MAX) ? LONG_MAX : static_cast<long>(ms);
@@ -445,10 +484,10 @@ private:
   bool         m_error_for_status   = true;
   long         m_max_redirects      = 10;
   bool         m_invalid_header     = false;
-  Vec<char>    m_user_agent;
-  Vec<char>    m_proxy;
-  Vec<char>    m_no_proxy;
-  Vec<char>    m_tls_ca;
+  TextOption   m_user_agent;
+  TextOption   m_proxy;
+  TextOption   m_no_proxy;
+  TextOption   m_tls_ca;
   int          m_tls_skip_verify = 0;
   xHttpVersion m_http_version    = xHttpVersion_Default;
   HeaderMap    m_default_headers;

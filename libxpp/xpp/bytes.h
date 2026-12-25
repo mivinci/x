@@ -38,49 +38,6 @@
 
 namespace xpp {
 
-/* ── Internal: safe UTF-8 step for Bytes::to_string_lossy ────────── */
-namespace _ {
-
-/**
- * @brief Try to consume one UTF-8 codepoint starting at @p p (within @p len bytes).
- *
- * @return The number of bytes consumed (1-4) if the sequence is a valid
- *         codepoint; 0 if @p p points at an invalid byte or a truncated
- *         sequence. Caller should emit U+FFFD and advance by 1 on 0.
- *
- * Unlike @ref decode_one, this function does NOT assume valid UTF-8 —
- * it validates before consuming. Used only by Bytes::to_string_lossy.
- */
-inline size_t safe_utf8_step(const uint8_t *p, size_t len) {
-  if (len == 0) return 0;
-  uint8_t b = p[0];
-  if (b < 0x80) return 1;
-  if ((b & 0xE0) == 0xC0) {
-    if (len < 2 || (p[1] & 0xC0) != 0x80) return 0;
-    uint32_t cp = ((b & 0x1F) << 6) | (p[1] & 0x3F);
-    if (cp < 0x80) return 0; // overlong
-    return 2;
-  }
-  if ((b & 0xF0) == 0xE0) {
-    if (len < 3 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
-    uint32_t cp = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-    if (cp < 0x800) return 0;                   // overlong
-    if (0xD800 <= cp && cp <= 0xDFFF) return 0; // surrogate
-    return 3;
-  }
-  if ((b & 0xF8) == 0xF0) {
-    if (len < 4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80)
-      return 0;
-    uint32_t cp = ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-    if (cp < 0x10000) return 0;  // overlong
-    if (cp > 0x10FFFF) return 0; // beyond Unicode
-    return 4;
-  }
-  return 0; // invalid leading byte
-}
-
-} // namespace _
-
 /**
  * @brief Immutable, reference-counted byte block.
  *
@@ -252,37 +209,11 @@ public:
   }
 
   /**
-   * @brief Decode as UTF-8, replacing invalid byte sequences with U+FFFD.
-   *
-   * Always succeeds. Mirrors Rust's String::from_utf8_lossy.
+   * @brief Decode as UTF-8, replacing each invalid byte with U+FFFD.
+   *         Always succeeds; output is valid UTF-8 and is intended for display.
    */
   String to_string_lossy() const {
-    // Fast path: valid UTF-8 → no allocation beyond the String's own buffer.
-    Vec<uint8_t> v = to_vec();
-    if (_::validate_utf8(v.data(), v.len()) == SIZE_MAX) {
-      // Valid — from_utf8_unchecked avoids a second validation pass.
-      return String::from_utf8_unchecked(std::move(v));
-    }
-    // Slow path: walk the buffer, replace invalid sequences with U+FFFD.
-    Vec<uint8_t> out;
-    out.reserve(v.len());
-    const uint8_t *p   = v.data();
-    size_t         len = v.len();
-    for (size_t i = 0; i < len;) {
-      size_t consumed = _::safe_utf8_step(p + i, len - i);
-      if (consumed == 0) {
-        // Invalid leading byte or truncated sequence — emit U+FFFD.
-        out.push(0xEF);
-        out.push(0xBF);
-        out.push(0xBD);
-        i += 1;
-      } else {
-        for (size_t k = 0; k < consumed; ++k)
-          out.push(p[i + k]);
-        i += consumed;
-      }
-    }
-    return String::from_utf8_unchecked(std::move(out));
+    return String::from_utf8_lossy(as_span());
   }
 
   /* ── Iterators (raw pointers) ──────────────────────────────────── */

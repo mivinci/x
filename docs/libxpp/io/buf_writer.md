@@ -224,7 +224,7 @@ next flush writes just `cd`.
 
 ```cpp
 #include <xpp/io/simplex.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 Status retry_flush() {
   using PipeWriter = xpp::io::BufWriter<xpp::io::SimplexWriter>;

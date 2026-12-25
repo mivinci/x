@@ -1,5 +1,5 @@
 // expect: pass
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 #include <xpp/task.h>
 
 // Both stay on the current loop, so only the Runtime submission is checked.

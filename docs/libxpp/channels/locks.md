@@ -28,7 +28,7 @@ Here each task increments the same counter. The main thread drives both tasks wi
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/task/spawn.h>
 
@@ -59,6 +59,7 @@ A guard stored in a coroutine frame survives suspension. End its scope as soon a
 #include <cassert>
 
 #include <xpp/event.h>
+#include <xpp/promise.h>
 #include <xpp/sync/rwlock.h>
 
 xpp::Promise<int> update(xpp::sync::RwLock<int> versions) {

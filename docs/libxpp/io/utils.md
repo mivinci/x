@@ -27,7 +27,7 @@ This complete example transfers four bytes through a pipe that can buffer only t
 #include <xpp/event.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
     xpp::EventLoop loop;

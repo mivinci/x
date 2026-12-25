@@ -98,8 +98,8 @@ TEST(ClientConvenienceTest, UrlOverloadsCompileAndRoundTrip) {
   auto         client = Client::builder().build().unwrap();
 
   auto url     = server.url();
-  auto backing = xpp::_::copy_c_string(url);
-  ASSERT_TRUE(client.get(backing.data()).await().is_ok());
+  auto backing = CString::from_string(url).unwrap();
+  ASSERT_TRUE(client.get(backing.c_str()).await().is_ok());
   ASSERT_TRUE(client.get(url).await().is_ok());
   // post with Body / String / Vec / const char*
   ASSERT_TRUE(client.post(url, Body::from("b")).await().is_ok());
@@ -108,7 +108,7 @@ TEST(ClientConvenienceTest, UrlOverloadsCompileAndRoundTrip) {
   v.push('v');
   ASSERT_TRUE(client.post(url, std::move(v)).await().is_ok());
 #if __cpp_lib_string_view
-  std::string_view sv(backing.data(), url.len());
+  std::string_view sv(backing.c_str(), url.len());
   ASSERT_TRUE(client.get(sv).await().is_ok());
 #endif
 }

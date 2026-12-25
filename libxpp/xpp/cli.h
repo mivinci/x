@@ -8,10 +8,11 @@
 #define XPP_CLI_H
 
 #include <cstddef>
-#include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/cli/command.h>
 #include <xpp/enum.h>
 
@@ -69,7 +70,7 @@ template <class Root, class... Nodes> class Branches {
     static_assert(xpp::_::TypeIndex<0, typename Node::Parsed, typename Nodes::Parsed...>::k_value ==
                     sizeof...(Nodes),
                   "a subcommand result type must be unique");
-    m_keys.push(std::string(name ? name : ""));
+    m_keys.push(CString(name ? name : ""));
     return Branches<Root, Nodes..., Node>(
       std::move(m_keys), std::tuple_cat(std::move(m_children), std::make_tuple(std::move(node))));
   }
@@ -104,6 +105,14 @@ public:
     auto input = xFlagCursorStart(argc, argv);
     return read(input, nullptr, argc > 0 && argv ? argv[0] : nullptr);
   }
+
+#ifdef _WIN32
+  template <class Char>
+  typename std::enable_if<std::is_same<Char, wchar_t>::value, Result<Parsed, Exit>>::type
+  parse(int argc, Char **argv) const {
+    return parse(argc, WideArgs(argc, argv).data());
+  }
+#endif
 
 private:
   Result<Parsed, Exit> read(xFlagCursor &input, Scope *parent, const char *name) const {

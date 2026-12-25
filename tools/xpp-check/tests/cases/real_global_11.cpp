@@ -1,5 +1,5 @@
 // expect: unsynchronized global or thread_local 'hits'
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 int hits = 0;
 

@@ -225,7 +225,7 @@ TEST_F(ServeWorkersTest, DisconnectCancelsRequestChildrenAndDrainWaitsForCleanup
   xpp::_::TaskCleanup cleanup;
   auto                started = xpp::async<void>();
   auto                dropped = xpp::async<void>();
-  auto                child   = xpp::async<JoinHandle<void>>();
+  auto                child   = xpp::async<task::JoinHandle<void>>();
   auto                done =
     start([&] {
       return Router().route("/", [&](Request request) {
@@ -426,7 +426,7 @@ TEST_F(ServeWorkersTest, AbortWaitsForPendingRequestCleanupOnAnotherThread) {
 
 TEST_F(ServeWorkersTest, WebSocketShutdownJoinsChildrenAndWaitsForCleanup) {
   xpp::_::TaskCleanup cleanup;
-  auto                child   = xpp::async<JoinHandle<void>>();
+  auto                child   = xpp::async<task::JoinHandle<void>>();
   auto                parked  = xpp::async<void>();
   auto                session = xpp::async<void>();
   auto                running =

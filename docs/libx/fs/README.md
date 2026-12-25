@@ -2,6 +2,8 @@
 
 `<x/fs/fs.h>` exposes synchronous and asynchronous filesystem operations through `xFsReq`. Initialize the structure to zero, set the operation and its inputs, then submit one request at a time. A callback selects asynchronous execution on the current event loop's worker pool.
 
+`xFsReq` stores paths as `const char *` for compatibility. Its last Windows field is `const wchar_t *wide_path`. Zero-initialize `xFsReq` on every platform, including Windows. When `path` is non-null, the operation uses that narrow path in the process ANSI code page even if `wide_path` is also set. When `path` is null and `wide_path` is non-null, the operation uses the wide path. Unicode filenames should use `wide_path` instead. On Unix the narrow path is the native byte sequence. The C API expects NUL-terminated path buffers and does not validate interior NUL bytes.
+
 ## Submission and ownership
 
 | Call | Result | Who owns the request next |
@@ -19,18 +21,18 @@ A failed submission schedules neither callback. `xErrno_InvalidArg` covers a nul
 
 | `op` | Required inputs | Outputs on success |
 | --- | --- | --- |
-| `xFsOpOpen` | `path`, `flags`, `mode` | `out_file` |
+| `xFsOpOpen` | `path` (or Windows `wide_path`), `flags`, `mode` | `out_file` |
 | `xFsOpClose` | `file` | `retval` |
 | `xFsOpRead` | `file`, writable `buf`, `len`, `offset` | `retval` bytes read, `done = true` |
 | `xFsOpWrite` | `file`, readable `buf`, `len`, `offset` | `retval` bytes written, `done = true` |
-| `xFsOpStat` | `path` | `stat.size`, `stat.mode`, `stat.mtime`, `stat.ctime` |
-| `xFsOpMkdir` | `path`, `mode` | `retval` |
-| `xFsOpUnlink`, `xFsOpRmdir` | `path` | `retval` |
-| `xFsOpRename` | `path` for the original name, `buf` for the new null-terminated path | `retval` |
+| `xFsOpStat` | `path` (or Windows `wide_path`) | `stat.size`, `stat.mode`, `stat.mtime`, `stat.ctime` |
+| `xFsOpMkdir` | `path` (or Windows `wide_path`), `mode` | `retval` |
+| `xFsOpUnlink`, `xFsOpRmdir` | `path` (or Windows `wide_path`) | `retval` |
+| `xFsOpRename` | Use `path` or `wide_path` for the original name and `buf` for the new NUL-terminated name. When the original uses `wide_path`, `buf` is a `const wchar_t *` in the same wide encoding. | `retval` |
 
-`xFile` is an opaque handle. On POSIX use `xFsFileFromFd(fd)` and `xFsFileFd(file)` to convert descriptors, including descriptor zero. A null handle maps to `-1`. These conversions borrow the descriptor. A failed system call records the worker's POSIX `errno` in `os_error`. Each execution clears this field first. Other backends set it to zero.
+`xFile` is an opaque handle. On POSIX use `xFsFileFromFd(fd)` and `xFsFileFd(file)` to convert descriptors, including descriptor zero. On Windows the same pair converts CRT file descriptors. Win32 `HANDLE` values use a different API. A null handle maps to `-1`. These conversions borrow the descriptor without taking ownership. On a failed system call, `os_error` records the worker's `errno` on POSIX or the `errno` value mapped from a Win32 error on Windows. Each execution clears this field first.
 
-Transfers use explicit byte offsets. A single read or write can transfer fewer bytes than requested. The two `xFsStat` time fields hold milliseconds since the Unix epoch. Use `arg` for callback context and leave `_work` and `_private` to the library.
+Transfers use explicit byte offsets. A single read or write can transfer fewer bytes than requested. The two `xFsStat` time fields hold milliseconds since the Unix epoch. Use `arg` for callback context and leave `_work` and `_private` to the library. A path operation with both `path` and `wide_path` null is rejected with `xErrno_InvalidArg`.
 
 ## Asynchronous open and close
 

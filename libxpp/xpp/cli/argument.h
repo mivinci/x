@@ -11,13 +11,14 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <string>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/cli/value.h>
 #include <xpp/option.h>
 #include <xpp/result.h>
+#include <xpp/string.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -31,13 +32,22 @@ enum class Kind {
   Pairs
 };
 
+inline void append_text(String &out, CStr text) {
+  auto utf8 = text.to_str();
+  if (utf8) {
+    out.push_str(utf8.unwrap());
+  } else {
+    out.push_str(String::from_utf8_lossy(text.as_bytes()));
+  }
+}
+
 // A binding lives only during one parse. Its destination is a member of the
 // current argument object, which stays in place until all descendants finish.
 struct Argument {
-  std::string name;
-  std::string help;
-  void       *dest;
-  Kind        kind;
+  CString name; // Matched byte-for-byte against the flag cursor.
+  String  help;
+  void   *dest;
+  Kind    kind;
   bool (*read)(Argument &, const char *);
   uint64_t minimum              = 0;
   size_t   digit_limit          = 0;
@@ -57,8 +67,9 @@ struct Argument {
     return kind == Kind::List || kind == Kind::Pairs;
   }
 
-  std::string label() const {
-    return positional ? name : "--" + name;
+  void append_label(String &out) const {
+    if (!positional) out.push_str("--");
+    append_text(out, name.as_c_str());
   }
 };
 
@@ -190,7 +201,9 @@ public:
     return requirement(true);
   }
   Field help(const char *text) {
-    m_args[m_index].help = text ? text : "";
+    auto &help = m_args[m_index].help;
+    help.clear();
+    if (text) append_text(help, CStr(text));
     return *this;
   }
 

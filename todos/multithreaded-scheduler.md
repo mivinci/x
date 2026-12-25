@@ -136,8 +136,8 @@ macOS arm64、Apple Clang 21、`-O2`，五种路径轮换顺序，每轮每项 4
 现有 [`xpp::yield()`](../libxpp/xpp/promise/core.h) 继续立即完成。新代码用 `xpp::resolve()`
 表达立即就绪，用 `xpp::task::yield_now()` 表达主动让出。首版保留
 [`xpp::spawn`](../libxpp/xpp/task/spawn.h) 的本地执行和 `Promise<T>` 返回值。
-`xpp::task::spawn` 返回可管理取消的 `JoinHandle<T>`。顶层的 `JoinHandle` 和 `JoinSet`
-与 `task` 下的名称指向相同类型。
+`xpp::task::spawn` 返回可管理取消的 `xpp::task::JoinHandle<T>`；
+`xpp::task::JoinSet<T>` 也直接位于同一模块。
 
 | 入口 | 何时选定 worker | 挂起后由谁继续轮询 |
 | --- | --- | --- |

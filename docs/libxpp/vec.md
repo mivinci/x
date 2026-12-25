@@ -151,11 +151,15 @@ Elements in `[0, len)` are live objects with properly constructed `T` values. El
 |---|---|---|
 | `resize(n, fill)` | `void` | Asserts on OOM |
 | `try_resize(n, fill)` | `Result<void, AllocError>` | Grow: construct fill; shrink: truncate |
+| `extend_from_slice(slice)` | `void` | Copy all elements from a borrowed `Span<const T>` and assert on OOM |
+| `try_extend_from_slice(slice)` | `Result<void, AllocError>` | Copy from a borrowed `Span<const T>` and return `Err(AllocError{})` on OOM |
 | `append(other)` | `void` | Moves all elements from `other`, leaves it empty |
 | `try_append(other)` | `Result<void, AllocError>` | Explicit error variant |
 | `split_off(at)` | `Vec` | Moves `[at, len)` into a new Vec, truncates `this` |
 | `swap_remove(i)` | `T` | Replaces `[i]` with last element, returns old `[i]`; O(1) |
 | `retain(pred)` | `void` | Keeps elements where `pred(x)` is true; preserves order |
+
+Both slice extensions copy elements from a `Span<const T>`. They accept a full span or a subspan of live elements from the destination vector itself, even when the call must grow the vector. If the call grows the vector, the old span becomes invalid afterward. Other source spans must stay valid and unchanged during the call. `try_extend_from_slice()` returns `Err(AllocError{})` without changing the vector when the requested length would overflow or allocation fails. `extend_from_slice()` asserts on the same failure.
 
 ### Iteration
 

@@ -4,15 +4,6 @@
  * found in the LICENSE file.
  *
  * fs_win32.c - Async filesystem I/O for Windows (MSVC/MinGW)
- *
- * Uses Win32 APIs (CreateFile / ReadFile / WriteFile / CloseHandle)
- * for open/close/read/write, matching libuv's approach.  OVERLAPPED
- * structs carry the file offset so positional I/O is thread-safe
- * without any global lock.
- *
- * Metadata operations (stat, mkdir, unlink, rename) use CRT or
- * simple Win32 wrappers — they are infrequent and need no offset
- * tracking.
  */
 
 #if defined(_WIN32)
@@ -20,153 +11,336 @@
 #include "fs.h"
 #include "fs_private.h"
 
+#include <direct.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <windows.h>
 
-/* ────── Win32 helpers ──────────────────────────────────────────── */
+/* ───────────────────── Error helpers ───────────────────── */
 
-#define INVALID_FILE_HANDLE ((xFile)(intptr_t) - 1)
-
-static xFile win32_open(const char *path, int oflag, int mode) {
-  DWORD access = 0;
-  DWORD disposition;
-  DWORD attr = FILE_ATTRIBUTE_NORMAL;
-  (void)mode;
-
-  if (oflag & O_WRONLY) access = GENERIC_WRITE;
-  if (oflag & O_RDWR) access = GENERIC_READ | GENERIC_WRITE;
-  if (!access) access = GENERIC_READ; /* O_RDONLY */
-
-  /* Map POSIX open flags to CreateFile disposition */
-  if (oflag & O_CREAT) {
-    disposition = (oflag & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS;
-  } else if (oflag & O_TRUNC) {
-    disposition = TRUNCATE_EXISTING;
-  } else {
-    disposition = OPEN_EXISTING;
+static int win32_to_errno(DWORD error) {
+  switch (error) {
+  case ERROR_FILE_NOT_FOUND:
+  case ERROR_PATH_NOT_FOUND:
+  case ERROR_INVALID_NAME:
+  case ERROR_BAD_PATHNAME:
+    return ENOENT;
+  case ERROR_ACCESS_DENIED:
+  case ERROR_PRIVILEGE_NOT_HELD:
+    return EACCES;
+  case ERROR_INVALID_HANDLE:
+    return EBADF;
+  case ERROR_FILE_EXISTS:
+  case ERROR_ALREADY_EXISTS:
+    return EEXIST;
+  case ERROR_DIR_NOT_EMPTY:
+    return ENOTEMPTY;
+  case ERROR_DIRECTORY:
+    return ENOTDIR;
+  case ERROR_NOT_ENOUGH_MEMORY:
+  case ERROR_OUTOFMEMORY:
+    return ENOMEM;
+  case ERROR_NOT_SUPPORTED:
+    return ENOTSUP;
+  case ERROR_DISK_FULL:
+  case ERROR_HANDLE_DISK_FULL:
+    return ENOSPC;
+  case ERROR_WRITE_PROTECT:
+    return EROFS;
+  case ERROR_FILE_TOO_LARGE:
+    return EFBIG;
+  case ERROR_TOO_MANY_OPEN_FILES:
+    return EMFILE;
+  case ERROR_CANT_RESOLVE_FILENAME:
+    return ELOOP;
+  case ERROR_INVALID_PARAMETER:
+  case ERROR_BAD_ARGUMENTS:
+  case ERROR_SEEK:
+    return EINVAL;
+  default:
+    return EIO;
   }
-
-  HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                         disposition, attr, NULL);
-  return (h != INVALID_HANDLE_VALUE) ? (xFile)h : INVALID_FILE_HANDLE;
 }
 
-static inline HANDLE xfile_to_handle(xFile f) {
-  /* Callers may open files via CRT open() → int fd.
-   * Convert to Win32 HANDLE so ReadFile / WriteFile work. */
-  return (HANDLE)_get_osfhandle((int)(intptr_t)f);
+static int fail_code(xFsReq *r, int error) {
+  r->result   = xErrno_SysError;
+  r->retval   = -1;
+  r->os_error = error ? error : EIO;
+  return -1;
+}
+
+static int fail_errno(xFsReq *r) {
+  return fail_code(r, errno);
+}
+
+static int fail_win32(xFsReq *r, DWORD error) {
+  return fail_code(r, win32_to_errno(error));
+}
+
+static int invalid_arg(xFsReq *r) {
+  r->result   = xErrno_InvalidArg;
+  r->retval   = -1;
+  r->os_error = 0;
+  return -1;
+}
+
+/* ───────────────────── Open / close ───────────────────── */
+
+static int open_file(xFsReq *r, const char *narrow, const wchar_t *wide) {
+  int    access = r->flags & (O_RDONLY | O_WRONLY | O_RDWR);
+  DWORD  desired;
+  DWORD  disposition;
+  DWORD  flags = FILE_ATTRIBUTE_NORMAL;
+  HANDLE handle;
+  int    fd;
+  int    crt_flags;
+
+  if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR) return invalid_arg(r);
+  if (access == O_WRONLY)
+    desired = GENERIC_WRITE;
+  else if (access == O_RDWR)
+    desired = GENERIC_READ | GENERIC_WRITE;
+  else {
+    desired = GENERIC_READ;
+    flags |= FILE_FLAG_BACKUP_SEMANTICS;
+  }
+
+  if ((r->flags & O_CREAT) && (r->flags & O_EXCL))
+    disposition = CREATE_NEW;
+  else if ((r->flags & O_CREAT) && (r->flags & O_TRUNC))
+    disposition = CREATE_ALWAYS;
+  else if (r->flags & O_CREAT)
+    disposition = OPEN_ALWAYS;
+  else if (r->flags & O_TRUNC)
+    disposition = TRUNCATE_EXISTING;
+  else
+    disposition = OPEN_EXISTING;
+
+  /* Keep the original shared-read/write/delete semantics. NULL security
+   * attributes leave the native handle non-inheritable. */
+  if (narrow) {
+    handle = CreateFileA(narrow, desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, disposition, flags, NULL);
+  } else {
+    handle = CreateFileW(wide, desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, disposition, flags, NULL);
+  }
+  if (handle == INVALID_HANDLE_VALUE) return fail_win32(r, GetLastError());
+
+  /* Transfer ownership to the CRT so xFile always carries a CRT descriptor. */
+  crt_flags = (r->flags & (O_RDONLY | O_WRONLY | O_RDWR | O_APPEND)) | O_BINARY;
+  fd        = _open_osfhandle((intptr_t)handle, crt_flags);
+  if (fd < 0) {
+    int error = errno;
+    CloseHandle(handle);
+    return fail_code(r, error);
+  }
+  return fd;
+}
+
+/* ───────────────────── Positional I/O ───────────────────── */
+
+static void transfer(xFsReq *r) {
+  int        fd;
+  intptr_t   raw;
+  HANDLE     handle;
+  OVERLAPPED ov;
+  uint64_t   offset;
+  DWORD      count = 0;
+  BOOL       ok;
+  DWORD      error;
+
+  r->done = true;
+  if (!r->file) {
+    invalid_arg(r);
+    return;
+  }
+  fd = xFsFileFd(r->file);
+  if (fd < 0) {
+    fail_code(r, EBADF);
+    return;
+  }
+  if (r->offset < 0 || (r->buf == NULL && r->len != 0) || r->len > UINT32_MAX ||
+      r->len > (size_t)INTPTR_MAX) {
+    invalid_arg(r);
+    return;
+  }
+
+  raw = _get_osfhandle(fd);
+  if (raw == -1) {
+    fail_code(r, EBADF);
+    return;
+  }
+  handle = (HANDLE)raw;
+  memset(&ov, 0, sizeof(ov));
+  offset        = (uint64_t)r->offset;
+  ov.Offset     = (DWORD)(offset & UINT32_MAX);
+  ov.OffsetHigh = (DWORD)(offset >> 32);
+
+  if (r->op == xFsOpRead) {
+    ok = ReadFile(handle, r->buf, (DWORD)r->len, &count, &ov);
+  } else {
+    ok = WriteFile(handle, r->buf, (DWORD)r->len, &count, &ov);
+  }
+  if (ok) {
+    r->result = xErrno_Ok;
+    r->retval = (ssize_t)count;
+    return;
+  }
+
+  error = GetLastError();
+  if (error == ERROR_HANDLE_EOF) {
+    r->result = xErrno_Ok;
+    r->retval = 0;
+  } else if (error == ERROR_ACCESS_DENIED) {
+    struct _stat64 st;
+    if (r->op == xFsOpRead && _fstat64(fd, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFDIR) {
+      fail_code(r, EISDIR);
+    } else {
+      fail_code(r, EBADF);
+    }
+  } else {
+    fail_win32(r, error);
+  }
+}
+
+/* ───────────────────── Metadata ───────────────────── */
+
+static int fill_stat(xFsReq *r, const struct _stat64 *st) {
+  if (st->st_size < 0 || (sizeof(off_t) < 8 && st->st_size > INT32_MAX)) {
+    return fail_code(r, EOVERFLOW);
+  }
+  r->result     = xErrno_Ok;
+  r->retval     = 0;
+  r->stat.size  = (off_t)st->st_size;
+  r->stat.mode  = st->st_mode;
+  r->stat.mtime = (uint64_t)st->st_mtime * 1000;
+  r->stat.ctime = (uint64_t)st->st_ctime * 1000;
+  return 0;
+}
+
+static void path_operation(xFsReq *r, const char *narrow, const wchar_t *wide) {
+  switch (r->op) {
+  case xFsOpStat: {
+    struct _stat64 st;
+    int            rc = narrow ? _stat64(narrow, &st) : _wstat64(wide, &st);
+    if (rc < 0) {
+      fail_errno(r);
+    } else {
+      fill_stat(r, &st);
+    }
+    break;
+  }
+  case xFsOpMkdir:
+    r->retval = narrow ? _mkdir(narrow) : _wmkdir(wide);
+    if (r->retval < 0)
+      fail_errno(r);
+    else
+      r->result = xErrno_Ok;
+    break;
+  case xFsOpRmdir:
+    r->retval = narrow ? _rmdir(narrow) : _wrmdir(wide);
+    if (r->retval < 0)
+      fail_errno(r);
+    else
+      r->result = xErrno_Ok;
+    break;
+  case xFsOpUnlink:
+    r->retval = narrow ? _unlink(narrow) : _wunlink(wide);
+    if (r->retval < 0)
+      fail_errno(r);
+    else
+      r->result = xErrno_Ok;
+    break;
+  case xFsOpRename: {
+    BOOL ok;
+    if (!r->buf) {
+      invalid_arg(r);
+      break;
+    }
+    if (narrow)
+      ok = MoveFileA(narrow, (const char *)r->buf);
+    else
+      ok = MoveFileW(wide, (const wchar_t *)r->buf);
+    if (!ok)
+      fail_win32(r, GetLastError());
+    else {
+      r->result = xErrno_Ok;
+      r->retval = 0;
+    }
+    break;
+  }
+  default:
+    invalid_arg(r);
+    break;
+  }
 }
 
 /* ───────────────────── Worker ───────────────────── */
 
 void fs_execute(xFsReq *r) {
-  HANDLE h;
-  BOOL   ok;
-  DWORD  n;
+  const char    *narrow = NULL;
+  const wchar_t *wide   = NULL;
+
   r->os_error = 0;
+  r->done     = false;
+  r->retval   = -1;
 
   switch (r->op) {
-  case xFsOpOpen: {
-    xFile f = win32_open(r->path, r->flags, (int)r->mode);
-    if (f == INVALID_FILE_HANDLE) {
-      r->result   = xErrno_SysError;
-      r->out_file = NULL;
-    } else {
-      r->result   = xErrno_Ok;
-      r->out_file = f;
+  case xFsOpOpen:
+    r->out_file = NULL;
+    if (r->path)
+      narrow = r->path;
+    else if (r->wide_path)
+      wide = r->wide_path;
+    else {
+      invalid_arg(r);
+      break;
+    }
+    {
+      int fd = open_file(r, narrow, wide);
+      if (fd >= 0) {
+        r->result   = xErrno_Ok;
+        r->retval   = fd;
+        r->out_file = xFsFileFromFd(fd);
+      }
     }
     break;
-  }
 
   case xFsOpClose:
     r->done = true;
-    if (r->file && r->file != INVALID_FILE_HANDLE) {
-      h         = xfile_to_handle(r->file);
-      r->retval = CloseHandle(h) ? 0 : -1;
-    } else {
+    if (!r->file) {
+      r->result = xErrno_Ok;
       r->retval = 0;
-    }
-    r->result = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
-    break;
-
-  case xFsOpRead: {
-    h = xfile_to_handle(r->file);
-    if (!h || h == INVALID_HANDLE_VALUE) {
-      r->result = xErrno_InvalidArg;
-      r->retval = -1;
-      r->done   = true;
-      break;
-    }
-    OVERLAPPED ov = {0};
-    ov.Offset     = (DWORD)(r->offset & 0xFFFFFFFFu);
-    ov.OffsetHigh = (DWORD)((r->offset >> 32) & 0xFFFFFFFFu);
-    ok            = ReadFile(h, r->buf, (DWORD)r->len, &n, &ov);
-    r->retval     = ok ? (ssize_t)n : -1;
-    r->result     = ok ? xErrno_Ok : xErrno_SysError;
-    r->done       = true;
-    break;
-  }
-
-  case xFsOpWrite: {
-    h = xfile_to_handle(r->file);
-    if (!h || h == INVALID_HANDLE_VALUE) {
-      r->result = xErrno_InvalidArg;
-      r->retval = -1;
-      r->done   = true;
-      break;
-    }
-    OVERLAPPED ov = {0};
-    ov.Offset     = (DWORD)(r->offset & 0xFFFFFFFFu);
-    ov.OffsetHigh = (DWORD)((r->offset >> 32) & 0xFFFFFFFFu);
-    ok            = WriteFile(h, r->buf, (DWORD)r->len, &n, &ov);
-    r->retval     = ok ? (ssize_t)n : -1;
-    r->result     = ok ? xErrno_Ok : xErrno_SysError;
-    r->done       = true;
-    break;
-  }
-
-  case xFsOpStat: {
-    struct _stat64 st;
-    if (_stat64(r->path, &st) < 0) {
-      r->result = xErrno_SysError;
-      r->retval = -1;
     } else {
-      r->result     = xErrno_Ok;
-      r->retval     = 0;
-      r->stat.size  = (uint64_t)st.st_size;
-      r->stat.mode  = st.st_mode;
-      r->stat.mtime = (uint64_t)st.st_mtime * 1000;
-      r->stat.ctime = (uint64_t)st.st_ctime * 1000;
+      r->retval = _close(xFsFileFd(r->file));
+      if (r->retval < 0)
+        fail_errno(r);
+      else
+        r->result = xErrno_Ok;
     }
     break;
-  }
 
-  case xFsOpMkdir:
-    r->retval = _mkdir(r->path);
-    r->result = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
+  case xFsOpRead:
+  case xFsOpWrite:
+    transfer(r);
     break;
-
-  case xFsOpUnlink:
-    r->retval = DeleteFileA(r->path) ? 0 : -1;
-    r->result = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
-    break;
-
-  case xFsOpRename: {
-    const char *npath = (const char *)r->buf;
-    r->retval         = MoveFileA(r->path, npath) ? 0 : -1;
-    r->result         = (r->retval < 0) ? xErrno_SysError : xErrno_Ok;
-    break;
-  }
 
   default:
-    r->result = xErrno_InvalidArg;
-    r->retval = -1;
+    if (r->path)
+      narrow = r->path;
+    else if (r->wide_path)
+      wide = r->wide_path;
+    else {
+      invalid_arg(r);
+      break;
+    }
+    path_operation(r, narrow, wide);
     break;
   }
 }

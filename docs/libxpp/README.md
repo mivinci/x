@@ -165,6 +165,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [Result](result.md) — Success or error (Rust Result)
 - [Option](option.md) — A value or nothing (Rust Option)
 - [String](string.md) — UTF-8 string (Rust String)
+- [Native strings and paths](path.md) — C strings, native OS strings and `Path`/`PathBuf`
 - [Vec](vec.md) — Contiguous growable array (Rust Vec)
 - [Enum](enum.md) — Tagged union and typed dispatch with `xpp::match`
 - [Command-line arguments](cli.md) — Bind options, positional values and subcommands to C++ members

@@ -14,6 +14,7 @@
 
 #include <xpp/http/server.h>
 #include <xpp/net/tls.h>
+#include <xpp/path.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 
@@ -25,7 +26,7 @@ struct Service {
   xpp::Promise<xpp::http::Result<void>> running;
 };
 
-xpp::Promise<int> run(const char *cert, const char *key, uint16_t port) {
+xpp::Promise<int> run(const xpp::PathBuf &cert, const xpp::PathBuf &key, uint16_t port) {
   auto service = xpp::Rc<Service>::make();
   if (!service->stop.install())
     return xpp::resolve(example::fail("cannot register shutdown signals"));
@@ -63,5 +64,5 @@ int main(int argc, char **argv) {
   auto args = example::TlsServerArgs::parse(argc, argv);
   if (!args) return args.unwrap_err().report();
   xpp::Runtime runtime;
-  return runtime.block_on(run, args->cert.c_str(), args->key.c_str(), args->port);
+  return runtime.block_on(run, args->cert, args->key, args->port);
 }

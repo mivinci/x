@@ -2,19 +2,22 @@
 
 ## Introduction
 
-`string.h` provides `xpp::String`, a heap-allocated UTF-8 string backed by `Vec<uint8_t>`. It guarantees valid UTF-8 at the type level — `const String&` means "valid Unicode text", while `Vec<uint8_t>` means "opaque bytes".
+`string.h` provides `xpp::String`, a heap-allocated UTF-8 string backed by `Vec<uint8_t>`, and `xpp::Str`, a borrowed validated view. It guarantees valid UTF-8 at the type level — `const String&` means "valid Unicode text", while `Vec<uint8_t>` means "opaque bytes". `String` and `Str` allow interior NUL bytes as text. Use [`CString` and `CStr`](path.md) only when a C API requires a terminating NUL.
 
 Key differences from `std::string`:
 
 - **Validated UTF-8.** Construction validates; mutation preserves the invariant. `from_utf8()` returns `Result` on invalid input.
+- **Borrowed views.** `as_str()` returns `Str` without copying. `Str::from_utf8()` validates borrowed input.
 - **Code point iteration.** `chars()` yields `char32_t`, decoding multi-byte sequences transparently.
 - **Dual OOM API.** `push()` asserts on OOM; `try_push_str()` returns `Result<void, AllocError>`.
 - **`Option` returns.** `pop()` returns `Option<char32_t>` — no UB on empty strings.
 - **`Vec<uint8_t>` storage.** Shares the same allocator protocol as `Vec<T>`, enabling `split_off()`, `retain()`, `shrink_to_fit()`, and `try_reserve()`.
 
+Use `String` for owned UTF-8 text, `Str` for temporary UTF-8 views, and the [native string/path types](path.md) for C boundaries or operating-system names. `String` deliberately allows interior NULs. Do not treat a `String` as a C string.
+
 ## Design Philosophy
 
-1. **Valid UTF-8.** Use `from_utf8()` for unvalidated input. Both `from_utf8_unchecked()` and `push_str(const char*)` rely on the caller to supply valid UTF-8. `push(char32_t)` checks the Unicode scalar value before encoding it.
+1. **Valid UTF-8.** Use `from_utf8()` for unvalidated input. `from_utf8_unchecked()` relies on the caller to supply valid UTF-8. `push_str(const char*)` validates its input and asserts on invalid UTF-8. Use `from_utf8_lossy()` when display text can discard invalid bytes. `push(char32_t)` checks the Unicode scalar value before encoding it.
 
 2. **Byte storage, code point interface.** Internally `Vec<uint8_t>`, externally `char32_t`. The type system enforces the boundary — `as_bytes()` gives raw bytes, `chars()` gives decoded code points.
 
@@ -33,6 +36,8 @@ classDiagram
         +from_utf8(Vec~uint8_t~) Result~String, Utf8Error~
         +from_utf8(const char*) Result~String, Utf8Error~
         +from_utf8_unchecked(Vec~uint8_t~) String
+        +from_utf8_lossy(Span~const uint8_t~) String
+        +as_str() Str
         +as_bytes() Span~const uint8_t~
         +into_bytes() Vec~uint8_t~
         +len() size_t
@@ -62,6 +67,15 @@ classDiagram
         +operator==(String) bool
         +operator<(String) bool
     }
+    class Str {
+        -Span~const uint8_t~ m_bytes
+        +from_utf8(Span~const uint8_t~) Result~Str, size_t~
+        +as_bytes() Span~const uint8_t~
+        +len() size_t
+        +chars() Chars
+        +substr(size_t, size_t) Str
+        +to_string() String
+    }
     class Chars {
         +operator*() char32_t
         +operator++() Chars&
@@ -90,6 +104,7 @@ classDiagram
 | `String::from_utf8("hello")` | C-string, copies + validates |
 | `String::from_utf8(data, len)` | Buffer, copies + validates |
 | `String::from_utf8_unchecked(bytes)` | No validation — caller guarantees valid UTF-8 |
+| `String::from_utf8_lossy(bytes)` | Replace each invalid byte with U+FFFD |
 | Copy / Move | Default — deep copy or ownership transfer |
 
 ### Views
@@ -97,6 +112,7 @@ classDiagram
 | Method | Returns | Notes |
 |---|---|---|
 | `as_bytes()` | `Span<const uint8_t>` | O(1), no copy |
+| `as_str()` | `Str` | Borrowed validated view that is deleted on a temporary |
 | `into_bytes()` | `Vec<uint8_t>` | Consuming, O(1) move |
 
 ### Length / Capacity
@@ -119,6 +135,10 @@ classDiagram
 | `pop()` | `Option<char32_t>` | Returns `None` if empty |
 | `substr(offset, count)` | `String` | Asserts on CP boundaries |
 | `chars()` | `Chars` | Code point iterator |
+
+A `Str` borrows validated bytes from its source and does not own them. Keep the source alive and unchanged while any `Str` or `Chars` view remains in use. `Str::from_utf8` accepts any borrowed buffer without assuming a terminator. `Str::from_utf8(const char *)` measures a NUL-terminated C string with `strlen`. Moving a `String` transfers its buffer without copying. A view of that buffer still points to the same bytes while the receiving owner stays alive. Destroying or reallocating the buffer invalidates the view. `as_str()` is deleted on rvalue temporaries to catch the most common dangling view.
+
+Strict conversion rejects invalid UTF-8 and reports the first failing byte offset in `Utf8Error::error_pos()` or `Str::from_utf8()`'s error. `from_utf8_lossy()` always produces valid UTF-8 by replacing each invalid byte with one U+FFFD. That output is for display and does not recover the original bytes. Converting text with a NUL byte to `CString` fails at the NUL position and never truncates it. See [C boundary rules](path.md#c-boundary-rules).
 
 ### Mutation
 
@@ -167,34 +187,38 @@ classDiagram
 
 ## Usage Examples
 
-These snippets use `xpp::String` and `xpp::Vec` from `<xpp/string.h>` with `using xpp::String;` and `using xpp::Vec;`. Include `<cassert>` and `<cstdio>` for the checks and output.
+These snippets use `xpp::String`, `xpp::Str`, `xpp::Vec` and `xpp::Option` from `<xpp/string.h>`. Include `<cassert>` and `<cstdio>` for the checks and output.
 
 ### Construction and validation
 
 ```cpp
 // From a C-string — copies and validates
-auto r = String::from_utf8("hello世界");
+auto r = xpp::String::from_utf8("hello世界");
 if (r.is_ok()) {
-    const String &s = r.unwrap();
-    assert(s.len() == 11 && s.char_len() == 7);
+    const xpp::String &s = r.unwrap();
+    assert(s.len() == 13 && s.char_len() == 7);
 }
 
 // From raw bytes — validates, returns error on failure
-Vec<uint8_t> bytes;
+xpp::Vec<uint8_t> bytes;
 bytes.push(0xff);
-auto r2 = String::from_utf8(std::move(bytes));
+auto r2 = xpp::String::from_utf8(std::move(bytes));
 assert(r2.is_err() && r2.unwrap_err().error_pos() == 0);
 
 // Unchecked — caller guarantees validity
-Vec<uint8_t> data;
+xpp::Vec<uint8_t> data;
 data.push('x');
-String s = String::from_utf8_unchecked(std::move(data));
+xpp::String s = xpp::String::from_utf8_unchecked(std::move(data));
+
+// Borrowed UTF-8 view
+auto view = xpp::Str::from_utf8(s.as_bytes());
+assert(view && view.unwrap().len() == 1);
 ```
 
 ### Code point iteration
 
 ```cpp
-String s = String::from_utf8("a你🎉").unwrap();
+xpp::String s = xpp::String::from_utf8("a你🎉").unwrap();
 
 for (char32_t cp : s.chars()) {
     std::printf("U+%04X\n", static_cast<unsigned>(cp));
@@ -206,6 +230,7 @@ auto it = s.chars();
 auto end = it.end();
 while (it != end) {
     char32_t cp = *it;
+    (void)cp;
     ++it;
 }
 ```
@@ -213,7 +238,7 @@ while (it != end) {
 ### Push and pop
 
 ```cpp
-String s;
+xpp::String s;
 s.push('a');
 s.push(0x4F60);  // 你
 s.push(0x1F389); // 🎉
@@ -225,13 +250,13 @@ s.push_str(" world");
 ### Substring and split
 
 ```cpp
-String s = String::from_utf8("你好世界").unwrap();
+xpp::String s = xpp::String::from_utf8("你好世界").unwrap();
 
 // "你好" = first 6 bytes (你=3, 好=3)
-String first_two = s.substr(0, 6);  // "你好"
+xpp::String first_two = s.substr(0, 6);  // "你好"
 
 // Split at character boundary
-String tail = s.split_off(6);
+xpp::String tail = s.split_off(6);
 // s    == "你好"
 // tail == "世界"
 ```
@@ -239,9 +264,9 @@ String tail = s.split_off(6);
 ### Search
 
 ```cpp
-String s = String::from_utf8("hello xpp world").unwrap();
+xpp::String s = xpp::String::from_utf8("hello xpp world").unwrap();
 
-auto pos = s.find(String::from_utf8("xpp").unwrap());
+auto pos = s.find(xpp::String::from_utf8("xpp").unwrap());
 // pos == Some(6)
 
 assert(s.contains("xpp"));
@@ -252,7 +277,7 @@ assert(s.ends_with("world"));
 ### Filter with retain
 
 ```cpp
-String s = String::from_utf8("a1b2c3").unwrap();
+xpp::String s = xpp::String::from_utf8("a1b2c3").unwrap();
 
 // Keep only ASCII letters
 s.retain([](char32_t cp) { return cp >= 'a' && cp <= 'z'; });

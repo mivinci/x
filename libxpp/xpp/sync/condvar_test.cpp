@@ -414,10 +414,10 @@ TEST(CondvarTest, BoundedQueueSurvivesCancellationAcrossWorkers) {
     }
   };
 
-  Runtime               runtime(4);
-  Queue                 queue;
-  Shared                shared(queue);
-  Vec<JoinHandle<void>> writers, readers;
+  Runtime                     runtime(4);
+  Queue                       queue;
+  Shared                      shared(queue);
+  Vec<task::JoinHandle<void>> writers, readers;
   for (int i = 0; i < consumers; ++i)
     readers.push(runtime.spawn([shared] { return shared.consume(); }));
   for (int i = 0; i < producers; ++i) {

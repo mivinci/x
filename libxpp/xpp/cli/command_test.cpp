@@ -74,13 +74,13 @@ template <class T> void schema(const xpp::Result<T, xpp::cli::Exit> &result) {
 }
 
 struct Fetch : xpp::cli::Parser<Fetch> {
-  bool                            verbose = false;
-  uint16_t                        port    = 80;
-  uint64_t                        limit   = 1024;
-  xpp::Option<Mode>               mode;
-  xpp::Vec<uint8_t>               tags;
-  xpp::String                     url;
-  xpp::Option<xpp::cli::OsString> output;
+  bool                      verbose = false;
+  uint16_t                  port    = 80;
+  uint64_t                  limit   = 1024;
+  xpp::Option<Mode>         mode;
+  xpp::Vec<uint8_t>         tags;
+  xpp::String               url;
+  xpp::Option<xpp::CString> output;
 
   static void cli(Command &cmd) {
     auto field = cmd.arg("port", &Fetch::port);
@@ -169,6 +169,36 @@ TEST(CliTest, DiagnosticsPreserveValidTextAroundInvalidBytes) {
   EXPECT_TRUE(result.unwrap_err().message.contains("Usage: 工具\uFFFD"));
 }
 
+TEST(CliTest, PreservesRawNameMatchingAndFormatsOnlyTheDiagnostic) {
+  struct Raw : xpp::cli::Parser<Raw> {
+    bool        flag = false;
+    static void cli(Command &cmd) {
+      cmd.arg("\xff", &Raw::flag).help("show \xff");
+    }
+  };
+  auto result = Input{"--\xff"}.parse<Raw>();
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->flag);
+  usage(Input{"--\xfe=secret"}.parse<Raw>(), 1, "unknown option --\uFFFD\nTry 'app --help'.");
+  auto help = Input{"--help"}.parse<Raw>();
+  ASSERT_FALSE(help);
+  EXPECT_TRUE(help.unwrap_err().message.contains("--\uFFFD  show \uFFFD"));
+  auto cmd = xpp::cli::commands().subcommand<Raw>("\xff");
+  EXPECT_TRUE(Input{"\xff"}.parse(cmd));
+  usage(Input{"\xfe"}.parse(cmd), 1, "unknown command \uFFFD");
+}
+
+TEST(CliTest, ExitAcceptsOwnedTextAndEmbeddedNul) {
+  auto           message = xpp::String::from_utf8("a\0b", 3).unwrap();
+  auto           storage = message.as_bytes().data();
+  xpp::cli::Exit first(xpp::cli::ExitKind::Usage, 1, std::move(message));
+  EXPECT_EQ(first.message.as_bytes().data(), storage);
+  EXPECT_EQ(first.message.len(), 3u);
+  EXPECT_EQ(first.message.as_bytes()[1], 0);
+  xpp::cli::Exit second(xpp::cli::ExitKind::Usage, 1, "invalid value");
+  EXPECT_TRUE(second.message == "invalid value");
+}
+
 TEST(CliTest, ChecksArgvBoundsWithoutRequiringATrailingSentinel) {
   char  app[]  = "fetch";
   char  url[]  = "url";
@@ -181,6 +211,92 @@ TEST(CliTest, ChecksArgvBoundsWithoutRequiringATrailingSentinel) {
   usage(Fetch::parse(2, nullptr), 0, "program name");
   usage(Fetch::parse(1, argv + 2), 0, "program name");
 }
+
+struct NativeArgs : xpp::cli::Parser<NativeArgs> {
+  xpp::OsString name;
+  xpp::CString  tag;
+  static void   cli(Command &cmd) {
+    cmd.arg("name", &NativeArgs::name).short_name('n').required();
+    cmd.arg("tag", &NativeArgs::tag);
+  }
+};
+
+TEST(CliTest, NativeAndCStringFieldsOwnTheirWords) {
+  auto args = Input{"--name=雪", "--tag=\xff"}.parse<NativeArgs>();
+  ASSERT_TRUE(args);
+  EXPECT_EQ(args->name.to_string().unwrap(), "雪");
+  EXPECT_STREQ(args->tag.c_str(), "\xff");
+#ifndef _WIN32
+  auto raw = Input{"-n\xff"}.parse<NativeArgs>();
+  ASSERT_TRUE(raw);
+  EXPECT_FALSE(raw->name.to_string());
+  EXPECT_EQ(raw->name.as_os_str(), xpp::OsStr("\xff"));
+#endif
+}
+
+struct PathArgs : xpp::cli::Parser<PathArgs> {
+  xpp::PathBuf path;
+  static void  cli(Command &cmd) {
+    cmd.arg("PATH", &PathArgs::path).positional();
+  }
+};
+
+TEST(CliTest, PathValuesReuseNativeConversionAndOwnTheWord) {
+  auto unicode = Input{"目录/雪.txt"}.parse<PathArgs>();
+  ASSERT_TRUE(unicode);
+  EXPECT_EQ(unicode->path.to_string_lossy(), "目录/雪.txt");
+#ifdef _WIN32
+  EXPECT_EQ(unicode->path.parent().unwrap().as_os_str().to_string().unwrap(), "目录");
+#else
+  EXPECT_EQ(unicode->path.parent().unwrap().as_os_str(), xpp::OsStr("目录"));
+#endif
+#ifndef _WIN32
+  auto raw = Input{"\xff/../a"}.parse<PathArgs>();
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(raw->path.len(), sizeof("\xff/../a") - 1);
+  EXPECT_EQ(raw->path.as_os_str(), xpp::OsStr("\xff/../a"));
+  auto encoded = raw->path.to_c_string().unwrap();
+  EXPECT_EQ(encoded.as_c_str(), xpp::CStr("\xff/../a"));
+#endif
+}
+
+#ifdef _WIN32
+TEST(CliTest, WideArgumentsPreserveUnpairedSurrogatesAndRejectThemAsText) {
+  wchar_t  app[]  = L"工具";
+  wchar_t  cmd[]  = L"读取";
+  wchar_t  word[] = {L'-', L'-', L'n', L'a', L'm', L'e', L'=', 0xd800, L'雪', 0xdc00, 0};
+  wchar_t *argv[] = {app, cmd, word};
+  auto     tree   = xpp::cli::commands().subcommand<NativeArgs>("读取");
+  auto     args   = tree.parse(3, argv);
+  ASSERT_TRUE(args);
+  EXPECT_EQ(args->name.as_os_str(), xpp::OsStr(word + 7));
+  EXPECT_FALSE(args->name.to_string());
+  wchar_t *plain[] = {app, word};
+  EXPECT_TRUE(NativeArgs::parse(2, plain));
+  plain[1] = word + 7;
+  usage(Fetch::parse(2, plain), 1, "URL");
+  plain[1] = nullptr;
+  usage(NativeArgs::parse(2, plain), 1, "null argument");
+  usage(NativeArgs::parse(0, nullptr), 0, "program name");
+}
+
+TEST(CliTest, WidePathArgumentsPreserveNativeUnits) {
+  wchar_t  app[]  = L"工具";
+  wchar_t  path[] = L"C:\\雪";
+  wchar_t *arg[]  = {app, path, nullptr};
+  auto     args   = PathArgs::parse(2, arg);
+  ASSERT_TRUE(args);
+  EXPECT_EQ(args->path.as_os_str(), xpp::OsStr(L"C:\\雪"));
+
+  wchar_t  raw[]     = {L'C', L':', L'\\', 0xd800, L'a', L'\\', 0xdc00, 0};
+  wchar_t *raw_arg[] = {app, raw, nullptr};
+  auto     raw_args  = PathArgs::parse(2, raw_arg);
+  ASSERT_TRUE(raw_args);
+  EXPECT_EQ(raw_args->path.as_os_str(), xpp::OsStr(raw));
+  EXPECT_FALSE(raw_args->path.to_string());
+  EXPECT_FALSE(raw_args->path.to_c_string());
+}
+#endif
 
 struct Groups {
   bool                                       quiet = false;

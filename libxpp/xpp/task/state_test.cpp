@@ -41,15 +41,15 @@ TEST(TaskTest, AbortDuringReadyPollAndAbortDuringCleanupHaveDifferentResults) {
   EventLoop loop;
   WaitScope wait(loop);
   for (bool abort_in_poll : {false, true}) {
-    _::TaskCleanup   cleanup;
-    JoinHandle<int> *handle = nullptr;
-    auto             job    = task::spawn([&] {
+    _::TaskCleanup         cleanup;
+    task::JoinHandle<int> *handle = nullptr;
+    auto                   job    = task::spawn([&] {
       cleanup.begin();
       if (abort_in_poll) std::thread([&] { handle->abort(); }).join();
       return 43;
     });
-    handle                  = &job;
-    auto result             = job.join().into_operation();
+    handle                        = &job;
+    auto result                   = job.join().into_operation();
     loop.run(RunMode::NoWait);
     if (!abort_in_poll) std::thread([&] { job.abort(); }).join();
     EXPECT_FALSE(timeout(0, result.wait()).await());

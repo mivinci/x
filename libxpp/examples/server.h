@@ -16,6 +16,7 @@
 #include <xpp/cli.h>
 #include <xpp/io/error.h>
 #include <xpp/net/tcp.h>
+#include <xpp/path.h>
 
 namespace example {
 
@@ -37,9 +38,9 @@ struct ListenArgs : xpp::cli::Parser<ListenArgs> {
 };
 
 struct TlsServerArgs : xpp::cli::Parser<TlsServerArgs> {
-  xpp::cli::OsString cert;
-  xpp::cli::OsString key;
-  uint16_t           port = 0;
+  xpp::PathBuf cert;
+  xpp::PathBuf key;
+  uint16_t     port = 0;
 
   static void cli(Command &cmd) {
     cmd.arg("CERT", &TlsServerArgs::cert).positional().help("PEM certificate chain");

@@ -1,5 +1,5 @@
 // expect: task argument is a raw pointer
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 void take(int *) {}
 

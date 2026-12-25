@@ -84,7 +84,7 @@ TEST(FiberTest, CustomStackSize) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  Fiber with Promise::wait()
+ *  Fiber with Promise::await()
  * ═══════════════════════════════════════════════════════════════════ */
 
 TEST(FiberTest, WaitOnResolvedPromise) {

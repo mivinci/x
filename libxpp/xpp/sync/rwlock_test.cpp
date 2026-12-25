@@ -122,9 +122,9 @@ TEST(AsyncRwLockTest, ConcurrentReadersAndWritersKeepTheValueConsistent) {
     int y = 0;
   };
   using Shared = sync::RwLock<Pair>;
-  Runtime               runtime(4);
-  Shared                lock;
-  Vec<JoinHandle<void>> jobs;
+  Runtime                     runtime(4);
+  Shared                      lock;
+  Vec<task::JoinHandle<void>> jobs;
   for (int i = 0; i < 128; ++i) {
     jobs.push(runtime.spawn([lock] {
       return lock.write().then([](Shared::WriteGuard guard) {
@@ -239,10 +239,10 @@ TEST(AsyncRwLockTest, ContendedCancellationKeepsOwnershipExclusive) {
     int y = 0;
   };
   using Shared = sync::RwLock<Pair>;
-  Runtime               runtime(4);
-  Shared                lock;
-  std::atomic<int>      writes{0};
-  Vec<JoinHandle<void>> jobs;
+  Runtime                     runtime(4);
+  Shared                      lock;
+  std::atomic<int>            writes{0};
+  Vec<task::JoinHandle<void>> jobs;
   for (int i = 0; i < 2048; ++i) {
     jobs.push(runtime.spawn([lock, i, &writes]() -> Promise<void> {
       auto write = lock.with_write([&writes](Pair &value) {

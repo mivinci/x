@@ -14,7 +14,7 @@ Include `<xpp/sync/mutex.h>`, which also includes `<xpp/sync/condvar.h>`. One it
 #include <utility>
 
 #include <xpp/event.h>
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/sync/mutex.h>
 
 struct Stock {

@@ -7,7 +7,6 @@
 #ifndef XPP_WS_H
 #define XPP_WS_H
 
-#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -137,9 +136,9 @@ inline Promise<Result<WebSocket>> connect(const char *url, const Options &option
 
 inline Promise<Result<WebSocket>> connect(const String &url, const Options &options = {},
                                           Option<const net::TlsConfig &> tls = none) {
-  if (url.len() && std::memchr(url.as_bytes().data(), 0, url.len()))
-    return xpp::resolve(Result<WebSocket>(err, Error(Error::Kind::InvalidArgument)));
-  return connect(xpp::_::copy_c_string(url).data(), options, tls);
+  auto text = CString::from_string(url);
+  if (!text) return xpp::resolve(Result<WebSocket>(err, Error(Error::Kind::InvalidArgument)));
+  return connect(text->c_str(), options, tls);
 }
 
 /// Return this response from a normal HTTP route. The handler receives an

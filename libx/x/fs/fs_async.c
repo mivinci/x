@@ -9,7 +9,7 @@
 
 #include <stdlib.h>
 #ifdef _WIN32
-#include <windows.h>
+#include <io.h>
 #else
 #include <unistd.h>
 #endif
@@ -48,10 +48,11 @@ static void *fs_worker(void *arg) {
 /* An open that succeeded before cancellation has no recipient. */
 static void fs_discard_result(xFsReq *req) {
   if (req->op != xFsOpOpen || req->result != xErrno_Ok) return;
+  int fd = xFsFileFd(req->out_file);
 #ifdef _WIN32
-  CloseHandle((HANDLE)req->out_file);
+  _close(fd);
 #else
-  close((int)req->retval);
+  close(fd);
 #endif
   req->out_file = NULL;
 }

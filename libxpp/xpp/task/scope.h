@@ -18,10 +18,10 @@
 
 namespace xpp {
 
-template <class T> class JoinSet;
 namespace task {
+template <class T> class JoinSet;
 class Scope;
-}
+} // namespace task
 namespace _ {
 template <class Func> struct ScopeCall;
 task::Scope root_scope(const PromiseWaker &wake);
@@ -80,7 +80,7 @@ private:
   ArcWeak<_::TaskState> m_group;
   friend Scope          _::root_scope(const PromiseWaker &);
   template <class Func> friend struct _::ScopeCall;
-  template <class T> friend class xpp::JoinSet;
+  template <class T> friend class JoinSet;
 };
 
 } // namespace task

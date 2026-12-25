@@ -284,6 +284,28 @@ public:
 
   /* ── Append ──────────────────────────────────────────────────────── */
 
+  void extend_from_slice(Span<const T> slice) {
+    auto r = try_extend_from_slice(slice);
+    XPP_ASSERT(r.is_ok(), "Vec::extend_from_slice: OOM");
+  }
+
+  Result<void, AllocError> try_extend_from_slice(Span<const T> slice) {
+    if (slice.empty()) return ok;
+    if (slice.size() > max_capacity() - len()) return err(AllocError{});
+
+    const size_t old_len  = len();
+    const size_t required = old_len + slice.size();
+    const T     *source   = slice.data();
+    if (required > capacity()) {
+      auto r = grow_for_value(growth_capacity(required), source);
+      if (r.is_err()) return r;
+    }
+
+    std::uninitialized_copy_n(source, slice.size(), ptr() + old_len);
+    len_() = required;
+    return ok;
+  }
+
   void append(Vec &other) {
     auto r = try_append(other);
     XPP_ASSERT(r.is_ok(), "Vec::append: OOM");
@@ -447,6 +469,12 @@ private:
     return SIZE_MAX / sizeof(T);
   }
 
+  size_t growth_capacity(size_t required) const {
+    size_t grown = capacity() > max_capacity() / 2 ? max_capacity() : capacity() * 2;
+    if (!grown) grown = 4;
+    return grown > required ? grown : required;
+  }
+
   Result<void, AllocError> reallocate(size_t new_cap) {
     if (new_cap > max_capacity()) return err(AllocError{});
     Layout new_layout = Layout::array(new_cap * sizeof(T), alignof(T));
@@ -476,8 +504,7 @@ private:
     auto *source = std::addressof(value);
     if (len() == capacity()) {
       if (len() == max_capacity()) return err(AllocError{});
-      size_t doubled = capacity() > max_capacity() / 2 ? max_capacity() : capacity() * 2;
-      auto   r       = grow_for_value(capacity() ? doubled : 4, source);
+      auto r = grow_for_value(growth_capacity(len() + 1), source);
       if (r.is_err()) return r;
     }
     ::new (ptr() + len()) T(std::forward<U>(*source));

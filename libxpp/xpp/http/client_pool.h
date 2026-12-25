@@ -12,7 +12,9 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/c_string.h>
 #include <xpp/http/header.h>
+#include <xpp/option.h>
 #include <xpp/scheduler.h>
 #include <xpp/sys/internal.h>
 #include <xpp/vec.h>
@@ -39,7 +41,7 @@ struct ClientState {
 
   xHttpClientConf config{};
   xTlsConf        tls{};
-  Vec<char>       user_agent, proxy, no_proxy, ca;
+  Option<CString> user_agent, proxy, no_proxy, ca;
   HeaderMap       headers;
   bool            error_for_status = true;
 

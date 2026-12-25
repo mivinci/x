@@ -11,11 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <string>
 #include <type_traits>
 #include <utility>
 
-#include <xpp/bytes.h>
+#include <xpp/c_string.h>
 #include <xpp/cli/argument.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
@@ -39,16 +38,11 @@ struct Exit {
   int      index; // argv index, argc for missing arguments, -1 for declaration errors
   String   message;
 
-  Exit(ExitKind reason, int at, const std::string &text)
-      : kind(reason), code(static_cast<int>(reason)), index(at) {
-    auto utf8 = String::from_utf8(text.data(), text.size());
-    if (utf8) {
-      message = std::move(*utf8);
-    } else {
-      // Program names and unknown options may themselves contain raw OS bytes.
-      message = Bytes::from(std::move(utf8).unwrap_err().into_bytes()).to_string_lossy();
-    }
-  }
+  Exit(ExitKind reason, int at, String text)
+      : kind(reason), code(static_cast<int>(reason)), index(at), message(std::move(text)) {}
+
+  Exit(ExitKind reason, int at, const char *text)
+      : Exit(reason, at, String::from_utf8_lossy(text)) {}
 
   int report() const {
     auto *out = kind == ExitKind::Help ? stdout : stderr;
@@ -87,10 +81,10 @@ private:
 
 namespace _ {
 
-using Names = Vec<std::string>;
+using Names = Vec<CString>;
 
-inline bool valid_name(const std::string &name) {
-  return !name.empty() && name[0] != '-' && name.find_first_of(" \t\n\r\f\v=") == std::string::npos;
+inline bool valid_name(const CString &name) {
+  return !name.empty() && name.c_str()[0] != '-' && !std::strpbrk(name.c_str(), " \t\n\r\f\v=");
 }
 
 // One stack frame per selected command. Descendants share the cursor and
@@ -115,14 +109,17 @@ public:
       if (token.kind == xFlagToken_Word) {
         if (m_children) {
           for (size_t i = 0; i < m_children->len(); ++i) {
-            if ((*m_children)[i] == token.name) return ok(i);
+            const auto &key = (*m_children)[i];
+            if (key.len() == token.length && !std::memcmp(key.c_str(), token.name, token.length))
+              return ok(i);
           }
-          return err(usage(token.index, std::string("unknown command ") + token.name));
+          return err(usage(token.index, "unknown command ",
+                           String::from_utf8_lossy(token.name, token.length)));
         }
         auto *arg = next_positional();
         if (!arg) return err(usage(token.index, "unexpected positional argument"));
         if (!arg->read(*arg, token.name))
-          return err(usage(token.index, "invalid value for " + arg->name));
+          return err(usage(token.index, "invalid value for ", *arg));
         arg->seen = true;
       } else {
         auto status = option(input, token);
@@ -135,25 +132,51 @@ public:
     // Defer required checks until after help and any inherited options.
     for (auto *scope = this; scope; scope = scope->m_parent) {
       for (const auto &arg : scope->m_args) {
-        if (arg.pending) return err(usage(input.next, "incomplete group " + arg.label()));
-        if (arg.required && !arg.seen) return err(usage(input.next, "missing " + arg.label()));
+        if (arg.pending) return err(usage(input.next, "incomplete group ", arg));
+        if (arg.required && !arg.seen) return err(usage(input.next, "missing ", arg));
       }
     }
     return ok(size_t{0});
   }
 
 private:
-  std::string path() const {
-    return m_parent ? m_parent->path() + " " + m_name : m_name;
+  void append_path(String &out) const {
+    if (m_parent) {
+      m_parent->append_path(out);
+      out.push(' ');
+    }
+    append_text(out, CStr(m_name));
   }
 
-  Exit usage(int index, const std::string &why) const {
-    const auto context = path();
-    return Exit(ExitKind::Usage, index, context + ": " + why + "\nTry '" + context + " --help'.");
+  static void append_detail(String &out, const Argument &arg) {
+    arg.append_label(out);
+  }
+  static void append_detail(String &out, const String &text) {
+    out.push_str(text);
   }
 
-  Exit schema(const std::string &why) const {
-    return Exit(ExitKind::Schema, -1, path() + ": " + why);
+  template <class Detail = String>
+  Exit usage(int index, const char *why, const Detail &detail = {}, const char *suffix = "") const {
+    String out;
+    append_path(out);
+    const size_t path_len = out.len();
+    out.push_str(": ");
+    out.push_str(why);
+    append_detail(out, detail);
+    out.push_str(suffix);
+    out.push_str("\nTry '");
+    out.push_str(out.as_str().substr(0, path_len));
+    out.push_str(" --help'.");
+    return Exit(ExitKind::Usage, index, std::move(out));
+  }
+
+  template <class Detail = String> Exit schema(const char *why, const Detail &detail = {}) const {
+    String out;
+    append_path(out);
+    out.push_str(": ");
+    out.push_str(why);
+    append_detail(out, detail);
+    return Exit(ExitKind::Schema, -1, std::move(out));
   }
 
   bool visible(const Scope *owner, const Argument &arg) const {
@@ -166,7 +189,8 @@ private:
         const auto &name = (*m_children)[i];
         if (!valid_name(name)) return err(schema("invalid command name"));
         for (size_t j = 0; j < i; ++j) {
-          if ((*m_children)[j] == name) return err(schema("duplicate command " + name));
+          if ((*m_children)[j] == name)
+            return err(schema("duplicate command ", String::from_utf8_lossy(name.as_bytes())));
         }
       }
     }
@@ -174,25 +198,29 @@ private:
     bool tail_seen     = false;
     for (const auto &arg : m_args) {
       if (!arg.dest || arg.invalid || arg.name.empty())
-        return err(schema("invalid argument declaration for " + arg.label()));
+        return err(schema("invalid argument declaration for ", arg));
       if (arg.positional) {
         if (m_children) return err(schema("a command group cannot declare a positional"));
         if (tail_seen || (optional_seen && arg.required))
-          return err(schema("ambiguous positional " + arg.name));
+          return err(schema("ambiguous positional ", arg));
         optional_seen = !arg.required;
         tail_seen     = arg.multiple();
-      } else if (arg.kind == Kind::Pairs || !valid_name(arg.name) || arg.name == "help") {
-        return err(schema("invalid option " + arg.label()));
+      } else if (arg.kind == Kind::Pairs || !valid_name(arg.name) ||
+                 arg.name.as_c_str() == CStr("help")) {
+        return err(schema("invalid option ", arg));
       }
       for (auto *scope = this; scope; scope = scope->m_parent) {
         for (const auto &other : scope->m_args) {
           if (&other == &arg) break;
           if (scope == this && arg.dest == other.dest)
-            return err(schema("duplicate field for " + arg.label()));
+            return err(schema("duplicate field for ", arg));
           if (arg.positional || !visible(scope, other)) continue;
-          if (arg.name == other.name) return err(schema("duplicate option " + arg.label()));
-          if (arg.short_name && arg.short_name == other.short_name)
-            return err(schema(std::string("duplicate short option -") + arg.short_name));
+          if (arg.name == other.name) return err(schema("duplicate option ", arg));
+          if (arg.short_name && arg.short_name == other.short_name) {
+            String key;
+            key.push(arg.short_name);
+            return err(schema("duplicate short option -", key));
+          }
         }
       }
     }
@@ -214,8 +242,8 @@ private:
         if (!visible(scope, arg)) continue;
         if (token.kind == xFlagToken_Short) {
           if (arg.short_name == *token.name) return &arg;
-        } else if (arg.name.size() == token.length &&
-                   !std::memcmp(arg.name.data(), token.name, token.length)) {
+        } else if (arg.name.len() == token.length &&
+                   !std::memcmp(arg.name.c_str(), token.name, token.length)) {
           return &arg;
         }
       }
@@ -233,61 +261,72 @@ private:
     }
     auto *arg = find_option(token);
     if (!arg) {
-      std::string label(short_form ? "-" : "--");
-      label.append(token.name, token.length);
-      return err(usage(token.index, "unknown option " + label));
+      return err(usage(token.index, short_form ? "unknown option -" : "unknown option --",
+                       String::from_utf8_lossy(token.name, token.length)));
     }
     const char *value = nullptr;
     if (arg->kind == Kind::Switch) {
-      if (token.assigned) return err(usage(token.index, arg->label() + " takes no value"));
+      if (token.assigned) return err(usage(token.index, "", *arg, " takes no value"));
     } else {
-      if (arg->seen && !arg->multiple())
-        return err(usage(token.index, "repeated option " + arg->label()));
+      if (arg->seen && !arg->multiple()) return err(usage(token.index, "repeated option ", *arg));
       value = xFlagCursorValue(&input, &token);
-      if (!value) return err(usage(token.index, "missing value for " + arg->label()));
+      if (!value) return err(usage(token.index, "missing value for ", *arg));
     }
-    if (!arg->read(*arg, value))
-      return err(usage(input.next - 1, "invalid value for " + arg->label()));
+    if (!arg->read(*arg, value)) return err(usage(input.next - 1, "invalid value for ", *arg));
     arg->seen = true;
     return ok;
   }
 
-  std::string help() const {
-    std::string out = "Usage: " + path() + " [OPTIONS]";
-    if (m_children) out += " <COMMAND>";
+  String help() const {
+    String out;
+    out.push_str("Usage: ");
+    append_path(out);
+    out.push_str(" [OPTIONS]");
+    if (m_children) out.push_str(" <COMMAND>");
     for (const auto &arg : m_args) {
       if (!arg.positional) continue;
-      out += arg.required ? " <" : " [";
-      out += arg.name;
-      out += arg.required ? ">" : "]";
-      if (arg.multiple()) out += "...";
+      out.push_str(arg.required ? " <" : " [");
+      arg.append_label(out);
+      out.push(arg.required ? '>' : ']');
+      if (arg.multiple()) out.push_str("...");
     }
     if (m_children) {
-      out += "\n\nCommands:";
-      for (const auto &key : *m_children)
-        out += "\n  " + key;
+      out.push_str("\n\nCommands:");
+      for (const auto &key : *m_children) {
+        out.push_str("\n  ");
+        append_text(out, key.as_c_str());
+      }
     }
     bool arguments_header = false;
     for (const auto &arg : m_args) {
       if (!arg.positional || arg.help.empty()) continue;
-      if (!arguments_header) out += "\n\nArguments:";
+      if (!arguments_header) out.push_str("\n\nArguments:");
       arguments_header = true;
-      out += "\n  " + arg.name + "  " + arg.help;
+      out.push_str("\n  ");
+      arg.append_label(out);
+      out.push_str("  ");
+      out.push_str(arg.help);
     }
-    out += "\n\nOptions:\n  -h, --help  Show this help";
+    out.push_str("\n\nOptions:\n  -h, --help  Show this help");
     for (auto *scope = this; scope; scope = scope->m_parent) {
       for (const auto &arg : scope->m_args) {
         if (!visible(scope, arg)) continue;
-        out += "\n  ";
-        if (arg.short_name)
-          out += std::string("-") + arg.short_name + ", ";
-        else
-          out += "    ";
-        out += arg.label();
-        if (arg.kind != Kind::Switch) out += " <VALUE>";
-        if (arg.multiple()) out += "...";
-        if (arg.required) out += " (required)";
-        if (!arg.help.empty()) out += "  " + arg.help;
+        out.push_str("\n  ");
+        if (arg.short_name) {
+          out.push('-');
+          out.push(arg.short_name);
+          out.push_str(", ");
+        } else {
+          out.push_str("    ");
+        }
+        arg.append_label(out);
+        if (arg.kind != Kind::Switch) out.push_str(" <VALUE>");
+        if (arg.multiple()) out.push_str("...");
+        if (arg.required) out.push_str(" (required)");
+        if (!arg.help.empty()) {
+          out.push_str("  ");
+          out.push_str(arg.help);
+        }
       }
     }
     return out;
@@ -299,6 +338,44 @@ private:
   Vec<Argument> m_args;
   size_t        m_next = 0;
 };
+
+#ifdef _WIN32
+// xFlagCursor splits only on ASCII. Keep its storage alive until all bindings
+// have consumed the words, including any attached value of a short option.
+class WideArgs {
+public:
+  WideArgs(int argc, wchar_t **argv) {
+    if (!argv || argc <= 0) return;
+    m_words.reserve(static_cast<size_t>(argc));
+    m_argv.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+      if (!argv[i]) {
+        m_argv.resize(static_cast<size_t>(argc), nullptr);
+        break;
+      }
+      const auto units = OsStr(argv[i]).as_native();
+      Vec<char>  word(units.size() + 1);
+      for (size_t pos = 0; pos < units.size();) {
+        uint8_t      buf[4];
+        const size_t n = xpp::_::encode_one(xpp::_::next_wide(units, pos), buf);
+        for (size_t j = 0; j < n; ++j)
+          word.push(static_cast<char>(buf[j]));
+      }
+      word.push('\0');
+      m_argv.push(word.data());
+      m_words.push(std::move(word));
+    }
+  }
+
+  char **data() {
+    return m_argv.data();
+  }
+
+private:
+  Vec<Vec<char>> m_words;
+  Vec<char *>    m_argv;
+};
+#endif
 
 template <class T> struct Leaf {
   using Parsed = T;
@@ -319,6 +396,14 @@ template <class T> Result<T, Exit> parse(int argc, char **argv) {
   return _::Leaf<T>{}.read(input, nullptr, argc > 0 && argv ? argv[0] : nullptr);
 }
 
+#ifdef _WIN32
+template <class T, class Char>
+typename std::enable_if<std::is_same<Char, wchar_t>::value, Result<T, Exit>>::type
+parse(int argc, Char **argv) {
+  return parse<T>(argc, _::WideArgs(argc, argv).data());
+}
+#endif
+
 /** Optional shorthand for Args::parse(argc, argv) and the nested Command type. */
 template <class T> struct Parser {
   using Command = xpp::cli::Command<T>;
@@ -326,6 +411,13 @@ template <class T> struct Parser {
   static Result<T, Exit> parse(int argc, char **argv) {
     return xpp::cli::parse<T>(argc, argv);
   }
+
+#ifdef _WIN32
+  template <class Char>
+  static auto parse(int argc, Char **argv) -> decltype(xpp::cli::parse<T>(argc, argv)) {
+    return xpp::cli::parse<T>(argc, argv);
+  }
+#endif
 };
 
 } // namespace cli

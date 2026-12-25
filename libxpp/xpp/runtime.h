@@ -30,6 +30,10 @@
 
 namespace xpp {
 
+namespace task {
+template <class T> class JoinSet;
+}
+
 /// Workers share runnable tasks. Each poll has a single owner. A later
 /// poll or cancellation can run on another worker. Use executor() to pin.
 class Runtime {
@@ -125,7 +129,7 @@ public:
 #if defined(__clang__)
   __attribute__((annotate("xpp::migratable_entry")))
 #endif
-  JoinHandle<_::TaskResult<Func, Args...>>
+  task::JoinHandle<_::TaskResult<Func, Args...>>
   spawn(Func &&fn, Args &&...args) const {
     if (!m_state->scheduler)
       return m_executors[0].spawn(std::forward<Func>(fn), std::forward<Args>(args)...);
@@ -189,7 +193,7 @@ private:
   sys::Mutex<Vec<std::thread>> m_workers;
   Vec<Executor>                m_executors;
   mutable std::atomic<size_t>  m_next{0};
-  template <class T> friend class JoinSet;
+  template <class T> friend class task::JoinSet;
 };
 
 } // namespace xpp

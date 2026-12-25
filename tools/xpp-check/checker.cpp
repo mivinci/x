@@ -149,6 +149,15 @@ bool ownedSocket(const CXXRecordDecl *record) {
          libraryType((*record->field_begin())->getType(), "xpp::net::_::OwnedSocket");
 }
 
+// Owned text and path values transfer their storage by value. Their borrowed
+// views (Str, CStr, OsStr and Path) are intentionally not included.
+bool ownedText(const CXXRecordDecl *record) {
+  if (!genuine(record)) return false;
+  const auto name = plainName(record);
+  return name == "xpp::String" || name == "xpp::CString" || name == "xpp::OsString" ||
+         name == "xpp::PathBuf";
+}
+
 // Code whose body and layout are never verified, only listed operations.
 bool isLibrary(const Decl *decl) {
   if (decl->getASTContext().getSourceManager().isInSystemHeader(decl->getLocation())) return true;
@@ -170,12 +179,12 @@ enum class Entry {
 bool runtimeEntry(llvm::StringRef name) {
   return name == "xpp::Runtime::spawn" || name == "xpp::Runtime::block_on" ||
          name == "xpp::Executor::spawn" || name == "xpp::task::spawn" ||
-         name == "xpp::task::Scope::spawn" || name == "xpp::JoinSet::spawn";
+         name == "xpp::task::Scope::spawn" || name == "xpp::task::JoinSet::spawn";
 }
 
 bool localEntry(llvm::StringRef name) {
   return name == "xpp::task::spawn_local" || name == "xpp::task::Scope::spawn_local" ||
-         name == "xpp::JoinSet::spawn_local";
+         name == "xpp::task::JoinSet::spawn_local";
 }
 
 Entry entryKind(const FunctionDecl *function) {
@@ -183,7 +192,7 @@ Entry entryKind(const FunctionDecl *function) {
   const auto name = plainName(function);
   if (runtimeEntry(name)) return Entry::Submission;
   // The executor comes before the task.
-  if (name == "xpp::JoinSet::spawn_on") return Entry::Placed;
+  if (name == "xpp::task::JoinSet::spawn_on") return Entry::Placed;
   if (name == "xpp::sync::Mutex::condvar") return Entry::Predicate;
   for (const auto *decl : function->redecls())
     for (const auto *attr : decl->specific_attrs<AnnotateAttr>())
@@ -200,7 +209,8 @@ bool isForwarder(const FunctionDecl *function) {
     const auto *outer = llvm::dyn_cast<FunctionDecl>(dc);
     if (!outer || !fromXpp(outer)) continue;
     const auto name = plainName(outer);
-    if (runtimeEntry(name) || localEntry(name) || name == "xpp::JoinSet::spawn_on") return true;
+    if (runtimeEntry(name) || localEntry(name) || name == "xpp::task::JoinSet::spawn_on")
+      return true;
     const llvm::StringRef qualified(name);
     if (qualified.starts_with("xpp::_::") || qualified.starts_with("xpp::task::_::")) return true;
   }
@@ -374,7 +384,7 @@ private:
     if (!bound.empty()) return "contains " + bound;
 
     if (genuine(record)) {
-      if (name == "xpp::Void" || name == "xpp::String" || name == "xpp::task::Scope" ||
+      if (ownedText(record) || name == "xpp::Void" || name == "xpp::task::Scope" ||
           ownedSocket(record) || ioResult(record))
         return {};
       if (name == "std::atomic" && !value.isNull() && value->isArithmeticType()) return {};
@@ -384,11 +394,11 @@ private:
         return {};
       if ((name == "std::vector" && libraryType(typeArgument(record, 1), "std::allocator")) ||
           (name == "xpp::Vec" && libraryType(typeArgument(record, 1), "xpp::GlobalAllocator")) ||
-          name == "xpp::Option" || name == "xpp::task::Local" || name == "xpp::JoinSet")
+          name == "xpp::Option" || name == "xpp::task::Local" || name == "xpp::task::JoinSet")
         return why(value, boundOnly, active);
       // A handle from an opaque source still lacks a checked producer.
       // Report a known local payload before falling back to that diagnostic.
-      if (name == "xpp::JoinHandle") {
+      if (name == "xpp::task::JoinHandle") {
         auto reason = why(value, boundOnly, active);
         if (!reason.empty()) return reason;
       }
@@ -625,7 +635,7 @@ private:
 
   static bool submittedChild(const Expr *expr) {
     if (!expr) return false;
-    const auto *call = llvm::dyn_cast<CallExpr>(expr->IgnoreUnlessSpelledInSource());
+    const auto *call   = llvm::dyn_cast<CallExpr>(expr->IgnoreUnlessSpelledInSource());
     const auto *target = call ? call->getDirectCallee() : nullptr;
     if (!target || !genuine(target)) return false;
     auto name = plainName(target);
@@ -634,7 +644,7 @@ private:
   }
 
   static bool localHandle(const VarDecl *var) {
-    return var && var->hasLocalStorage() && libraryType(var->getType(), "xpp::JoinHandle") &&
+    return var && var->hasLocalStorage() && libraryType(var->getType(), "xpp::task::JoinHandle") &&
            submittedChild(var->getInit());
   }
 
@@ -666,7 +676,7 @@ private:
     const auto member = method->getNameAsString();
     if (owner == "xpp::task::Scope")
       return member == "cancel" || member == "abort" || member == "is_cancelled";
-    if (owner == "xpp::JoinSet")
+    if (owner == "xpp::task::JoinSet")
       return transferable(method->getParent()) && (member == "join_next" || member == "abort_all" ||
                                                    member == "size" || member == "empty");
     if (owner == "xpp::task::Local") return member == "get" && transferable(method->getParent());
@@ -685,6 +695,8 @@ private:
       return transferable(method->getParent()) &&
              (member == "len" || member == "size" || member == "empty" || member == "capacity" ||
               member == "char_len" || member == "operator[]");
+    if (ownedText(method->getParent()))
+      return transferable(method->getParent()) && (member == "len" || member == "empty");
     if (owner == "std::basic_string")
       return transferable(method->getParent()) &&
              (member == "size" || member == "length" || member == "empty" ||
@@ -825,9 +837,9 @@ private:
         return;
       }
       if (genuine(target)) {
-        if ((name == "xpp::JoinHandle::join" || name == "xpp::JoinHandle::detach" ||
-             name == "xpp::JoinHandle::cancel" || name == "xpp::JoinHandle::abort" ||
-             name == "xpp::JoinHandle::is_finished") &&
+        if ((name == "xpp::task::JoinHandle::join" || name == "xpp::task::JoinHandle::detach" ||
+             name == "xpp::task::JoinHandle::cancel" || name == "xpp::task::JoinHandle::abort" ||
+             name == "xpp::task::JoinHandle::is_finished") &&
             llvm::isa<CXXMemberCallExpr>(expr) &&
             checkedChild(llvm::cast<CXXMemberCallExpr>(expr)->getImplicitObjectArgument()))
           return;
@@ -866,12 +878,12 @@ private:
     if (isLibrary(record)) {
       const auto name = plainName(record);
       if (genuine(record)) {
-        if ((name == "xpp::Promise" || name == "xpp::JoinHandle" || ioResult(record)) &&
+        if ((name == "xpp::Promise" || name == "xpp::task::JoinHandle" || ioResult(record)) &&
             ctor->isMoveConstructor())
           return;
         if (name == "xpp::Void" || name == "xpp::sys::MutexGuard" ||
             (name == "xpp::task::Scope" && ctor->isCopyOrMoveConstructor()) ||
-            (name == "xpp::JoinSet" && transferable(record)) ||
+            (name == "xpp::task::JoinSet" && transferable(record)) ||
             (name == "xpp::Option" && transferable(record)))
           return;
         if ((name == "std::lock_guard" || name == "std::unique_lock") &&
@@ -884,8 +896,8 @@ private:
           return;
         }
         // Handing an existing handle on, never creating or borrowing one.
-        if ((ownedSocket(record) || name == "xpp::Arc" || name == "xpp::String" ||
-             name == "xpp::Vec" || name == "xpp::task::Local") &&
+        if ((ownedSocket(record) || ownedText(record) || name == "xpp::Arc" || name == "xpp::Vec" ||
+             name == "xpp::task::Local") &&
             (ctor->isDefaultConstructor() || ctor->isCopyOrMoveConstructor()) &&
             transferable(record))
           return;
@@ -1038,12 +1050,15 @@ private:
       const auto *record  = operand->getType()->getAsCXXRecordDecl();
       if (!record || !genuine(record) ||
           (plainName(record) != "xpp::Promise" &&
-           !(plainName(record) == "xpp::JoinHandle" && checkedChild(operand))))
+           !(plainName(record) == "xpp::task::JoinHandle" && checkedChild(operand))))
         error(await->getKeywordLoc(), "expected an xpp::Promise<T> or checked task handle");
       // A user operator co_await would be preferred over the library template.
-      const auto *awaiter  = llvm::dyn_cast<CallExpr>(await->getCommonExpr()->IgnoreImplicit());
-      const auto *function = awaiter ? awaiter->getDirectCallee() : nullptr;
-      if (!function || !genuine(function) || plainName(function) != "xpp::operator co_await")
+      const auto *awaiter      = llvm::dyn_cast<CallExpr>(await->getCommonExpr()->IgnoreImplicit());
+      const auto *function     = awaiter ? awaiter->getDirectCallee() : nullptr;
+      const bool  genuineAwait = function && genuine(function) &&
+                                (plainName(function) == "xpp::operator co_await" ||
+                                 plainName(function) == "xpp::task::operator co_await");
+      if (!genuineAwait)
         error(await->getKeywordLoc(), "cannot verify this operator co_await");
       else if (!libraryType(awaiter->getType(), "xpp::PromiseAwaiter"))
         error(await->getKeywordLoc(), "cannot verify a user-defined PromiseAwaiter");

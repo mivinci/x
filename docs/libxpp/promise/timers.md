@@ -2,11 +2,11 @@
 
 [← Promise](./)
 
-`xpp::after(ms)` is a free function in `<xpp/promise.h>`. It returns a `Promise<void>` and registers a one-shot timer immediately on the current loop. Enter the loop with a `WaitScope` before creating the promise. A delay of zero still goes through the timer queue.
+Include `<xpp/promise.h>` for the promise types and timeout helpers in this guide. `xpp::after(ms)` registers a one-shot timer immediately on the current loop and returns a `Promise<void>`. Enter the loop with a `WaitScope` before creating the promise. A delay of zero still goes through the timer queue.
 
 ## Apply a timeout
 
-`xpp::timeout(ms, operation)` in `<xpp/promise/combinators.h>` takes a duration in milliseconds and consumes a `Promise<T>`. Move a named operation into the call. The returned promise carries an `xpp::Option<T>`, or `xpp::Option<xpp::Void>` for `void`.
+`xpp::timeout(ms, operation)` takes a duration in milliseconds and consumes a `Promise<T>`. Move a named operation into the call. The returned promise carries an `xpp::Option<T>`, or `xpp::Option<xpp::Void>` for `void`.
 
 Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. The option preserves move-only values, references and expected errors. For example, a lookup that reports a missing key returns `Some(Err(...))` when its [`Result`](error.md) is ready.
 
@@ -14,7 +14,7 @@ Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. Th
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 #include <xpp/result.h>
 
 enum class LookupError { Missing };
@@ -82,7 +82,7 @@ A remote stop can race with expiry. The owner checks the registration ID before 
 #include <cassert>
 #include <utility>
 
-#include <xpp/promise/combinators.h>
+#include <xpp/promise.h>
 
 int main() {
     auto ready = xpp::lazy([] { return xpp::yield(); });

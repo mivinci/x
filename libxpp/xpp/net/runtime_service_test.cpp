@@ -127,18 +127,18 @@ protected:
     }
   }
 
-  EventLoop                 loop;
-  WaitScope                 scope{loop};
-  Runtime                   runtime{2};
-  Executor                  owner = runtime.executor();
-  Executor                  other = runtime.executor();
-  Option<SocketAddr>        address;
-  TcpStream                 clients[3];
-  Option<JoinHandle<void>>  listener;
-  Promise<io::Result<void>> service;
-  sync::Notify              accepted, paused, reading;
-  unsigned                  sent = 0, handled = 0;
-  char                      byte = 0;
+  EventLoop                      loop;
+  WaitScope                      scope{loop};
+  Runtime                        runtime{2};
+  Executor                       owner = runtime.executor();
+  Executor                       other = runtime.executor();
+  Option<SocketAddr>             address;
+  TcpStream                      clients[3];
+  Option<task::JoinHandle<void>> listener;
+  Promise<io::Result<void>>      service;
+  sync::Notify                   accepted, paused, reading;
+  unsigned                       sent = 0, handled = 0;
+  char                           byte = 0;
 };
 
 TEST_F(RuntimeServiceTest, BacklogDrainsInOrderAndListenerAbortEndsService) {

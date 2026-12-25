@@ -1,4 +1,4 @@
-#include <xpp/executor.h>
+#include <xpp/runtime.h>
 
 int destroyed;
 struct Cleanup {

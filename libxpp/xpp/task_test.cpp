@@ -31,12 +31,12 @@ TEST(TaskTest, JoinSetIsolatesFailuresWithinEachSubtree) {
 }
 
 TEST(TaskTest, GroupAbortAlsoStopsAttachedSetEntries) {
-  EventLoop            loop;
-  WaitScope            wait(loop);
-  auto                 gate = async<int>();
-  Option<JoinSet<int>> jobs;
-  auto                 result = task::scope([&](task::Scope group) {
-    jobs = JoinSet<int>(group);
+  EventLoop                  loop;
+  WaitScope                  wait(loop);
+  auto                       gate = async<int>();
+  Option<task::JoinSet<int>> jobs;
+  auto                       result = task::scope([&](task::Scope group) {
+    jobs = task::JoinSet<int>(group);
     jobs.unwrap().spawn_local([&] { return std::move(gate.first); });
     group.spawn([group] { group.abort(); });
     return after(60000);
@@ -48,14 +48,14 @@ TEST(TaskTest, GroupAbortAlsoStopsAttachedSetEntries) {
 }
 
 TEST(TaskTest, AttachedJoinSetInheritsBindingsAndIsolatesFaults) {
-  EventLoop            loop;
-  WaitScope            wait(loop);
-  task::Local<int>     key;
-  Option<JoinSet<int>> attached;
-  JoinSet<int>         independent;
-  auto                 result = key.with(17, [&] {
+  EventLoop                  loop;
+  WaitScope                  wait(loop);
+  task::Local<int>           key;
+  Option<task::JoinSet<int>> attached;
+  task::JoinSet<int>         independent;
+  auto                       result = key.with(17, [&] {
     return task::scope([&](task::Scope group) {
-      attached = JoinSet<int>(group);
+      attached = task::JoinSet<int>(group);
       attached.unwrap().spawn([]() -> int { throw std::runtime_error("isolated"); });
       attached.unwrap().spawn_local([&] { return key.get().unwrap_or(0); });
       independent.spawn([&] { return key.get().unwrap_or(0); });

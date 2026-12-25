@@ -24,6 +24,7 @@
 #include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
+#include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sys/mutex.h>
@@ -41,12 +42,15 @@ public:
   DropFiles(const DropFiles &)            = delete;
   DropFiles &operator=(const DropFiles &) = delete;
 
-  xpp::io::Result<void> open(const char *source, const char *destination) {
+  xpp::io::Result<void> open(const xpp::Option<xpp::PathBuf> &source,
+                             const xpp::Option<xpp::PathBuf> &destination) {
     xpp::Option<xpp::Arc<Source>> opened;
     if (source) {
+      auto path = source.unwrap().as_path().to_c_string();
+      if (!path) return xpp::err(invalid());
       int fd;
       do {
-        fd = ::open(source, O_RDONLY | O_NONBLOCK);
+        fd = ::open(path.unwrap().c_str(), O_RDONLY | O_NONBLOCK);
       } while (fd < 0 && errno == EINTR);
       if (fd < 0) return xpp::err(xpp::io::Error::from_errno(errno));
       xpp::fs::File file = xpp::fs::File::from_raw_fd(fd);
@@ -60,12 +64,13 @@ public:
         xpp::some(xpp::Arc<Source>::make(std::move(file), static_cast<uint64_t>(st.st_size)));
     }
 
-    xpp::Vec<char> destination_path;
+    xpp::Option<xpp::CString> destination_path;
     if (destination) {
-      destination_path = xpp::_::copy_c_string(destination);
-      if (destination_path.len() <= 1) return xpp::err(invalid());
+      auto path = destination.unwrap().as_path().to_c_string();
+      if (!path || path.unwrap().empty()) return xpp::err(invalid());
+      destination_path = xpp::some(std::move(path).unwrap());
       struct ::stat st;
-      if (::lstat(destination_path.data(), &st) == 0)
+      if (::lstat(destination_path.unwrap().c_str(), &st) == 0)
         return xpp::err(xpp::io::Error::from_errno(EEXIST));
       if (errno != ENOENT) return xpp::err(xpp::io::Error::from_errno(errno));
     }
@@ -74,6 +79,14 @@ public:
     m_source      = std::move(opened);
     m_destination = std::move(destination_path);
     return xpp::ok;
+  }
+
+  xpp::io::Result<void> open(const char *source, const char *destination) {
+    xpp::Option<xpp::PathBuf> source_path;
+    xpp::Option<xpp::PathBuf> destination_path;
+    if (source) source_path = xpp::some(xpp::PathBuf(source));
+    if (destination) destination_path = xpp::some(xpp::PathBuf(destination));
+    return open(source_path, destination_path);
   }
 
   uint64_t source_size() const {
@@ -105,27 +118,28 @@ public:
       return xpp::ok(guard->total);
     }
 
-    if (id.empty() || m_destination.len() <= 1 ||
+    if (id.empty() || !m_destination ||
         size > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
       return xpp::err(invalid());
     struct ::stat st;
-    if (::lstat(m_destination.data(), &st) == 0)
+    if (::lstat(m_destination.unwrap().c_str(), &st) == 0)
       return xpp::err(xpp::io::Error::from_errno(EEXIST));
     if (errno != ENOENT) return xpp::err(xpp::io::Error::from_errno(errno));
 
-    static const char suffix[]  = ".xpp-drop-XXXXXX";
-    size_t            directory = 0;
-    for (size_t i = 0; i + 1 < m_destination.len(); ++i)
-      if (m_destination[i] == '/') directory = i + 1;
+    static const char suffix[]    = ".xpp-drop-XXXXXX";
+    size_t            directory   = 0;
+    const auto        destination = m_destination.unwrap().as_bytes();
+    for (size_t i = 0; i < destination.size(); ++i)
+      if (destination[i] == '/') directory = i + 1;
     xpp::Vec<char> temp;
     if (temp.try_resize(directory + sizeof(suffix), '\0').is_err())
       return xpp::err(xpp::io::Error(xpp::io::ErrorKind::OutOfMemory));
-    if (directory) std::memcpy(temp.data(), m_destination.data(), directory);
+    if (directory) std::memcpy(temp.data(), destination.data(), directory);
     std::memcpy(temp.data() + directory, suffix, sizeof(suffix));
     int fd = ::mkstemp(temp.data());
     if (fd < 0) return xpp::err(xpp::io::Error::from_errno(errno));
 
-    auto writer = xpp::Arc<Writer>::make(xpp::fs::File::from_raw_fd(fd), m_destination,
+    auto writer = xpp::Arc<Writer>::make(xpp::fs::File::from_raw_fd(fd), m_destination.unwrap(),
                                          std::move(temp), id, size);
     m_writer    = xpp::some(std::move(writer));
     return xpp::ok(0);
@@ -165,7 +179,7 @@ public:
       if (state->published) return xpp::ok;
       // Linking in the target directory publishes once without replacing
       // a file that another process might have created during the upload.
-      if (::link(state->temp.data(), state->destination.data()) != 0)
+      if (::link(state->temp.data(), state->destination.c_str()) != 0)
         return xpp::err(xpp::io::Error::from_errno(errno));
       state->published = true;
       if (::unlink(state->temp.data()) == 0) state->temp.clear();
@@ -202,7 +216,7 @@ private:
   };
 
   struct WriterState {
-    WriterState(xpp::fs::File file, const xpp::Vec<char> &destination, xpp::Vec<char> temp,
+    WriterState(xpp::fs::File file, const xpp::CString &destination, xpp::Vec<char> temp,
                 const xpp::String &id, uint64_t size)
         : file(std::move(file)), destination(destination), temp(std::move(temp)), id(id),
           declared_size(size) {}
@@ -211,7 +225,7 @@ private:
     }
 
     xpp::fs::File  file;
-    xpp::Vec<char> destination;
+    xpp::CString   destination;
     xpp::Vec<char> temp;
     xpp::String    id;
     uint64_t       declared_size = 0;
@@ -277,7 +291,7 @@ private:
   };
 
   xpp::Option<xpp::Arc<Source>> m_source;
-  xpp::Vec<char>                m_destination;
+  xpp::Option<xpp::CString>     m_destination;
   xpp::Option<xpp::Arc<Writer>> m_writer;
 };
 

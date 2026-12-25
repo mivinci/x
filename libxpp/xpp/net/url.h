@@ -89,9 +89,9 @@ public:
   /** @brief Parse a URL from an xpp::String. */
   static Result<Url, UrlParseError> parse(const String &raw) {
     if (raw.empty()) return Result<Url, UrlParseError>(xpp::err, UrlParseError::Empty);
-    if (std::memchr(raw.as_bytes().data(), '\0', raw.len()))
-      return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
-    return parse(xpp::_::copy_c_string(raw).data());
+    auto text = CString::from_string(raw);
+    if (!text) return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
+    return parse(text->c_str());
   }
 
   Url() = default;

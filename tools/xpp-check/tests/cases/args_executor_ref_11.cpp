@@ -1,5 +1,5 @@
 // expect: borrowed capture
-#include <xpp/executor.h>
+#include <xpp/runtime/executor.h>
 
 void submit(xpp::Executor &executor) {
   int count = 0;

@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ostream>
 #include <utility>
 
@@ -32,6 +33,7 @@ namespace xpp {
 /* ── Forward declarations ──────────────────────────────────────────── */
 
 class Chars;
+class String;
 class Utf8Error;
 
 /* ── UTF-8 helpers (internal) ──────────────────────────────────────── */
@@ -39,7 +41,9 @@ class Utf8Error;
 namespace _ {
 
 // Returns offset of first error, or SIZE_MAX if valid UTF-8.
-inline size_t validate_utf8(const uint8_t* p, size_t len) {
+// Windows argv transport can also encode isolated UTF-16 surrogates (WTF-8).
+// String and Str always use strict UTF-8.
+inline size_t validate_utf8(const uint8_t* p, size_t len, bool allow_surrogates = false) {
     for (size_t i = 0; i < len; i++) {
         if (p[i] < 0x80) continue;
         uint32_t cp;
@@ -55,7 +59,7 @@ inline size_t validate_utf8(const uint8_t* p, size_t len) {
             if ((p[i+2] & 0xC0) != 0x80) return i;
             cp = ((p[i] & 0x0F) << 12) | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F);
             if (cp < 0x800) return i;          // overlong
-            if (0xD800 <= cp && cp <= 0xDFFF) return i;  // surrogate
+            if (!allow_surrogates && 0xD800 <= cp && cp <= 0xDFFF) return i;
             i += 2;
         } else if ((p[i] & 0xF8) == 0xF0) {
             if (i + 3 >= len) return i;
@@ -74,7 +78,7 @@ inline size_t validate_utf8(const uint8_t* p, size_t len) {
     return SIZE_MAX;
 }
 
-// Decode one code point. Caller guarantees valid UTF-8 at *p.
+// Decode one code point. Caller validates the sequence at *p first.
 inline char32_t decode_one(const uint8_t* p, size_t* consumed) {
     if (*p < 0x80) { *consumed = 1; return *p; }
     if ((*p & 0xE0) == 0xC0) {
@@ -90,7 +94,7 @@ inline char32_t decode_one(const uint8_t* p, size_t* consumed) {
          | ((p[2] & 0x3F) << 6)  | (p[3] & 0x3F);
 }
 
-// Encode one code point. Caller guarantees cp is a valid scalar value.
+// Encode one code point. Callers producing Unicode text exclude surrogate halves.
 inline size_t encode_one(char32_t cp, uint8_t* out) {
     if (cp < 0x80)      { out[0] = static_cast<uint8_t>(cp); return 1; }
     if (cp < 0x800)     { out[0] = static_cast<uint8_t>(0xC0 | (cp >> 6));
@@ -198,6 +202,7 @@ public:
 
 private:
     friend class String;
+    friend class Str;
     Chars(const uint8_t* p, const uint8_t* end) noexcept
         : m_pos(p), m_end(end), m_current(0) {
         if (p && p < end) {
@@ -209,6 +214,69 @@ private:
     const uint8_t* m_pos;
     const uint8_t* m_end;
     char32_t       m_current;
+};
+
+/// A borrowed, validated UTF-8 slice. The source must remain alive and
+/// unmodified while the view is in use. Internal NUL bytes are valid text.
+class Str {
+public:
+    Str() = default;
+
+    /// On failure, return the byte offset of the first invalid sequence.
+    static Result<Str, size_t> from_utf8(Span<const uint8_t> bytes) {
+        if (!bytes.data() && !bytes.empty()) return err(size_t{0});
+        const auto pos = _::validate_utf8(bytes.data(), bytes.size());
+        if (pos != SIZE_MAX) return err(pos);
+        return ok(Str(bytes));
+    }
+
+    static Result<Str, size_t> from_utf8(const char* text) {
+        XPP_ASSERT(text, "from_utf8(NULL)");
+        return from_utf8(text, std::strlen(text));
+    }
+
+    static Result<Str, size_t> from_utf8(const char* data, size_t len) {
+        return from_utf8({reinterpret_cast<const uint8_t*>(data), len});
+    }
+
+    Span<const uint8_t> as_bytes() const noexcept {
+        return m_bytes;
+    }
+    size_t len() const noexcept {
+        return m_bytes.size();
+    }
+    bool empty() const noexcept {
+        return m_bytes.empty();
+    }
+    size_t char_len() const noexcept {
+        return _::count_code_points(m_bytes.data(), len());
+    }
+    Chars chars() const noexcept {
+        return Chars(m_bytes.data(), m_bytes.end());
+    }
+    /// Borrow a byte range whose endpoints are both UTF-8 boundaries.
+    Str substr(size_t offset, size_t count = SIZE_MAX) const {
+        XPP_ASSERT(offset <= len(), "substr: offset out of bounds");
+        const size_t size = count == SIZE_MAX ? len() - offset : count;
+        XPP_ASSERT(size <= len() - offset, "substr: count out of bounds");
+        XPP_ASSERT(_::is_codepoint_boundary(m_bytes.data(), offset, len()) &&
+                     _::is_codepoint_boundary(m_bytes.data(), offset + size, len()),
+                   "substr: not a code point boundary");
+        return Str(m_bytes.subspan(offset, size));
+    }
+    String to_string() const;
+
+    bool operator==(Str other) const noexcept {
+        return m_bytes == other.m_bytes;
+    }
+    bool operator!=(Str other) const noexcept {
+        return !(*this == other);
+    }
+
+private:
+    friend class String;
+    explicit Str(Span<const uint8_t> bytes) : m_bytes(bytes) {}
+    Span<const uint8_t> m_bytes;
 };
 
 /* ──────────────────────── String ──────────────────────── */
@@ -247,6 +315,28 @@ public:
         return s;
     }
 
+    /// Keep valid UTF-8 runs and replace each invalid byte with U+FFFD.
+    static String from_utf8_lossy(Span<const uint8_t> bytes) {
+        String text(bytes.size());
+        while (!bytes.empty()) {
+            const auto error = _::validate_utf8(bytes.data(), bytes.size());
+            text.push_str(Str(bytes.first(error == SIZE_MAX ? bytes.size() : error)));
+            if (error == SIZE_MAX) break;
+            text.push(U'\uFFFD');
+            bytes = bytes.subspan(error + 1);
+        }
+        return text;
+    }
+
+    static String from_utf8_lossy(const char* data, size_t len) {
+        return from_utf8_lossy({reinterpret_cast<const uint8_t*>(data), len});
+    }
+
+    static String from_utf8_lossy(const char* text) {
+        XPP_ASSERT(text, "from_utf8_lossy(NULL)");
+        return from_utf8_lossy(text, std::strlen(text));
+    }
+
     /* ── Bytes views ─────────────────────────────────────────────── */
 
     Span<const uint8_t> as_bytes() const noexcept {
@@ -255,6 +345,8 @@ public:
 
     Vec<uint8_t> into_bytes() && noexcept { return std::move(m_bytes); }
 
+    Str as_str() const & noexcept { return Str(as_bytes()); }
+    Str as_str() const && = delete;
 
     /* ── Length ──────────────────────────────────────────────────── */
 
@@ -273,19 +365,7 @@ public:
     /* ── Substring ───────────────────────────────────────────────── */
 
     String substr(size_t offset, size_t count = SIZE_MAX) const {
-        size_t end = (count == SIZE_MAX) ? len() : offset + count;
-        XPP_ASSERT(end <= len(), "substr range out of bounds");
-        XPP_ASSERT(_::is_codepoint_boundary(m_bytes.data(), offset, len()),
-                   "substr: offset not on code point boundary");
-        XPP_ASSERT(_::is_codepoint_boundary(m_bytes.data(), end, len()),
-                   "substr: end not on code point boundary");
-
-        String s(end - offset);
-        for (size_t i = offset; i < end; i++) {
-            s.m_bytes.push(m_bytes[i]);
-        }
-        XPP_ASSERT(s.m_bytes.len() == (end - offset), "substr construction failed");
-        return s;
+        return as_str().substr(offset, count).to_string();
     }
 
     /* ── Find ────────────────────────────────────────────────────── */
@@ -343,28 +423,26 @@ public:
         }
     }
 
-    void push_str(const String& other) {
-        for (size_t i = 0; i < other.len(); i++) {
-            m_bytes.push(other.m_bytes[i]);
-        }
+    void push_str(Str other) {
+        auto result = try_push_str(other);
+        XPP_ASSERT(result.is_ok(), "String::push_str: OOM");
     }
 
+    Result<void, AllocError> try_push_str(Str other) {
+        return m_bytes.try_extend_from_slice(other.as_bytes());
+    }
+
+    void push_str(const String& other) { push_str(other.as_str()); }
+
     Result<void, AllocError> try_push_str(const String& other) {
-        auto r = m_bytes.try_reserve(other.len());
-        if (r.is_err()) return r;
-        for (size_t i = 0; i < other.len(); i++) {
-            m_bytes.push(other.m_bytes[i]);
-        }
-        return ok;
+        return try_push_str(other.as_str());
     }
 
     void push_str(const char* s) {
         XPP_ASSERT(s != nullptr, "push_str(NULL)");
-        size_t slen = cstr_len(s);
-        m_bytes.reserve(slen);
-        for (size_t i = 0; i < slen; i++) {
-            m_bytes.push(static_cast<uint8_t>(s[i]));
-        }
+        auto text = Str::from_utf8(s);
+        XPP_ASSERT(text.is_ok(), "push_str: invalid UTF-8");
+        push_str(text.unwrap());
     }
 
     Option<char32_t> pop() {
@@ -407,14 +485,20 @@ public:
         XPP_ASSERT(_::is_codepoint_boundary(m_bytes.data(), byte_pos, len()),
                    "insert_str: not a code point boundary");
 
-        size_t slen = s.len();
+        String preserved;
+        const String* source = &s;
+        if (source == this) {
+            preserved = *this;
+            source = &preserved;
+        }
+        size_t slen = source->len();
         size_t old_len = m_bytes.len();
         m_bytes.resize(old_len + slen, 0);
         for (size_t i = old_len; i > byte_pos; i--) {
             m_bytes[i + slen - 1] = m_bytes[i - 1];
         }
         for (size_t i = 0; i < slen; i++) {
-            m_bytes[byte_pos + i] = s.m_bytes[i];
+            m_bytes[byte_pos + i] = source->m_bytes[i];
         }
     }
 
@@ -648,6 +732,12 @@ private:
 
     Vec<uint8_t> m_bytes;
 };
+
+inline String Str::to_string() const {
+    String text(len());
+    text.push_str(*this);
+    return text;
+}
 
 /**
  * @brief Stream insertion for xpp::String — writes the raw UTF-8 bytes.

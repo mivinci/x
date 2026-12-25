@@ -16,13 +16,18 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 #include <xpp/io/error.h>
+#include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
@@ -32,6 +37,44 @@
 
 namespace xpp {
 namespace fs {
+
+namespace _ {
+
+/// Borrows a native path or a narrow C string for one submission. A null
+/// pointer is preserved so the operation can reject it as InvalidInput.
+class PathArg {
+public:
+  PathArg(std::nullptr_t) : m_null(true) {}
+  PathArg(Path path) : m_os(path.as_os_str()) {}
+  PathArg(const PathBuf &path) : m_os(path.as_os_str()) {}
+  PathArg(OsStr path) : m_os(path) {}
+#ifdef _WIN32
+  PathArg(const OsChar *path) : m_null(!path) {
+    if (path) m_os = OsStr(path);
+  }
+#endif
+  PathArg(const char *path) : m_narrow(path), m_null(!path) {}
+
+  bool is_null() const noexcept {
+    return m_null;
+  }
+  bool is_narrow() const noexcept {
+    return m_narrow != nullptr;
+  }
+  const char *narrow_path() const noexcept {
+    return m_narrow;
+  }
+  OsStr as_os_str() const noexcept {
+    return m_os;
+  }
+
+private:
+  OsStr       m_os;
+  const char *m_narrow = nullptr;
+  bool        m_null   = false;
+};
+
+} // namespace _
 
 /// File metadata. File::stat() reports seconds and stat(path) reports milliseconds.
 struct Stat {
@@ -45,10 +88,10 @@ struct Stat {
 /// during submission. The destructor closes the descriptor synchronously.
 class File {
 public:
-  static Promise<io::Result<File>> open(const char *path);
-  static Promise<io::Result<File>> open(const char *path, int flags, int mode = 0644);
+  static Promise<io::Result<File>> open(_::PathArg path);
+  static Promise<io::Result<File>> open(_::PathArg path, int flags, int mode = 0644);
   /// Create or truncate a file and open it for writing.
-  static Promise<io::Result<File>> create(const char *path, int mode = 0644);
+  static Promise<io::Result<File>> create(_::PathArg path, int mode = 0644);
 
   /// Adopt a descriptor without duplicating it. The logical cursor starts at zero.
   static File from_raw_fd(int fd) {
@@ -140,17 +183,17 @@ private:
 };
 
 /// Path metadata uses milliseconds since the Unix epoch, with second resolution.
-Promise<io::Result<Stat>> stat(const char *path);
+Promise<io::Result<Stat>> stat(_::PathArg path);
 /// Missing paths resolve to Ok(false). Other failures, including access errors, propagate.
-Promise<io::Result<bool>> exists(const char *path);
+Promise<io::Result<bool>> exists(_::PathArg path);
 /// Open and read the contents from offset zero.
-Promise<io::Result<Vec<uint8_t>>> read(const char *path);
+Promise<io::Result<Vec<uint8_t>>> read(_::PathArg path);
 /// Copy the input before returning, create or truncate the file, and write the data.
-Promise<io::Result<void>> write(const char *path, const void *buf, size_t len);
-Promise<io::Result<void>> create_dir(const char *path, int mode = 0755);
-Promise<io::Result<void>> remove_file(const char *path);
-Promise<io::Result<void>> remove_dir(const char *path);
-Promise<io::Result<void>> rename(const char *old_path, const char *new_path);
+Promise<io::Result<void>> write(_::PathArg path, const void *buf, size_t len);
+Promise<io::Result<void>> create_dir(_::PathArg path, int mode = 0755);
+Promise<io::Result<void>> remove_file(_::PathArg path);
+Promise<io::Result<void>> remove_dir(_::PathArg path);
+Promise<io::Result<void>> rename(_::PathArg old_path, _::PathArg new_path);
 
 } // namespace fs
 } // namespace xpp

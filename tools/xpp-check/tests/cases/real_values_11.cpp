@@ -3,9 +3,9 @@
 #include <string>
 
 #include <xpp/arc.h>
-#include <xpp/executor.h>
-#include <xpp/join_set.h>
+#include <xpp/runtime.h>
 #include <xpp/string.h>
+#include <xpp/task/join_set.h>
 #include <xpp/vec.h>
 
 int twice_of_one() {
@@ -20,7 +20,7 @@ void submit(xpp::Runtime &runtime) {
   runtime.spawn([counter] { ++*counter; });
   runtime.executor().spawn([name] { return xpp::resolve(name); });
   runtime.spawn(twice_of_one);
-  xpp::JoinSet<size_t> jobs;
+  xpp::task::JoinSet<size_t> jobs;
   jobs.spawn_on(
     runtime,
     [](xpp::Vec<xpp::String> words) { return words.empty() ? size_t{0} : words[0].char_len(); },

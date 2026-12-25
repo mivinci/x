@@ -194,7 +194,7 @@ TEST(PromiseTest, ResolverIsPendingBeforeResolve) {
 }
 
 TEST(PromiseTest, ResolveBeforePollIsImmediate) {
-  /* resolve() before wait() — poll should see ready immediately,
+  /* resolve() before await() — poll should see ready immediately,
    * no event loop iteration needed. */
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
@@ -297,7 +297,7 @@ TEST(PromiseTest, NestedReturnedPromisesFlattenAcrossTimers) {
 /**
  * Resolver::resolve() is thread-safe — may be called from any thread.
  * These tests verify that a worker thread can resolve a promise while
- * the WaitScope thread blocks in wait().
+ * the WaitScope thread blocks in await().
  */
 
 TEST(PromiseTest, CrossThreadResolveInt) {
@@ -358,7 +358,7 @@ TEST(PromiseTest, CrossThreadResolveWithThen) {
 }
 
 TEST(PromiseTest, CrossThreadResolveDelayed) {
-  /* Worker thread sleeps before resolving — verifies that wait()
+  /* Worker thread sleeps before resolving — verifies that await()
    * blocks and the event loop runs while waiting. */
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
@@ -376,7 +376,7 @@ TEST(PromiseTest, CrossThreadResolveDelayed) {
 }
 
 TEST(PromiseTest, CrossThreadResolveBeforePoll) {
-  /* Worker resolves before wait() is even called — poll should see
+  /* Worker resolves before await() is even called — poll should see
    * the value immediately without running the event loop. */
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
@@ -692,13 +692,13 @@ TEST(PromiseTest, ArenaDestructionRoutingManyChains) {
   SUCCEED(); // No crash = routing is correct.
 }
 
-// 4.4b: Destruction with wait() — verify arena is freed after wait()
+// 4.4b: Destruction with await() — verify arena is freed after await()
 // consumes the promise.
 TEST(PromiseTest, ArenaDestructionAfterWait) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  // wait() consumes the promise — arena must be freed in the process.
+  // await() consumes the promise — arena must be freed in the process.
   for (int i = 0; i < 50; ++i) {
     int result =
       xpp::resolve(i).then([](int x) { return x + 1; }).then([](int x) { return x * 2; }).await();
