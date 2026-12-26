@@ -14,13 +14,14 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/local.h>
 
-#include <x/base/time.h>
+#include <x/base/event.h>
 
 namespace xpp {
 namespace _ {
@@ -34,47 +35,49 @@ using TaskRef = Arc<TaskState>;
 // All branches in one tree must compare time in the same clock domain.
 // Timer callbacks are hints. Every decision also reads the clock under
 // the tree lock, including the last cleanup and failure publication.
-struct TaskClock {
-  decltype(&xMonoNs)            now   = &xMonoNs;
-  decltype(&xTimerStartManaged) start = &xTimerStartManaged;
-};
-
 struct TaskTree {
-  explicit TaskTree(TaskClock clock) : clock(clock) {}
-  sys::_::Mutex   gate;
-  const TaskClock clock;
+  using StartTimer = decltype(&xTimerStartManagedAt);
+
+  TaskTree(xTestClock handle, StartTimer start) : clock(handle), start_timer(start) {}
+  sys::_::Mutex    gate;
+  const TimerClock clock;
+  const StartTimer start_timer;
 };
 
 struct TaskOptions {
-  TaskClock  clock;
-  TaskState *parent     = nullptr;
-  bool       lazy_root  = false;
-  bool       isolated   = false;
-  bool       scope      = false;
-  bool       service    = false;
-  uint64_t   timeout_ms = UINT64_MAX;
-  uint64_t   grace_ms   = 0;
+  TaskTree::StartTimer start_timer = &xTimerStartManagedAt;
+  TaskState           *parent      = nullptr;
+  bool                 lazy_root   = false;
+  bool                 isolated    = false;
+  bool                 scope       = false;
+  bool                 service     = false;
+  uint64_t             timeout_ms  = UINT64_MAX;
+  uint64_t             grace_ms    = 0;
 };
 
 inline uint64_t deadline_after(uint64_t now, uint64_t ms) {
   return ms > (UINT64_MAX - now) / 1000000 ? UINT64_MAX : now + ms * 1000000;
 }
 
-// The runtime gate serializes admission with shutdown. The tree lock
+// The runtime gate serializes shutdown controls. A task shard serializes
+// registration with retirement and shutdown for one slot. The tree lock
 // serializes membership, fault selection and the last exit confirmation.
-// Neither lock is held while invoking a waker, destructor or result sink.
+// Lock order is gate, shard, then tree. Release all three before invoking
+// a waker, destructor or result sink.
 struct RuntimeEntry : xList {
-  // The driver owns this entry through publication. A pinned root can
-  // register just its stable waker and acquire a tree on its first child.
-  Option<RuntimeRef>  pool;
-  TaskState          *task = nullptr;
-  const PromiseWaker *wake = nullptr;
+  // The shard keeps every admitted body alive. A linked entry additionally
+  // keeps the runtime alive through publication, even after the workers exit.
+  RuntimeState::Shard *shard = nullptr;
+  Option<RuntimeRef>   pool;
+  TaskState           *task = nullptr;
+  const PromiseWaker  *wake = nullptr;
 
-  bool admit(Option<RuntimeRef> runtime, TaskState *state, const PromiseWaker &waker);
+  bool admit(const RuntimeRef *runtime, TaskState *state, const PromiseWaker &waker, bool defer);
+  void track_root(const PromiseWaker &waker);
 
   void retire() {
     if (!pool) return;
-    sys::_::Lock lock(pool.as_deref()->gate);
+    sys::_::Lock lock(shard->mutex);
     if (wake) xListDel(this);
   }
 };
@@ -125,10 +128,19 @@ class TaskState : public xList {
     }
   };
 
+  static Arc<TaskTree> tree_for(const PromiseWaker &waker, const TaskOptions &options) {
+    auto *loop  = waker.state()->loop.as_deref();
+    auto  clock = loop ? loop->clock.handle : nullptr;
+    if (!options.parent) return Arc<TaskTree>::make(clock, options.start_timer);
+    const auto &tree = options.parent->m_tree;
+    if (tree->clock.handle != clock)
+      throw std::logic_error("scoped tasks must share their parent's timer clock");
+    return tree;
+  }
+
 public:
   TaskState(const PromiseWaker &waker, const TaskOptions &options)
-      : m_waker(waker),
-        m_tree(options.parent ? options.parent->m_tree : Arc<TaskTree>::make(options.clock)),
+      : m_waker(waker), m_tree(tree_for(waker, options)),
         m_boundary(!options.parent || options.scope || options.isolated),
         m_service(options.service), m_grace(options.grace_ms) {
     xListInit(&m_children);
@@ -144,7 +156,7 @@ public:
     if (options.scope || !options.parent) m_scope = this;
     if (options.scope && options.timeout_ms != UINT64_MAX) {
       uint64_t deadline = deadline_after(m_tree->clock.now(), options.timeout_ms);
-      if (deadline < m_deadline) {
+      if (!m_deadline_owner || deadline < m_deadline) {
         m_deadline       = deadline;
         m_deadline_owner = this;
       }
@@ -211,12 +223,11 @@ public:
     return m_secondary_failure;
   }
 
-  // Serialize the handoff from a wake-only handle to a registered root.
-  // The driver keeps the root alive until unlink. Take a reference while
-  // holding the loop gate and release the gate before any notification.
+  // The driver keeps the root alive until unlink. A request arriving
+  // before promotion is picked up by link_local().
   static void request_local(const PromiseWaker &wake, bool abort) {
-    auto        *state = wake.state();
-    sys::_::Lock lock(state->loop.as_deref()->m_gate);
+    auto                                 *state = wake.state();
+    std::unique_lock<WakeState::RootGate> lock(state->root_gate);
     if (state->local_root) {
       auto task = state->local_root->ref();
       lock.unlock();
@@ -230,8 +241,8 @@ public:
   }
 
   void link_local() {
-    auto        *state = m_waker.state();
-    sys::_::Lock lock(state->loop.as_deref()->m_gate);
+    auto                                 *state = m_waker.state();
+    std::unique_lock<WakeState::RootGate> lock(state->root_gate);
     state->local_root = this;
     bool stop         = state->stop_requested.load(std::memory_order_relaxed);
     bool abort        = state->local_abort;
@@ -240,8 +251,8 @@ public:
   }
 
   void unlink_local() {
-    auto        *state = m_waker.state();
-    sys::_::Lock lock(state->loop.as_deref()->m_gate);
+    auto                                *state = m_waker.state();
+    std::lock_guard<WakeState::RootGate> lock(state->root_gate);
     state->local_root = nullptr;
   }
 
@@ -397,7 +408,17 @@ private:
 #endif
   friend struct RuntimeEntry;
 
-  bool link_parent(RuntimeState *pool) {
+  // A pinned producer gets a bounded head start even when the submitted
+  // work is an independent shared root with no parent or task tree.
+  static void producer_linked(RuntimeState *pool, const PromiseWaker &wake) {
+    if (!pool || wake.state()->loop) return;
+    auto *root    = TaskContext::local_root();
+    auto *current = root ? nullptr : TaskContext::current_task();
+    auto *state   = root ? root->wake : (current ? current->m_waker.state() : nullptr);
+    if (state && state->loop) state->loop.as_deref()->submitted_child(pool);
+  }
+
+  bool link_parent() {
     if (auto *parent = m_parent.as_deref()) {
       sys::_::Lock lock(m_tree->gate);
       if (!parent->m_accepting) return false;
@@ -407,14 +428,6 @@ private:
       } else {
         xListAddTail(&parent->m_children, this);
       }
-    }
-    // Give a pinned producer a bounded head start even if it is submitting
-    // independent work. Scheduling locality is separate from cancellation.
-    if (pool && !m_waker.state()->loop) {
-      auto *root    = TaskContext::local_root();
-      auto *current = root ? nullptr : TaskContext::current_task();
-      auto *state   = root ? root->wake : (current ? current->m_waker.state() : nullptr);
-      if (state && state->loop) state->loop.as_deref()->submitted_child(pool);
     }
     return true;
   }
@@ -490,17 +503,17 @@ private:
       if (fired) m_timer = nullptr;
       if (m_settled || m_request == Abort) return;
       uint64_t now = m_tree->clock.now();
-      if (now >= m_abort_at) {
-        mark_locked(Abort, notices);
-      } else if (m_deadline_owner == this && !m_expired && !m_failure && now >= m_deadline) {
+      if (m_deadline_owner == this && !m_expired && !m_failure && now >= m_deadline) {
         m_expired = true;
         due       = stop_group_locked(m_deadline, notices);
+      } else if (now >= m_abort_at) {
+        mark_locked(Abort, notices);
       } else if (fired) {
         due = (m_failure || m_expired) ? m_abort_at : std::min(m_abort_at, m_deadline);
       }
     }
     notices.send();
-    if (due && due != UINT64_MAX) arm(due);
+    if (due) arm(due);
   }
 
   // A scope owns its timer on the loop it was started on. A child may
@@ -525,10 +538,7 @@ private:
       // Posted timer updates can arrive out of order. A late update
       // cannot extend a shorter grace period already selected by a peer.
       uint64_t due   = std::min(alarm->deadline, task.m_abort_at);
-      uint64_t now   = task.m_tree->clock.now();
-      uint64_t delta = due > now ? due - now : 0;
-      xTimer   timer = task.m_tree->clock.start(&fire, alarm.get(), &cancel,
-                                                delta / 1000000 + (delta % 1000000 != 0), 0);
+      xTimer   timer = task.m_tree->start_timer(&fire, alarm.get(), &cancel, due);
       if (!timer) {
         lock.unlock();
         if (alarm->services)
@@ -621,7 +631,7 @@ private:
         task.mark_services_locked(grace ? Cancel : Abort, notices);
         lock.unlock();
         notices.send();
-        if (due && due != UINT64_MAX) task.arm(due, true);
+        if (due) task.arm(due, true);
         return;
       }
       if (task.m_cleanup) return;
@@ -708,26 +718,57 @@ private:
   xTimer   m_service_timer = nullptr;
 };
 
-inline bool RuntimeEntry::admit(Option<RuntimeRef> runtime, TaskState *state,
-                                const PromiseWaker &waker) {
-  {
-    auto        *target = runtime.as_deref();
-    sys::_::Lock lock;
-    if (target) {
-      lock = sys::_::Lock(target->gate);
-      if (target->closed.load(std::memory_order_relaxed)) return false;
+inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
+                                const PromiseWaker &waker, bool defer) {
+  auto *target = runtime ? runtime->get() : nullptr;
+  auto *slot   = target ? &target->shards[PoolWorker::next_shard()] : nullptr;
+  if (defer && slot && slot->try_admit()) {
+    // Reserve before checking closure. If shutdown has released the shard
+    // ticket, the acquiring CAS also observes its preceding closed store.
+    if (target->closed.load(std::memory_order_acquire)) {
+      slot->release_body();
+      return false;
     }
-    if (state && !state->link_parent(target)) return false;
-    if (target) {
-      pool = std::move(runtime);
-      task = state;
-      wake = &waker;
-      target->worker_uses.fetch_add(1, std::memory_order_relaxed);
-      xListAddTail(&target->tasks, this);
+    shard = slot;
+  } else {
+    sys::_::Lock shard_lock;
+    if (slot) {
+      shard_lock = sys::_::Lock(slot->mutex);
+      if (target->closed.load(std::memory_order_acquire)) return false;
+    }
+    if (state && !state->link_parent()) return false;
+    if (slot) {
+      shard = slot;
+      shard->admit(*runtime);
+      if (!defer) {
+        pool = *runtime;
+        task = state;
+        wake = &waker;
+        xListAddTail(&shard->tasks, this);
+      }
     }
   }
+  TaskState::producer_linked(target, waker);
   if (state && state->m_deadline_owner == state) state->arm(state->m_deadline);
   return true;
+}
+
+// An independent shared root observes cooperative shutdown directly and
+// libx aborts its runnable on forced stop. Only a cancellation tree or a
+// cleanup outliving that runnable needs a separate C++ cancellation entry.
+inline void RuntimeEntry::track_root(const PromiseWaker &waker) {
+  if (!shard || pool) return;
+  pool                = shard->owner;
+  auto        *target = pool.as_deref();
+  sys::_::Lock lock(shard->mutex);
+  bool         stopping = target->closed.load(std::memory_order_acquire);
+  bool         force    = stopping && target->aborting.load(std::memory_order_acquire);
+  if (!force) {
+    wake = &waker;
+    xListAddTail(stopping ? &shard->cancelling : &shard->tasks, this);
+  }
+  lock.unlock();
+  if (stopping) TaskState::request_local(waker, force);
 }
 
 // Arm on each loop so a long poll on one worker cannot prevent the other
@@ -747,11 +788,7 @@ struct ShutdownAlarm : ReadyTask {
     if (pool->aborting) return;
     auto due = pool->abort_at;
     lock.unlock();
-    auto now = xMonoNs();
-    if (now < due) {
-      auto delta = due - now;
-      if (xTimerStart(&check, pool, nullptr, delta / 1000000 + (delta % 1000000 != 0), 0)) return;
-    }
+    if (pool->clock.now() < due && xTimerStartManagedAt(&check, pool, nullptr, due)) return;
     pool->request_stop();
   }
 
@@ -760,10 +797,18 @@ struct ShutdownAlarm : ReadyTask {
 
 inline void RuntimeState::request_stop(uint64_t grace_ms) {
   const bool   force = grace_ms == 0;
-  const auto   due   = force ? 0 : deadline_after(xMonoNs(), grace_ms);
+  const auto   due   = force ? 0 : deadline_after(clock.now(), grace_ms);
   sys::_::Lock lock(gate);
   if (aborting) return;
   const bool first = !closed.exchange(true, std::memory_order_acq_rel);
+  // Synchronize with linked admissions under the mutex. Releasing the
+  // initial ticket also closes the lock-free path for independent roots.
+  if (first) {
+    for (auto &shard : shards) {
+      sys::_::Lock barrier(shard.mutex);
+      if (shard.owner) shard.release_body();
+    }
+  }
   if (force) {
     aborting = true;
   } else {
@@ -786,30 +831,36 @@ inline void RuntimeState::request_stop(uint64_t grace_ms) {
 
   // A cooperative stop retains every entry for possible escalation.
   // Retiring an entry unlinks it from whichever list owns it. Never run
-  // cancellation callbacks, or release the last task ref, under the gate.
-  while (force || !aborting) {
-    xList *list = force && xListEmpty(&tasks) ? &cancelling : &tasks;
-    if (xListEmpty(list)) break;
-    auto *entry = static_cast<RuntimeEntry *>(list->next);
-    xListDel(entry);
-    const auto *root = entry->wake;
-    if (force)
-      entry->wake = nullptr;
-    else
-      xListAddTail(&cancelling, entry);
-    if (!entry->task) {
-      auto wake = *root;
-      lock.unlock();
-      TaskState::request_local(wake, force);
-    } else {
-      auto task = entry->task->ref();
-      lock.unlock();
+  // cancellation callbacks, or release the last task ref, under a shard
+  // or the runtime gate.
+  for (auto &shard : shards) {
+    while (force || !aborting) {
+      sys::_::Lock shard_lock(shard.mutex);
+      xList       *list = force && xListEmpty(&shard.tasks) ? &shard.cancelling : &shard.tasks;
+      if (xListEmpty(list)) break;
+      auto *entry = static_cast<RuntimeEntry *>(list->next);
+      xListDel(entry);
+      const auto *root = entry->wake;
       if (force)
-        task->request_abort();
+        entry->wake = nullptr;
       else
-        task->request_cancel();
+        xListAddTail(&shard.cancelling, entry);
+      if (!entry->task) {
+        auto wake = *root;
+        shard_lock.unlock();
+        lock.unlock();
+        TaskState::request_local(wake, force);
+      } else {
+        auto task = entry->task->ref();
+        shard_lock.unlock();
+        lock.unlock();
+        if (force)
+          task->request_abort();
+        else
+          task->request_cancel();
+      }
+      lock.lock();
     }
-    lock.lock();
   }
   lock.unlock();
   if (force) xSchedulerStop(scheduler);
@@ -860,7 +911,8 @@ namespace task {
 
 inline bool is_cancelled() {
   if (auto *root = _::TaskContext::local_root())
-    return root->wake->stop_requested.load(std::memory_order_acquire);
+    return root->wake->stop_requested.load(std::memory_order_acquire) ||
+           (root->runtime && root->runtime->closed.load(std::memory_order_acquire));
   auto *current = _::TaskContext::task();
   return current && current->is_cancelled();
 }

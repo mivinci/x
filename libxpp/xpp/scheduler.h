@@ -10,19 +10,23 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <new>
 #include <thread>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/sys/internal.h>
 #include <xpp/vec.h>
 
 #include <x/base/list.h>
+#include <x/base/memory.h>
 #include <x/base/mpsc.h>
 #include <x/base/scheduler.h>
+#include <x/base/time.h>
 
 namespace xpp {
 
@@ -92,13 +96,36 @@ struct LoopTask : xList {
 class LoopState;
 using LoopRef = Arc<LoopState>;
 
+// A cleanup acknowledgement may arrive on another thread after the
+// backing event loop has gone away. Only paused clocks need ownership.
+class TimerClock {
+public:
+  explicit TimerClock(xTestClock clock) : handle(clock) {
+    if (handle) xRetain(handle);
+  }
+  ~TimerClock() {
+    if (handle) xRelease(handle);
+  }
+  TimerClock(const TimerClock &)            = delete;
+  TimerClock &operator=(const TimerClock &) = delete;
+
+  uint64_t now() const noexcept {
+    return handle ? xTestClockNowNs(handle) : xMonoNs();
+  }
+
+  const xTestClock handle;
+};
+
 // Admission and final teardown are separate. Tasks that were already
 // accepted can still enqueue wakes and owner-thread cleanup while closing.
 struct RuntimeState {
-  explicit RuntimeState(bool pooled = true) : scheduler(pooled ? xSchedulerCreate() : nullptr) {
+  explicit RuntimeState(bool pooled = true, xTestClock test_clock = nullptr)
+      : scheduler(pooled ? xSchedulerCreate() : nullptr), clock(test_clock) {
     if (pooled && !scheduler) throw std::bad_alloc();
-    xListInit(&tasks);
-    xListInit(&cancelling);
+    for (auto &shard : shards) {
+      xListInit(&shard.tasks);
+      xListInit(&shard.cancelling);
+    }
   }
 
   ~RuntimeState() {
@@ -109,27 +136,131 @@ struct RuntimeState {
   void request_stop(uint64_t grace_ms = 0);
   void release_worker_use();
 
+  static constexpr unsigned shard_count = 16;
+
+  struct Shard {
+    sys::_::Mutex mutex;
+    xList         tasks;
+    xList         cancelling;
+
+    // One runtime reference and worker use cover the entire shard. The
+    // first admission publishes an extra ticket, held until request_stop.
+    Option<Arc<RuntimeState>> owner;
+    std::atomic<size_t>       bodies{0};
+
+    // Zero can only become nonzero under the mutex. Acquire the published
+    // owner, or fall back to the locked path on first use or contention.
+    bool try_admit() {
+      auto n = bodies.load(std::memory_order_relaxed);
+      return n && bodies.compare_exchange_strong(n, n + 1, std::memory_order_acquire,
+                                                 std::memory_order_relaxed);
+    }
+
+    void admit(const Arc<RuntimeState> &runtime) {
+      if (!owner) {
+        owner = runtime;
+        runtime->worker_uses.fetch_add(1, std::memory_order_relaxed);
+        bodies.store(2, std::memory_order_release);
+        return;
+      }
+      bodies.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void release_body() {
+      if (bodies.fetch_sub(1, std::memory_order_acq_rel) == 1) owner.take()->release_worker_use();
+    }
+  };
+
   const xScheduler              scheduler;
+  const TimerClock              clock;
   std::unique_ptr<RuntimeTrace> trace;
   sys::_::Mutex                 gate;
   std::atomic<bool>             closed{false};
-  bool                          aborting = false;
+  std::atomic<bool>             aborting{false};
   uint64_t                      abort_at = UINT64_MAX;
-  xList                         tasks;
-  xList                         cancelling;
-  // Admission holds one use until stop is issued. Every accepted body
-  // holds another. A join can also wait for a reactor outside this pool.
+  Shard                         shards[shard_count];
+  // Admission holds one use until stop is issued. Active task shards and
+  // process drivers hold the others. Joins can outlive the worker pool.
   std::atomic<size_t>     worker_uses{1};
   Vec<ArcWeak<LoopState>> workers;
 };
 
 using RuntimeRef = Arc<RuntimeState>;
 
+// A pool thread can execute tasks from several loops. Keep its submission
+// cursor and spare result storage on the thread, independent of any one task.
+struct PoolWorker {
+  explicit PoolWorker(size_t index) : base(index * shards_per_worker % RuntimeState::shard_count) {
+    current() = this;
+  }
+  PoolWorker(const PoolWorker &)            = delete;
+  PoolWorker &operator=(const PoolWorker &) = delete;
+
+  ~PoolWorker() {
+    current() = nullptr;
+    while (count) {
+      auto block = spares[--count];
+      GlobalAllocator{}.deallocate(block.ptr, block.layout);
+    }
+  }
+
+  // Only the pointer lives in TLS. A result released by a TLS destructor
+  // after the worker exits can still fall back to the global allocator.
+  static PoolWorker *&current() {
+    static thread_local PoolWorker *worker = nullptr;
+    return worker;
+  }
+
+  static unsigned next_shard() {
+    static thread_local unsigned external = 0;
+    auto                        *worker   = current();
+    if (!worker) return external++ % RuntimeState::shard_count;
+    return worker->base + (worker->submitted++ / batch) % shards_per_worker;
+  }
+
+  // Each worker keeps at most 12 KiB of raw join storage. Check only the
+  // last slot, evicting a mismatch so a change of result type cannot pin
+  // an entire cache of unusable blocks.
+  void *take_result(Layout layout) noexcept {
+    if (!count || layout.size > max_bytes) return nullptr;
+    auto block = spares[--count];
+    if (block.layout == layout) return block.ptr;
+    GlobalAllocator{}.deallocate(block.ptr, block.layout);
+    return nullptr;
+  }
+
+  bool recycle_result(void *ptr, Layout layout) noexcept {
+    if (layout.size > max_bytes || count == capacity) return false;
+    spares[count++] = {ptr, layout};
+    return true;
+  }
+
+private:
+  // Match the steal batch in libx. Keep successive batches on different
+  // shards so a remote completion rarely writes the current producer's shard.
+  static constexpr unsigned shards_per_worker = 4;
+  static constexpr unsigned batch             = 16;
+  unsigned                  base;
+  unsigned                  submitted = 0;
+
+  struct Block {
+    void  *ptr;
+    Layout layout;
+  };
+  static constexpr size_t capacity  = 64;
+  static constexpr size_t max_bytes = 192;
+  Block                   spares[capacity];
+  size_t                  count = 0;
+};
+
 class LoopState {
 public:
-  explicit LoopState(xEventLoop loop) : m_loop(loop), m_owner(std::this_thread::get_id()) {
+  explicit LoopState(xEventLoop loop)
+      : clock(xEventLoopTestClock(loop)), m_loop(loop), m_owner(std::this_thread::get_id()) {
     xListInit(&m_tasks);
   }
+
+  const TimerClock clock;
 
   // Created lazily on first use, including for loops entered via the C API.
   // The loop owns one reference. Wakers can outlive the loop itself.

@@ -40,10 +40,10 @@ graph TD
 
         subgraph "Per-Iteration Pipeline"
             DONE1["loop_run_done<br/>drain done queue (batch 16)"]
-            READY["scheduler.ready + scheduler.run<br/>dispatch up to 16 tasks"]
+            READY["scheduler.ready + scheduler.run<br/>adaptive budget of 1–16 steps"]
             POLL["loop_poll_and_dispatch<br/>backend.poll() + I/O dispatch"]
             DONE2["loop_run_done<br/>drain done queue (batch 16)"]
-            TIME["loop_update_time<br/>update monotonic clock"]
+            TIME["loop_check_timers<br/>sample the monotonic clock if needed"]
             FIRE["loop_run_timers<br/>pop & fire expired timers"]
             SWEEP["loop_sweep<br/>free deleted sources (outermost only)"]
         end
@@ -81,8 +81,8 @@ graph TD
 
     RUN -->|"ordinary run or idle wait"| DONE1
     RUN -->|"wait with a ready task"| FAST
-    FAST -->|"steps 1–15"| RETURN
-    FAST -->|"step 16"| DONE1
+    FAST -->|"within step and time limits"| RETURN
+    FAST -->|"16 steps or elapsed time target"| DONE1
     DONE1 -->|"wait"| POLL
     DONE1 -->|"other modes"| READY
     READY --> POLL
@@ -137,7 +137,7 @@ sequenceDiagram
         Backend-->>EL: I/O events + signals
         EL->>App: callback(fd, mask)
         EL->>DoneQ: loop_run_done(batch 16)
-        EL->>EL: update monotonic time
+        EL->>EL: Sample monotonic clock if timers are pending
         EL->>Timer: Pop & fire expired timers
         EL->>EL: Sweep deleted sources (outermost only)
     end
@@ -162,6 +162,7 @@ sequenceDiagram
 | `xEventLoopPostFunc` | `void (*)(void *arg)` — Posted callback (via `xEventLoopPost`) |
 | `xEventLoopScheduler` | Optional per-loop task scheduler hook (`context`, `ready`, `run`, `destroy`, `external_poll`) |
 | `xEventLoop` | Opaque handle to an event loop |
+| `xTestClock` | Monotonic timer clock of a [paused loop](#pumping-the-loop-in-tests) |
 | `xEventSource` | Opaque handle to a registered event source |
 | `xTimer` | Opaque handle to a builtin timer |
 | `xWork` | Borrowed handle to an offload item; valid until the loop dispatches it |
@@ -173,10 +174,12 @@ sequenceDiagram
 | Function | Signature | Thread Safety |
 | --- | --- | --- |
 | `xEventLoopCreate` | `xEventLoop xEventLoopCreate(void)` | Not thread-safe |
+| `xEventLoopCreatePaused` | `xEventLoop xEventLoopCreatePaused(void)` | Creates an independent loop on the calling thread |
 | `xEventLoopCreateWithConf` | `xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf)` | Not thread-safe |
 | `xEventLoopCreateWithGroup` | `xEventLoop xEventLoopCreateWithGroup(xTaskGroup group)` | Not thread-safe |
 | `xEventLoopDestroy` | `void xEventLoopDestroy(xEventLoop loop)` | Not thread-safe |
 | `xEventLoopRun` | `int xEventLoopRun(xEventLoop loop, int mode)` | Not thread-safe (call on one thread at a time) |
+| `xEventLoopStepUntil` | `bool xEventLoopStepUntil(xEventLoop loop, uint64_t target_ns)` | Owner thread only |
 | `xEventLoopRunDepth` | `unsigned xEventLoopRunDepth(void)` | Per-thread dispatch depth during runs and cleanup |
 | `xEventLoopStop` | `void xEventLoopStop(xEventLoop loop)` | **Thread-safe** |
 | `xEventLoopEnter` | `void xEventLoopEnter(xEventLoop loop)` | Per-thread TLS; bindings nest |
@@ -205,9 +208,15 @@ sequenceDiagram
 | --- | --- | --- |
 | `xTimerStart` | `xTimer xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
 | `xTimerStartManaged` | `xTimer xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
+| `xTimerStartManagedAt` | `xTimer xTimerStartManagedAt(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t deadline_ns)` | Owner thread only |
 | `xTimerStop` | `xErrno xTimerStop(xTimer timer)` | **Thread-safe** (deferred off the owner thread) |
+| `xEventLoopTestClock` | `xTestClock xEventLoopTestClock(xEventLoop loop)` | Borrowed from the live loop |
+| `xTestClockNowNs` | `uint64_t xTestClockNowNs(xTestClock clock)` | **Thread-safe** |
+| `xTestClockAdvanceNs` | `void xTestClockAdvanceNs(xTestClock clock, uint64_t delta_ns)` | Owner thread only, including callbacks |
 
-`xTimerStart()` and `xTimerStartManaged()` require the owning loop to be current. They return a process-unique registration ID or `NULL` on failure. Keep `arg` alive until the final callback finishes or the owner removes the registration and any running callback returns.
+All three timer registration functions require the owning loop to be current. They return a process-unique registration ID or `NULL` on failure. Keep `arg` alive until the final callback finishes or the owner removes the registration and any running callback returns.
+
+`xTimerStartManagedAt()` takes an absolute deadline in nanoseconds on the loop's clock. It uses the same cleanup rules as a managed one-shot. A deadline that has already passed fires on the next timer pass. Use this form when several operations share one deadline or a grace period has a fraction of a millisecond left.
 
 On the thread driving the loop, `xTimerStop()` removes an active timer immediately and returns `xErrno_Ok`. Before the first run, the thread preparing the timers is the owner. A serialized handoff to another driver updates the owner when the outermost run begins. An inactive ID gives `xErrno_InvalidState`. From another thread, `xErrno_Ok` confirms that the stop was posted. The owner checks the ID again before removing the timer. Expiry or another stop can win this race. A successful post alone gives the caller no ownership of `arg`.
 
@@ -237,11 +246,11 @@ On the thread driving the loop, `xTimerStop()` removes an active timer immediate
 | `X_RUN_DEFAULT` | -1 | Run until `xEventLoopStop()` or no live work remains |
 | `X_RUN_ONCE` | -2 | Single iteration; blocks up to the next timer deadline (or earlier event), and polls non-blocking when no timer is pending |
 | `X_RUN_NOWAIT` | -3 | Single non-blocking iteration |
-| `X_RUN_WAIT` | -4 | Dispatch at most one ready task. Every 16th consecutive ready step also polls for I/O and services timers. An idle step waits for I/O, a timer or a wake. |
+| `X_RUN_WAIT` | -4 | Dispatch at most one ready step. Check for I/O and timers after 16 consecutive steps or 200 µs, reduced to 50 µs while watching a file descriptor or signal. An idle step waits for I/O, a timer or a wake. |
 
 `xEventLoopRun()` returns `1` while live work remains (handles, ready/active timers, pending offloads, queued posts, or ready scheduler tasks) and `0` when no work remains; `xEventLoopRun(NULL, mode)` returns `0`.
 
-`X_RUN_WAIT` makes one step even when the loop has no active handles or a stop is pending. The first 15 consecutive ready steps each dispatch one task and return to the waiter. The 16th dispatches one task, drains posted work, polls with a zero timeout and services completions and timers. This poll stays nonblocking even if the task just finished the operation the caller is waiting for and emptied the queue.
+`X_RUN_WAIT` makes one step even when the loop has no active handles or a stop is pending. It charges each ready step before dispatch. After the step returns, reaching either limit triggers a drain of posted work, a nonblocking I/O poll and a pass over completions and timers. The poll stays nonblocking even if the step finished the operation the caller is waiting for and emptied the queue.
 
 When there is no ready task, the step services posted work, I/O and timers. An idle loop can sleep indefinitely until another thread wakes it. A pending stop remains for the enclosing or next non-`X_RUN_WAIT` run.
 
@@ -259,11 +268,17 @@ Every loop callback (`xEventFunc`, `xTimerFunc`, `xSignalFunc`, `xEventLoopPostF
 | --- | --- |
 | `context` | Opaque state passed to all three callbacks |
 | `ready(context)` | Reports whether runnable tasks exist; ready tasks count as live work and make `xEventLoopNextTimeout()` return `0` |
-| `run(context, budget)` | Dispatches up to `budget` tasks and returns the number run |
+| `run(context, budget)` | Dispatches up to `budget` steps and returns the number consumed, including immediate re-polls |
 | `destroy(context)` | Releases queued and suspended tasks during `xEventLoopDestroy()`, before timers and I/O sources are torn down |
 | `external_poll` | Set to `true` when `xEventLoopFd()` exposes a backend fd |
 
-Scheduler callbacks execute on the loop thread. When `ready()` reports runnable work, `run()` receives a budget of 1 in `X_RUN_WAIT` and up to 16 in other modes. On a loop with an attached shared worker, a ready timer or a deadline within one millisecond reduces the batch to 4 steps. Each new batch checks the deadline again.
+Scheduler callbacks execute on the loop thread. When `ready()` reports runnable work, `run()` receives a budget of 1 in `X_RUN_WAIT`. Other modes start with 16 steps. The loop measures the elapsed time per step consumed and adjusts subsequent batches between 1 and 16 steps. It targets 200 µs per batch, or 50 µs while watching a file descriptor or signal. A nested run invalidates the enclosing sample.
+
+A compute-only loop can skip the zero-timeout system call when its wake flag is clear. With a shared worker, this fast path applies only after a full 16-step batch. A pending wake, registered file descriptor, signal watch or external poller keeps the backend involved.
+
+Two consecutive samples must show room for more steps before the batch starts growing. Each increase can at most double the batch. This keeps a short I/O callback between two expensive computations from lengthening the next wait for I/O. A single callback runs to completion and can exceed the target.
+
+On a loop with an attached shared worker, a ready timer or a deadline within one millisecond caps that batch at four steps. The cap falls to two if peers can run shared work. A smaller adaptive budget always wins.
 
 `destroy()` runs with the loop temporarily bound as current, so task destructors may cancel timers and work on that loop. `xEventLoopGetScheduler()` returns `NULL` throughout destruction. The loop closes admission before invoking any cleanup. New timer, work and I/O registrations return `NULL`, new posts return `xErrno_InvalidState` and a run on that loop returns `0`. Finish all external uses of the loop handle before destruction. Each `Enter` still requires a matching `Leave`. A binding to a destroyed loop on the owner thread reads as `NULL` until that `Leave` restores the outer scope. Consumers that watch the backend fd in an external poller must wake the loop (`xEventLoopWake()`) even for locally submitted work when `external_poll` is set, otherwise the external poller may not observe the new work until some unrelated event.
 
@@ -321,7 +336,7 @@ int main(void) {
 }
 ```
 
-Call `init_scheduler()` on the loop thread after `xEventLoopEnter(loop)`, before submitting scheduler work. A non-empty ready state keeps `xEventLoopRun()` alive, and `X_RUN_WAIT` runs one task per step until its 16-step poll budget is reached.
+Call `init_scheduler()` on the loop thread after `xEventLoopEnter(loop)`, before submitting scheduler work. A non-empty ready state keeps `xEventLoopRun()` alive.
 
 ### Sharing Tasks Across Event Loops
 
@@ -842,35 +857,46 @@ int main(void) {
 
 ### Pumping the Loop in Tests
 
+`xEventLoopCreatePaused()` starts the timer clock at zero. `xEventLoopTestClock(loop)` borrows that clock and returns `NULL` for a normal loop. `xTestClockNowNs(NULL)` reads the system monotonic clock. To read a test clock after loop destruction, retain it with `xRetain()` and release it with `xRelease()` when done.
+
+`xTestClockAdvanceNs(clock, delta_ns)` moves the clock without dispatching callbacks and saturates at `UINT64_MAX`. At that limit, each due repeating timer fires once more and stops. Here the 2 ms timer fires at 3 ms when dispatch resumes.
+
+`xEventLoopStepUntil(loop, target_ns)` runs one non-blocking turn. When idle, it advances to the next timer or the **absolute** target in nanoseconds, whichever comes first. Repeat while it returns `true` to drain work through the target. Call it on the owner thread outside dispatch. It returns `false` immediately for a null, running or real-time loop.
+
 ```c
 #include <assert.h>
+#include <stdint.h>
+
 #include <x/base/event.h>
 
-static int callback_count = 0;
+static uint64_t fired_at;
 
 static void on_timer(void *arg) {
-    callback_count++;
-    xEventLoopStop((xEventLoop)arg);
+    fired_at = xTestClockNowNs((xTestClock)arg);
 }
 
 int main(void) {
-    xEventLoop loop = xEventLoopCreate();
+    xEventLoop loop = xEventLoopCreatePaused();
     if (!loop) return 1;
     xEventLoopEnter(loop);
 
-    xTimerStart(on_timer, loop, NULL, 100, 0);
+    xTestClock clock = xEventLoopTestClock(loop);
+    xTimerStart(on_timer, clock, NULL, 2, 0);
+    xTestClockAdvanceNs(clock, 3000000);
+    assert(fired_at == 0);
 
-    // Pump one iteration at a time; X_RUN_ONCE blocks only up to the timer
-    for (int i = 0; i < 50 && callback_count == 0; ++i) {
-        xEventLoopRun(loop, X_RUN_ONCE);
-    }
-
-    assert(callback_count == 1);
+    const uint64_t target_ns = 5000000;
+    int budget = 50;
+    while (budget > 0 && xEventLoopStepUntil(loop, target_ns)) --budget;
+    assert(budget > 0 && fired_at == 3000000);
+    assert(xTestClockNowNs(clock) == target_ns);
     xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
 ```
+
+On a paused loop, `X_RUN_NOWAIT` keeps time fixed. A blocking run checks for immediate I/O before skipping an idle wait to the next timer. With no timers, the usual I/O and wake rules apply.
 
 ### Embedding in an External Run Loop
 
@@ -1029,6 +1055,8 @@ Each backend uses the lightest available mechanism for cross-thread wakeup:
 `xEventLoopWake()` triggers the backend-specific notification; the backend poll records the wake and the event loop prioritizes done-queue callbacks ahead of I/O. Multiple wakes before the loop records a wake are coalesced via an atomic `wake_pending` flag: only the first caller after the flag is cleared performs the actual syscall, while subsequent callers skip it. A producer that coalesced its wake onto a concurrently drained one is acquired by the loop's atomic handoff before the queue is read; later producers see the cleared flag and issue another wake.
 
 ### Timer Integration
+
+Both timer APIs add the requested delay to a monotonic nanosecond timestamp at registration. A zero delay is eligible immediately. Repeats advance from the preceding scheduled deadline, even after a late callback. Deadlines saturate at `UINT64_MAX` nanoseconds. The backend poll and `xEventLoopNextTimeout()` round the remaining interval up to whole milliseconds, capped at `INT_MAX`.
 
 Builtin timers are stored in a min-heap inside the event loop. Before each polling call, the effective timeout is the earliest timer deadline (or `0` when a done-queue item, scheduler task, or expired ready timer is pending). Expired timers are moved to a shared ready list, then popped and fired. Timer handles are process-unique ids resolved through a lock-protected registry; `xTimerStop()` from a non-owner thread posts the id to the loop so the owner can revalidate it, while owner-thread starts and stops manipulate the heap and slot pool directly.
 

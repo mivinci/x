@@ -7,11 +7,10 @@
  *
  * KJ-style: arena ownership lives in the node (via header), not in
  * Promise<T>. No thread-local, no guard. All PromiseNode allocations
- * go through _::promise::allocate() or _::promise::append().
+ * use _::promise::allocate(), _::promise::append() or an embedded slot.
  *
- * A header immediately precedes each node. It identifies either the
- * original heap block (including alignment padding) or the chain's
- * arena. Only the tail owns the arena.
+ * A header immediately precedes each node. It identifies the heap block,
+ * chain arena or enclosing slot. Only the tail owns a chain's arena.
  *
  * Promise<T> has no m_arena — sizeof(Promise<T>) == sizeof(ptr) == 8.
  *
@@ -37,11 +36,17 @@ using PromiseArena = Arena<256>;
 
 /* ── Header layout ────────────────────────────────────────────────── */
 struct alignas(std::max_align_t) PromiseNodeHeader {
+  // A shared slot returns its storage after the node's destructor runs.
+  struct SharedStorage {
+    void (*release)(SharedStorage *);
+  };
+
   void *storage;
   enum Kind {
     Heap,
-    ArenaMember,
-    ArenaOwner
+    Embedded,
+    ArenaOwner,
+    Shared
   } kind;
 };
 
@@ -65,10 +70,33 @@ public:
       ::operator delete(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
       delete static_cast<PromiseArena *>(hdr->storage);
+    else if (hdr->kind == PromiseNodeHeader::Shared) {
+      auto *owner = static_cast<PromiseNodeHeader::SharedStorage *>(hdr->storage);
+      owner->release(owner);
+    }
   }
 };
 
 namespace promise {
+
+// Place a node in its owner's storage. A null owner leaves reclamation to
+// the enclosing object. A shared owner gets a callback after destruction.
+template <class Node> struct Slot {
+  // Put any padding before the header so node_header() works for every alignment.
+  static constexpr size_t alignment = alignof(Node) > alignof(PromiseNodeHeader)
+                                        ? alignof(Node)
+                                        : alignof(PromiseNodeHeader);
+  static constexpr size_t offset =
+    (sizeof(PromiseNodeHeader) + alignment - 1) / alignment * alignment;
+  alignas(alignment) unsigned char bytes[offset + sizeof(Node)];
+
+  template <class... Args> Node *emplace(PromiseNodeHeader::SharedStorage *owner, Args &&...args) {
+    auto *node = bytes + offset;
+    ::new (node_header(node))
+      PromiseNodeHeader{owner, owner ? PromiseNodeHeader::Shared : PromiseNodeHeader::Embedded};
+    return ::new (node) Node(std::forward<Args>(args)...);
+  }
+};
 
 /* ── promise::allocate: create a node with NO arena (heap-only) ───── */
 // Used for standalone nodes: resolve(), yield(), adapt(), all(), race(),
@@ -112,7 +140,7 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
 
   // Appended nodes take ownership of the predecessor before constructing
   // the callable. A throwing move unwinds that predecessor first.
-  if (extend) pred->kind = PromiseNodeHeader::ArenaMember;
+  if (extend) pred->kind = PromiseNodeHeader::Embedded;
   ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
   try {
     return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))

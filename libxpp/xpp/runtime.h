@@ -48,10 +48,7 @@ public:
   Runtime() : Runtime(tracing::Subscriber()) {}
 
   /// A caller-driven runtime with an explicit default tracing subscriber.
-  explicit Runtime(const tracing::Subscriber &subscriber) : m_state(_::RuntimeRef::make(false)) {
-    initialize_local();
-    install_trace(subscriber);
-  }
+  explicit Runtime(const tracing::Subscriber &subscriber) : Runtime(EventLoop(), subscriber) {}
 
   /// Start a pool, including a separate worker for Runtime(1).
   explicit Runtime(size_t threads) : Runtime(threads, tracing::Subscriber()) {}
@@ -155,6 +152,15 @@ public:
   }
 
 private:
+  friend class test::Runtime;
+
+  Runtime(EventLoop loop, const tracing::Subscriber &subscriber)
+      : m_state(_::RuntimeRef::make(false, xEventLoopTestClock(loop.handle()))),
+        m_loop(std::move(loop)) {
+    initialize_local();
+    install_trace(subscriber);
+  }
+
   struct ActiveWorker {
     explicit ActiveWorker(_::RuntimeTrace *value) noexcept : trace(value) {
       if (trace) trace->enter_worker();
@@ -184,7 +190,6 @@ private:
   };
 
   void initialize_local() {
-    m_loop = Option<EventLoop>(EventLoop{});
     if (!m_loop.unwrap()) throw std::runtime_error("event loop setup failed");
     WaitScope scope(m_loop.unwrap());
     auto      executor = Executor::current();
@@ -207,7 +212,7 @@ private:
       for (size_t i = 0; i < threads; ++i) {
         std::promise<Startup> startup;
         auto                  ready = startup.get_future();
-        workers->push_unchecked(std::thread(&Runtime::worker, m_state, std::move(startup)));
+        workers->push_unchecked(std::thread(&Runtime::worker, m_state, i, std::move(startup)));
         auto result = ready.get();
         if (result.is_err()) throw std::runtime_error(result.unwrap_err());
         m_executors.push_unchecked(std::move(result).unwrap());
@@ -219,8 +224,9 @@ private:
     }
   }
 
-  static void worker(_::RuntimeRef runtime, std::promise<Startup> startup) {
-    EventLoop loop;
+  static void worker(_::RuntimeRef runtime, size_t index, std::promise<Startup> startup) {
+    _::PoolWorker worker(index);
+    EventLoop     loop;
     if (!loop) {
       startup.set_value(err("event loop setup failed"));
       return;

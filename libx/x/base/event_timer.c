@@ -75,22 +75,24 @@ static uintptr_t timer_register(struct xEventLoop_ *loop, struct xTimer_ *timer)
   return timer->handle_id;
 }
 
-static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t abs_ms,
-                           uint64_t repeat_ms, int cancel_on_stop) {
-  xEventLoop          loop_ = xEventLoopCurrent();
-  struct xEventLoop_ *loop  = (struct xEventLoop_ *)loop_;
+static uint64_t timer_interval_ns(uint64_t ms) {
+  return ms > UINT64_MAX / TIMER_NS_PER_MS ? UINT64_MAX : ms * TIMER_NS_PER_MS;
+}
+
+static xTimer submit_timer(struct xEventLoop_ *loop, xTimerFunc fn, void *arg, xTimerFunc on_cancel,
+                           uint64_t deadline_ns, uint64_t repeat_ms, int cancel_on_stop) {
   if (!loop || !fn || loop_closing(loop)) return NULL;
   struct xTimer_ *t = timer_alloc(loop);
   if (!t) return NULL;
-  t->deadline       = abs_ms;
+  t->deadline_ns    = deadline_ns;
+  t->repeat_ns      = timer_interval_ns(repeat_ms);
   t->fn             = fn;
   t->arg            = arg;
   t->on_cancel      = on_cancel;
   t->cancel_on_stop = cancel_on_stop;
   t->heap_idx       = TIMER_INVALID_IDX;
   t->ready          = 0;
-  t->loop           = loop_;
-  t->repeat_ms      = repeat_ms;
+  t->loop           = loop;
   /* Initial setup may precede handing the loop to its driver. */
   if (!loop->run_depth) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
@@ -109,18 +111,30 @@ static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint6
   /* Managed timers are scheduled by the owner, which computes the next
    * deadline before polling. Preserve the legacy start wake and notify
    * embedders that may already be polling the backend descriptor. */
-  if (!cancel_on_stop || loop->scheduler.external_poll) xEventLoopWake(loop_);
+  if (!cancel_on_stop || loop->scheduler.external_poll) xEventLoopWake(loop);
   return (xTimer)id;
+}
+
+static xTimer start_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
+                          uint64_t repeat_ms, int cancel_on_stop) {
+  struct xEventLoop_ *loop = xEventLoopCurrent();
+  if (!loop) return NULL;
+  uint64_t deadline = timer_add_ns(loop_now_ns(loop), timer_interval_ns(timeout_ms));
+  return submit_timer(loop, fn, arg, on_cancel, deadline, repeat_ms, cancel_on_stop);
 }
 
 xTimer xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
                    uint64_t repeat_ms) {
-  return submit_timer(fn, arg, on_cancel, xMonoMs() + timeout_ms, repeat_ms, 0);
+  return start_timer(fn, arg, on_cancel, timeout_ms, repeat_ms, 0);
 }
 
 xTimer xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
                           uint64_t repeat_ms) {
-  return submit_timer(fn, arg, on_cancel, xMonoMs() + timeout_ms, repeat_ms, 1);
+  return start_timer(fn, arg, on_cancel, timeout_ms, repeat_ms, 1);
+}
+
+xTimer xTimerStartManagedAt(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t deadline_ns) {
+  return submit_timer(xEventLoopCurrent(), fn, arg, on_cancel, deadline_ns, 0, 1);
 }
 
 /* ── Stop ── */

@@ -15,6 +15,7 @@
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
+#include <xpp/test/runtime.h>
 
 namespace xpp {
 namespace {
@@ -209,10 +210,10 @@ TEST(ServiceTest, CleanupFailureSupersedesSuccessfulBody) {
 }
 
 TEST(ServiceTest, DeadlineStillAppliesWhileServicesStop) {
-  Runtime runtime;
-  auto    started = async<void>();
-  auto    pending = async<void>();
-  auto    result  = runtime.block_on([&] {
+  test::Runtime runtime;
+  auto          started = async<void>();
+  auto          pending = async<void>();
+  auto          result  = runtime.block_on([&] {
     return task::scope_for(
       25,
       [&](task::Scope group) {
@@ -228,6 +229,8 @@ TEST(ServiceTest, DeadlineStillAppliesWhileServicesStop) {
   });
   EXPECT_FALSE(result);
   EXPECT_FALSE(pending.second.is_pending());
+  // The service's grace started when the body returned at t=0.
+  EXPECT_EQ(runtime.now_ms(), 75u);
 }
 
 TEST(ServiceTest, ForcedStopWaitsForAsynchronousCleanup) {
@@ -259,14 +262,12 @@ TEST(ServiceTest, FailureToArmGraceAbortsServicesAndKeepsTheBodyResult) {
   EventLoop      loop;
   WaitScope      wait(loop);
   _::TaskOptions options;
-  // A lazy local root would create its tree with the default clock.
+  // A lazy local root would create its tree with the default timer registration.
   options.scope       = true;
-  options.clock.start = [](xTimerFunc, void *, xTimerFunc, uint64_t, uint64_t) -> xTimer {
-    return nullptr;
-  };
-  auto started = async<void>();
-  auto pending = async<void>();
-  auto scope   = task::scope(
+  options.start_timer = [](xTimerFunc, void *, xTimerFunc, uint64_t) -> xTimer { return nullptr; };
+  auto started        = async<void>();
+  auto pending        = async<void>();
+  auto scope          = task::scope(
     [&](task::Scope group) {
       group
         .spawn_local_service([&] {

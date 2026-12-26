@@ -123,6 +123,8 @@ int main() {
 
 An inner scope inherits the earlier deadline. Only the scope that owns the expired deadline returns `None`. Descendants receive the stop request. A failure recorded before expiry wins even when cleanup crosses the deadline. Joining still waits for any running poll to return and for mandatory cleanup. Dropping a started scope requests cancellation and leaves its parent responsible for joining. For a timeout that ends one wait while retaining the work, use an [`Operation`](combinators.md#resume-an-operation).
 
+Use a [paused clock](timers.md#test-with-a-paused-clock) to test expiry before a child starts or after it suspends.
+
 ## Task-local values
 
 `xpp::task::Local<T>` is a typed key. Copies refer to the same key. `with(value, fn)` binds a snapshot for the call and its returned promise, including cleanup. A scope inherits active bindings on entry. A scoped child or attached set entry inherits the submitting member's snapshot. Independent roots and default-constructed sets start with empty bindings. Workers restore the bindings on each poll, and independent branches can shadow a key. `get()` returns an owned `Option<T>`.
@@ -152,4 +154,38 @@ Use arithmetic types, enums, `xpp::String` or `xpp::Bytes`. A string is copied w
 
 ## Cooperative scheduling
 
-`xpp::task::yield_now()` requests another turn. `xpp::task::consume_budget()` charges one step and yields only when the current turn runs out of credit. Return these promises in a chain or use `co_await` in C++20. In a long compute loop, put a checkpoint between bounded chunks of work. Synchronous code runs until it returns control. The existing `xpp::yield()` completes immediately, like `xpp::resolve()`.
+Synchronous code runs until it returns control. Split a long compute loop into bounded chunks or use a [dedicated CPU pool](executor.md#isolate-cpu-work) for a call that cannot yield.
+
+`xpp::task::consume_budget()` charges one step against the current turn's budget. With credit available, the coroutine continues immediately. Otherwise it yields and charges the step on resumption. Use `xpp::task::yield_now()` to request another turn even with credit left. `xpp::yield()` completes immediately, like `xpp::resolve()`.
+
+This C++20 loop checks the budget before scanning each chunk of up to 4096 bytes.
+
+```cpp
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+
+#include <xpp/string.h>
+#include <xpp/task.h>
+
+xpp::Promise<std::size_t> count_newlines(xpp::String text) {
+    std::size_t count = 0;
+    for (std::size_t offset = 0; offset < text.len();) {
+        co_await xpp::task::consume_budget();
+        auto size = std::min<std::size_t>(4096, text.len() - offset);
+        auto chunk = text.as_bytes().subspan(offset, size);
+        count += std::count(chunk.begin(), chunk.end(), '\n');
+        offset += size;
+    }
+    co_return count;
+}
+
+int main() {
+    xpp::Runtime runtime;
+    auto line = xpp::String::from_utf8("example\n").unwrap();
+    auto count = runtime.block_on(count_newlines, line.repeat(1000000));
+    assert(count == 1000000);
+}
+```
+
+`consume_budget()` and `yield_now()` both return `Promise<void>`. A direct `co_await` in an `xpp::Promise<T>` coroutine stores the awaiter in the coroutine frame and allocates no checkpoint node. The coroutine itself can still allocate. Chaining with `.then()` or waiting with `.await()` at a synchronous entry point creates a separate checkpoint node.

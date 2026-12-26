@@ -8,6 +8,8 @@
  */
 
 #include <atomic>
+#include <cstdint>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -177,6 +179,34 @@ TEST(TaskTest, PassesOwnedArgumentsAndKeepsTheFactoryAlive) {
   EXPECT_FALSE(value);
   EXPECT_EQ(job.join().await(), 42);
   EXPECT_EQ(runtime.executor().spawn(Factory{3}, Own<int>(new int(5)), 1).join().await(), 16);
+}
+
+TEST(SpawnTest, AlignsSmallAndLargeFactoriesAndUnwindsFailedConstruction) {
+  struct alignas(64) Factory {
+    int operator()() const {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % alignof(Factory), 0u);
+      return 42;
+    }
+  };
+  struct LargeFactory : Factory {
+    char padding[1024];
+  };
+  struct ThrowingFactory {
+    ThrowingFactory() = default;
+    ThrowingFactory(const ThrowingFactory &) {
+      throw std::range_error("factory copy");
+    }
+    int operator()() const {
+      return 0;
+    }
+  };
+
+  Runtime         runtime(2);
+  ThrowingFactory factory;
+  EXPECT_THROW(runtime.spawn(factory), std::range_error);
+  EXPECT_THROW(runtime.executor().spawn(factory), std::range_error);
+  EXPECT_EQ(runtime.spawn(Factory{}).join().await(), 42);
+  EXPECT_EQ(runtime.executor().spawn(LargeFactory{}).join().await(), 42);
 }
 
 #if XPP_HAS_COROUTINES

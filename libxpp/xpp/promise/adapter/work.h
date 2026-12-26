@@ -35,6 +35,49 @@ namespace xpp {
 
 namespace _ {
 
+// Both loop offloads and CPU jobs publish directly from the worker. Their
+// cancellation handles and the lifetime of their captures differ.
+template <class T, class Func> struct WorkerCall {
+  WorkerCall(PromiseResolver<T> &&r, Func &&fn) : resolver(std::move(r)), func(std::move(fn)) {
+#if X_TRACING
+    if (auto capture = tracing::_::work_capture()) trace = capture();
+#endif
+  }
+
+  void run() noexcept {
+    if (!resolver.is_pending()) return;
+    try {
+#if X_TRACING
+      if (trace) return trace->invoke(&invoke, this);
+#endif
+      invoke(this);
+    } catch (...) {
+      reject(std::current_exception());
+    }
+  }
+
+  void reject(std::exception_ptr error) noexcept {
+    try {
+      resolver.reject(std::move(error));
+    } catch (...) {
+      // The result was published before waking the consumer. A throwing
+      // wake callback must not unwind through the C worker or stop loop.
+    }
+  }
+
+  PromiseResolver<T> resolver;
+  Func               func;
+#if X_TRACING
+  std::unique_ptr<tracing::_::WorkContext> trace;
+#endif
+
+private:
+  static void invoke(void *arg) {
+    auto *call = static_cast<WorkerCall *>(arg);
+    invoke_and_resolve(call->resolver, call->func);
+  }
+};
+
 /* ── WorkAdapter<T, Func> ────────────────────────────────────────── */
 
 /**
@@ -80,53 +123,17 @@ public:
 private:
   using Handle = sys::Mutex<xWork>;
 
-  struct Ctx {
+  struct Ctx : WorkerCall<T, Func> {
     Ctx(PromiseResolver<T> &&r, Func &&fn, const Arc<Handle> &h)
-        : resolver(std::move(r)), func(std::move(fn)), handle(h)
-#if X_TRACING
-          ,
-          trace(tracing::_::work_capture() ? tracing::_::work_capture()() : nullptr)
-#endif
-    {
-    }
+        : WorkerCall<T, Func>(std::move(r), std::move(fn)), handle(h) {}
 
-    PromiseResolver<T> resolver;
-    Func               func;
-    Arc<Handle>        handle;
-#if X_TRACING
-    std::unique_ptr<tracing::_::WorkContext> trace;
-#endif
+    Arc<Handle> handle;
   };
   using OwnedCtx = Own<Ctx, PromiseNodeAllocator>;
 
   static void *run(void *a) {
-    auto *ctx = static_cast<Ctx *>(a);
-    try {
-      return run_catching(ctx);
-    } catch (...) {
-      // Never let an activation or user exception escape the C worker.
-      ctx->resolver.reject(std::current_exception());
-      return nullptr;
-    }
-  }
-
-  static void *run_catching(Ctx *ctx) {
-    // Only the submitting loop can cancel a queued xWork. A remote drop
-    // still retires the consumer before this worker starts the callable.
-    if (!ctx->resolver.is_pending()) return nullptr;
-#if X_TRACING
-    if (ctx->trace) {
-      ctx->trace->invoke(&invoke, ctx);
-      return nullptr;
-    }
-#endif
-    invoke(ctx);
+    static_cast<Ctx *>(a)->run();
     return nullptr;
-  }
-
-  static void invoke(void *a) {
-    auto *ctx = static_cast<Ctx *>(a);
-    invoke_and_resolve(ctx->resolver, ctx->func);
   }
 
   static void finish(void *a, void *) {

@@ -119,6 +119,7 @@ xDtlsTransportStart
 xEventAdd
 xEventDel
 xEventLoopCreate
+xEventLoopCreatePaused
 xEventLoopCreateWithConf
 xEventLoopCreateWithGroup
 xEventLoopCurrent
@@ -132,7 +133,9 @@ xEventLoopNextTimeout
 xEventLoopPost
 xEventLoopRun
 xEventLoopRunDepth
+xEventLoopStepUntil
 xEventLoopStop
+xEventLoopTestClock
 xEventLoopWake
 xEventMod
 xFlagAddBool
@@ -570,10 +573,12 @@ xTaskGroupCreate
 xTaskGroupDestroy
 xTaskGroupGlobal
 xTaskGroupPending
+xTaskGroupStop
 xTaskGroupThreads
 xTaskGroupWait
 xTaskIsWorker
 xTaskSubmit
+xTaskSubmitDetached
 xTaskWait
 xTraceCurrent
 xTraceKindName
@@ -606,10 +611,14 @@ xTcpListenerDestroy
 xTcpListenerSetCallback
 xTcpListenerSetFdCallback
 xTcpListenerSocket
+xTestClockAdvanceNs
+xTestClockNowNs
 xThreadCreate
+xThreadDetach
 xThreadJoin
 xTimerStart
 xTimerStartManaged
+xTimerStartManagedAt
 xTimerStop
 xTlsClientCtxCreate
 xTlsCtxCreate

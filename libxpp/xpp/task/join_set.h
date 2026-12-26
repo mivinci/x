@@ -247,9 +247,9 @@ private:
     auto &group      = state();
     auto  options    = m_scope ? m_scope.unwrap().child() : _::TaskOptions{};
     options.isolated = true;
-    auto body        = _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...);
     auto task =
-      Driver::make(loop, std::move(body), Output{Arc<State>::downgrade(group), nullptr}, options);
+      Driver::make(loop, _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
+                   Output{Arc<State>::downgrade(group), nullptr}, options);
     OwnedEntry entry(_::promise::allocate<Entry>(nullptr, task->task.as_deref()->ref()));
     auto       entries = group->lock();
     task->output.entry = entry.release();
