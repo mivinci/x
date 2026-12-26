@@ -4,12 +4,15 @@
  * found in the LICENSE file.
  */
 
+#include <time.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <benchmark/benchmark.h>
 #include <xpp/fiber.h>
@@ -407,5 +410,75 @@ void BM_RuntimeIdleCPU(benchmark::State &state) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 BENCHMARK(BM_RuntimeIdleCPU)->Arg(1)->Arg(4)->UseRealTime()->MeasureProcessCPUTime();
+
+#if !defined(_WIN32)
+static double process_cpu_seconds() {
+  timespec ts{};
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+#endif
+
+// Fixed total work with a bounded in-flight window: separates scheduling
+// scalability from producer backlog and keeps queue latency meaningful.
+void BM_RuntimeScaling(benchmark::State &state) {
+  const int64_t     workers      = state.range(0);
+  const int64_t     producers    = state.range(1);
+  const int         rounds       = static_cast<int>(state.range(2));
+  constexpr int64_t total_rounds = 67108864;
+  const int64_t     total_tasks  = total_rounds / rounds;
+  const size_t      window       = static_cast<size_t>(64 / producers);
+
+  xpp::Runtime runtime(static_cast<size_t>(workers));
+  for (auto _ : state) {
+    const size_t per_producer = static_cast<size_t>(total_tasks / producers);
+    Samples      queue;
+    queue.resize(static_cast<size_t>(total_tasks), std::chrono::nanoseconds{});
+
+    xpp::Vec<std::thread> threads;
+    auto                  start = Clock::now();
+#if !defined(_WIN32)
+    const double cpu0 = process_cpu_seconds();
+#endif
+    for (int64_t p = 0; p < producers; ++p) {
+      threads.push(std::thread([&, p] {
+        std::vector<xpp::Promise<Clock::duration>> inflight(window);
+        size_t                                     head   = 0;
+        const size_t                               offset = static_cast<size_t>(p) * per_producer;
+        for (size_t i = 0; i < per_producer; ++i) {
+          if (i >= window) queue[offset + i - window] = inflight[head].await();
+          inflight[head] = runtime
+                             .spawn(ComputeTask{static_cast<uint64_t>(p) * 1000003ULL +
+                                                  static_cast<uint64_t>(i) + 1,
+                                                rounds, Clock::now()})
+                             .join();
+          head = (head + 1) % window;
+        }
+        for (size_t i = 0; i < window; ++i) {
+          queue[offset + per_producer - window + i] = inflight[head].await();
+          head                                      = (head + 1) % window;
+        }
+      }));
+    }
+    for (auto &thread : threads)
+      thread.join();
+#if !defined(_WIN32)
+    const double cpu1 = process_cpu_seconds();
+#endif
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+
+    state.SetIterationTime(wall);
+    state.SetItemsProcessed(total_tasks);
+    state.counters["queue_p99_us"] = p99_us(queue);
+#if !defined(_WIN32)
+    state.counters["cpu_cores"] = (cpu1 - cpu0) / wall;
+#endif
+  }
+}
+// Args: workers, producers, rounds. One fixed-work batch per repetition.
+BENCHMARK(BM_RuntimeScaling)
+  ->ArgsProduct({{1, 4}, {1, 4}, {2048, 8192, 32768, 131072}})
+  ->Iterations(1)
+  ->UseManualTime();
 
 } // namespace
