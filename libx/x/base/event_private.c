@@ -59,14 +59,12 @@ void source_array_sweep(struct xEventSourceArray_ *s) {
 
 /* ───────────────────── Timer firing ───────────────────── */
 
-int loop_run_timers(struct xEventLoop_ *loop) {
-  uint64_t now = loop->time;
-
+int loop_run_timers(struct xEventLoop_ *loop, uint64_t now_ns) {
   /* Snapshot this turn's deadlines before callbacks can rearm a timer.
    * Sharing the ready list lets a nested run fire or cancel its siblings. */
   while (xHeapSize(loop->timer_heap) > 0) {
     struct xTimer_ *timer = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
-    if (timer->deadline > now) break;
+    if (timer->deadline_ns > now_ns) break;
     xHeapPop(loop->timer_heap);
     timer->ready    = 1;
     timer->heap_idx = TIMER_INVALID_IDX;
@@ -82,8 +80,8 @@ int loop_run_timers(struct xEventLoop_ *loop) {
     void      *arg = timer->arg;
     /* Save fn and arg before recycling: a full pool frees the timer.
      * Repeating timers are back on the heap in time for self-cancellation. */
-    if (timer->repeat_ms > 0) {
-      timer->deadline += timer->repeat_ms;
+    if (timer->repeat_ns > 0) {
+      timer->deadline_ns = timer_add_ns(timer->deadline_ns, timer->repeat_ns);
       if (xHeapPush(loop->timer_heap, timer) != xErrno_Ok) {
         /* A managed registration owns its argument until cancellation. */
         if (timer->cancel_on_stop) {

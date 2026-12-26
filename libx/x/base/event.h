@@ -188,14 +188,19 @@ XCAPI(xErrno) xEventLoopWake(xEventLoop loop);
  *
  * Must be called from the event loop thread.
  *
+ * Deadlines use the monotonic clock at registration with nanosecond
+ * precision. Repeats advance from the previous scheduled deadline even
+ * when a callback runs late. Deadlines saturate at UINT64_MAX nanoseconds.
+ *
  * @param fn         Callback to invoke on expiry (must not be NULL).
  * @param arg        Argument forwarded to both @p fn and @p on_cancel.
  * @param on_cancel  Cleanup callback invoked when the host event loop is
  *                   destroyed with this timer still pending, or NULL for
  *                   no cleanup. NOT invoked on xTimerStop() or on the
  *                   fire path (see notes below).
- * @param timeout_ms Delay in milliseconds before the first fire.
- * @param repeat_ms  Interval for subsequent fires (0 = one-shot).
+ * @param timeout_ms Minimum delay in milliseconds before the first fire.
+ *                   Zero is immediately eligible.
+ * @param repeat_ms  Interval between scheduled fires (0 = one-shot).
  * @return           A timer handle, or NULL on failure.
  *
  * @par on_cancel semantics
@@ -503,6 +508,7 @@ XCAPI(int) xEventLoopFd(xEventLoop loop);
  * Returns zero for pending I/O, ready timers, posts, work completions or
  * scheduler tasks. Otherwise reports the delay to the next timer, or -1
  * if an external poller can wait indefinitely. Call on the loop thread.
+ * The remaining time rounds up to whole milliseconds, capped at INT_MAX.
  *
  * @param loop The event loop.
  * @return     Suggested poll timeout in milliseconds, or -1.

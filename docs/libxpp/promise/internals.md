@@ -43,11 +43,13 @@ When the input is `void`, the continuation takes no arguments. Otherwise it rece
 
 The chain stores a lazy or transform node inline. Once that producer returns a promise, subsequent polls go directly to the child. The child is destroyed first, including when a task is cancelled. This lets a suspended coroutine lambda safely borrow its closure and captures.
 
-Each promise owns a node through an allocator-aware pointer. A header before the node identifies the backing allocation. Small `.then()` nodes can share a 256-byte arena. The chain tail owns that arena and destroys its dependencies before releasing storage. Large captures, over-aligned nodes and arena overflow use their own heap allocation.
+An ordinary promise owns a node through an allocator-aware pointer. A header before the node identifies the backing allocation. Small `.then()` nodes can share a 256-byte arena. The chain tail owns that arena and destroys its dependencies before releasing storage. Large captures, over-aligned nodes and arena overflow use their own heap allocation.
 
 ### CoroutinePromiseNode
 
 The node owns the suspended frame. Each `co_await` moves its input into a `PromiseAwaiter` in that frame. The node polls the awaiter with the same context that a chain would pass to its child. A ready child can resume the coroutine within the same poll. A pending child uses the caller's waker. A child exception is rethrown at the `co_await` expression, where the coroutine can catch it. Destroying the node releases the frame and its current awaiter.
+
+`Promise<void>` can also hold an inline tag for `task::consume_budget()` or `task::yield_now()`. The coroutine borrows the current poll context only during `resume()`. With credit available, a budget check decrements the counter and continues in the same frame. An exhausted checkpoint or an explicit yield lets the scheduler resume the frame later. A consumer that extracts a standalone node, such as `.then()`, materializes the corresponding checkpoint node at that point.
 
 ## Publishing a result
 
@@ -78,7 +80,11 @@ The first scheduled operation on an entered loop installs a scheduler in `xEvent
 
 A task submitted to an explicit executor stays on that loop. The initial queue entry owns it until the loop starts tracking it. Its waker owns a separate notification state with an embedded queue entry. Multiple wakes coalesce until dequeue. The queue holds a strong reference across that interval. Before dispatch the owner removes the entry and reopens the slot, so a wake during a poll can schedule another turn. If a nested run reaches an already active poll, the driver defers that poll until the outer call returns pending.
 
-A caller-driven [Runtime](executor.md#start-a-runtime) uses just its local loop. Each pool worker also attaches to a shared C scheduler. The worker alternates between fixed entries and shared tasks when both queues have work. External submissions enter a global FIFO. A worker can submit to its own queue, and an idle peer can steal a batch from the tail. A shared task's waker points to its runnable. The runnable records a wake during a poll and publishes the next turn only after that poll returns. One task can therefore change workers while keeping exclusive access to its promise chain.
+A caller-driven [Runtime](executor.md#start-a-runtime) uses just its local loop. Each pool worker also attaches to a shared C scheduler. The worker alternates between fixed entries and shared tasks when both queues have work. External submissions enter a global FIFO.
+
+A shared producer queues its children locally and notifies an idle peer. The owner can run the first child while the peer wakes. A pinned callback can hand children directly to distinct sleepers. Peers steal from the front while the producer is submitting or the queue is short, and from the tail of longer backlogs.
+
+A shared task's waker points to its runnable. The runnable records a wake during a poll and publishes the next turn only after that poll returns. One task can therefore change workers while keeping exclusive access to its promise chain.
 
 A join stores its result and waker in the same publication state. A separate atomic flag grants one poller the wait, releases it when that pending wait is dropped, and records consumption on delivery. For thread-bound values only, the loop registers an owning slot. The completion carries a ticket that can request disposal from another thread. Loop teardown invalidates any outstanding tickets.
 
@@ -96,7 +102,7 @@ A pending loop-bound node records a dependency on the poll context if its owner 
 
 The poll context starts with 128 credits. Participating combinators, transfers and synchronization operations share that allowance. A nested operation that already paid for a completion leaves its caller with no second charge. An immediate repeat poll on the shared scheduler keeps the remaining allowance. A new turn starts with a fresh budget.
 
-A Runtime worker with shared work ready dispatches up to 16 poll steps before checking I/O and timers. A timer that is ready or due within one millisecond reduces that batch to four steps. An idle worker uses the single-step wait path below.
+A Runtime worker starts with a batch of 16 poll steps. It adapts to the time taken per step, targeting 200 µs per batch or 50 µs while watching a file descriptor or signal. Two consecutive samples with spare capacity let the batch grow. Nested runs discard the enclosing sample. A timer that is ready or due within one millisecond caps the batch at four steps, or two when peers can run shared work. An idle worker uses the single-step wait path below.
 
 If a task wakes itself, returns pending and has credit left, the worker can poll it again immediately while the other queues are empty. Up to eight consecutive polls can share one turn, subject to the remaining batch budget. A competing task, an explicit yield or exhausted credit sends a notified task back to the queue. A pending task that spent its last credit still needs a wake before it can run again.
 
@@ -114,6 +120,6 @@ When a pending operation needs loop dispatch, the waiter goes directly to the lo
 
 The transition from `Idle` to `Armed` uses compare-and-exchange. An unrelated event can return control while the waiter is still armed. The next step can sleep again without repeating the handoff checks. Spawned tasks and fibers use their own coalesced queue entries.
 
-Each ready wait step dispatches one task. The first 15 return immediately. The 16th also drains posted work, polls for I/O and services timers. The poll uses a zero timeout even if that task emptied the queue. Nested waits share the same counter. The loop publishes complete batches of I/O events and due timers before invoking callbacks so an explicit nested C run can process the next entry. Deleted sources are reclaimed after the outer dispatch finishes.
+Each ready wait step dispatches one task. After 16 consecutive steps or the loop's time target, the returning step also drains posted work, polls for I/O and services timers. The poll uses a zero timeout even if that task emptied the queue. Nested waits share the same counter. The loop publishes complete batches of I/O events and due timers before invoking callbacks so an explicit nested C run can process the next entry. Deleted sources are reclaimed after the outer dispatch finishes.
 
 See the [C event loop](../../libx/base/event.md) and [Executors and tasks](executor.md).

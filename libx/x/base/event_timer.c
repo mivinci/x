@@ -75,14 +75,19 @@ static uintptr_t timer_register(struct xEventLoop_ *loop, struct xTimer_ *timer)
   return timer->handle_id;
 }
 
-static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t abs_ms,
+static uint64_t timer_interval_ns(uint64_t ms) {
+  return ms > UINT64_MAX / TIMER_NS_PER_MS ? UINT64_MAX : ms * TIMER_NS_PER_MS;
+}
+
+static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
                            uint64_t repeat_ms, int cancel_on_stop) {
   xEventLoop          loop_ = xEventLoopCurrent();
   struct xEventLoop_ *loop  = (struct xEventLoop_ *)loop_;
   if (!loop || !fn || loop_closing(loop)) return NULL;
   struct xTimer_ *t = timer_alloc(loop);
   if (!t) return NULL;
-  t->deadline       = abs_ms;
+  t->deadline_ns    = timer_add_ns(xMonoNs(), timer_interval_ns(timeout_ms));
+  t->repeat_ns      = timer_interval_ns(repeat_ms);
   t->fn             = fn;
   t->arg            = arg;
   t->on_cancel      = on_cancel;
@@ -90,7 +95,6 @@ static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint6
   t->heap_idx       = TIMER_INVALID_IDX;
   t->ready          = 0;
   t->loop           = loop_;
-  t->repeat_ms      = repeat_ms;
   /* Initial setup may precede handing the loop to its driver. */
   if (!loop->run_depth) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
@@ -115,12 +119,12 @@ static xTimer submit_timer(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint6
 
 xTimer xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
                    uint64_t repeat_ms) {
-  return submit_timer(fn, arg, on_cancel, xMonoMs() + timeout_ms, repeat_ms, 0);
+  return submit_timer(fn, arg, on_cancel, timeout_ms, repeat_ms, 0);
 }
 
 xTimer xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms,
                           uint64_t repeat_ms) {
-  return submit_timer(fn, arg, on_cancel, xMonoMs() + timeout_ms, repeat_ms, 1);
+  return submit_timer(fn, arg, on_cancel, timeout_ms, repeat_ms, 1);
 }
 
 /* ── Stop ── */

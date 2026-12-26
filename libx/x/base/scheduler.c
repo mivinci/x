@@ -650,11 +650,9 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   *out = task;
   if (w && w->active && !xAtomicLoad(&w->producing, xAtomicRelaxed))
     xAtomicStore(&w->producing, 1, xAtomicRelaxed);
-  /* A shared producer can itself migrate as soon as it yields. Coalesce
-   * its burst behind one notice. A pinned loop callback must resume on
-   * this worker, so give its independent children to distinct sleepers. */
-  unsigned waiters = xAtomicLoad(&s->waiters, xAtomicAcquire);
-  if (!w || !waiters || (w->active && (waiters & NOTICE_PENDING))) {
+  /* Keep a shared producer's children stealable while a notified peer
+   * wakes. A pinned callback can give independent children to sleepers. */
+  if (!w || w->active || !xAtomicLoad(&s->waiters, xAtomicAcquire)) {
     enqueue(task, w);
     return xErrno_Ok;
   }
@@ -663,7 +661,7 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
    * from poll. Give each actual sleeper at most one first turn. Removing
    * it under the wait lock pairs this publication with scheduler_end_wait.
    * Until then the task still counts towards drain and last detach. */
-  if ((!w->active || !s->notified) && !xListEmpty(&s->sleepers)) {
+  if (!xListEmpty(&s->sleepers)) {
     task_trace(task, xTraceKind_TaskEnqueue, 0);
     xSchedulerWorker idle = pop_sleeper(s);
     idle->handoff         = task;

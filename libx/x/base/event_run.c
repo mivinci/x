@@ -12,7 +12,6 @@
 
 #include "event_private.h"
 
-#include <limits.h>
 #ifndef _WIN32
 #include <pthread.h>
 #include <signal.h>
@@ -37,9 +36,11 @@
 #ifdef _MSC_VER
 static __declspec(thread) xEventLoop tl_loop;
 static __declspec(thread) unsigned   tl_run_depth;
+static __declspec(thread) unsigned   tl_nested_runs;
 #else
 static __thread xEventLoop tl_loop;
 static __thread unsigned   tl_run_depth;
+static __thread unsigned   tl_nested_runs;
 #endif
 
 #if X_TRACING
@@ -174,6 +175,7 @@ xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf) {
   if (!loop) return NULL;
 
   loop->backend      = be;
+  loop->ready_batch  = EVENT_READY_BATCH_MAX;
   loop->timer_bucket = (unsigned)((uintptr_t)loop >> 6);
   xListInit(&loop->ready_timers);
 
@@ -243,6 +245,11 @@ xEventLoopScheduler *xEventLoopGetScheduler(xEventLoop loop_) {
   return loop && !loop_closing(loop) ? &loop->scheduler : NULL;
 }
 
+static void loop_check_timers(struct xEventLoop_ *loop) {
+  if (xHeapSize(loop->timer_heap) || !xListEmpty(&loop->ready_timers))
+    loop_run_timers(loop, xMonoNs());
+}
+
 static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched) {
   /* A pre-poll callback may have consumed the last wake in a nested run,
    * or drained the last post from an earlier, coalesced batch. */
@@ -256,15 +263,20 @@ static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched)
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
   if (!top) return (mode == X_RUN_ONCE) ? 0 : -1;
 
-  loop_update_time(loop);
-  int64_t wait = (int64_t)(top->deadline - loop->time);
-  if (wait < 0) wait = 0;
-  return (wait > INT_MAX) ? INT_MAX : (int)wait;
+  return timer_timeout_ms(top->deadline_ns, xMonoNs());
 }
 
-static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int mode) {
+static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int mode,
+                                   int ready_steps) {
   struct xPollEvent_ events[X_EVENT_IO_BATCH_MAX];
   if (!loop->events_left) {
+    /* A compute-only loop can observe the wake flag in user space.
+     * Keep the poll boundary when a shared worker ran out of work early,
+     * so idle peers don't immediately race to steal the next small burst. */
+    if (!timeout_ms && (!loop->worker || ready_steps == EVENT_READY_BATCH_MAX) &&
+        !loop_has_io(loop) && !loop->scheduler.external_poll &&
+        !xAtomicLoad(&loop->wake_pending, xAtomicAcquire))
+      return;
     bool waiting = false;
     if (loop->worker && timeout_ms != 0) {
       bool may_spin = mode == X_RUN_WAIT && timeout_ms < 0 && loop->run_depth == 1 &&
@@ -340,34 +352,41 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
       loop_has_ready_tasks(loop))
     return 0;
 
-  loop_update_time(loop);
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
-  if (!top) return -1;
-
-  int64_t wait = (int64_t)(top->deadline - loop->time);
-  if (wait < 0) wait = 0;
-  return (wait > INT_MAX) ? INT_MAX : (int)wait;
+  return top ? timer_timeout_ms(top->deadline_ns, xMonoNs()) : -1;
 }
 
 /* ───────────────── xEventLoopRun ───────────────── */
 
-#define EVENT_READY_BATCH_MAX              16
 #define EVENT_READY_BATCH_NEAR_TIMER       4
 #define EVENT_READY_BATCH_NEAR_TIMER_PEERS 2
 
 static int loop_ready_budget(struct xEventLoop_ *loop) {
-  if (!loop->worker) return EVENT_READY_BATCH_MAX;
-  /* The loop clock rounds down to milliseconds. A timer one tick away
-   * can become due during this batch, even after a short poll. */
+  int batch = loop->ready_batch;
+  if (!loop->worker || batch <= EVENT_READY_BATCH_NEAR_TIMER_PEERS) return batch;
+  /* Limit the batch when a timer is due or within one millisecond. */
   struct xTimer_ *top = xHeapPeek(loop->timer_heap);
-  if (!xListEmpty(&loop->ready_timers) || (top && top->deadline <= loop->time + 1)) {
+  if (!xListEmpty(&loop->ready_timers) ||
+      (top && top->deadline_ns <= timer_add_ns(xMonoNs(), TIMER_NS_PER_MS))) {
     /* A peer can run shared tasks while this loop checks its timers.
      * Keep longer batches when this loop must do all the work itself. */
     if (scheduler_has_peers(loop->worker) && xSchedulerReady(loop->worker))
       return EVENT_READY_BATCH_NEAR_TIMER_PEERS;
-    return EVENT_READY_BATCH_NEAR_TIMER;
+    if (batch > EVENT_READY_BATCH_NEAR_TIMER) return EVENT_READY_BATCH_NEAR_TIMER;
   }
-  return EVENT_READY_BATCH_MAX;
+  return batch;
+}
+
+static int loop_run_ready(struct xEventLoop_ *loop) {
+  /* A nested run can park on an entirely different loop on this thread.
+   * Exclude it, readiness checks and unrelated callbacks from the sample. */
+  int      budget   = loop_ready_budget(loop);
+  unsigned nested   = tl_nested_runs;
+  uint64_t start_ns = xMonoNs();
+  int      steps    = loop->scheduler.run(loop->scheduler.context, budget);
+  if (steps > 0 && nested == tl_nested_runs)
+    loop_sample_ready_batch(loop, steps, xMonoNs() - start_ns);
+  return steps;
 }
 
 unsigned xEventLoopRunDepth(void) {
@@ -377,7 +396,7 @@ unsigned xEventLoopRunDepth(void) {
 int xEventLoopRun(xEventLoop loop_, int mode) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop || loop_closing(loop)) return 0;
-  ++tl_run_depth;
+  if (++tl_run_depth > 1) ++tl_nested_runs;
 #if X_TRACING
   struct TraceLoopSaved trace_saved = trace_loop_enter();
 #endif
@@ -387,14 +406,16 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   if (loop->run_depth == 1) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
   /* A waiter runs one ready task per step. Charge it before dispatch so
-   * nested waits share the limit. The last step also polls, without
-   * granting a second batch of tasks ahead of I/O and timers. */
-  int ran_ready = 0;
+   * nested waits share the limit. Bound the actual time between polls
+   * without charging work between wait calls to the batch estimator. */
+  int wait_steps = 0;
   if (mode == X_RUN_WAIT && loop->ready_steps < EVENT_READY_BATCH_MAX &&
       loop_has_ready_tasks(loop)) {
+    if (!loop->ready_steps) loop->wait_start_ns = xMonoNs();
     loop->ready_steps++;
-    ran_ready = loop->scheduler.run(loop->scheduler.context, 1);
-    if (loop->ready_steps < EVENT_READY_BATCH_MAX) {
+    wait_steps = loop->scheduler.run(loop->scheduler.context, 1);
+    if (loop->ready_steps < EVENT_READY_BATCH_MAX &&
+        xMonoNs() - loop->wait_start_ns < loop_ready_interval(loop)) {
       int alive = loop_alive(loop);
       --loop->run_depth;
 #if X_TRACING
@@ -405,14 +426,8 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
     }
   }
 
-  /* Refresh the clock on every entry: callers (e.g. an await park loop)
-   * may do arbitrary work between runs, and a stale loop->time would
-   * overestimate the poll timeout and fire due timers late. */
-  loop_update_time(loop);
-
-  if (mode == X_RUN_DEFAULT && !xAtomicLoad(&loop->stopped, xAtomicAcquire)) {
-    loop_run_timers(loop);
-  }
+  if (mode == X_RUN_DEFAULT && !xAtomicLoad(&loop->stopped, xAtomicAcquire))
+    loop_check_timers(loop);
   int alive = loop_alive(loop);
 
   /* X_RUN_WAIT always runs exactly one iteration — even when the loop is
@@ -424,15 +439,14 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
 
   while (force || (alive && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
     int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
-    if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) {
-      dispatched += loop->scheduler.run(loop->scheduler.context, loop_ready_budget(loop));
-    }
-    loop_poll_and_dispatch(loop, loop_next_timeout(loop, mode, dispatched || ran_ready), mode);
+    int steps      = wait_steps;
+    if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) steps = loop_run_ready(loop);
+    int timeout_ms = loop_next_timeout(loop, mode, dispatched || steps);
+    loop_poll_and_dispatch(loop, timeout_ms, mode, steps);
     loop->ready_steps = 0;
     loop_run_done(loop, EVENT_DONE_BATCH_MAX);
 
-    loop_update_time(loop);
-    loop_run_timers(loop);
+    loop_check_timers(loop);
     if (loop->run_depth == 1) loop_sweep(loop);
 
     alive = loop_alive(loop);
@@ -537,10 +551,12 @@ xErrno xSignal(int signo, xSignalFunc fn, void *arg) {
         loop->signal_watches[signo].arg = NULL;
         return rc;
       }
+      ++loop->signal_count;
     }
   } else {
     if (!is_new) {
       loop->backend->signal(loop, signo, NULL);
+      --loop->signal_count;
       loop->signal_watches[signo].fn  = NULL;
       loop->signal_watches[signo].arg = NULL;
     }

@@ -662,8 +662,8 @@ TEST(EventRunWait, OverdueTimerFiresPromptlyAfterCallerWork) {
   bool   fired = false;
   xTimer t = xTimerStart([](void *a) { *static_cast<bool *>(a) = true; }, &fired, nullptr, 200, 0);
   ASSERT_NE(t, nullptr);
-  xEventLoopRun(loop, X_RUN_NOWAIT); /* loop->time sampled now */
-  sleep_ms(300);                     /* caller work: timer is now overdue */
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  sleep_ms(300); /* caller work: timer is now overdue */
 
   auto start = std::chrono::steady_clock::now();
   xEventLoopRun(loop, X_RUN_WAIT);
@@ -929,6 +929,82 @@ TEST_F(EventRunRegression, CrossThreadStopInterruptsDefaultRun) {
   EXPECT_EQ(xEventLoopRun(loop, X_RUN_DEFAULT), 1);
   stopper.join();
   EXPECT_EQ(xTimerStop(guard), xErrno_Ok);
+}
+
+class EventNowait : public EventRunRegression {
+protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(EventRunRegression::SetUp());
+    // Keep NOWAIT alive without a wake, before any call to xEventLoopFd().
+    ASSERT_NE(xTimerStartManaged([](void *) {}, nullptr, nullptr, UINT64_MAX, 0), nullptr);
+  }
+
+  int run_and_count_polls() {
+    struct CountingPoll : xEventBackend_ {
+      const xEventBackend_ *original;
+      mutable int           calls = 0;
+
+      explicit CountingPoll(const xEventBackend_ *backend)
+          : xEventBackend_(*backend), original(backend) {
+        poll = [](xEventLoop_ *loop, xPollEvent_ *events, int capacity, int timeout_ms) {
+          auto *self = static_cast<const CountingPoll *>(loop->backend);
+          ++self->calls;
+          EXPECT_EQ(timeout_ms, 0);
+          return self->original->poll(loop, events, capacity, 0);
+        };
+      }
+    };
+
+    auto        *impl = static_cast<xEventLoop_ *>(loop);
+    CountingPoll counter(impl->backend);
+    impl->backend = &counter;
+    int alive     = xEventLoopRun(loop, X_RUN_NOWAIT);
+    impl->backend = counter.original;
+    EXPECT_EQ(alive, 1);
+    return counter.calls;
+  }
+};
+
+TEST_F(EventNowait, SkipsIdlePollUntilWake) {
+  EXPECT_EQ(run_and_count_polls(), 0);
+  ASSERT_EQ(xEventLoopWake(loop), xErrno_Ok);
+  EXPECT_EQ(run_and_count_polls(), 1);
+}
+
+TEST_F(EventNowait, SharedWorkerSkipsOnlyAfterAFullBatch) {
+  xScheduler       scheduler = xSchedulerCreate();
+  xSchedulerWorker worker    = nullptr;
+  ASSERT_EQ(xSchedulerAttach(scheduler, loop, &worker), xErrno_Ok);
+  ASSERT_EQ(xSchedulerInstall(worker), xErrno_Ok);
+  int       steps = 0;
+  xRunnable task  = nullptr;
+  auto      poll  = [](void *arg, xRunnable) -> xPoll {
+    int &count = *static_cast<int *>(arg);
+    return ++count <= EVENT_READY_BATCH_MAX ? xPoll_Yield : xPoll_Ready;
+  };
+  ASSERT_EQ(xSchedulerSubmit(scheduler, poll, [](void *, bool) {}, &steps, &task), xErrno_Ok);
+  xRunnableRelease(task);
+  xSchedulerRelease(scheduler);
+  EXPECT_EQ(run_and_count_polls(), 0);
+  EXPECT_EQ(steps, EVENT_READY_BATCH_MAX);
+  EXPECT_EQ(run_and_count_polls(), 1);
+  EXPECT_EQ(steps, EVENT_READY_BATCH_MAX + 1);
+}
+
+TEST_F(EventNowait, PollsWithRegisteredFd) {
+  int fds[2];
+  ASSERT_EQ(make_pipe(fds), 0);
+  auto src = xEventAdd(fds[0], xEvent_Read, [](int, xEventMask, void *) {}, nullptr);
+  EXPECT_NE(src, nullptr);
+  EXPECT_EQ(run_and_count_polls(), 1);
+  EXPECT_EQ(xEventDel(src), xErrno_Ok);
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
+TEST_F(EventNowait, PollsWhenBackendFdIsExposed) {
+  const int fd = xEventLoopFd(loop);
+  EXPECT_EQ(run_and_count_polls(), fd >= 0 ? 1 : 0);
 }
 
 /* ───────────────────── Edge-triggered semantics ───────────────────── */
@@ -1274,6 +1350,20 @@ TEST(EventReadWrite, BothReadAndWrite) {
 #include <sys/types.h>
 
 #include <csignal>
+
+TEST_F(EventNowait, CountsEachWatchedSignalOnce) {
+  auto *impl = static_cast<xEventLoop_ *>(loop);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(xSignal(SIGUSR1, [](int, void *) {}, nullptr), xErrno_Ok);
+    EXPECT_EQ(impl->signal_count, 1u);
+    EXPECT_EQ(run_and_count_polls(), 1);
+  }
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(xSignal(SIGUSR1, nullptr, nullptr), xErrno_Ok);
+    EXPECT_EQ(impl->signal_count, 0u);
+    EXPECT_EQ(run_and_count_polls(), 0);
+  }
+}
 
 TEST(EventSignal, BasicRegisterAndTrigger) {
   xEventLoop loop = xEventLoopCreate();

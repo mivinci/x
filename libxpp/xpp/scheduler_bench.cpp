@@ -246,10 +246,10 @@ double p99_us(Samples &samples) {
   return std::chrono::duration<double, std::micro>(*rank).count();
 }
 
-// Match xTimerStartManaged's whole-millisecond deadlines. A late callback
-// does not shift the deadline of the next tick.
+// Include timer granularity in the observed drift. A late callback does
+// not shift the deadline of the next tick.
 xpp::Timer sample_timer(Samples &drift) {
-  uint64_t deadline = xMonoMs() * 1000000;
+  uint64_t deadline = xMonoNs();
   return xpp::Timer(1, [&drift, deadline]() mutable {
     deadline += 1000000;
     drift.push(std::chrono::nanoseconds(xMonoNs() - deadline));

@@ -9,6 +9,7 @@
 #ifndef XBASE_EVENT_PRIVATE_H
 #define XBASE_EVENT_PRIVATE_H
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,9 +105,10 @@ static inline struct xEventSource_ *source_array_find_fd(struct xEventSourceArra
 /* ───────────────────── Builtin timer entry ───────────────────── */
 
 #define TIMER_INVALID_IDX SIZE_MAX
+#define TIMER_NS_PER_MS   1000000u
 
 struct xTimer_ {
-  uint64_t        deadline;
+  uint64_t        deadline_ns;
   xTimerFunc      fn;
   void           *arg;
   xTimerFunc      on_cancel;
@@ -116,10 +118,21 @@ struct xTimer_ {
   struct xTimer_ *next_free;
   xEventLoop      loop;
   xList           ready_node;
-  uint64_t        repeat_ms;
+  uint64_t        repeat_ns;
   uintptr_t       handle_id;
   xList           registry_node;
 };
+
+static inline uint64_t timer_add_ns(uint64_t base_ns, uint64_t delay_ns) {
+  return delay_ns > UINT64_MAX - base_ns ? UINT64_MAX : base_ns + delay_ns;
+}
+
+/* Round only the remaining wait up to a poll tick, even at UINT64_MAX. */
+static inline int timer_timeout_ms(uint64_t deadline_ns, uint64_t now_ns) {
+  if (deadline_ns <= now_ns) return 0;
+  uint64_t wait_ms = 1 + (deadline_ns - now_ns - 1) / TIMER_NS_PER_MS;
+  return wait_ms > INT_MAX ? INT_MAX : (int)wait_ms;
+}
 
 static inline uintptr_t loop_thread_id(void) {
 #ifdef _WIN32
@@ -136,8 +149,8 @@ XCAPI_LOCAL(void) timer_unregister(struct xTimer_ *timer);
 static inline int timer_cmp(const void *a, const void *b) {
   const struct xTimer_ *ta = (const struct xTimer_ *)a;
   const struct xTimer_ *tb = (const struct xTimer_ *)b;
-  if (ta->deadline < tb->deadline) return -1;
-  if (ta->deadline > tb->deadline) return 1;
+  if (ta->deadline_ns < tb->deadline_ns) return -1;
+  if (ta->deadline_ns > tb->deadline_ns) return 1;
   return 0;
 }
 
@@ -146,6 +159,10 @@ static inline void timer_set_idx(void *elem, size_t idx) {
 }
 
 /* ───────────────────── Batch limits ───────────────────── */
+
+#define EVENT_READY_BATCH_MAX       16
+#define EVENT_READY_BATCH_TARGET_NS 200000u
+#define EVENT_READY_IO_TARGET_NS    50000u
 
 /* Maximum number of done-queue items dispatched per iteration.
  * Prevents an unbounded done queue from starving timers and I/O
@@ -208,7 +225,6 @@ struct xWork_ {
 struct xEventLoop_ {
   const struct xEventBackend_ *backend;
   int                          closing;        /* reject submissions during teardown */
-  uint64_t                     time;           /* monotonic ms, updated once per iteration */
   int                          active_handles; /* ref-count: fds + timers + pending work */
   char                         name[16];       /* thread name, from xEventLoopConf */
 
@@ -262,10 +278,14 @@ struct xEventLoop_ {
   int run_depth;
 
   xEventLoopScheduler scheduler;
-  xSchedulerWorker    worker;      /* optional shared scheduler, separate from the public hook */
-  int                 ready_steps; /* consecutive fast waits since the last I/O poll */
+  xSchedulerWorker    worker;        /* optional shared scheduler, separate from the public hook */
+  int                 ready_steps;   /* consecutive fast waits since the last I/O poll */
+  int                 ready_batch;   /* adaptive limit before the per-turn timer cap */
+  bool                ready_growing; /* previous batch had room to grow */
+  uint64_t            wait_start_ns; /* first fast wait since the last I/O poll */
 
   /* Signal watches (indexed by signal number) */
+  unsigned             signal_count;
   struct xSignalWatch_ signal_watches[X_SIGNAL_MAX];
 };
 
@@ -383,8 +403,37 @@ static inline void timer_heap_destroy(struct xEventLoop_ *loop) {
 
 /* ── Loop state helpers ── */
 
-static inline void loop_update_time(struct xEventLoop_ *loop) {
-  loop->time = xMonoMs();
+static inline bool loop_has_io(const struct xEventLoop_ *loop) {
+  return loop->sources.len || loop->signal_count;
+}
+
+/* The next I/O or signal arrival is unknown. Check more often while
+ * CPU-bound tasks keep the loop runnable. Cheap tasks can still batch. */
+static inline unsigned loop_ready_interval(const struct xEventLoop_ *loop) {
+  return loop_has_io(loop) ? EVENT_READY_IO_TARGET_NS : EVENT_READY_BATCH_TARGET_NS;
+}
+
+static inline void loop_sample_ready_batch(struct xEventLoop_ *loop, int steps,
+                                           uint64_t elapsed_ns) {
+  if (steps <= 0) return;
+  int      current = loop->ready_batch;
+  uint64_t target  = (uint64_t)steps * loop_ready_interval(loop);
+
+  /* Estimate how many steps fit, allowing 1/8 overshoot before shrinking.
+   * Fast batches avoid division. A single slow step always reduces to one. */
+  int next = EVENT_READY_BATCH_MAX;
+  if (elapsed_ns >= target) {
+    next = 1;
+  } else if (elapsed_ns > target / EVENT_READY_BATCH_MAX) {
+    next = (int)(target / elapsed_ns);
+    if (next < current && elapsed_ns * current <= target + target / 8) next = current;
+  }
+
+  /* A single quick I/O callback between slow compute polls must not
+   * double the next batch. Require two cheap samples to start growing. */
+  bool growing = next > current;
+  if (!growing || loop->ready_growing) loop->ready_batch = next > current * 2 ? current * 2 : next;
+  loop->ready_growing = growing;
 }
 
 static inline bool loop_has_ready_tasks(struct xEventLoop_ *loop) {
@@ -406,7 +455,7 @@ static inline void loop_sweep(struct xEventLoop_ *loop) {
 }
 
 /* Non-inline implementations — see event_private.c */
-XCAPI(int)  loop_run_timers(struct xEventLoop_ *loop);
+XCAPI(int)  loop_run_timers(struct xEventLoop_ *loop, uint64_t now_ns);
 XCAPI(int)  loop_run_done(struct xEventLoop_ *loop, int max_batch);
 XCAPI(void) loop_cleanup_done(struct xEventLoop_ *loop);
 XCAPI(void) loop_wait_inflight(struct xEventLoop_ *loop);
