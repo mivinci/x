@@ -2,6 +2,8 @@
 
 libxpp is a header-only C++11 binding for libx. Asynchronous operations return `Promise<T>`. Use `.then()` in C++11 or `co_await` in C++20 to compose the same operations.
 
+Include a module header such as `<xpp/ws.h>` for its public API, or select just the client with `<xpp/ws/connect.h>` or the server upgrade with `<xpp/ws/upgrade.h>`. For HTTP, I/O and synchronization, include the component you use, such as `<xpp/http/client.h>`, `<xpp/io/buf_reader.h>` or `<xpp/sync/mpsc.h>`.
+
 ## At a Glance
 
 A default [Runtime](promise/executor.md) drives the root task on the calling thread. Pass a function to `block_on` so the runtime starts the work on its own event loop. The optional fiber section runs when `XPP_FIBER` is enabled.

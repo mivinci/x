@@ -14,6 +14,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/p2p/state.h>
+#include <xpp/stream/core.h>
 
 namespace xpp {
 namespace p2p {

@@ -19,7 +19,7 @@
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
-#include <xpp/stream.h>
+#include <xpp/stream/core.h>
 #include <xpp/string.h>
 
 #include <x/http/ws.h>
@@ -27,16 +27,22 @@
 namespace xpp {
 namespace ws {
 
-namespace _ {
-struct Connection;
-}
-
 struct Options {
   size_t   max_message_bytes  = 1024 * 1024;
   size_t   max_write_bytes    = 1024 * 1024 + 14; // Include the longest masked header.
   uint64_t close_timeout_ms   = 5000;
   int      connect_timeout_ms = 10000;
 };
+
+namespace _ {
+struct Connection;
+
+inline bool valid(const Options &options) {
+  return options.max_message_bytes && options.max_write_bytes && options.connect_timeout_ms >= 0 &&
+         options.close_timeout_ms <= INT64_MAX;
+}
+
+} // namespace _
 
 /// An owned message. Copies share immutable bytes, including for broadcasts.
 class Message {

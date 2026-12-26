@@ -28,7 +28,7 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
-#include <xpp/promise/adapter.h>
+#include <xpp/promise/adapter/core.h>
 #include <xpp/promise/adapter/timer.h>
 #include <xpp/promise/adapter/work.h>
 #include <xpp/promise/node.h>

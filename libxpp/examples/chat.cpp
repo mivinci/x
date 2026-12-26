@@ -16,9 +16,11 @@
 #include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
+#include <xpp/stream/receiver.h>
 #include <xpp/sync/broadcast.h>
 #include <xpp/vec.h>
-#include <xpp/ws.h>
+#include <xpp/ws/socket.h>
+#include <xpp/ws/upgrade.h>
 
 namespace {
 

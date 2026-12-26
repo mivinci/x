@@ -16,7 +16,8 @@
 #include <utility>
 
 #include <xpp/own.h>
-#include <xpp/runtime.h>
+#include <xpp/runtime/core.h>
+#include <xpp/runtime/executor.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task/scope.h>
 

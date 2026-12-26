@@ -21,7 +21,7 @@
 #include <utility>
 
 #include <xpp/own.h>
-#include <xpp/promise/adapter.h>
+#include <xpp/promise/adapter/core.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>

@@ -22,7 +22,7 @@
 
 #include <xpp/arc.h>
 #include <xpp/own.h>
-#include <xpp/promise/adapter.h>
+#include <xpp/promise/adapter/core.h>
 #include <xpp/promise/allocator.h>
 #include <xpp/sys/mutex.h>
 #if X_TRACING

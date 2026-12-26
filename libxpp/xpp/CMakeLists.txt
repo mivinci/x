@@ -29,6 +29,10 @@ endif()
 # ── Tests ────────────────────────────────────────────────────────────
 option(XPP_BUILD_TESTS "Build libxpp tests" ${X_BUILD_TESTS})
 if(XPP_BUILD_TESTS)
+  add_test(NAME xpp_module_headers
+    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/../check-module-headers.cmake")
+  set_tests_properties(xpp_module_headers PROPERTIES LABELS "xpp")
+
   # Keep language requirements local to a source. For example, task/join_test.cpp
   # and io/join_test.cpp exercise unrelated APIs with different minimum standards.
   set(xpp_cxx17_tests

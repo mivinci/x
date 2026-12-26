@@ -18,7 +18,7 @@
 #include <xpp/option.h>
 #include <xpp/p2p/message.h>
 #include <xpp/scheduler.h>
-#include <xpp/stream.h>
+#include <xpp/stream/source.h>
 #include <xpp/sync/notify.h>
 #include <xpp/vec.h>
 

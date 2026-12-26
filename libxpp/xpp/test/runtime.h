@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include <xpp/runtime.h>
+#include <xpp/runtime/core.h>
 
 namespace xpp {
 namespace test {
