@@ -14,7 +14,10 @@ on:
       - 'scripts/check-exports.sh'
       - 'scripts/export-allowlist.txt'
       - 'scripts/run-clang-tidy.sh'
+      - 'scripts/test-linux.sh'
+      - 'scripts/test-mac.sh'
       - '.github/workflows/ci.yml'
+      - '!docs/**'
   pull_request:
     branches: [main]
     paths:
@@ -28,13 +31,47 @@ on:
       - 'scripts/check-exports.sh'
       - 'scripts/export-allowlist.txt'
       - 'scripts/run-clang-tidy.sh'
+      - 'scripts/test-linux.sh'
+      - 'scripts/test-mac.sh'
       - '.github/workflows/ci.yml'
+      - '!docs/**'
 
 jobs:
+  scope:
+    name: Select test scope
+    runs-on: ubuntu-latest
+    outputs:
+      target: ${{ steps.tests.outputs.target }}
+      filter: ${{ steps.tests.outputs.filter }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select build target and matching CTest label
+        id: tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the tested merge commit to the PR base, or a push to its
+          # previous tip. Count both sides of moves. Missing bases run everything.
+          if git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- . \
+              ':(exclude)libxpp/' ':(exclude)tools/xpp-check/' \
+              ':(exclude)docs/' ':(exclude)*.md'; then
+            echo "target=xpp_tests" >> "$GITHUB_OUTPUT"
+            echo "filter=-L ^xpp$" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=all" >> "$GITHUB_OUTPUT"
+            echo "filter=" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: ${{ matrix.os }} / ${{ matrix.tls }} / C++${{ matrix.cxx_std }}
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      X_TEST_TARGET: ${{ needs.scope.outputs.target }}
+      CTEST_ARGS: --no-tests=error ${{ needs.scope.outputs.filter }}
     strategy:
       fail-fast: false
       matrix:
@@ -51,8 +88,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       # ── Install dependencies ──────────────────────────────────────────
       # Use Ubuntu's default compiler and C++ runtime with its packaged GoogleTest.
@@ -77,48 +112,6 @@ jobs:
             brew install libngtcp2 libnghttp3 pkgconf
           fi
 
-      # ── Detect test scope ───────────────────────────────────────────
-      # If only libxpp/ changed, run only xpp-labeled tests.
-      # If libx/ (or cmake/) changed, run all tests
-      # (libxpp links libx, so upstream changes must be
-      # verified downstream).
-      - uses: dorny/paths-filter@v3
-        id: changes
-        with:
-          filters: |
-            libx:
-              - 'libx/**'
-              - 'CMakeLists.txt'
-              - 'cmake/**'
-            xpp:
-              - 'libxpp/**'
-
-      - name: Set test scope
-        id: scope
-        run: |
-          if [ "${{ steps.changes.outputs.libx }}" = "true" ]; then
-            echo "filter=" >> "$GITHUB_OUTPUT"
-          elif [ "${{ steps.changes.outputs.xpp }}" = "true" ]; then
-            echo "filter=-L xpp" >> "$GITHUB_OUTPUT"
-          else
-            echo "filter=-L nosuchlabel" >> "$GITHUB_OUTPUT"
-          fi
-
-      # C++11 builds can't compile coroutine/C++17 tests, so exclude them
-      - name: Append C++ standard test filter
-        id: scope-cxx
-        run: |
-          if [ "${{ matrix.cxx_std }}" = "11" ]; then
-            FILTER="${{ steps.scope.outputs.filter }}"
-            if [ -z "$FILTER" ]; then
-              echo "filter=-LE needs-cxx20" >> "$GITHUB_OUTPUT"
-            else
-              echo "filter=$FILTER -LE needs-cxx20" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "filter=${{ steps.scope.outputs.filter }}" >> "$GITHUB_OUTPUT"
-          fi
-
       # ── Build cache ────────────────────────────────────────────────────
       - name: Compute cache key
         id: cache-key
@@ -137,7 +130,6 @@ jobs:
       - name: Build & Test (Linux)
         if: runner.os == 'Linux'
         env:
-          CTEST_ARGS: ${{ steps.scope-cxx.outputs.filter }}
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
           X_TRACING: ${{ matrix.cxx_std == '11' && 'ON' || 'OFF' }}
 
@@ -148,7 +140,6 @@ jobs:
       - name: Build & Test (macOS)
         if: runner.os == 'macOS'
         env:
-          CTEST_ARGS: ${{ steps.scope-cxx.outputs.filter }}
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
           X_QUIC: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
           X_HTTP3: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
@@ -161,6 +152,7 @@ jobs:
   # Debian forky packages the ngtcp2 OpenSSL adapter and its TLS provider API.
   quic:
     name: Linux / QUIC / shared ABI
+    needs: scope
     runs-on: ubuntu-latest
     container: debian:forky-slim
     timeout-minutes: 10
@@ -173,14 +165,19 @@ jobs:
             libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev libusrsctp-dev \
             libnghttp2-dev libnghttp3-dev libllhttp-dev zlib1g-dev
       - uses: actions/checkout@v4
-      - name: Build and test QUIC and HTTP/3
+      - name: Build and test xpp QUIC and HTTP/3
         run: |
           cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
-          cmake --build build --target xquic_test quic_async_test quic_migration_test xpp_quic_echo \
-            xhttp_test http_http3_test http_client_runtime_test xpp_http3 -j 3
-          ctest --test-dir build -R 'quic|http_http3_test|http_client_runtime_test' \
+          cmake --build build --target quic_async_test quic_migration_test xpp_quic_echo \
+            http_http3_test http_client_runtime_test xpp_http3 -j 3
+          ctest --test-dir build -L '^xpp$' -R 'quic|http_http3_test|http_client_runtime_test' \
             --output-on-failure --no-tests=error --timeout 120
+      - name: Test libx QUIC, HTTP/3 and shared ABI
+        if: needs.scope.outputs.target == 'all'
+        run: |
+          cmake --build build --target xquic_test xhttp_test -j 3
+          ctest --test-dir build -R '^xquic_test$' --output-on-failure --no-tests=error --timeout 120
           build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
           ./scripts/check-exports.sh build/libx/x/quic/libxquic.so scripts/export-allowlist.txt
           ./scripts/check-exports.sh build/libx/x/http/libxhttp.so scripts/export-allowlist.txt
@@ -194,8 +191,12 @@ jobs:
   # sanitizer runtimes are incompatible, so this is a separate lane.
   tsan:
     name: TSan / ${{ matrix.os }}
+    needs: scope
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      X_TEST_TARGET: ${{ needs.scope.outputs.target }}
+      CTEST_ARGS: --no-tests=error ${{ needs.scope.outputs.filter }}
     strategy:
       fail-fast: false
       matrix:
@@ -203,8 +204,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -254,8 +253,12 @@ jobs:
   # only XCAPI-marked symbols (and allowlisted internal symbols) are exported.
   export-check:
     name: Symbol visibility (shared build)
+    needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      X_TEST_TARGET: ${{ needs.scope.outputs.target }}
+      CTEST_ARGS: --no-tests=error ${{ needs.scope.outputs.filter }}
     steps:
       - uses: actions/checkout@v4
 
@@ -273,13 +276,14 @@ jobs:
       - name: Build with X_BUILD_SHARED=ON
         run: |
           cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TRACING=ON -DX_TLS_BACKEND=openssl
-          cmake --build build-shared -j $(nproc)
+          cmake --build build-shared --target "$X_TEST_TARGET" -j $(nproc)
 
       - name: Run tests
         run: |
-          cd build-shared && ctest --output-on-failure --timeout 120
+          ctest --test-dir build-shared --output-on-failure --timeout 120 $CTEST_ARGS
 
       - name: Check exported symbols
+        if: needs.scope.outputs.target == 'all'
         run: |
           FAIL=0
           for lib in \
@@ -322,6 +326,8 @@ jobs:
   # requires fixing all existing violations first — see .clang-tidy.
   clang-tidy:
     name: clang-tidy (lint)
+    needs: scope
+    if: needs.scope.outputs.target == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

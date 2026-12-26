@@ -29,6 +29,8 @@ endif()
 # ── Tests ────────────────────────────────────────────────────────────
 option(XPP_BUILD_TESTS "Build libxpp tests" ${X_BUILD_TESTS})
 if(XPP_BUILD_TESTS)
+  # Build the C++ tests and their library dependencies with any generator.
+  add_custom_target(xpp_tests)
   add_test(NAME xpp_module_headers
     COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/../check-module-headers.cmake")
   set_tests_properties(xpp_module_headers PROPERTIES LABELS "xpp")
@@ -90,6 +92,7 @@ if(XPP_BUILD_TESTS)
     string(REGEX REPLACE "[.]cpp$" "" target_name "${test_src}")
     string(REPLACE "/" "_" target_name "${target_name}")
     add_executable(${target_name} "${test_src}")
+    add_dependencies(xpp_tests ${target_name})
     target_link_libraries(${target_name} PRIVATE xpp GTest::gtest_main)
     target_compile_features(${target_name} PRIVATE cxx_std_${test_standard})
     set_target_properties(${target_name} PROPERTIES FOLDER "libxpp")

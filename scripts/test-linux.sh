@@ -53,7 +53,11 @@ eval cmake -B "$BUILD_DIR" -DX_TLS_BACKEND="$TLS_BACKEND" -DCMAKE_CXX_STANDARD=$
   $CMAKE_SAN_FLAGS ${CMAKE_EXTRA_FLAGS:-}
 
 echo "=== Building ==="
-cmake --build "$BUILD_DIR" -j "$JOBS"
+build_args=(--build "$BUILD_DIR" -j "$JOBS")
+if [[ -n "${X_TEST_TARGET:-}" ]]; then
+  build_args+=(--target "$X_TEST_TARGET")
+fi
+cmake "${build_args[@]}"
 
 # ── Test ────────────────────────────────────────────────────────────────
 echo "=== Testing ==="
