@@ -48,13 +48,12 @@ TEST(ServiceTest, DetachedServiceCanBeStoppedBeforeItsFirstPoll) {
 }
 
 TEST(ServiceTest, BodyReturnsBeforeOrdinarySubtreeAndServiceCleanup) {
-  EventLoop loop;
-  WaitScope wait(loop);
-  auto      work     = async<void>();
-  auto      stop     = async<void>();
-  int       serving  = 0;
-  int       stopping = 0;
-  auto      parent   = task::spawn([&] {
+  test::Runtime runtime;
+  auto          work     = async<void>();
+  auto          stop     = async<void>();
+  int           serving  = 0;
+  int           stopping = 0;
+  auto          parent   = runtime.spawn([&] {
     return task::scope(
       [&](task::Scope group) {
         // Submit services on both sides of the ordinary subtree. Both must
@@ -80,15 +79,18 @@ TEST(ServiceTest, BodyReturnsBeforeOrdinarySubtreeAndServiceCleanup) {
       },
       60000);
   });
-  loop.run(RunMode::NoWait);
+  runtime.run_until_idle();
   ASSERT_EQ(serving, 2);
   EXPECT_EQ(stopping, 0);
   EXPECT_FALSE(parent.is_finished());
   work.second.resolve();
-  loop.run(RunMode::NoWait);
+  // Both cancellation callbacks can span more than one scheduler batch.
+  runtime.run_until_idle();
   ASSERT_EQ(stopping, 2);
   EXPECT_FALSE(parent.is_finished());
   stop.second.resolve();
+  runtime.run_until_idle();
+  ASSERT_TRUE(parent.is_finished());
   EXPECT_EQ(parent.join().await(), 11);
 }
 
