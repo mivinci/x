@@ -34,7 +34,7 @@ jobs:
   test:
     name: ${{ matrix.os }} / ${{ matrix.tls }} / C++${{ matrix.cxx_std }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
