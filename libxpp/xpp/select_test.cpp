@@ -199,10 +199,13 @@ TEST(SelectTest, CoroutineHandlerRetainsItsClosureAcrossSuspension) {
   EventLoop loop;
   WaitScope scope(loop);
   auto      operation = []() -> Promise<int> {
-    co_return co_await XPP_SELECT((resolve(3), [add = Own<int>(new int(4))](int v) -> Promise<int> {
+    // End the temporary closure's lifetime before suspension. GCC 12 can
+    // destroy an init-capture twice when constructed inside co_await.
+    auto choice = XPP_SELECT((resolve(3), [add = Own<int>(new int(4))](int v) -> Promise<int> {
       co_await after(1);
       co_return v + *add;
     }));
+    co_return co_await std::move(choice);
   };
   EXPECT_EQ(operation().await(), 7);
 }

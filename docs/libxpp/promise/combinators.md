@@ -81,6 +81,8 @@ int main() {
 
 Priority inputs run first in declaration order. Each selection draws a fresh random order for ordinary inputs and keeps it across suspensions. Prefer `race` when all inputs have the same type and argument order should break ties. The function form accepts `xpp::select(xpp::make_pair(input, handler), ...)`. Move named promises into their pairs. Input expressions are evaluated when constructing the selection, so use `xpp::lazy` to defer side effects until polling.
 
+In a coroutine, build the selection first, then use `co_await std::move(choice)`. This keeps the handler's captures in the selection across suspension. GCC 12 can destroy an owning lambda capture twice when the lambda is constructed directly inside a `co_await` expression.
+
 ## Resume an operation
 
 Use `std::move(promise).into_operation()` when losing a selection or reaching a timeout should release only the wait. Each `op.wait()` produces a new promise. The first poll claims exclusive access. A dropped pending wait releases that claim and keeps the operation's progress, including any held resource or buffer.
