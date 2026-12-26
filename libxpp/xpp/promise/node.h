@@ -15,6 +15,7 @@
 #ifndef XPP_PROMISE_NODE_H
 #define XPP_PROMISE_NODE_H
 
+#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -155,6 +156,78 @@ public:
 
 /* ── Convenience typedef: arena-aware Own for PromiseNode ─────────── */
 template <class T> using OwnPromiseNode = Own<PromiseNode<T>, _::PromiseNodeAllocator>;
+
+// A checkpoint fits in the promise itself. Only a consumer that needs a
+// standalone node (e.g. a .then() chain) has to materialize it.
+enum class Checkpoint : uint8_t {
+  Budget = 1,
+  Yield  = 2
+};
+
+class BudgetNode final : public PromiseNode<void> {
+public:
+  Option<Void> poll(const PromiseContext &cx) override {
+    if (!cx.consume_budget()) return none;
+    return Void{};
+  }
+};
+
+class YieldNode final : public PromiseNode<void> {
+public:
+  Option<Void> poll(const PromiseContext &cx) override {
+    if (m_yielded) return Void{};
+    m_yielded = true;
+    cx.reschedule();
+    return none;
+  }
+
+private:
+  bool m_yielded = false;
+};
+
+// Keep Promise<void> one word. The two checkpoint values cannot alias an
+// aligned node. They never enter Own or the arena allocator as pointers.
+class VoidPromiseStorage {
+public:
+  VoidPromiseStorage() = default;
+  explicit VoidPromiseStorage(Checkpoint kind) : m_word(static_cast<uintptr_t>(kind)) {}
+  explicit VoidPromiseStorage(OwnPromiseNode<void> node) {
+    if (node) m_word = reinterpret_cast<uintptr_t>(node.release());
+  }
+
+  VoidPromiseStorage(VoidPromiseStorage &&other) noexcept : m_word(other.m_word) {
+    other.m_word = 0;
+  }
+  VoidPromiseStorage &operator=(VoidPromiseStorage other) noexcept {
+    std::swap(m_word, other.m_word);
+    return *this;
+  }
+  ~VoidPromiseStorage() {
+    OwnPromiseNode<void> destroy(get());
+  }
+
+  explicit operator bool() const {
+    return m_word != 0;
+  }
+  bool is(Checkpoint kind) const {
+    return m_word == static_cast<uintptr_t>(kind);
+  }
+  PromiseNode<void> *get() const {
+    static_assert(alignof(PromiseNode<void>) > 2, "checkpoint tags require aligned nodes");
+    if (m_word <= static_cast<uintptr_t>(Checkpoint::Yield)) return nullptr;
+    return reinterpret_cast<PromiseNode<void> *>(m_word);
+  }
+  PromiseNode<void> *release() {
+    auto *node = get();
+    if (is(Checkpoint::Budget)) node = promise::allocate<BudgetNode>(nullptr);
+    if (is(Checkpoint::Yield)) node = promise::allocate<YieldNode>(nullptr);
+    m_word = 0;
+    return node;
+  }
+
+private:
+  uintptr_t m_word = 0;
+};
 
 template <class T>
 OwnPromiseNode<T> _extract_node(Promise<T> &&p,

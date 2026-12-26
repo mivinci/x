@@ -58,12 +58,17 @@ public:
   // The suspended frame owns its awaiter, including the child node and
   // result. The pointer is borrowed only until the next resume().
   AwaitState *m_await_state = nullptr;
+  // A checkpoint can charge the current turn during await_suspend. Never
+  // retain the context across a suspension or a move to another worker.
+  const PromiseContext *m_context = nullptr;
 
   Option<ValueType> poll(const PromiseContext &cx) override {
     while (!m_done) {
       if (m_await_state && !m_await_state->poll(cx)) return none;
       m_await_state = nullptr;
+      m_context     = &cx;
       m_handle.resume();
+      m_context = nullptr;
     }
     if (m_exception) std::rethrow_exception(m_exception);
     return std::move(m_result);
@@ -153,15 +158,25 @@ public:
 
 template <class T> class PromiseAwaiter final : private _::AwaitState {
 public:
-  explicit PromiseAwaiter(Promise<T> &&p)
-      : m_node(_::_extract_node(std::move(p), "co_await on empty promise")) {}
+  explicit PromiseAwaiter(Promise<T> &&p) : m_promise(std::move(p)) {
+    if (!m_promise) throw std::logic_error("co_await on empty promise");
+  }
 
   bool await_ready() const noexcept {
     return false;
   }
 
-  template <class P> void await_suspend(std::coroutine_handle<P> h) noexcept {
-    h.promise().m_node->m_await_state = this;
+  template <class P> bool await_suspend(std::coroutine_handle<P> h) noexcept {
+    auto *parent = h.promise().m_node;
+    if constexpr (std::is_void_v<T> && requires { parent->m_context; }) {
+      if (m_promise.m_node.is(_::Checkpoint::Budget) && parent->m_context &&
+          parent->m_context->remaining_budget()) {
+        parent->m_context->consume_budget();
+        return false;
+      }
+    }
+    parent->m_await_state = this;
+    return true;
   }
 
   T await_resume() {
@@ -173,9 +188,17 @@ private:
   bool poll(const PromiseContext &cx) override {
     if (!cx.has_budget()) return false;
     unsigned   before = cx.remaining_budget();
-    const bool outer = cx.m_undriven;
+    const bool outer  = cx.m_undriven;
     try {
-      m_value = m_node->poll(cx);
+      if constexpr (std::is_void_v<T>) {
+        if (m_promise.m_node.is(_::Checkpoint::Yield)) {
+          m_promise = Promise<void>(_::Checkpoint::Budget);
+          cx.reschedule();
+          return false;
+        }
+        if (m_promise.m_node.is(_::Checkpoint::Budget)) return cx.consume_budget();
+      }
+      m_value = m_promise.m_node.get()->poll(cx);
       if (m_value) cx.completed(before);
       return m_value.is_some();
     } catch (...) {
@@ -190,7 +213,7 @@ private:
     }
   }
 
-  _::OwnPromiseNode<T>              m_node;
+  Promise<T>                        m_promise;
   Option<typename FixVoid<T>::Type> m_value;
   std::exception_ptr                m_exception;
 };
