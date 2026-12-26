@@ -21,6 +21,7 @@
 #define XPP_PROMISE_ALLOC_H
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <utility>
@@ -68,7 +69,7 @@ public:
     if (!ptr) return;
     auto *hdr = node_header(ptr);
     if (hdr->kind == PromiseNodeHeader::Heap)
-      ::operator delete(hdr->storage);
+      std::free(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
       delete static_cast<PromiseArena *>(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::Shared) {
@@ -103,10 +104,11 @@ template <class Node> struct Slot {
 // Used for standalone nodes: resolve(), yield(), adapt(), all(), race(),
 // coroutine start. These are not part of a .then() chain.
 template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&...args) {
-  // Plain operator new in C++11 only guarantees fundamental alignment.
+  // The header owns a raw block. malloc reports failure directly and
+  // guarantees fundamental alignment. Leave extra room for over-aligned nodes.
   const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
   size_t       space = sizeof(T) + extra;
-  void *block = require_allocation(::operator new(sizeof(PromiseNodeHeader) + space, std::nothrow));
+  void        *block = require_allocation(std::malloc(sizeof(PromiseNodeHeader) + space));
   void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
   if (extra) std::align(alignof(T), sizeof(T), node, space);
   ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
@@ -114,7 +116,7 @@ template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&.
     return ::new (node) T(std::forward<Args>(args)...);
   }
   XPP_CATCH(...) {
-    ::operator delete(block);
+    std::free(block);
     XPP_RETHROW();
   }
 }
