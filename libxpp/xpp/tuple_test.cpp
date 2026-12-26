@@ -27,6 +27,16 @@ struct Immovable {
 struct ThrowingMove {
   ThrowingMove(ThrowingMove &&) noexcept(false) {}
 };
+struct ExplicitMove {
+  ExplicitMove()                     = default;
+  ExplicitMove(const ExplicitMove &) = delete;
+  explicit ExplicitMove(ExplicitMove &&) noexcept {}
+};
+struct ExplicitCopy {
+  ExplicitCopy() = default;
+  explicit ExplicitCopy(const ExplicitCopy &) noexcept {}
+  ExplicitCopy(ExplicitCopy &&) = default;
+};
 
 template <class T, class = void> struct CanMakeTuple : std::false_type {};
 template <class T>
@@ -38,6 +48,12 @@ static_assert(!std::is_constructible<Tuple<int &>, int>::value, "mutable referen
 static_assert(!std::is_constructible<Tuple<const int &>, int>::value, "temporary would dangle");
 static_assert(!std::is_constructible<Tuple<const int &>, short &>::value, "converted temporary");
 static_assert(std::is_constructible<Tuple<const int &>, int &>::value, "const borrow");
+static_assert(!std::is_constructible<Tuple<int &&>, int>::value, "rvalue would dangle");
+static_assert(!std::is_assignable<Tuple<const int &> &, Tuple<const int &>>::value, "read only");
+static_assert(!std::is_constructible<xpp::Pair<const int &, int>, int, int>::value,
+              "pair cannot borrow a temporary");
+static_assert(!std::is_constructible<xpp::Pair<int &&, int>, int, int>::value, "rvalue borrow");
+static_assert(!std::is_default_constructible<xpp::Pair<int &, int>>::value, "unbound reference");
 static_assert(!std::is_constructible<Tuple<int, int>, int>::value, "wrong arity");
 static_assert(!std::is_constructible<Tuple<Owner>, Owner &>::value, "cannot copy an owner");
 static_assert(!CanMakeTuple<Owner &>::value, "factory cannot copy an owner");
@@ -49,6 +65,12 @@ static_assert(!std::is_nothrow_move_constructible<Tuple<int, ThrowingMove>>::val
 static_assert(!std::is_default_constructible<Tuple<ThrowingMove>>::value, "no default constructor");
 
 TEST(PairTest, MembersAndFactoryPreserveValueSemantics) {
+  constexpr xpp::Pair<int, int *> empty;
+  static_assert(empty.first == 0 && empty.second == nullptr, "value initialization");
+  ExplicitCopy source;
+  auto         pair = xpp::make_pair(ExplicitMove{}, source);
+  static_assert(std::is_same<decltype(pair), xpp::Pair<ExplicitMove, ExplicitCopy>>::value,
+                "directly construct move-only and explicitly copyable elements");
   constexpr auto bounds = xpp::make_pair(3, 7);
   static_assert(bounds == xpp::make_pair(3L, 7L), "heterogeneous pair comparison");
   static_assert(noexcept(xpp::make_pair(1, 2)), "infallible elements");
@@ -110,6 +132,18 @@ TEST(TupleTest, ConstTuplesPreserveMutableReferences) {
   const xpp::Enum<int, int> choice(xpp::InPlaceIndex<1>{}, 1);
   EXPECT_EQ(xpp::match(choice, handler), 11);
   EXPECT_EQ(xpp::match(choice, handler), 12);
+}
+
+TEST(TupleTest, AssignsThroughReferencesWithoutRebinding) {
+  int          a = 1;
+  int          b = 2;
+  Tuple<int &> target(a), source(b);
+  target = source;
+  EXPECT_EQ(a, 2);
+  b      = 3;
+  target = std::move(source);
+  EXPECT_EQ(a, 3);
+  EXPECT_EQ(&get<0>(target), &a);
 }
 
 #if defined(__cpp_structured_bindings)

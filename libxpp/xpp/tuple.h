@@ -41,20 +41,11 @@ template <class Self, class... Args> struct TupleSelf : std::false_type {};
 template <class Self, class Arg>
 struct TupleSelf<Self, Arg> : std::is_same<Self, typename std::decay<Arg>::type> {};
 
-// A borrowed element must bind directly to an existing object. A conversion
-// through a temporary would leave the stored reference dangling on return.
-template <class T, class U> struct TupleConstructible : std::is_constructible<T, U> {};
-template <class T, class U> struct TupleConstructible<T &, U> : std::false_type {};
-template <class T, class U> struct TupleConstructible<T &, U &> : std::is_convertible<U *, T *> {};
-
 // Keep forwarding constructors out of overload resolution for storage copies and moves.
 struct TupleInit {};
 
 // The owner and index distinguish repeated elements, including nested empty tuples.
-template <class Owner, size_t I, class T,
-          bool = std::is_empty<T>::value && !is_final<T>::value && !std::is_const<T>::value &&
-                 !std::is_volatile<T>::value>
-struct TupleLeaf {
+template <class Owner, size_t I, class T, class = void> struct TupleLeaf {
   template <class U = T,
             class   = typename std::enable_if<std::is_default_constructible<U>::value>::type>
   constexpr TupleLeaf() noexcept(std::is_nothrow_default_constructible<T>::value) : value() {}
@@ -71,7 +62,32 @@ struct TupleLeaf {
   T value;
 };
 
-template <class Owner, size_t I, class T> struct TupleLeaf<Owner, I, T, true> : private T {
+// Copy and move assignment both write through a borrowed lvalue. The primary
+// template keeps assignment deleted when the referent cannot be assigned.
+template <class Owner, size_t I, class T>
+struct TupleLeaf<Owner, I, T &,
+                 typename std::enable_if<std::is_assignable<T &, T &>::value>::type> {
+  constexpr TupleLeaf(TupleInit, T &v) noexcept : value(v) {}
+  TupleLeaf(const TupleLeaf &) = default;
+  TupleLeaf &
+  operator=(const TupleLeaf &other) noexcept(std::is_nothrow_assignable<T &, T &>::value) {
+    value = other.value;
+    return *this;
+  }
+
+  static constexpr T &read(const TupleLeaf &leaf) noexcept {
+    return leaf.value;
+  }
+
+  T &value;
+};
+
+template <class Owner, size_t I, class T>
+struct TupleLeaf<
+  Owner, I, T,
+  typename std::enable_if<std::is_empty<T>::value && !is_final<T>::value &&
+                          !std::is_const<T>::value && !std::is_volatile<T>::value>::type>
+    : private T {
   TupleLeaf() = default;
   template <class U> constexpr TupleLeaf(TupleInit, U &&v) : T(std::forward<U>(v)) {}
 
@@ -111,7 +127,7 @@ public:
             class = typename std::enable_if<sizeof...(U) != 0 && sizeof...(U) == sizeof...(T) &&
                                             !_::TupleSelf<Tuple, U...>::value>::type,
             class = typename std::enable_if<
-              _::TupleAll<_::TupleConstructible<T, U &&>::value...>::value>::type>
+              _::TupleAll<_::element_constructible<T, U &&>::value...>::value>::type>
   explicit constexpr Tuple(U &&...values) noexcept(
     _::TupleAll<std::is_nothrow_constructible<T, U &&>::value...>::value)
       : Storage(_::TupleInit{}, std::forward<U>(values)...) {}
