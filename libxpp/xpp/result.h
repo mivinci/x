@@ -13,6 +13,7 @@
 #ifndef XPP_RESULT_H
 #define XPP_RESULT_H
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -253,10 +254,10 @@ public:
 
   /** Arrow access to the Ok value. UB if is_err(). */
   T *operator->() {
-    return &unwrap_unchecked();
+    return std::addressof(unwrap_unchecked());
   }
   const T *operator->() const {
-    return &unwrap_unchecked();
+    return std::addressof(unwrap_unchecked());
   }
 
   /** Bool conversion: true if Ok. */
@@ -620,6 +621,32 @@ auto Option<T>::ok_or_else(Func &&fn) && -> Result<T, decltype(fn())> {
                      : Result<T, E>(xpp::err, fn());
 }
 
+namespace _ {
+
+// Result<void, E> has no value_type, so it cannot bind an Ok value.
+template <class T, class E> using OkValue = typename Result<T, E>::value_type;
+
+template <class T, class E> OkValue<T, E> *read_ok(Result<T, E> &result) noexcept {
+  return result ? result.operator->() : nullptr;
+}
+
+template <class T, class E> const OkValue<T, E> *read_ok(const Result<T, E> &result) noexcept {
+  return result ? result.operator->() : nullptr;
+}
+
+template <class T, class E> IfValue<OkValue<T, E>> read_ok(Result<T, E> &&result) {
+  return {std::move(result).ok()};
+}
+
+template <class T, class E> IfValue<const OkValue<T, E>> read_ok(const Result<T, E> &&result) {
+  if (result) return {*result};
+  return {};
+}
+
+} // namespace _
 } // namespace xpp
+
+/** Bind *name to the Ok value, borrowing lvalues and owning temporaries. */
+#define XPP_IF_OK(name, ...) if (auto name = ::xpp::_::read_ok((__VA_ARGS__)))
 
 #endif // XPP_RESULT_H
