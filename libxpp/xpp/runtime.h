@@ -207,7 +207,7 @@ private:
       for (size_t i = 0; i < threads; ++i) {
         std::promise<Startup> startup;
         auto                  ready = startup.get_future();
-        workers->push_unchecked(std::thread(&Runtime::worker, m_state, std::move(startup)));
+        workers->push_unchecked(std::thread(&Runtime::worker, m_state, i, std::move(startup)));
         auto result = ready.get();
         if (result.is_err()) throw std::runtime_error(result.unwrap_err());
         m_executors.push_unchecked(std::move(result).unwrap());
@@ -219,8 +219,9 @@ private:
     }
   }
 
-  static void worker(_::RuntimeRef runtime, std::promise<Startup> startup) {
-    EventLoop loop;
+  static void worker(_::RuntimeRef runtime, size_t index, std::promise<Startup> startup) {
+    _::PoolWorker worker(index);
+    EventLoop     loop;
     if (!loop) {
       startup.set_value(err("event loop setup failed"));
       return;

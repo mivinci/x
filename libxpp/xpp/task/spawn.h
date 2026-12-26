@@ -158,10 +158,10 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     X_TRACE_AT(native, kind, native.task_id, value);
   }
 
-  void bind(const Option<RuntimeRef> &runtime) {
+  void bind(const RuntimeState *runtime) {
     if (!trace.subscriber) trace.subscriber = trace.span.subscriber();
-    if (!trace.subscriber && runtime && runtime.as_deref()->trace)
-      trace.subscriber = runtime.as_deref()->trace->subscriber();
+    if (!trace.subscriber && runtime && runtime->trace)
+      trace.subscriber = runtime->trace->subscriber();
     if (!trace.subscriber) trace.subscriber = tracing::global_default();
     const xTraceContext context = trace.subscriber.native_context();
     if (!context.sink) return;
@@ -175,7 +175,8 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   // a task identity. Reading local values and registering cleanup do not.
   TaskState *track_root() {
     if (!task) {
-      task        = TaskState::create(waker, TaskOptions{}, this, &publish);
+      task = TaskState::create(waker, TaskOptions{}, this, &publish);
+      registration.track_root(waker);
       auto *state = task.as_deref();
       state->link_local();
       if (closing_body) state->closing(error, cancelled);
@@ -183,15 +184,20 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     return task.as_deref();
   }
 
-  task::JoinHandle<T> handle(Arc<JoinState<T>> state) const {
+  task::JoinHandle<T> handle(JoinRef<T> state) const {
     return task::JoinHandle<T>(std::move(state), task, waker);
   }
 
-  bool admit(Option<RuntimeRef> runtime) {
+  bool admit(const RuntimeRef *owner) {
+    auto *target = owner ? owner->get() : nullptr;
 #if X_TRACING
-    bind(runtime);
+    bind(target);
 #endif
-    if (registration.admit(std::move(runtime), task.as_deref(), waker)) return true;
+    bool defer = lazy_root && !waker.state()->loop;
+    if (registration.admit(owner, task.as_deref(), waker, defer)) {
+      if (defer) runtime = target;
+      return true;
+    }
 #if X_TRACING
     {
       tracing::_::TaskActivation activation(trace, native.task_id);
@@ -205,7 +211,13 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   void schedule(const LoopRef &loop) {
-    if (!admit(loop->runtime())) return;
+    auto owner = loop->runtime();
+    if (owner) {
+      auto ref = owner.take();
+      if (!admit(&ref)) return;
+    } else if (!admit(nullptr)) {
+      return;
+    }
 #if X_TRACING
     emit(xTraceKind_TaskSubmit);
     emit(xTraceKind_TaskEnqueue);
@@ -217,7 +229,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   void schedule_shared(const RuntimeRef &runtime) {
-    if (!admit(runtime)) return;
+    if (!admit(&runtime)) return;
     // A fast worker may publish and destroy this driver before Submit
     // returns. Hold a separate wake reference through the handoff.
     auto      wake   = waker;
@@ -238,7 +250,6 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
       return;
     }
     wake.state()->bind(handle);
-    xRunnableRelease(handle);
   }
 
   static void start(ReadyTask *entry, bool closing) {
@@ -278,7 +289,8 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     TaskContext context(task.as_deref(), this, bindings);
     try {
       if (task ? !task.as_deref()->may_poll()
-               : waker.state()->aborted.load(std::memory_order_acquire)) {
+               : waker.state()->aborted.load(std::memory_order_acquire) ||
+                   (runtime && runtime->aborting.load(std::memory_order_acquire))) {
         cancelled = true;
         return xPoll_Ready;
       }
@@ -367,9 +379,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // The task stays cancellable until publication. Release the worker
     // when the body ends, as cleanup may need an outside loop whose
     // owner is waiting in shutdown(). finish_drop can destroy this driver.
-    auto pool = registration.pool;
+    auto *shard = registration.shard;
     finish_drop();
-    if (pool) pool.as_deref()->release_worker_use();
+    if (shard) shard->release_body();
   }
 
   static void discard_result(void *arg) {
@@ -385,6 +397,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     auto discard =
       result && !std::is_trivially_destructible<Value>::value ? &discard_result : nullptr;
     if (waiting) {
+      registration.track_root(waker);
       // A child can join the root after the first cleanup was registered.
       // Transfer all earlier acknowledgements to one ticket on the tree.
       if (task) {
@@ -465,10 +478,10 @@ task::JoinHandle<T> submit(const LoopRef &loop, Body &&body, TaskOptions options
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope;
-  auto result       = Arc<JoinState<T>>::make(&loop);
-  auto driver       = Driver::make(&loop, std::forward<Body>(body),
-                                   JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
-  auto handle       = driver->handle(std::move(result));
+  auto result       = JoinRef<T>::make(&loop);
+  auto driver =
+    Driver::make(&loop, std::forward<Body>(body), JoinOutput<T>{WeakJoinRef<T>(result)}, options);
+  auto handle = driver->handle(std::move(result));
   driver.release()->schedule(loop);
   return handle;
 }
@@ -480,10 +493,10 @@ task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Body &&body,
   static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope && !options.isolated && !options.service;
-  auto result       = Arc<JoinState<T>>::make(nullptr);
-  auto driver       = Driver::make(nullptr, std::forward<Body>(body),
-                                   JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
-  auto handle       = driver->handle(std::move(result));
+  auto result       = JoinRef<T>::make(nullptr);
+  auto driver =
+    Driver::make(nullptr, std::forward<Body>(body), JoinOutput<T>{WeakJoinRef<T>(result)}, options);
+  auto handle = driver->handle(std::move(result));
   driver.release()->schedule_shared(runtime);
   return handle;
 }

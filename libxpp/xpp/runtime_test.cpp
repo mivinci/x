@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -390,6 +391,21 @@ TEST_F(RuntimeTest, RootCarriesCancellationIntoItsFirstChildOrWait) {
   }
 }
 
+TEST_F(RuntimeTest, StopBeforeFirstTreeReachesSharedRootAndEscalationCancelsJoin) {
+  Probe   probe;
+  Runtime runtime(1);
+  auto    job = runtime.spawn([&]() -> Promise<int> {
+    // No task tree or cleanup registration exists on the root's first poll.
+    runtime.shutdown(60000);
+    EXPECT_TRUE(task::is_cancelled());
+    return task::cancelled().then([&] { return probe.promise(); });
+  });
+  ASSERT_TRUE(probe.started.wait());
+  runtime.request_stop();
+  EXPECT_THROW(timeout(kTimeoutMs, job.join()).await(), TaskCancelled);
+  probe.check(1);
+}
+
 TEST_F(RuntimeTest, StopCancelsRootAwaitingExternalCleanupAfterBodyExit) {
   for (bool shared : {false, true}) {
     for (bool promote : {false, true}) {
@@ -586,6 +602,49 @@ TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
       late.join();
       probe.check(abort ? 1 : 2);
     }
+  }
+}
+
+TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
+  struct alignas(64) Aligned {
+    explicit Aligned(int value) : value(value) {}
+    Aligned(Aligned &&other) noexcept : value(other.value) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(&other) % alignof(Aligned), 0u);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % alignof(Aligned), 0u);
+    }
+    int value;
+  };
+  struct Pair {
+    int64_t first, second;
+  };
+
+  Vec<Promise<int>>     small;
+  Vec<Promise<Pair>>    larger;
+  Vec<Promise<Aligned>> aligned;
+  {
+    Runtime runtime(1);
+    runtime.block_on([&] {
+      // The first wave drops its last weak references on the worker.
+      // A FIFO barrier makes that storage available for the second wave.
+      for (int i = 0; i < 96; ++i)
+        runtime.spawn([] { return 1; }).detach();
+      return runtime.spawn([] {}).join();
+    });
+    runtime.block_on([&] {
+      for (int i = 0; i < 32; ++i) {
+        small.push(runtime.spawn([i] { return i; }).join());
+        larger.push(runtime.spawn([i] { return Pair{i, i + 1}; }).join());
+        aligned.push(runtime.spawn([i] { return Aligned(i); }).join());
+      }
+      return runtime.spawn([] {}).join();
+    });
+  }
+  for (int i = 0; i < 32; ++i) {
+    EXPECT_EQ(small[i].await(), i);
+    auto pair = larger[i].await();
+    EXPECT_EQ(pair.first, i);
+    EXPECT_EQ(pair.second, i + 1);
+    EXPECT_EQ(aligned[i].await().value, i);
   }
 }
 

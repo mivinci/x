@@ -28,6 +28,7 @@ struct LocalRoot {
   TaskState *(*lookup)(LocalRoot *, bool create) = nullptr;
   void (*last)(LocalRoot *)                      = nullptr;
   WakeState          *wake                       = nullptr;
+  const RuntimeState *runtime                    = nullptr;
   std::atomic<size_t> outstanding{1};
   bool                waiting = false;
 

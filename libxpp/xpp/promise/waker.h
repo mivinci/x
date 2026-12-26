@@ -93,17 +93,15 @@ struct WakeState : ReadyTask {
   TaskState             *local_root = nullptr;
   std::atomic<xRunnable> runnable{nullptr};
 
-  // A shared submission may start before its submitter returns. Either
-  // side can install the same handle, exactly one reference survives.
   WakeState() = default;
 
+  // The owned reference from xSchedulerSubmit belongs to this waker.
+  // The first poll may run before Submit returns. Both sides publish the
+  // same pointer and the submitter keeps this state alive through bind.
   void bind(xRunnable task) {
     if (runnable.load(std::memory_order_acquire)) return;
-    xRunnable empty = nullptr;
-    xRunnableRetain(task);
-    if (!runnable.compare_exchange_strong(empty, task)) xRunnableRelease(task);
-    // Publish before checking abort, paired with abort_task's exchange
-    // and load. Both sides cannot miss each other during submission.
+    // Pair with abort_task's exchange and load so neither misses the other.
+    runnable.store(task);
     if (aborted.load()) xRunnableAbort(task);
   }
 

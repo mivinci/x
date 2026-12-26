@@ -224,6 +224,33 @@ TEST_F(SchedulerTest, LastWorkerStaysUntilStopCleansSuspendedAndQueuedTasks) {
   EXPECT_EQ(xSchedulerDetach(owner.handle), xErrno_Ok);
 }
 
+TEST(SchedulerLifecycle, StopDuringFirstPollAbortsOnlyUnfinishedWork) {
+  for (auto outcome : {xPoll_Pending, xPoll_Yield, xPoll_Ready}) {
+    SCOPED_TRACE(outcome);
+    auto scheduler = xSchedulerCreate();
+    ASSERT_NE(scheduler, nullptr);
+    Task task;
+    task.on_poll = [&](xRunnable, int count) {
+      EXPECT_EQ(count, 1);
+      xSchedulerStop(scheduler);
+      return outcome;
+    };
+    {
+      Worker owner(scheduler);
+      ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
+      EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+      task.check(1, outcome != xPoll_Ready);
+      EXPECT_FALSE(xSchedulerReady(owner.handle));
+      EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 0);
+    }
+    EXPECT_EQ(xSchedulerDrain(scheduler), xErrno_Ok);
+    xSchedulerRelease(scheduler);
+    xRunnableWake(task.handle);
+    xRunnableAbort(task.handle);
+    task.check(1, outcome != xPoll_Ready);
+  }
+}
+
 TEST(SchedulerLifecycle, RetainedWakeSurvivesLastLoopAndBody) {
   xRunnable wake = nullptr;
   {
@@ -406,6 +433,37 @@ TEST_F(SchedulerTest, OnlyPollOwnerCanCommitWakeAbortOrReady) {
   }
 }
 
+TEST_F(SchedulerTest, ThiefStartsWithOldestChildOfAnActiveProducerAcrossWraparound) {
+  Worker owner(scheduler);
+  // Start the next batch near the end of the ring, with room for only
+  // seven children before the head wraps.
+  for (int i = 0; i < 248; ++i) {
+    Task task;
+    ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  }
+  Task producer, children[32];
+  producer.on_poll = [&](xRunnable, int) {
+    for (auto &child : children)
+      EXPECT_EQ(child.submit(scheduler), xErrno_Ok);
+    std::thread([&] {
+      Worker peer(scheduler);
+      for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(xSchedulerRunOne(peer.handle, 1), 1);
+        children[i].check(1);
+      }
+    }).join();
+    return xPoll_Ready;
+  };
+  ASSERT_EQ(producer.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  for (int i = 16; i < 32; ++i) {
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    children[i].check(1);
+  }
+  EXPECT_FALSE(xSchedulerReady(owner.handle));
+}
+
 TEST_F(SchedulerTest, StolenBatchIsAvailableToPeersBeforeItsFirstPollReturns) {
   Latch      claimed, resume;
   Task       local[64], external[64];
@@ -563,11 +621,11 @@ TEST_F(SchedulerTest, FourWorkersClaimEachSharedTaskExactlyOncePerWake) {
     task.check(2);
 }
 
-TEST_F(SchedulerTest, SleepingPeerTakesOneChildAndObservesStopBeforeItsFirstPoll) {
-  // Hold a real worker between its final ready check and returning from
-  // the backend. Neither timing nor the OS wake order controls the test.
+TEST_F(SchedulerTest, PinnedProducerHandsOneChildToEachSleeperBeforeStop) {
+  // Hold both peers between their final ready check and returning from
+  // the backend. The first notice is still in flight at the second submit.
   struct HeldPoll : xEventBackend_ {
-    mutable Latch entered;
+    mutable Latch entered{2};
     Latch         resume;
     explicit HeldPoll(const xEventBackend_ *original) : xEventBackend_(*original) {
       poll = [](xEventLoop_ *loop, xPollEvent_ *, int, int timeout_ms) {
@@ -580,11 +638,11 @@ TEST_F(SchedulerTest, SleepingPeerTakesOneChildAndObservesStopBeforeItsFirstPoll
     }
   };
 
-  Task        child, next;
-  Worker      owner(scheduler);
-  auto       *loop = static_cast<xEventLoop_ *>(owner.loop);
-  HeldPoll    held(loop->backend);
-  std::thread peer([&] {
+  Task     child, sibling, next;
+  Worker   owner(scheduler);
+  auto    *loop = static_cast<xEventLoop_ *>(owner.loop);
+  HeldPoll held(loop->backend);
+  auto     consume = [&] {
     Worker worker(scheduler);
     auto  *impl   = static_cast<xEventLoop_ *>(worker.loop);
     auto  *system = impl->backend;
@@ -592,10 +650,11 @@ TEST_F(SchedulerTest, SleepingPeerTakesOneChildAndObservesStopBeforeItsFirstPoll
     xEventLoopRun(worker.loop, X_RUN_WAIT);
     impl->backend = system;
     EXPECT_EQ(xSchedulerRunOne(worker.handle, 1), 1);
-    EXPECT_FALSE(xSchedulerReady(worker.handle));
-  });
+  };
+  std::thread first(consume), second(consume);
   EXPECT_TRUE(held.entered.wait());
   EXPECT_EQ(child.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(sibling.submit(scheduler), xErrno_Ok);
   EXPECT_EQ(next.submit(scheduler), xErrno_Ok);
   EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
   next.check(1);
@@ -603,8 +662,11 @@ TEST_F(SchedulerTest, SleepingPeerTakesOneChildAndObservesStopBeforeItsFirstPoll
   xRunnableWake(child.handle);
   xSchedulerStop(scheduler);
   held.resume.arrive();
-  peer.join();
+  first.join();
+  second.join();
   child.check(0, true);
+  sibling.check(0, true);
+  EXPECT_FALSE(xSchedulerReady(owner.handle));
 }
 
 TEST_F(SchedulerTest, IdleWorkersRelayBeforeTheFirstPollCanReturn) {

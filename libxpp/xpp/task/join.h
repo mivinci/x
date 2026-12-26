@@ -10,14 +10,46 @@
 #define XPP_TASK_JOIN_H
 
 #include <atomic>
+#include <cstddef>
 #include <exception>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
+#include <xpp/scheduler.h>
 #include <xpp/task/result.h>
 
 namespace xpp {
 namespace _ {
+
+// Arc calls deallocate only after the result, its waits and its last weak
+// reference are gone. Reuse raw memory on that worker without tying the
+// result's lifetime to a worker, the task body or a possibly stale waker.
+struct JoinAllocator {
+  Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
+    auto *worker = PoolWorker::current();
+    auto *block  = worker ? worker->take_result(layout) : nullptr;
+    if (block)
+      return Result<Span<uint8_t>, AllocError>(
+        ok, Span<uint8_t>(static_cast<uint8_t *>(block), layout.size));
+    return GlobalAllocator{}.allocate(layout);
+  }
+
+  void deallocate(void *ptr, Layout layout) const noexcept {
+    auto *worker = PoolWorker::current();
+    if (!worker || !worker->recycle_result(ptr, layout)) GlobalAllocator{}.deallocate(ptr, layout);
+  }
+};
+
+template <class T> struct JoinState;
+// Keep Arc's padded allocation path for over-aligned values in C++11.
+template <class T>
+using JoinAlloc =
+  typename std::conditional<(alignof(typename TaskStorage<T>::Stored) > alignof(std::max_align_t)),
+                            GlobalAllocator, JoinAllocator>::type;
+template <class T> using JoinRef     = Arc<JoinState<T>, JoinAlloc<T>>;
+template <class T> using WeakJoinRef = ArcWeak<JoinState<T>, JoinAlloc<T>>;
 
 template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stored> {
   enum Access : unsigned char {
@@ -41,7 +73,7 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
   // The wait can be the last owner. Keep the reference outside the node
   // until its destructor and the allocator's header lookup have finished.
   struct WaitSlot : PromiseNodeHeader::SharedStorage {
-    Option<Arc<JoinState>>     owner;
+    Option<JoinRef<T>>         owner;
     promise::Slot<JoinWait<T>> node;
 
     static void reuse(SharedStorage *storage) noexcept {
@@ -54,7 +86,7 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
     }
   } slot;
 
-  static Promise<T> wait(Option<Arc<JoinState>> result) {
+  static Promise<T> wait(Option<JoinRef<T>> result) {
     // Issuing a wait only claims storage. The first poll reserves the result.
     auto *state  = result.as_deref();
     auto *waiter = &state->slot;
@@ -71,7 +103,7 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
 };
 
 template <class T> struct JoinOutput {
-  ArcWeak<JoinState<T>> destination;
+  WeakJoinRef<T> destination;
 
   void operator()(Option<typename TaskStorage<T>::Stored> &&result, std::exception_ptr error,
                   bool secondary) {
@@ -186,14 +218,14 @@ public:
   }
 
 private:
-  JoinHandle(Arc<_::JoinState<T>> result, const Option<_::TaskRef> &task, const PromiseWaker &wake)
+  JoinHandle(_::JoinRef<T> result, const Option<_::TaskRef> &task, const PromiseWaker &wake)
       : m_result(std::move(result)), m_task(task) {
     if (!task) m_local = wake;
   }
 
-  Option<Arc<_::JoinState<T>>> m_result;
-  mutable Option<_::TaskRef>   m_task;
-  PromiseWaker                 m_local;
+  Option<_::JoinRef<T>>      m_result;
+  mutable Option<_::TaskRef> m_task;
+  PromiseWaker               m_local;
 
   template <class U, class Output> friend struct _::SpawnState;
   template <class U, bool Timed> friend class _::ScopeNode;
