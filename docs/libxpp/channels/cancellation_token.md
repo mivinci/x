@@ -42,13 +42,13 @@ int main() {
 A signal is cooperative. To stop a pending operation, race a wait against it. Both branches of [`race`](../promise/combinators.md) return the same type. Here `true` means shutdown won and `false` means the timer completed. When both are ready on the same poll, the first branch wins.
 
 ```cpp
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/tuple.h>
 
 xpp::Promise<bool> wait_or_stop(xpp::sync::CancellationToken stop) {
     auto cancelled = stop.cancelled().then([] { return true; });
@@ -62,7 +62,7 @@ int main() {
     xpp::sync::CancellationToken stop;
     auto signal = xpp::after(1).then([stop] { stop.cancel(); });
     auto results = xpp::all(wait_or_stop(stop), std::move(signal)).await();
-    XPP_ASSERT(std::get<0>(results), "expected cancellation before the timer");
+    XPP_ASSERT(xpp::get<0>(results), "expected cancellation before the timer");
 }
 ```
 

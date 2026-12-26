@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/stream/core.h>
@@ -74,9 +75,9 @@ private:
   size_t                 m_preferred = 0;
 };
 
-template <class A, class B> class StreamZip final : public StreamSource<std::pair<A, B>> {
+template <class A, class B> class StreamZip final : public StreamSource<Pair<A, B>> {
 public:
-  using Item = std::pair<A, B>;
+  using Item = Pair<A, B>;
 
   StreamZip(StreamInput<A> first, StreamInput<B> second)
       : m_left(std::move(first)), m_right(std::move(second)) {}
@@ -99,7 +100,7 @@ public:
     }
     m_right_first = false;
     if (!m_a || !m_b) return progress.pending();
-    Item pair(std::move(m_a).unwrap(), std::move(m_b).unwrap());
+    Item pair{std::move(m_a).unwrap(), std::move(m_b).unwrap()};
     m_a = none;
     m_b = none;
     return Option<Item>(std::move(pair));
@@ -141,13 +142,13 @@ template <class T> Stream<T> merge(Stream<T> &&first, Stream<T> &&second) {
 }
 
 /// Pair items in order, ending and releasing both inputs at the first EOF.
-template <class A, class B> Stream<std::pair<A, B>> zip(Stream<A> &&first, Stream<B> &&second) {
+template <class A, class B> Stream<Pair<A, B>> zip(Stream<A> &&first, Stream<B> &&second) {
   if (static_cast<const void *>(&first) == static_cast<const void *>(&second))
     XPP_THROW_AS(std::logic_error, "cannot zip a stream with itself");
   _::StreamAccess::check(first);
   _::StreamAccess::check(second);
-  return _::make_stream<std::pair<A, B>, _::StreamZip<A, B>>(_::StreamAccess::take(first),
-                                                             _::StreamAccess::take(second));
+  return _::make_stream<Pair<A, B>, _::StreamZip<A, B>>(_::StreamAccess::take(first),
+                                                        _::StreamAccess::take(second));
 }
 
 } // namespace stream

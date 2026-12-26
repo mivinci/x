@@ -32,6 +32,7 @@
 #include <xpp/net/dns.h>
 #include <xpp/net/socket.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -132,7 +133,7 @@ public:
     });
   }
 
-  Promise<io::Result<std::pair<size_t, SocketAddr>>> recv_from(void *buf, size_t len) {
+  Promise<io::Result<Pair<size_t, SocketAddr>>> recv_from(void *buf, size_t len) {
     return receive_from(buf, len, 0);
   }
 
@@ -209,16 +210,15 @@ public:
   }
 
   /** @brief Sync non-blocking recv_from. Returns -1/EAGAIN if no data. */
-  std::pair<ssize_t, Option<SocketAddr>> try_recv_from(void *buf, size_t len) {
+  Pair<ssize_t, Option<SocketAddr>> try_recv_from(void *buf, size_t len) {
     _::OwnedSocket::Lease lease(m_async, xEvent_Read);
-    if (!lease) return std::make_pair(static_cast<ssize_t>(-1), none);
+    if (!lease) return {static_cast<ssize_t>(-1), none};
     struct sockaddr_storage ss;
     socklen_t               slen = sizeof(ss);
     ssize_t                 n =
       ::recvfrom(lease.fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
-    if (n < 0) return std::make_pair(static_cast<ssize_t>(-1), none);
-    return std::make_pair(
-      n, SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen));
+    if (n < 0) return {static_cast<ssize_t>(-1), none};
+    return {n, SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen)};
   }
 
   /** @brief Sync non-blocking send_to. Returns -1/EAGAIN if buffer full. */
@@ -228,7 +228,7 @@ public:
     return send_datagram(lease.fd(), buf, len, target);
   }
 
-  Promise<io::Result<std::pair<size_t, SocketAddr>>> peek_from(void *buf, size_t len) {
+  Promise<io::Result<Pair<size_t, SocketAddr>>> peek_from(void *buf, size_t len) {
     return receive_from(buf, len, MSG_PEEK);
   }
 
@@ -305,9 +305,8 @@ private:
     return ::sendto(sock, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
   }
 
-  Promise<io::Result<std::pair<size_t, SocketAddr>>> receive_from(void *buf, size_t len,
-                                                                  int flags) {
-    using Datagram = std::pair<size_t, SocketAddr>;
+  Promise<io::Result<Pair<size_t, SocketAddr>>> receive_from(void *buf, size_t len, int flags) {
+    using Datagram = Pair<size_t, SocketAddr>;
     auto receive   = [flags](int sock, void *data, size_t size) -> io::Result<Datagram> {
       struct sockaddr_storage ss {};
       socklen_t               slen = sizeof(ss);
@@ -316,7 +315,7 @@ private:
       if (n < 0) return err(io::Error::from_errno(errno));
       auto address = SocketAddr::from_sockaddr(sa, slen);
       if (!address) return err(io::Error::from_errno(EAFNOSUPPORT));
-      return ok(std::make_pair(static_cast<size_t>(n), std::move(address).unwrap()));
+      return ok(xpp::make_pair(static_cast<size_t>(n), std::move(address).unwrap()));
     };
     return m_async.perform<Datagram>(xEvent_Read, buf, len, receive);
   }

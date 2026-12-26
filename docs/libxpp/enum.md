@@ -143,24 +143,7 @@ Compile-time recursive template: finds the position of `T` in `Types...`. When `
 
 ### Visit by index (internal)
 
-Copy, move, and destroy use a compile-time visitor dispatch (`VisitByIndex`) that maps the runtime `m_index` to a typed operation:
-
-```cpp
-template <class Tuple, size_t N>
-struct VisitByIndex {
-    template <class Fn, class Storage>
-    static void run(size_t i, Storage &storage, Fn &&fn) {
-        if (i == N - 1) {
-            using T = typename std::tuple_element<N - 1, Tuple>::type;
-            fn(reinterpret_cast<T*>(&storage));
-            return;
-        }
-        VisitByIndex<Tuple, N - 1>::run(i, storage, fn);
-    }
-};
-```
-
-This is a linear scan (O(N)) that beats `std::visit` for small N (2–4 types, which covers all current use cases: `Result<T, E>` and `Result<void, E>`). For larger variants, a jump table would be faster, but libxpp doesn't need one.
+Copy, move and destruction dispatch on `m_index`. At each step, `VisitByIndex<N, Types...>` uses `TupleAt<N - 1, Types...>` to identify the alternative at that index. The visitor receives a pointer to the active object and preserves the constness of the storage. Dispatch takes at most one comparison per alternative.
 
 ### Exception safety
 

@@ -88,7 +88,7 @@ The optional `TlsContext` is borrowed for the call to `connect()`. The connector
 | --- | --- | --- |
 | `bind(SocketAddr)` | `Promise<io::Result<TcpListener>>` | Bind an IPv4 `SocketAddr`; synchronous implementation wrapped in a Promise. |
 | `bind(const char*)` | `Promise<io::Result<TcpListener>>` | Bind an IPv4 literal or the first IPv4 address of a hostname. |
-| `accept()` | `Promise<io::Result<std::pair<TcpStream, SocketAddr>>>` | Receive a stream and peer address. A closed or moved-from listener returns `EBADF`. |
+| `accept()` | `Promise<io::Result<xpp::Pair<TcpStream, SocketAddr>>>` | Receive a stream and peer address. A closed or moved-from listener returns `EBADF`. |
 | `local_addr()` | `Option<SocketAddr>` | Bound local address, or `none` when closed/unavailable. |
 | `is_open()` | `bool` | Whether this wrapper still owns a live listener. |
 | `std::move(listener).into_raw()` | `xTcpListener` | Transfer a paused listener to libx on its owning loop. Returns null on failure. |
@@ -104,7 +104,7 @@ Call `accept()` on the owning loop with at most one accept pending. A duplicate 
 ### Incoming connections
 
 `xpp::net::incoming(std::move(listener))` in `<xpp/net/tcp.h>` produces a
-[Stream](../stream.md) of `io::Result<std::pair<TcpStream, SocketAddr>>`.
+[Stream](../stream.md) of `io::Result<xpp::Pair<TcpStream, SocketAddr>>`.
 Move the listener on its owner loop after finishing any direct `accept()`.
 An active accept or the wrong loop triggers a contract error before transfer.
 

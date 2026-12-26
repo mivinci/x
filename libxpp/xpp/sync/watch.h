@@ -21,6 +21,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/notify.h>
@@ -145,7 +146,7 @@ public:
 
 private:
   template <class U> friend class Receiver;
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(const U &);
+  template <class U> friend Pair<Sender<U>, Receiver<U>> channel(const U &);
 
   using State = _::State<T>;
   Arc<State> m_state;
@@ -183,7 +184,7 @@ public:
 
 private:
   template <class U> friend class Sender;
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(const U &);
+  template <class U> friend Pair<Sender<U>, Receiver<U>> channel(const U &);
   using State = typename Sender<T>::State;
 
   Arc<State>               m_state;
@@ -290,7 +291,7 @@ template <class T> xpp::Promise<void> Sender<T>::closed() {
     });
 }
 
-template <class T> std::pair<Sender<T>, Receiver<T>> channel(const T &init) {
+template <class T> Pair<Sender<T>, Receiver<T>> channel(const T &init) {
   auto s  = Arc<typename Sender<T>::State>::make(init);
   auto rs = Arc<_::ReceiverState<T>>::make();
   return {Sender<T>(s), Receiver<T>(s, std::move(rs))};

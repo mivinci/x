@@ -19,6 +19,7 @@
 #include <xpp/http/method.h>
 #include <xpp/http/version.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
@@ -175,7 +176,7 @@ private:
   friend Result<Request> _::make_request(xHttpCtx *ctx);
 
   void add_path_param(String name, String value) {
-    m_path_params.push(std::make_pair(std::move(name), std::move(value)));
+    m_path_params.push(xpp::make_pair(std::move(name), std::move(value)));
   }
 
   Method::Value                  m_method = Method::Get;
@@ -184,7 +185,7 @@ private:
   Body                           m_body;
   Version::Value                 m_version    = Version::Unknown;
   xHttpVersion                   m_preference = xHttpVersion_Default;
-  Vec<std::pair<String, String>> m_path_params;
+  Vec<Pair<String, String>>      m_path_params;
   Option<PromiseWaker>           m_owner;
 };
 

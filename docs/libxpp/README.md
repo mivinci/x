@@ -68,6 +68,23 @@ The root task returns a promise and `block_on` returns its result to `main`. Ins
 
 xpp disables exceptions by default. Applications that use exceptions must catch them inside callbacks passed to xpp or [enable exception propagation](promise/error.md#choose-an-exception-mode) in every translation unit.
 
+## Returning several values
+
+Channel constructors and `xpp::async<T>()` return an `xpp::Pair<A, B>` with public `first` and `second` members. [`xpp::all()`](promise/combinators.md) collects heterogeneous values in an `xpp::Tuple<T...>`. Both store their elements inline and support structured bindings from C++17.
+
+```cpp
+#include <xpp/pair.h>
+#include <xpp/tuple.h>
+
+int main() {
+    auto range = xpp::make_pair(4, 9);
+    auto values = xpp::make_tuple(range.first, range.second, true);
+    return xpp::get<2>(values) && xpp::get<1>(values) == 9 ? 0 : 1;
+}
+```
+
+The factories copy lvalues and move rvalues. Use an explicit reference element, such as `xpp::Tuple<int &>`, to borrow an existing object. Keep it alive as long as the reference is used. When migrating code with explicit result types, use `xpp::Pair`, `xpp::Tuple` and `xpp::get<I>`. Existing `auto` declarations and structured bindings work directly.
+
 ## Build the example applications
 
 From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations.

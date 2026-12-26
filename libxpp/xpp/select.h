@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <utility>
 
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 
 #include <x/base/time.h>
@@ -64,12 +65,12 @@ template <class P> struct SelectInput {
 };
 
 template <class T, class F>
-SelectInput<typename SelectHandler<T, F>::Next> select_input(std::pair<Promise<T>, F> item) {
+SelectInput<typename SelectHandler<T, F>::Next> select_input(Pair<Promise<T>, F> item) {
   return {item.first.then(SelectHandler<T, F>{std::move(item.second)}), false};
 }
 
 template <class T, class F>
-SelectInput<typename SelectHandler<T, F>::Next> select_input(std::pair<PriorityInput<T>, F> item) {
+SelectInput<typename SelectHandler<T, F>::Next> select_input(Pair<PriorityInput<T>, F> item) {
   return {item.first.input.then(SelectHandler<T, F>{std::move(item.second)}), true};
 }
 
@@ -167,7 +168,7 @@ auto select(First first,
 #define XPP_SELECT_DETAIL_NEXT(...) \
   XPP_SELECT_DETAIL_NEXT_(__VA_ARGS__, XPP_SELECT_DETAIL_END, unused)
 #define XPP_SELECT_DETAIL_PAIR(pair, next, ...) \
-  ::std::make_pair pair XPP_SELECT_DETAIL_NEXT(XPP_SELECT_DETAIL_PAREN next)(next, __VA_ARGS__)
+  ::xpp::make_pair pair XPP_SELECT_DETAIL_NEXT(XPP_SELECT_DETAIL_PAREN next)(next, __VA_ARGS__)
 #define XPP_SELECT_DETAIL_EXPAND1(...) __VA_ARGS__
 #define XPP_SELECT_DETAIL_EXPAND3(...) \
   XPP_SELECT_DETAIL_EXPAND1(XPP_SELECT_DETAIL_EXPAND1(XPP_SELECT_DETAIL_EXPAND1(__VA_ARGS__)))

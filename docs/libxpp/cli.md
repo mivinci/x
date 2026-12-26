@@ -14,12 +14,13 @@ This C++11 program prints the destinations in a batch of `URL FILE` pairs. Run i
 #include <utility>
 
 #include <xpp/cli.h>
+#include <xpp/pair.h>
 #include <xpp/path.h>
 
 struct Args : xpp::cli::Parser<Args> {
   bool verbose = false;
   uint32_t timeout_ms = 30000;
-  xpp::Vec<std::pair<xpp::String, xpp::PathBuf>> files;
+  xpp::Vec<xpp::Pair<xpp::String, xpp::PathBuf>> files;
 
   static void cli(Command &cmd) {
     cmd.arg("verbose", &Args::verbose).short_name('v').help("Print the timeout");
@@ -72,7 +73,7 @@ Options:
 | `xpp::CString` | One argument word copied as bytes with a trailing NUL. `c_str()` exposes the terminator and `len()` excludes it. On Windows it keeps the UTF-8/WTF-8 byte form produced by `wmain`. CLI words cannot contain interior NULs, so `CString` is the only CLI field with `c_str()`. |
 | [`xpp::Option<T>`](option.md) | An optional value. The default state distinguishes absence from an explicitly supplied empty string. |
 | [`xpp::Vec<T>`](vec.md) | One value per occurrence, appended in input order. A positional vector consumes the remaining positional words. |
-| `xpp::Vec<std::pair<A, B>>` | A final positional argument that consumes pairs. An incomplete pair is a usage error. |
+| `xpp::Vec<xpp::Pair<A, B>>` | A final positional argument that consumes pairs. An incomplete pair is a usage error. |
 
 Named arguments retain their field initializers when omitted. Use `.required()` to require an explicit occurrence. Positional arguments are required by default, except for `Option<T>`. Use `.optional()` to keep a positional default, such as port zero for an OS-assigned port. Declare required positions first, optional positions next and a variable-length argument last.
 

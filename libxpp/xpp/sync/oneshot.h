@@ -17,6 +17,7 @@
 
 #include <utility>
 
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 
 namespace xpp {
@@ -124,7 +125,7 @@ public:
  * auto val = co_await std::move(rx).recv();
  * @endcode
  */
-template <class T> std::pair<Sender<T>, Receiver<T>> channel() {
+template <class T> Pair<Sender<T>, Receiver<T>> channel() {
   auto pending = xpp::async<T>();
   return {Sender<T>(std::move(pending.second)), Receiver<T>(std::move(pending.first))};
 }

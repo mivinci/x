@@ -20,9 +20,11 @@
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/task/spawn.h>
 #include <xpp/timer.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 #if XPP_FIBER
@@ -391,7 +393,7 @@ TEST(PromiseSchedTest, FiberChainOfWakes) {
   WaitScope scope(loop);
 
   const int                                          N = 16;
-  Vec<std::pair<Promise<int>, PromiseResolver<int>>> links(N + 1);
+  Vec<xpp::Pair<Promise<int>, PromiseResolver<int>>> links(N + 1);
   for (int i = 0; i <= N; ++i)
     links.push(async<int>());
 
@@ -558,9 +560,9 @@ TEST(PromiseSchedTest, ReferencesAndMoveOnlyValuesSurviveAll) {
   pending.second.resolve(value);
   auto results =
     all(resolve<int &>(value), std::move(pending.first), resolve(Own<int>(new int(2)))).await();
-  EXPECT_EQ(&std::get<0>(results), &value);
-  EXPECT_EQ(&std::get<1>(results), &value);
-  std::get<0>(results) += *std::get<2>(results);
+  EXPECT_EQ(&xpp::get<0>(results), &value);
+  EXPECT_EQ(&xpp::get<1>(results), &value);
+  xpp::get<0>(results) += *xpp::get<2>(results);
   EXPECT_EQ(value, 42);
 }
 

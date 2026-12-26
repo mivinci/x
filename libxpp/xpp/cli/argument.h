@@ -17,6 +17,7 @@
 #include <xpp/c_string.h>
 #include <xpp/cli/value.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
@@ -130,8 +131,8 @@ template <class T> struct Binding<Vec<T>> {
   }
 };
 
-template <class A, class B> struct Binding<Vec<std::pair<A, B>>> {
-  using Item                 = std::pair<A, B>;
+template <class A, class B> struct Binding<Vec<Pair<A, B>>> {
+  using Item                 = Pair<A, B>;
   static constexpr Kind kind = Kind::Pairs;
 
   // Convert each word as it arrives so an error points at the right argv

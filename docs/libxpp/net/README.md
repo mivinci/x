@@ -115,7 +115,7 @@ Explicit close settles pending transfers with `EBADF` and readiness waits with `
 | Fast path | Immediate transfer, then readiness on `EAGAIN` | `read` + EAGAIN → readiness |
 | TLS | `Option<const TlsContext&>` to `connect()` | `TlsConnector::connect()` |
 | DNS | `lookup_host()` → `Promise<io::Result<Vec<SocketAddr>>>` | `lookup_host()` → `Future<impl Iterator>` |
-| UDP | `recv_from` → `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | `recv_from` → `Future<Result<(usize, SocketAddr)>>` |
+| UDP | `recv_from` → `Promise<io::Result<xpp::Pair<size_t, SocketAddr>>>` | `recv_from` → `Future<Result<(usize, SocketAddr)>>` |
 | Bind | Async (`Promise<io::Result<T>>`, DNS for hostnames) | Async (`ToSocketAddrs` may resolve) |
 | Error type | `io::Error` (4 bytes, niche-optimized) | `std::io::Error` (heap-allocated) |
 | Threading | Migratable tasks and one owner per registration | Multi-threaded runtime |

@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
 
@@ -124,8 +125,8 @@ TEST(SelectTest, MoveOnlyHandlerInputAndResultCanBeNested) {
   EXPECT_EQ(*selected.await(), 42);
   int  a = 2, b = 3;
   auto nested = XPP_SELECT((resolve(), [a, b] {
-    return XPP_SELECT((resolve<std::pair<int, int>>({a, b}),
-                       [](std::pair<int, int> p) { return p.first + p.second; }));
+    return XPP_SELECT((resolve<xpp::Pair<int, int>>({a, b}),
+                       [](xpp::Pair<int, int> p) { return p.first + p.second; }));
   }));
   EXPECT_EQ(nested.await(), 5);
   XPP_SELECT((resolve<int &>(a), [](int &i) { ++i; })).await();
@@ -170,7 +171,7 @@ struct Probe : _::PromiseNode<int> {
 TEST(SelectTest, SplitPassResumesOnAnotherThreadAndPreservesThePermutation) {
   Trace trace;
   auto  input = [&](int id) {
-    return std::make_pair(_::make_pending<int, Probe>(nullptr, trace, id), [](int v) { return v; });
+    return xpp::make_pair(_::make_pending<int, Probe>(nullptr, trace, id), [](int v) { return v; });
   };
   auto node = _::_extract_node(xpp::select(input(0), input(1), input(2), input(3)));
   auto part = [&](unsigned credits) {

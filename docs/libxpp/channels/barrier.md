@@ -9,13 +9,13 @@ Use `xpp::sync::Barrier` when each task must finish a round of work before any o
 The [zero-duration timeout](../promise/timers.md#apply-a-timeout) polls once and withdraws the first arrival. The same participant can retry. Here one task owns both handles, so it drives both waits together with `xpp::all`. Waiting for them one at a time would stall at the first arrival.
 
 ```cpp
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/barrier.h>
+#include <xpp/tuple.h>
 
 int main() {
   xpp::EventLoop loop;
@@ -26,8 +26,8 @@ int main() {
   XPP_ASSERT(!attempt, "one arrival should time out");
 
   auto        round = xpp::all(members[0].wait(), members[1].wait()).await();
-  const auto &a     = std::get<0>(round);
-  const auto &b     = std::get<1>(round);
+  const auto &a     = xpp::get<0>(round);
+  const auto &b     = xpp::get<1>(round);
   XPP_ASSERT(a.is_ok() && b.is_ok(), "both participants should pass");
   XPP_ASSERT(a.unwrap().is_leader() != b.unwrap().is_leader(), "expected one leader");
 

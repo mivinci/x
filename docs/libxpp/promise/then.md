@@ -60,14 +60,13 @@ A synchronous [`.await()` inside the callback](await.md#return-a-promise-from-an
 Each promise has a single consumer. After `root.then(...)`, `root` is empty. Compute both results in one callback if they share the same input.
 
 ```cpp
-#include <utility>
-
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
     auto root = xpp::resolve(7);
-    auto both = root.then([](int x) { return std::make_pair(2 * x, 3 * x); });
+    auto both = root.then([](int x) { return xpp::make_pair(2 * x, 3 * x); });
     XPP_ASSERT(!root, "then must consume the source promise");
     auto values = both.await();
     XPP_ASSERT(values.first == 14 && values.second == 21, "expected double and triple the input");

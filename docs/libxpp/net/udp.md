@@ -12,14 +12,14 @@ Every asynchronous method returns `Promise<io::Result<T>>`. Check `is_err()` bef
 | --- | --- | --- |
 | `bind(SocketAddr)` | `Promise<io::Result<UdpSocket>>` | Create a nonblocking IPv4 or IPv6 socket, bind and register it on the current loop. |
 | `bind(const char*)` | `Promise<io::Result<UdpSocket>>` | Parse an IP literal; otherwise resolve `host:port` asynchronously and bind the first result. The parsed port is preserved for `localhost` and hostname results. |
-| `recv_from(buf, len)` | `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | Receive the byte count and sender address of one datagram. |
+| `recv_from(buf, len)` | `Promise<io::Result<xpp::Pair<size_t, SocketAddr>>>` | Receive the byte count and sender address of one datagram. |
 | `send_to(buf, len, target)` | `Promise<io::Result<size_t>>` | Send a datagram to `target` and return the byte count. |
 | `connect(SocketAddr)` | `xErrno` | Call `connect(2)` on the UDP fd and, on success, store the peer for `peer_addr()`. |
 | `recv(buf, len)` / `send(buf, len)` | `Promise<io::Result<size_t>>` | Receive or send data on a connected socket. |
 | `try_recv(buf, len)` / `try_send(buf, len)` | `ssize_t` | Non-blocking connected-mode operations. |
-| `try_recv_from(buf, len)` | `std::pair<ssize_t, Option<SocketAddr>>` | Non-blocking receive; `(-1, none)` if no datagram or closed. |
+| `try_recv_from(buf, len)` | `xpp::Pair<ssize_t, Option<SocketAddr>>` | Non-blocking receive; `(-1, none)` if no datagram or closed. |
 | `try_send_to(buf, len, target)` | `ssize_t` | Non-blocking datagram send. |
-| `peek_from(buf, len)` | `Promise<io::Result<std::pair<size_t, SocketAddr>>>` | Return the count and sender while leaving the datagram queued. |
+| `peek_from(buf, len)` | `Promise<io::Result<xpp::Pair<size_t, SocketAddr>>>` | Return the count and sender while leaving the datagram queued. |
 | `peek(buf, len)` | `Promise<io::Result<size_t>>` | `recv(..., MSG_PEEK)` for connected mode without consuming. |
 | `readable()` / `writable()` | `Promise<io::Result<void>>` | Wait for one readiness event in that direction or explicit close. |
 | `take_error()` | `int` | Read and clear `SO_ERROR`; `-1` when closed. |

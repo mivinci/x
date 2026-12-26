@@ -26,6 +26,7 @@
 #include <utility>
 
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
@@ -116,7 +117,7 @@ public:
    *
    * Keys are lowercased on insertion. Order is preserved.
    */
-  static HeaderMap from_vec(Vec<std::pair<String, String>> entries) {
+  static HeaderMap from_vec(Vec<Pair<String, String>> entries) {
     HeaderMap h;
     h.m_keys.reserve(entries.len());
     h.m_values.reserve(entries.len());
@@ -311,7 +312,7 @@ public:
   public:
     const_iterator(const HeaderMap *map, size_t idx) : m_map(map), m_idx(idx) {}
 
-    std::pair<const String &, const String &> operator*() const {
+    Pair<const String &, const String &> operator*() const {
       return {m_map->m_keys[m_idx], m_map->m_values[m_idx]};
     }
 

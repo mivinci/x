@@ -10,16 +10,17 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <tuple>
 #include <utility>
 
 #include <benchmark/benchmark.h>
 #include <xpp/event.h>
 #include <xpp/fiber.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/timer.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 #include <x/base/thread.h>
@@ -351,10 +352,10 @@ void BM_RuntimeChildren(benchmark::State &state, int rounds) {
       return runtime
         .spawn([job, &owner]() mutable {
           auto delay = job();
-          return std::make_pair(delay, owner.is_current());
+          return xpp::make_pair(delay, owner.is_current());
         })
         .join()
-        .then([&, more](std::pair<Nanoseconds, bool> sample) {
+        .then([&, more](xpp::Pair<Nanoseconds, bool> sample) {
           queue.push(sample.first);
           local += sample.second;
           return more;
@@ -385,7 +386,7 @@ struct RuntimeWaiter {
     // all() polls in argument order. A FIFO fence on one executor cannot
     // establish that a migratable task has installed its waker.
     return xpp::all(wake_then(std::move(pending)), xpp::lazy([this] { registered.resolve(); }))
-      .then([](std::tuple<Nanoseconds, xpp::Void> result) { return std::get<0>(result); });
+      .then([](xpp::Tuple<Nanoseconds, xpp::Void> result) { return xpp::get<0>(result); });
   }
 };
 

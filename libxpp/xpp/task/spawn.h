@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <exception>
 #include <new>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -27,6 +26,7 @@
 #include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
 #include <xpp/task/join.h>
+#include <xpp/tuple.h>
 
 #if X_TRACING
 #include <xpp/tracing/span.h>
@@ -47,14 +47,14 @@ using TaskResult =
 template <class Func, class... Args> struct TaskCall {
   using Return = StoredResult<Func, Args...>;
   Func                fn;
-  std::tuple<Args...> args;
+  Tuple<Args...>      args;
 
   Return operator()() {
     return invoke(typename MakeIndexSequence<sizeof...(Args)>::Type{});
   }
 
   template <size_t... I> Return invoke(IndexSequence<I...>) {
-    return fn(std::move(std::get<I>(args))...);
+    return fn(std::move(xpp::get<I>(args))...);
   }
 };
 

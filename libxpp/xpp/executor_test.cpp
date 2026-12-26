@@ -24,6 +24,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/timer.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 #include <x/base/log.h>
@@ -236,7 +237,7 @@ TEST(ExecutorTest, RacePreservesOtherRequiredChildrenAndRetryProgress) {
   ASSERT_TRUE(result);
   EXPECT_EQ(calls, 1);
   WaitScope drive(first);
-  EXPECT_EQ(result.await(), std::make_tuple(1, 1, 3));
+  EXPECT_EQ(result.await(), xpp::make_tuple(1, 1, 3));
   EXPECT_EQ(calls, 1);
 }
 

@@ -16,6 +16,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/task/spawn.h>
+#include <xpp/tuple.h>
 
 #include <x/base/event.h>
 
@@ -29,8 +30,8 @@ TEST(AllTest, ImmediateHeterogeneous) {
   xpp::WaitScope scope(loop);
 
   auto t = xpp::all(xpp::resolve(42), xpp::resolve(std::string("hi"))).await();
-  EXPECT_EQ(std::get<0>(t), 42);
-  EXPECT_EQ(std::get<1>(t), "hi");
+  EXPECT_EQ(xpp::get<0>(t), 42);
+  EXPECT_EQ(xpp::get<1>(t), "hi");
 }
 
 TEST(AllTest, ImmediateAllVoid) {
@@ -46,7 +47,7 @@ TEST(AllTest, ImmediateVoidAndValue) {
   xpp::WaitScope scope(loop);
 
   auto t = xpp::all(xpp::yield(), xpp::resolve(7)).await();
-  EXPECT_EQ(std::get<1>(t), 7);
+  EXPECT_EQ(xpp::get<1>(t), 7);
 }
 
 TEST(AllTest, ImmediateThreeTypes) {
@@ -54,9 +55,9 @@ TEST(AllTest, ImmediateThreeTypes) {
   xpp::WaitScope scope(loop);
 
   auto t = xpp::all(xpp::resolve(1), xpp::resolve(2.5), xpp::resolve(std::string("three"))).await();
-  EXPECT_EQ(std::get<0>(t), 1);
-  EXPECT_DOUBLE_EQ(std::get<1>(t), 2.5);
-  EXPECT_EQ(std::get<2>(t), "three");
+  EXPECT_EQ(xpp::get<0>(t), 1);
+  EXPECT_DOUBLE_EQ(xpp::get<1>(t), 2.5);
+  EXPECT_EQ(xpp::get<2>(t), "three");
 }
 
 /* ───────────────────── all: deferred ───────────────────── */
@@ -76,8 +77,8 @@ TEST(AllTest, DeferredHeterogeneous) {
   auto t2 = schedule_resolve(r2, std::string("deferred"), 30);
 
   auto t = xpp::all(std::move(p1), std::move(p2)).await();
-  EXPECT_EQ(std::get<0>(t), 99);
-  EXPECT_EQ(std::get<1>(t), "deferred");
+  EXPECT_EQ(xpp::get<0>(t), 99);
+  EXPECT_EQ(xpp::get<1>(t), "deferred");
 }
 
 TEST(AllTest, DeferredAllVoid) {
@@ -115,7 +116,7 @@ TEST(AllTest, ThenChain) {
   xpp::WaitScope scope(loop);
 
   int sum = xpp::all(xpp::resolve(10), xpp::resolve(20))
-              .then([](std::tuple<int, int> t) { return std::get<0>(t) + std::get<1>(t); })
+              .then([](xpp::Tuple<int, int> t) { return xpp::get<0>(t) + xpp::get<1>(t); })
               .await();
   EXPECT_EQ(sum, 30);
 }

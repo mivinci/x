@@ -26,6 +26,7 @@
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
 #include <xpp/result.h>
@@ -38,7 +39,7 @@ namespace xpp {
 namespace net {
 
 /** @brief Own the original hostname bytes and their terminator alongside the port. */
-using HostPort = std::pair<CString, uint16_t>;
+using HostPort = Pair<CString, uint16_t>;
 
 /**
  * @brief Parse a "hostname:port" string.

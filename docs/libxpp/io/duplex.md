@@ -164,7 +164,7 @@ int main() {
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `duplex(size)` | `std::pair<DuplexStream, DuplexStream>` | Create connected streams with `size` bytes of capacity per direction. |
+| `duplex(size)` | `xpp::Pair<DuplexStream, DuplexStream>` | Create connected streams with `size` bytes of capacity per direction. |
 | `DuplexStream::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes from the peer. |
 | `DuplexStream::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes to the peer. |
 | `DuplexStream::flush()` | `Promise<io::Result<void>>` | Succeed immediately, even if the peer has yet to read. |

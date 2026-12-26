@@ -8,7 +8,6 @@
 #define XPP_CLI_SUBCOMMAND_H
 
 #include <cstddef>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -16,6 +15,7 @@
 #include <xpp/cli/command.h>
 #include <xpp/enum.h>
 #include <xpp/result.h>
+#include <xpp/tuple.h>
 
 #include <x/base/flag_cursor.h>
 
@@ -61,27 +61,29 @@ template <class Only> struct ChoiceOf<Only> {
 template <class Root, class... Nodes> class Branches {
   template <class, class...> friend class Branches;
 
-  Names                m_keys;
-  std::tuple<Nodes...> m_children;
-  using Choice = typename ChoiceOf<typename Nodes::Parsed...>::Type;
+  Names           m_keys;
+  Tuple<Nodes...> m_children;
+  using Indices = typename xpp::_::MakeIndexSequence<sizeof...(Nodes)>::Type;
+  using Choice  = typename ChoiceOf<typename Nodes::Parsed...>::Type;
 
   // Only append() can add a name and the corresponding dispatch entry.
-  Branches(Names names, std::tuple<Nodes...> nodes)
-      : m_keys(std::move(names)), m_children(std::move(nodes)) {}
+  Branches(Names names, Nodes &&...nodes)
+      : m_keys(std::move(names)), m_children(std::move(nodes)...) {}
 
-  template <class Node> Branches<Root, Nodes..., Node> append(const char *name, Node node) {
+  template <class Node, size_t... I>
+  Branches<Root, Nodes..., Node> append(const char *name, Node node, xpp::_::IndexSequence<I...>) {
     static_assert(xpp::_::TypeIndex<0, typename Node::Parsed, typename Nodes::Parsed...>::k_value ==
                     sizeof...(Nodes),
                   "a subcommand result type must be unique");
     m_keys.push(CString(name ? name : ""));
-    return Branches<Root, Nodes..., Node>(
-      std::move(m_keys), std::tuple_cat(std::move(m_children), std::make_tuple(std::move(node))));
+    return Branches<Root, Nodes..., Node>(std::move(m_keys), xpp::get<I>(std::move(m_children))...,
+                                          std::move(node));
   }
 
   template <class Node>
   static Result<Choice, Exit> select(const Branches &tree, xFlagCursor &input, Scope &parent) {
     constexpr size_t index = xpp::_::TypeIndex<0, Node, Nodes...>::k_value;
-    const auto      &node  = std::get<index>(tree.m_children);
+    const auto      &node  = xpp::get<index>(tree.m_children);
     auto             value = node.read(input, &parent, tree.m_keys[index].c_str());
     if (!value) return err(std::move(value).unwrap_err());
     return ok(Choice(std::move(*value)));
@@ -95,13 +97,13 @@ public:
   }
 
   template <class T> Branches<Root, Nodes..., Leaf<T>> subcommand(const char *name) && {
-    return append(name, Leaf<T>{});
+    return append(name, Leaf<T>{}, Indices{});
   }
 
   template <class OtherRoot, class... OtherNodes>
   Branches<Root, Nodes..., Branches<OtherRoot, OtherNodes...>>
   subcommand(const char *name, Branches<OtherRoot, OtherNodes...> subtree) && {
-    return append(name, std::move(subtree));
+    return append(name, std::move(subtree), Indices{});
   }
 
   Result<Parsed, Exit> parse(int argc, char **argv) const {

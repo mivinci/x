@@ -26,6 +26,7 @@
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/io/ring_buf.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 
 namespace xpp {
@@ -77,7 +78,7 @@ public:
   void close();
 
 private:
-  friend std::pair<DuplexStream, DuplexStream> duplex(size_t size);
+  friend Pair<DuplexStream, DuplexStream> duplex(size_t size);
 
   Arc<_::DuplexBuf> m_dup;
   int               m_idx = 0;
@@ -112,7 +113,7 @@ inline Promise<Result<size_t>> DuplexStream::write(const void *buf, size_t len) 
   return _::operation<Result<size_t>, _::PipeWrite<_::DuplexBuf>>(m_dup, other_buf(), buf, len);
 }
 
-inline std::pair<DuplexStream, DuplexStream> duplex(size_t size) {
+inline Pair<DuplexStream, DuplexStream> duplex(size_t size) {
   auto dup = Arc<_::DuplexBuf>::make(size);
   return {DuplexStream(dup, 0), DuplexStream(std::move(dup), 1)};
 }

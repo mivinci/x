@@ -7,14 +7,15 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
+#include <xpp/tuple.h>
 
 #include <x/quic/test_cert.h>
 
@@ -53,15 +54,15 @@ protected:
   }
 
   // Release both endpoint handles here. Each connection must keep its socket.
-  std::pair<Connection, Connection> connect(Options options = {}) {
+  xpp::Pair<Connection, Connection> connect(Options options = {}) {
     auto listener = server(options);
     auto dialer   = client(options);
     auto pair     = timeout(4000, all(dialer.connect("127.0.0.1", listener.port(), "localhost"),
                                       listener.incoming().next_result()))
                   .await()
                   .unwrap();
-    return std::make_pair(std::move(std::get<0>(pair)).unwrap(),
-                          std::move(std::get<1>(pair)).unwrap().unwrap());
+    return xpp::make_pair(std::move(xpp::get<0>(pair)).unwrap(),
+                          std::move(xpp::get<1>(pair)).unwrap().unwrap());
   }
 
   quic_test::Certificate certificate;
@@ -178,8 +179,8 @@ TEST_F(QuicAsyncTest, PausedReaderBoundsWritesAndLeavesAnotherStreamUsable) {
                                 io::read_exact(reader, buffer + 128, 128)))
                 .await();
   ASSERT_TRUE(tail);
-  EXPECT_TRUE(std::get<0>(tail.unwrap()));
-  EXPECT_TRUE(std::get<1>(tail.unwrap()));
+  EXPECT_TRUE(xpp::get<0>(tail.unwrap()));
+  EXPECT_TRUE(xpp::get<1>(tail.unwrap()));
   EXPECT_EQ(std::memcmp(buffer, body, sizeof(body)), 0);
   ASSERT_TRUE(first.finish());
   EXPECT_EQ(reader.read(buffer, 1).await().unwrap(), 0u);
@@ -197,12 +198,12 @@ TEST_F(QuicAsyncTest, PeerCloseSettlesPendingOperationsAndTerminatesIncomingStre
   PromiseContext cx;
   ASSERT_FALSE(node->poll(cx));
   ASSERT_TRUE(pair.second.close(42, "done"));
-  using Output = std::tuple<io::Result<size_t>, Result<BiStream>, Result<Option<RecvStream>>>;
+  using Output = xpp::Tuple<io::Result<size_t>, Result<BiStream>, Result<Option<RecvStream>>>;
   auto results = timeout(2000, Promise<Output>(std::move(node))).await();
   ASSERT_TRUE(results);
-  EXPECT_FALSE(std::get<0>(results.unwrap()));
-  EXPECT_EQ(std::get<1>(results.unwrap()).unwrap_err().code, 42u);
-  EXPECT_EQ(std::get<2>(results.unwrap()).unwrap_err().code, 42u);
+  EXPECT_FALSE(xpp::get<0>(results.unwrap()));
+  EXPECT_EQ(xpp::get<1>(results.unwrap()).unwrap_err().code, 42u);
+  EXPECT_EQ(xpp::get<2>(results.unwrap()).unwrap_err().code, 42u);
   EXPECT_FALSE(incoming.next().await());
   auto failure = pair.first.error();
   EXPECT_EQ(failure.kind, xQuicError_Application);
@@ -254,10 +255,10 @@ TEST_F(QuicAsyncTest, MultipleOpenWaitersObserveCreditAndConnectionClose) {
   auto result =
     timeout(3000, all(std::move(opening), pair.second.incoming_uni().next_result())).await();
   ASSERT_TRUE(result);
-  EXPECT_TRUE(std::get<1>(result.unwrap()).unwrap());
-  auto &opened = std::get<0>(result.unwrap());
-  ASSERT_NE(bool(std::get<0>(opened)), bool(std::get<1>(opened)));
-  auto &failure = std::get<0>(opened) ? std::get<1>(opened) : std::get<0>(opened);
+  EXPECT_TRUE(xpp::get<1>(result.unwrap()).unwrap());
+  auto &opened = xpp::get<0>(result.unwrap());
+  ASSERT_NE(bool(xpp::get<0>(opened)), bool(xpp::get<1>(opened)));
+  auto &failure = xpp::get<0>(opened) ? xpp::get<1>(opened) : xpp::get<0>(opened);
   EXPECT_EQ(failure.unwrap_err().code, 41u);
 }
 

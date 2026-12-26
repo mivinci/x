@@ -218,12 +218,12 @@ int main() {
 
 ```cpp
 #include <cstdio>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/net/dns.h>
 #include <xpp/promise.h>
+#include <xpp/tuple.h>
 
 xpp::Promise<xpp::io::Result<void>> resolve_pair() {
   auto a = xpp::net::lookup_host("127.0.0.1");
@@ -247,7 +247,7 @@ int main() {
 
 Drive the coroutine with `.await()` at synchronous top level inside a `WaitScope`, or from a separate `xpp::fiber`.
 
-`xpp::all()` collects each lookup result in a `std::tuple`. Check both results before accessing their vectors.
+`xpp::all()` collects each lookup result in a `xpp::Tuple`. Check both results before accessing their vectors.
 
 ## Request lifetime
 

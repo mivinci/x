@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/stream/receiver.h>
@@ -25,7 +26,7 @@ namespace net {
 namespace {
 
 constexpr unsigned kTimeoutMs = 5000;
-using Accepted                = io::Result<std::pair<TcpStream, SocketAddr>>;
+using Accepted                = io::Result<xpp::Pair<TcpStream, SocketAddr>>;
 using Sender                  = sync::mpsc::Sender<TcpStream>;
 using Receiver                = sync::mpsc::Receiver<TcpStream>;
 

@@ -26,6 +26,7 @@
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
@@ -39,7 +40,7 @@ template <class T> class PromiseResolver;
 
 namespace _ {
 
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner);
+template <class T> Pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner);
 
 /* ── ResolveState<T> ─────────────────────────────────────────────── */
 
@@ -219,7 +220,7 @@ private:
   friend class PromiseResolver<void>;
   template <class U, class A> friend class _::AdapterPromiseNode;
   template <class U>
-  friend std::pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
+  friend Pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
 };
 
 /* ── PromiseResolver<void> ──────────────────────────────────────────── */
@@ -254,7 +255,7 @@ private:
 
   template <class U, class A> friend class _::AdapterPromiseNode;
   template <class U>
-  friend std::pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
+  friend Pair<Promise<U>, PromiseResolver<U>> _::manual_promise(const _::LoopRef *);
 };
 
 namespace _ {

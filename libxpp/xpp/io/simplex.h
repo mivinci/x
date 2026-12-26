@@ -24,6 +24,7 @@
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/io/ring_buf.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 
 namespace xpp {
@@ -46,7 +47,7 @@ public:
 
 private:
   friend class SimplexWriter;
-  friend std::pair<SimplexReader, SimplexWriter> simplex(size_t size);
+  friend Pair<SimplexReader, SimplexWriter>      simplex(size_t size);
   Arc<_::RingBuf>                                m_dup;
   explicit SimplexReader(Arc<_::RingBuf> dup) : m_dup(std::move(dup)) {}
 };
@@ -69,7 +70,7 @@ public:
 
 private:
   friend class SimplexReader;
-  friend std::pair<SimplexReader, SimplexWriter> simplex(size_t size);
+  friend Pair<SimplexReader, SimplexWriter>      simplex(size_t size);
   Arc<_::RingBuf>                                m_dup;
   explicit SimplexWriter(Arc<_::RingBuf> dup) : m_dup(std::move(dup)) {}
 };
@@ -92,7 +93,7 @@ inline Promise<Result<size_t>> SimplexWriter::write(const void *buf, size_t len)
   return _::operation<Result<size_t>, _::PipeWrite<_::RingBuf>>(m_dup, *m_dup, buf, len);
 }
 
-inline std::pair<SimplexReader, SimplexWriter> simplex(size_t size) {
+inline Pair<SimplexReader, SimplexWriter> simplex(size_t size) {
   auto dup = Arc<_::RingBuf>::make(size);
   return {SimplexReader(dup), SimplexWriter(std::move(dup))};
 }

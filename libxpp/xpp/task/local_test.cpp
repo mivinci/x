@@ -5,7 +5,6 @@
  */
 
 #include <cstdint>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -15,6 +14,7 @@
 #include <xpp/task/local.h>
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -35,11 +35,11 @@ TEST(TaskTest, LocalBindingsAreBranchScopedAndInheritedAtSubmission) {
         task::spawn([&] { detached = !id.get(); }).detach();
         return all(id.with(
                      9, [&] { return task::yield_now().then([&] { return id.get().unwrap(); }); }),
-                                  id.with(
+                   id.with(
                      10, [&] { return task::yield_now().then([&] { return id.get().unwrap(); }); }))
-          .then([&](std::tuple<int, int> values) {
+          .then([&](xpp::Tuple<int, int> values) {
             EXPECT_EQ(id.get().unwrap(), 7);
-            return std::get<0>(values) + std::get<1>(values);
+            return xpp::get<0>(values) + xpp::get<1>(values);
           });
       });
     });

@@ -153,7 +153,7 @@ int main() {
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `simplex(size)` | `std::pair<SimplexReader, SimplexWriter>` | Create a pipe with positive capacity. |
+| `simplex(size)` | `xpp::Pair<SimplexReader, SimplexWriter>` | Create a pipe with positive capacity. |
 | `SimplexReader::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes. |
 | `SimplexWriter::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes into free space. |
 | `SimplexWriter::flush()` | `Promise<io::Result<void>>` | Succeed immediately, even on a closed or moved-from writer. |

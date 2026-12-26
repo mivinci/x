@@ -6,13 +6,13 @@
 
 #include <cstring>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/p2p.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/tuple.h>
 
 namespace xpp {
 namespace p2p {
@@ -102,8 +102,8 @@ TEST(PeerLifetimeTest, BothPeersCanTrickleAllCandidatesAfterTheirDescriptions) {
   ASSERT_NO_FATAL_FAILURE(forward(right, left));
   auto connected = timeout(3000, all(left.connected(), right.connected())).await();
   ASSERT_TRUE(connected);
-  EXPECT_TRUE(std::get<0>(connected.unwrap()));
-  EXPECT_TRUE(std::get<1>(connected.unwrap()));
+  EXPECT_TRUE(xpp::get<0>(connected.unwrap()));
+  EXPECT_TRUE(xpp::get<1>(connected.unwrap()));
 }
 
 TEST(PeerLifetimeTest, EarlyHostNominationCompletesPendingCandidateStream) {
@@ -119,8 +119,8 @@ TEST(PeerLifetimeTest, EarlyHostNominationCompletesPendingCandidateStream) {
   ASSERT_TRUE(left.set_remote_description(right.create_answer().unwrap()));
   auto connected = timeout(3000, all(left.connected(), right.connected())).await();
   ASSERT_TRUE(connected);
-  ASSERT_TRUE(std::get<0>(connected.unwrap()));
-  ASSERT_TRUE(std::get<1>(connected.unwrap()));
+  ASSERT_TRUE(xpp::get<0>(connected.unwrap()));
+  ASSERT_TRUE(xpp::get<1>(connected.unwrap()));
   size_t received = 0;
   auto   done     = timeout(1000, std::move(candidates).for_each([&](Result<String> candidate) {
                 EXPECT_TRUE(candidate);
@@ -194,10 +194,10 @@ TEST(PeerLifetimeTest, ExplicitCloseSettlesWaitersAndAllCopies) {
                    std::move(close));
   auto settled = timeout(3000, std::move(waits)).await();
   ASSERT_TRUE(settled);
-  EXPECT_EQ(std::get<0>(settled.unwrap()).unwrap_err(), Error::Closed);
-  EXPECT_EQ(std::get<1>(settled.unwrap()).unwrap_err(), Error::Closed);
-  EXPECT_FALSE(std::get<2>(settled.unwrap()));
-  EXPECT_FALSE(std::get<3>(settled.unwrap()));
+  EXPECT_EQ(xpp::get<0>(settled.unwrap()).unwrap_err(), Error::Closed);
+  EXPECT_EQ(xpp::get<1>(settled.unwrap()).unwrap_err(), Error::Closed);
+  EXPECT_FALSE(xpp::get<2>(settled.unwrap()));
+  EXPECT_FALSE(xpp::get<3>(settled.unwrap()));
   EXPECT_FALSE(copy.is_connected());
   EXPECT_EQ(copy.max_message_size(), 0u);
   copy.close();

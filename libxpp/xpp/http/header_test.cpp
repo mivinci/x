@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/http/header.h>
+#include <xpp/pair.h>
 
 namespace xpp {
 namespace http {
@@ -21,11 +22,11 @@ TEST(HeaderMapConstruction, DefaultEmpty) {
 }
 
 TEST(HeaderMapConstruction, FromVec) {
-  Vec<std::pair<String, String>> entries;
-  entries.push(std::make_pair(String::from_utf8("Content-Type").unwrap(),
+  Vec<xpp::Pair<String, String>> entries;
+  entries.push(xpp::make_pair(String::from_utf8("Content-Type").unwrap(),
                               String::from_utf8("text/plain").unwrap()));
   entries.push(
-    std::make_pair(String::from_utf8("X-Custom").unwrap(), String::from_utf8("v1").unwrap()));
+    xpp::make_pair(String::from_utf8("X-Custom").unwrap(), String::from_utf8("v1").unwrap()));
 
   HeaderMap h = HeaderMap::from_vec(std::move(entries));
   EXPECT_EQ(h.size(), 2u);

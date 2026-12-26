@@ -20,7 +20,6 @@ Cancellation drops the pending child. Bytes already read into the destination or
 This complete example transfers four bytes through a pipe that can buffer only two. The reader and writer progress together, so neither side needs a blocking wait inside a callback.
 
 ```cpp
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
@@ -28,6 +27,7 @@ This complete example transfers four bytes through a pipe that can buffer only t
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
 #include <xpp/span.h>
+#include <xpp/tuple.h>
 
 int main() {
     xpp::EventLoop loop;
@@ -41,7 +41,7 @@ int main() {
         });
     auto output = xpp::io::write_all(pipe.second, ping.data(), ping.size());
     auto done = xpp::all(std::move(input), std::move(output)).await();
-    return std::get<0>(done) && std::get<1>(done).is_ok() ? 0 : 1;
+    return xpp::get<0>(done) && xpp::get<1>(done).is_ok() ? 0 : 1;
 }
 ```
 

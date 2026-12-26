@@ -6,7 +6,7 @@
  * promise/combinators.h - Combine promises and drive asynchronous loops.
  *
  * all(Promise<Ts>...) waits for all input promises and collects results
- * into a std::tuple. All-void inputs return Promise<void>.
+ * into a Tuple. All-void inputs return Promise<void>.
  *
  * race(Promise<T>, Promise<T>...) resolves with the first ready promise,
  * discarding all others. Homogeneous types only. "First" is decided at
@@ -27,7 +27,6 @@
 #include <iterator>
 #include <new>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -41,6 +40,7 @@
 #include <xpp/promise/relay.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 #include <xpp/void.h>
 
@@ -61,13 +61,6 @@ template <class Expected, class... Rest> struct AllSame : std::false_type {};
 template <class Expected> struct AllSame<Expected> : std::true_type {};
 template <class Expected, class... Rest>
 struct AllSame<Expected, Expected, Rest...> : AllSame<Expected, Rest...> {};
-
-template <size_t... Indices> struct IndexSequence {};
-template <size_t Count, size_t... Indices>
-struct MakeIndexSequence : MakeIndexSequence<Count - 1, Count - 1, Indices...> {};
-template <size_t... Indices> struct MakeIndexSequence<0, Indices...> {
-  using Type = IndexSequence<Indices...>;
-};
 
 // Split a large set of sleeping children without charging work credits
 // for empty polls. A real wake can coalesce with the request to run the
@@ -140,9 +133,9 @@ private:
  * results into a tuple.
  */
 template <class... Ts>
-class AllTuplePromiseNode : public PromiseNode<std::tuple<typename FixVoid<Ts>::Type...>> {
+class AllTuplePromiseNode : public PromiseNode<Tuple<typename FixVoid<Ts>::Type...>> {
 public:
-  using ResultType          = std::tuple<typename FixVoid<Ts>::Type...>;
+  using ResultType          = Tuple<typename FixVoid<Ts>::Type...>;
   static constexpr size_t N = sizeof...(Ts);
 
   explicit AllTuplePromiseNode(Promise<Ts> &&...promises)
@@ -153,8 +146,8 @@ public:
   }
 
 private:
-  std::tuple<_::OwnPromiseNode<Ts>...>              m_children;
-  std::tuple<Option<typename FixVoid<Ts>::Type>...> m_results;
+  Tuple<_::OwnPromiseNode<Ts>...>                   m_children;
+  Tuple<Option<typename FixVoid<Ts>::Type>...>      m_results;
   size_t                                            m_remaining = N;
   ScanCursor                                        m_cursor;
 
@@ -169,17 +162,17 @@ private:
       return none;
     }
     // Option<T&>::unwrap() preserves the reference even on an rvalue Option.
-    return Option<ResultType>(ResultType(std::move(std::get<Is>(m_results)).unwrap()...));
+    return Option<ResultType>(ResultType(std::move(xpp::get<Is>(m_results)).unwrap()...));
   }
 
   template <size_t I> bool poll_one(const PromiseContext &w, BranchScan &scan) {
-    if (I >= scan.start && !std::get<I>(m_results).is_some()) {
+    if (I >= scan.start && !xpp::get<I>(m_results).is_some()) {
       if (!scan.allow(I)) return false;
       unsigned before = w.remaining_budget();
-      auto r = std::get<I>(m_children)->poll(w);
+      auto     r      = xpp::get<I>(m_children)->poll(w);
       if (r.is_some()) {
         w.completed(before);
-        std::get<I>(m_results) = std::move(r);
+        xpp::get<I>(m_results) = std::move(r);
         m_remaining--;
       }
     }
@@ -523,11 +516,11 @@ private:
  * @brief Wait for all promises to resolve, collecting results into a tuple.
  *
  * Heterogeneous: each promise may have a different type.
- * - all(Promise<int>, Promise<string>) → Promise<tuple<int, string>>
- * - all(Promise<void>, Promise<int>)   → Promise<tuple<Void, int>>
+ * - all(Promise<int>, Promise<String>) → Promise<Tuple<int, String>>
+ * - all(Promise<void>, Promise<int>)   → Promise<Tuple<Void, int>>
  *
  * When ALL inputs are Promise<void>, returns Promise<void> instead of
- * Promise<tuple<Void, Void, ...>>.
+ * Promise<Tuple<Void, Void, ...>>.
  *
  * @code
  *   auto [a, b] = xpp::all(fetch_int(), fetch_str()).await();
@@ -546,11 +539,11 @@ auto all(Promise<Ts>... promises) ->
 template <class... Ts>
 auto all(Promise<Ts>... promises) ->
   typename std::enable_if<!_::AllSame<void, Ts...>::value,
-                          Promise<std::tuple<typename FixVoid<Ts>::Type...>>>::type {
+                          Promise<Tuple<typename FixVoid<Ts>::Type...>>>::type {
   static_assert(sizeof...(Ts) > 0, "all() requires at least one promise");
   auto *node = _::promise::allocate<_::AllTuplePromiseNode<Ts...>>(nullptr, std::move(promises)...);
-  return Promise<std::tuple<typename FixVoid<Ts>::Type...>>(
-    _::OwnPromiseNode<std::tuple<typename FixVoid<Ts>::Type...>>(node));
+  return Promise<Tuple<typename FixVoid<Ts>::Type...>>(
+    _::OwnPromiseNode<Tuple<typename FixVoid<Ts>::Type...>>(node));
 }
 
 /* ── Public API: race ─────────────────────────────────────────────── */

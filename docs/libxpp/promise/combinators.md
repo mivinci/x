@@ -6,16 +6,15 @@ Include `<xpp/promise.h>` for `all()` to collect every value, `race()` to take t
 
 ## `xpp::all(Promise<Ts>...)`
 
-Waits for every input and collects the results in argument order. References stay references and owned values can be move-only. In C++11 use `std::get<I>()` to read a tuple. C++17 also supports structured bindings such as `auto [status, body] = response.await();`.
+Waits for every input and collects the results in argument order in an `xpp::Tuple`. References stay references and owned values can be move-only. Use `xpp::get<I>(parts)` to borrow a value or `xpp::get<I>(std::move(parts))` to move it out. C++17 also supports structured bindings such as `auto [status, body] = response.await();`.
 
 If every input has type `Promise<void>`, the result is a single `Promise<void>`. In a mixed tuple, each completion-only input contributes an `xpp::Void` element. Pass at least one promise.
 
 ```cpp
-#include <tuple>
-
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
+#include <xpp/tuple.h>
 
 int main() {
     xpp::EventLoop loop;
@@ -25,15 +24,15 @@ int main() {
         xpp::resolve(xpp::String::from_utf8("ok"))
     );
     auto parts = response.await();
-    auto& body = std::get<1>(parts);
-    XPP_ASSERT(std::get<0>(parts) == 200 && body.is_ok() && body.unwrap() == "ok",
+    auto& body = xpp::get<1>(parts);
+    XPP_ASSERT(xpp::get<0>(parts) == 200 && body.is_ok() && body.unwrap() == "ok",
                "unexpected response status or body");
 
     xpp::Promise<void> done = xpp::all(xpp::after(1), xpp::after(2));
     done.await();
 
     auto mixed = xpp::all(xpp::yield(), xpp::resolve(42)).await();
-    XPP_ASSERT(std::get<1>(mixed) == 42, "expected the value in the second slot");
+    XPP_ASSERT(xpp::get<1>(mixed) == 42, "expected the value in the second slot");
 }
 ```
 
@@ -80,7 +79,7 @@ int main() {
 }
 ```
 
-Priority inputs run first in declaration order. Each selection draws a fresh random order for ordinary inputs and keeps it across suspensions. Prefer `race` when all inputs have the same type and argument order should break ties. The function form accepts `xpp::select(std::make_pair(input, handler), ...)`. Move named promises into their pairs. Input expressions are evaluated when constructing the selection, so use `xpp::lazy` to defer side effects until polling.
+Priority inputs run first in declaration order. Each selection draws a fresh random order for ordinary inputs and keeps it across suspensions. Prefer `race` when all inputs have the same type and argument order should break ties. The function form accepts `xpp::select(xpp::make_pair(input, handler), ...)`. Move named promises into their pairs. Input expressions are evaluated when constructing the selection, so use `xpp::lazy` to defer side effects until polling.
 
 ## Resume an operation
 

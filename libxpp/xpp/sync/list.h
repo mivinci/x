@@ -31,6 +31,7 @@
 #include <xpp/compiler.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise/allocator.h>
 #include <xpp/sys/internal.h>
@@ -159,7 +160,7 @@ public:
 
 private:
   friend struct mpsc::_::Chan<T>;
-  template <class U> friend std::pair<Tx<U>, Rx<U>> channel(size_t cap);
+  template <class U> friend Pair<Tx<U>, Rx<U>>      channel(size_t cap);
   Arc<_::Core<T>>                                   m_core;
   explicit Tx(Arc<_::Core<T>> c) : m_core(std::move(c)) {}
 
@@ -277,7 +278,7 @@ public:
   }
 
 private:
-  template <class U> friend std::pair<Tx<U>, Rx<U>> channel(size_t cap);
+  template <class U> friend Pair<Tx<U>, Rx<U>>      channel(size_t cap);
   Arc<_::Core<T>>                                   m_core;
   size_t                                            m_rpos = 0;
   explicit Rx(Arc<_::Core<T>> c) : m_core(std::move(c)) {}
@@ -292,7 +293,7 @@ private:
  * @param cap Maximum capacity.
  * @return A pair of Tx<T> (cloneable) and Rx<T> (move-only).
  */
-template <class T> std::pair<Tx<T>, Rx<T>> channel(size_t cap) {
+template <class T> Pair<Tx<T>, Rx<T>> channel(size_t cap) {
   XPP_ASSERT(cap > 0 && cap < _::Core<T>::Closed, "invalid bounded channel capacity");
   if (cap >= _::Core<T>::Queued)
     XPP_THROW(std::bad_array_new_length(), "array size exceeds storage capacity");
@@ -375,7 +376,7 @@ public:
   }
 
 private:
-  template <class U> friend std::pair<UnboundedTx<U>, UnboundedRx<U>> unbounded_channel();
+  template <class U> friend Pair<UnboundedTx<U>, UnboundedRx<U>>      unbounded_channel();
   Arc<UnboundedCore<T>>                                               m_core;
   explicit UnboundedTx(Arc<UnboundedCore<T>> c) : m_core(std::move(c)) {}
 };
@@ -437,7 +438,7 @@ public:
   }
 
 private:
-  template <class U> friend std::pair<UnboundedTx<U>, UnboundedRx<U>> unbounded_channel();
+  template <class U> friend Pair<UnboundedTx<U>, UnboundedRx<U>>      unbounded_channel();
   Arc<UnboundedCore<T>>                                               m_core;
   explicit UnboundedRx(Arc<UnboundedCore<T>> c) : m_core(std::move(c)) {}
 };
@@ -450,7 +451,7 @@ private:
  *
  * @return A pair of UnboundedTx<T> (cloneable) and UnboundedRx<T> (move-only).
  */
-template <class T> std::pair<UnboundedTx<T>, UnboundedRx<T>> unbounded_channel() {
+template <class T> Pair<UnboundedTx<T>, UnboundedRx<T>> unbounded_channel() {
   auto core = Arc<UnboundedCore<T>>::make();
   return {UnboundedTx<T>(core), UnboundedRx<T>(std::move(core))};
 }

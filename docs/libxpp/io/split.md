@@ -20,7 +20,6 @@ count before using either buffer.
 
 ```cpp
 #include <cstddef>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
@@ -28,6 +27,7 @@ count before using either buffer.
 #include <xpp/io/split.h>
 #include <xpp/promise.h>
 #include <xpp/span.h>
+#include <xpp/tuple.h>
 
 bool transferred(const xpp::io::Result<size_t> &result, size_t expected) {
   return result.is_ok() && *result == expected;
@@ -46,8 +46,8 @@ int main() {
   auto results = xpp::all(halves.first.read(incoming, 2), halves.second.write("hi", 2),
                           peer.write("in", 2), peer.read(outgoing, 2))
                    .await();
-  if (!transferred(std::get<0>(results), 2) || !transferred(std::get<1>(results), 2)) return 2;
-  if (!transferred(std::get<2>(results), 2) || !transferred(std::get<3>(results), 2)) return 3;
+  if (!transferred(xpp::get<0>(results), 2) || !transferred(xpp::get<1>(results), 2)) return 2;
+  if (!transferred(xpp::get<2>(results), 2) || !transferred(xpp::get<3>(results), 2)) return 3;
   using View = xpp::Span<const char>;
   if (View(incoming) != View("in", 2)) return 4;
   return View(outgoing) == View("hi", 2) ? 0 : 5;
@@ -144,7 +144,7 @@ chain the promise.
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `split(stream)` | `std::pair<ReadHalf<T>, WriteHalf<T>>` | Share one stream between two move-only halves. |
+| `split(stream)` | `xpp::Pair<ReadHalf<T>, WriteHalf<T>>` | Share one stream between two move-only halves. |
 | `ReadHalf::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes from the shared stream. |
 | `WriteHalf::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes to the shared stream. |
 | `WriteHalf::flush()` | `Promise<io::Result<void>>` | Forward the flush to the shared stream. |

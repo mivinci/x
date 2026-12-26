@@ -772,8 +772,8 @@ private:
   void selectBranch(const Expr *argument) {
     const auto *pair = llvm::dyn_cast<CallExpr>(argument->IgnoreUnlessSpelledInSource());
     const auto *make = pair ? pair->getDirectCallee() : nullptr;
-    if (!make || !genuine(make) || plainName(make) != "std::make_pair" || pair->getNumArgs() != 2 ||
-        !libraryType(pair->getType(), "std::pair") ||
+    if (!make || !genuine(make) || plainName(make) != "xpp::make_pair" || pair->getNumArgs() != 2 ||
+        !libraryType(pair->getType(), "xpp::Pair") ||
         !ctx.hasSameUnqualifiedType(argument->getType(), pair->getType()))
       return error(argument->getExprLoc(), "cannot verify this select branch");
     const auto *record   = pair->getType()->getAsCXXRecordDecl();

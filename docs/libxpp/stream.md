@@ -47,7 +47,7 @@ or accept before moving its owner into a stream.
 | --- | --- | --- |
 | [Bounded or unbounded MPSC](channels/mpsc.md) via `xpp::stream::from_receiver(std::move(rx))` | `T` | Closed and drained |
 | [Broadcast](channels/broadcast.md) via the same function | `xpp::Result<T, xpp::sync::broadcast::RecvError>` | Closed and drained |
-| [TCP listener](net/tcp.md#incoming-connections) via `xpp::net::incoming(std::move(listener))` | `xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>>` | After an accept error |
+| [TCP listener](net/tcp.md#incoming-connections) via `xpp::net::incoming(std::move(listener))` | `xpp::io::Result<xpp::Pair<xpp::net::TcpStream, xpp::net::SocketAddr>>` | After an accept error |
 | [TCP frames](net/tcp.md#length-prefixed-frames) via `xpp::io::length_delimited(std::move(socket), max_frame_bytes)` | `xpp::io::Result<xpp::Bytes>` | EOF at a frame boundary or after an error |
 | [HTTP body](http/body.md#reading-chunks) via `std::move(body).into_stream()` | `xpp::http::Result<xpp::Bytes>` | Buffered data and any final transfer error have been delivered |
 | [WebSocket](http/websocket.md) via `socket.messages()` | `xpp::ws::Result<xpp::ws::Message>` | Queued message and any terminal close error have been delivered |
@@ -124,7 +124,7 @@ you can catch `BlockingAwaitError` and retry the named promise on the required l
 | `std::move(s).take(n)` | Release the input on delivery of item n. A zero limit releases it immediately. |
 | `std::move(s).fold(seed, fn)` | Reduce in order with a synchronous `fn(accumulator, item)`. The resulting promise returns the seed for an empty stream. |
 | `xpp::stream::merge(std::move(a), std::move(b))` | Interleave two streams of the same type. Alternate priority when both are ready. Continue with the survivor after one ends. |
-| `xpp::stream::zip(std::move(a), std::move(b))` | Return a stream of `std::pair<A, B>`. End with the shorter input and release at most one unpaired item from the longer one. |
+| `xpp::stream::zip(std::move(a), std::move(b))` | Return a stream of `xpp::Pair<A, B>`. End with the shorter input and release at most one unpaired item from the longer one. |
 
 Each input gets a separate budget of 64 source operations per scheduler
 turn. Short TCP reads, skipped empty HTTP chunks and rejected filter

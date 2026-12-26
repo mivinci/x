@@ -87,7 +87,7 @@ xpp::Promise<int> await_result() {
 | `Sender<T>` | `send(T value)` | Send the value. Idempotent — only the first call resolves. |
 | `Sender<void>` | `send()` | Completion-only send with no payload. |
 | `Receiver<T>` | `recv() &&` | Returns `Promise<T>`. Resolves when `send()` is called. |
-| `channel<T>()` | `std::pair<Sender<T>, Receiver<T>>` | Create a channel. Both halves are move-only. |
+| `channel<T>()` | `xpp::Pair<Sender<T>, Receiver<T>>` | Create a channel. Both halves are move-only. |
 
 ## Lifetime and close
 

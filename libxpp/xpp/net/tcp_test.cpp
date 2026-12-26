@@ -21,8 +21,10 @@
 #include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/test_helpers.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/tuple.h>
 
 #include <x/base/event.h>
 
@@ -34,7 +36,7 @@ using xpp::net::SocketAddrV6;
 using xpp::net::TcpListener;
 using xpp::net::TcpStream;
 
-using Accepted = xpp::io::Result<std::pair<TcpStream, SocketAddr>>;
+using Accepted = xpp::io::Result<xpp::Pair<TcpStream, SocketAddr>>;
 
 /* ── TcpStream ──────────────────────────────────────────────────────── */
 
@@ -95,10 +97,10 @@ TEST(TcpConnTest, ConnectAndSendRecv) {
 
   auto peers =
     xpp::all(listener.accept(), TcpStream::connect(listener.local_addr().unwrap())).await();
-  ASSERT_TRUE(std::get<0>(peers).is_ok());
-  ASSERT_TRUE(std::get<1>(peers).is_ok());
-  auto server_conn = std::move(std::get<0>(peers).unwrap().first);
-  auto client_conn = std::move(std::get<1>(peers)).unwrap();
+  ASSERT_TRUE(xpp::get<0>(peers).is_ok());
+  ASSERT_TRUE(xpp::get<1>(peers).is_ok());
+  auto server_conn = std::move(xpp::get<0>(peers).unwrap().first);
+  auto client_conn = std::move(xpp::get<1>(peers)).unwrap();
   ASSERT_TRUE(server_conn.is_open());
   ASSERT_TRUE(client_conn.is_open());
 

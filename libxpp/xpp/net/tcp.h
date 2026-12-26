@@ -35,6 +35,7 @@
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
@@ -332,7 +333,7 @@ public:
   ~TcpListener() = default;
 
   /** @brief Accept next connection. Resolves to {TcpStream, SocketAddr} when a peer connects. */
-  Promise<io::Result<std::pair<TcpStream, SocketAddr>>> accept() {
+  Promise<io::Result<Pair<TcpStream, SocketAddr>>> accept() {
     if (!is_open()) return xpp::resolve(io::Result<Accepted>(err, io::Error::from_errno(EBADF)));
     if (m_impl->loop != xEventLoopCurrent())
       return io::_::fd_logic_error<Accepted>("accept requires the listener's event loop");
@@ -369,7 +370,7 @@ public:
   }
 
 private:
-  using Accepted = std::pair<TcpStream, SocketAddr>;
+  using Accepted = Pair<TcpStream, SocketAddr>;
   friend Stream<io::Result<Accepted>> incoming(TcpListener &&listener);
 
   struct AcceptAdapter;
@@ -455,7 +456,7 @@ private:
         return;
       }
       resolver.resolve(io::Result<Accepted>(
-        ok, std::make_pair(std::move(stream).unwrap(), std::move(addr).unwrap())));
+        ok, xpp::make_pair(std::move(stream).unwrap(), std::move(addr).unwrap())));
     }
     XPP_CATCH(...) {
       resolver.reject(xpp::_::current_failure());
@@ -470,7 +471,7 @@ private:
  * is delivered once, followed by EOF. Dropping a pending next() pauses
  * acceptance or preserves the connection already delivered by the callback.
  */
-inline Stream<io::Result<std::pair<TcpStream, SocketAddr>>> incoming(TcpListener &&listener) {
+inline Stream<io::Result<Pair<TcpStream, SocketAddr>>> incoming(TcpListener &&listener) {
   using Item = io::Result<TcpListener::Accepted>;
   if (listener.is_open()) {
     if (listener.m_impl->loop != xEventLoopCurrent())

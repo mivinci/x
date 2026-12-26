@@ -27,6 +27,7 @@
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
 #include <xpp/promise/adapter/core.h>
 #include <xpp/promise/adapter/timer.h>
@@ -287,7 +288,7 @@ auto Promise<T>::then(Func &&func)
 
 class TimerAdapter;
 template <class T> class PromiseResolver;
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> async();
+template <class T> Pair<Promise<T>, PromiseResolver<T>> async();
 
 namespace _ {
 
@@ -313,7 +314,7 @@ template <class T, class Adapter, class... Args> Promise<T> adapt_on_loop(Args &
                                                          std::forward<Args>(args)...);
 }
 
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
+template <class T> Pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
   using V       = typename FixVoid<T>::Type;
   auto state    = Arc<ResolveState<V>>::make();
   auto resolver = PromiseResolver<T>(Arc<ResolveState<V>>::downgrade(state));
@@ -384,7 +385,7 @@ auto work(Func &&fn) -> Promise<typename std::decay<_::StoredResult<Func>>::type
 
 /* ── async() ────────────────────────────────────────────────────── */
 
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> async() {
+template <class T> Pair<Promise<T>, PromiseResolver<T>> async() {
   return _::manual_promise<T>(nullptr);
 }
 
