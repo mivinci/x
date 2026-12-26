@@ -25,7 +25,9 @@
 #include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/notify.h>
@@ -55,7 +57,8 @@ template <class T> struct ReceiverState {
     xpp::sys::_::Mutex             m_mutex;
     xpp::sync::_::WaitList         m_notify;
 
-    explicit Channel(size_t cap) : m_buf(new Slot[cap]), m_cap(cap) {
+    explicit Channel(size_t cap)
+        : m_buf(xpp::_::require_allocation(new(std::nothrow) Slot[cap])), m_cap(cap) {
       XPP_ASSERT(cap > 0, "broadcast channel capacity must be positive");
     }
 
@@ -159,7 +162,7 @@ public:
   void close();
 
 private:
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(size_t cap);
+  template <class U> friend Pair<Sender<U>, Receiver<U>> channel(size_t cap);
   template <class U> friend class Receiver;
   using Chan = typename _::ReceiverState<T>::Channel;
 
@@ -205,7 +208,7 @@ public:
 
 private:
   template <class U> friend class Sender;
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(size_t cap);
+  template <class U> friend Pair<Sender<U>, Receiver<U>> channel(size_t cap);
 
   using State = _::ReceiverState<T>;
   // Synchronous subscribers keep their cursor inline. Once recv() can
@@ -235,7 +238,7 @@ private:
   }
 };
 
-template <class T> std::pair<Sender<T>, Receiver<T>> channel(size_t cap) {
+template <class T> Pair<Sender<T>, Receiver<T>> channel(size_t cap) {
   static_assert(std::is_copy_constructible<T>::value,
                 "broadcast values must be copy-constructible so every receiver can read them");
   using Chan = typename _::ReceiverState<T>::Channel;

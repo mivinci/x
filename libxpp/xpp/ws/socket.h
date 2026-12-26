@@ -9,17 +9,18 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/promise/context.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
-#include <xpp/stream.h>
+#include <xpp/stream/core.h>
 #include <xpp/string.h>
 
 #include <x/http/ws.h>
@@ -27,16 +28,22 @@
 namespace xpp {
 namespace ws {
 
-namespace _ {
-struct Connection;
-}
-
 struct Options {
   size_t   max_message_bytes  = 1024 * 1024;
   size_t   max_write_bytes    = 1024 * 1024 + 14; // Include the longest masked header.
   uint64_t close_timeout_ms   = 5000;
   int      connect_timeout_ms = 10000;
 };
+
+namespace _ {
+struct Connection;
+
+inline bool valid(const Options &options) {
+  return options.max_message_bytes && options.max_write_bytes && options.connect_timeout_ms >= 0 &&
+         options.close_timeout_ms <= INT64_MAX;
+}
+
+} // namespace _
 
 /// An owned message. Copies share immutable bytes, including for broadcasts.
 class Message {
@@ -163,7 +170,10 @@ struct Connection final : xpp::_::LoopTask {
   }
 
   bool ready(const PromiseContext &cx) const {
-    if (cancelled) throw TaskCancelled();
+    if (cancelled) {
+      cx.cancel();
+      return false;
+    }
     return !linked || cx.require_loop(loop);
   }
 
@@ -237,7 +247,8 @@ struct Connection final : xpp::_::LoopTask {
 
 struct Messages final : xpp::_::StreamSource<Result<Message>> {
   explicit Messages(Arc<Connection> state) : state(std::move(state)) {
-    if (this->state->reading) throw std::logic_error("WebSocket already has a message stream");
+    if (this->state->reading)
+      XPP_THROW_AS(std::logic_error, "WebSocket already has a message stream");
     this->state->reading = true;
   }
   ~Messages() {
@@ -342,7 +353,7 @@ struct Close final : xpp::_::PromiseNode<Result<void>> {
 class WebSocket {
 public:
   Stream<Result<Message>> messages() const {
-    if (!m_state) throw std::logic_error("WebSocket was moved");
+    if (!m_state) XPP_THROW_AS(std::logic_error, "WebSocket was moved");
     return xpp::_::make_stream<Result<Message>, _::Messages>(m_state);
   }
 

@@ -11,9 +11,9 @@ Include `<xpp/promise.h>` for the promise types and timeout helpers in this guid
 Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. The option preserves move-only values, references and expected errors. For example, a lookup that reports a missing key returns `Some(Err(...))` when its [`Result`](error.md) is ready.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -26,15 +26,19 @@ int main() {
     xpp::WaitScope scope(loop);
 
     auto pending = xpp::async<Lookup>();
-    auto expired = xpp::timeout(5, std::move(pending.first)).await();
-    assert(!expired && !pending.second.is_pending());
+    auto expired = xpp::timeout(5, std::move(pending.first)).into_result().await();
+    if (expired.is_err()) return 1;
+    XPP_ASSERT(!expired.unwrap() && !pending.second.is_pending(),
+               "expiry should drop the pending lookup");
 
     auto missing = xpp::resolve(Lookup(xpp::err, LookupError::Missing));
     auto reply = xpp::timeout(0, std::move(missing)).await();
-    assert(reply && reply.unwrap().is_err());
-    assert(reply.unwrap().unwrap_err() == LookupError::Missing);
+    XPP_ASSERT(reply && reply.unwrap().is_err(), "a ready error should beat the timeout");
+    XPP_ASSERT(reply.unwrap().unwrap_err() == LookupError::Missing, "expected a missing key");
 }
 ```
+
+Apply [`.into_result()`](error.md#handle-a-runtime-failure) to `timeout` to handle a runtime rejection from either the operation or the timer. Expiry then yields `Ok(None)`. A ready domain error yields `Ok(Some(Err(e)))`. A runtime failure yields `Err(AsyncError)`.
 
 ### When the clock starts
 
@@ -42,7 +46,7 @@ int main() {
 - For a positive duration, the first **pending** poll starts a single timer on the current loop. Enter a `WaitScope` for that poll. An immediately ready result needs no timer. An operation such as `after(ms)` may already be running when you wrap it.
 - `timeout(0, operation)` polls the operation once and drops it if pending, without registering a timer.
 
-Completion stops the timeout timer. Expiry destroys the owned operation before the next `.then()` runs. Exceptions propagate through the promise. Passing an empty operation raises `std::logic_error` at the call.
+Completion stops the timeout timer. Expiry destroys the owned operation before the next `.then()` runs. Passing an empty operation fails at the call. This is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](error.md#choose-an-exception-mode). In that mode, an exception from user code propagates through the promise.
 
 Timing out `task.join()` releases the pending wait. Call `task.join()` again to retrieve the result. Use [`scope_for`](structured.md#deadlines-and-grace-periods) to apply a deadline to a whole subtree. Retain the [handle](executor.md#join-detach-and-abort) to request cancellation. Timing out [`jobs.join_next()`](tasks.md) leaves the group and its results available for another wait.
 
@@ -67,8 +71,7 @@ The second timer starts when the first continuation runs. To start two timers to
 `rt.run_until_idle()` drains ready work and due timers at the current time. `rt.advance(ms)` moves forward by the given duration, running continuations at each intermediate deadline. Here the first timer fires at 2 ms, so the next delay ends at 5 ms.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/test/runtime.h>
 
@@ -80,32 +83,32 @@ int main() {
             .then([&] { return rt.now_ms(); });
     });
     rt.run_until_idle();
-    assert(rt.now_ns() == 0 && !job.is_finished());
+    XPP_ASSERT(rt.now_ns() == 0 && !job.is_finished(), "job should still be pending at time zero");
     rt.advance(8);
-    assert(job.is_finished());
+    XPP_ASSERT(job.is_finished(), "job should finish within 8 ms");
     auto finished_at = job.join().await();
-    assert(finished_at == 5 && rt.now_ms() == 8);
+    XPP_ASSERT(finished_at == 5 && rt.now_ms() == 8, "unexpected completion time or clock reading");
 
     xpp::after(1).await();
     rt.block_on([] { return xpp::after(2); });
-    assert(rt.now_ms() == 11);
+    XPP_ASSERT(rt.now_ms() == 11, "blocking waits should advance the clock by 3 ms");
 }
 ```
 
 Blocking `.await()` and `rt.block_on()` automatically skip to the next timer when the loop is idle. I/O and external producers run in real time. With no timer pending, a wait can block until an I/O event or a wake arrives.
 
-The loop's timers, scope deadlines, service cleanup and `rt.shutdown(grace_ms)` use the same clock. A scoped `JoinSet` rejects a child on an executor with a different clock by throwing `std::logic_error`. Use independent roots when testing across different runtimes.
+The loop's timers, scope deadlines, service cleanup and `rt.shutdown(grace_ms)` use the same clock. Submitting a scoped `JoinSet` child to an executor with a different clock is fatal by default and throws `std::logic_error` with xpp exceptions enabled. Use independent roots when testing across different runtimes.
 
-Call `run_until_idle()` and `advance()` outside dispatch. Both accept a final `max_turns` argument (default `100000`) and throw `std::runtime_error` if the loop exhausts that budget.
+Call `run_until_idle()` and `advance()` outside dispatch. Both accept a final `max_turns` argument (default `100000`). Exhausting that budget is fatal by default and throws `std::runtime_error` with xpp exceptions enabled.
 
 Use `rt.elapse(ms)` or `rt.elapse_ns(ns)` to simulate time spent inside a task or callback. Only the clock moves. Dispatch resumes on the next turn.
 
 The first [scope](structured.md#deadlines-and-grace-periods) reaches its deadline while the child is queued. Even with 50 ms of grace, the child factory never runs, so `pending.first` is still available. In the second scope the child takes the promise and suspends. With zero grace, expiry drops the promise.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/task.h>
 #include <xpp/test/runtime.h>
 
@@ -118,7 +121,7 @@ int main() {
         group.spawn(child);
         rt.elapse(2);
     }, 50).await();
-    assert(!queued && pending.first);
+    XPP_ASSERT(!queued && pending.first, "the queued child should expire before it starts");
 
     auto job = rt.spawn([&] {
         return xpp::task::scope_for(2, [&](xpp::task::Scope group) {
@@ -126,11 +129,12 @@ int main() {
         });
     });
     rt.run_until_idle();
-    assert(!pending.first && pending.second.is_pending());
+    XPP_ASSERT(!pending.first && pending.second.is_pending(), "child should be waiting");
     rt.advance(2);
-    assert(job.is_finished() && !pending.second.is_pending());
+    XPP_ASSERT(job.is_finished() && !pending.second.is_pending(),
+               "expiry should drop the child's promise");
     auto result = job.join().await();
-    assert(!result);
+    XPP_ASSERT(!result, "expected the scope to time out");
 }
 ```
 
@@ -143,8 +147,11 @@ int main() {
 | Expiry | The callback resolves the promise and releases the resolver |
 | Early promise destruction on the owner | The adapter stops the timer and the cancellation hook releases the resolver |
 | Destruction on another thread | The adapter requests a stop on the owner. A late callback can safely observe that the consumer has gone away |
-| Loop destruction with a pending timer | The cancellation hook rejects a surviving promise with `xpp::TaskCancelled` |
-| Registration failure, including a missing loop | The promise reports `std::runtime_error` at the consuming poll |
+| Loop destruction with a pending timer | The cancellation hook rejects a surviving promise. `.into_result()` reports `AsyncError::Cancelled` |
+| Failure to allocate the timer resolver | `.into_result()` reports `AsyncError::OutOfMemory` |
+| Registration failure, including a missing loop | `.into_result()` reports `AsyncError::SubmissionFailed` |
+
+A direct `.await()` on a rejected timer is fatal by default. With xpp exceptions enabled, it throws `xpp::TaskCancelled` for cancellation, `std::bad_alloc` for resolver allocation failure or a `std::runtime_error` for registration failure.
 
 A remote stop can race with expiry. The owner checks the registration ID before removing a timer, so a stale request cannot stop the next timer that reuses its storage.
 
@@ -153,14 +160,14 @@ A remote stop can race with expiry. The owner checks the registration ID before 
 `xpp::yield()` returns an immediately ready unit promise. `xpp::lazy(fn)` runs `fn` on its first poll. Use `after(0)` when the continuation should wait for a timer dispatch.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
     auto ready = xpp::lazy([] { return xpp::yield(); });
     auto done = xpp::timeout(0, std::move(ready)).await();
-    assert(done.is_some());
+    XPP_ASSERT(done.is_some(), "yield should complete on the first poll");
 }
 ```

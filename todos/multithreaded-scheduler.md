@@ -111,7 +111,7 @@ record_slow_download();
 co_return co_await job;
 ```
 
-复用 [ResolveState](../libxpp/xpp/promise/adapter.h) 的结果和 waker，增加等待权状态。
+复用 [ResolveState](../libxpp/xpp/promise/adapter/core.h) 的结果和 waker，增加等待权状态。
 下面的原型使用现有本地任务驱动，测量从提交一个返回整数的任务到同步取值的时间。
 macOS arm64、Apple Clang 21、`-O2`，五种路径轮换顺序，每轮每项 40,000 次，取
 15 轮中位数。`operator new` 次数由单独构建预热后测量，每项 1,000 次。
@@ -443,7 +443,7 @@ macOS 和 Linux arm64 的 C++11、C++20 及 macOS C++20 ASan、TSan 各通过 40
   本地提交也要按约定唤醒外部轮询器。循环销毁期间 `xEventLoopGetScheduler()` 返回
   `NULL`，[QUIC](../libx/x/quic/endpoint.c) 和 [HTTP 客户端](../libxpp/xpp/http/client.h)
   都依赖这一约定。
-- C++ 的 [`Runtime::spawn`](../libxpp/xpp/runtime.h) 切换为默认可迁移时，依赖线程局部
+- C++ 的 [`Runtime::spawn`](../libxpp/xpp/runtime/core.h) 切换为默认可迁移时，依赖线程局部
   状态、指定循环或析构线程的调用点要改用 `Executor::spawn` 或本地 `xpp::task::spawn`。
 
 ### 一次轮询的 C 接口

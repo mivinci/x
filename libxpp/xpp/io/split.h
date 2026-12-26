@@ -21,6 +21,7 @@
 #include <xpp/compiler.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 
 namespace xpp {
 namespace io {
@@ -54,7 +55,7 @@ public:
 private:
   Option<Arc<T>> m_inner;
   explicit ReadHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
-  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
+  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend Pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };
 
 /** @brief Write half of a split ReadWriter. Satisfies AsyncWriter.
@@ -85,18 +86,18 @@ public:
 private:
   Option<Arc<T>> m_inner;
   explicit WriteHalf(Arc<T> inner) : m_inner(std::move(inner)) {}
-  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend std::pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
+  template <XPP_IO_SPLIT_CONSTRAINT(U)> friend Pair<ReadHalf<U>, WriteHalf<U>> split(U stream);
 };
 
 /** @brief Split a ReadWriter into separate ReadHalf and WriteHalf.
  *  @tparam T Inner type satisfying AsyncReadWriter.
  *  @param stream The stream to split (ownership is shared via Arc<T>).
  *  @return A pair of (read_half, write_half) sharing the same underlying stream. */
-template <XPP_IO_SPLIT_CONSTRAINT(T)> std::pair<ReadHalf<T>, WriteHalf<T>> split(T stream) {
+template <XPP_IO_SPLIT_CONSTRAINT(T)> Pair<ReadHalf<T>, WriteHalf<T>> split(T stream) {
   auto s  = Arc<T>::make(std::move(stream));
   auto rh = ReadHalf<T>(s); // copy first (refcount +1)
   auto wh = WriteHalf<T>(std::move(s));
-  return std::make_pair(std::move(rh), std::move(wh));
+  return xpp::make_pair(std::move(rh), std::move(wh));
 }
 
 #undef XPP_IO_SPLIT_CONSTRAINT

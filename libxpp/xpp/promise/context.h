@@ -24,10 +24,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 #include <xpp/event.h>
+#include <xpp/option.h>
 #include <xpp/panic.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
 #include <xpp/sys/internal.h>
 
@@ -42,17 +43,25 @@ namespace task {
 template <class T> class JoinSet;
 }
 
+namespace _ {
+inline const char *blocking_await_message() noexcept {
+  return "await() requires a synchronous caller or an xpp fiber. "
+         "Return the promise, chain then(), or use co_await inside async code.";
+}
+} // namespace _
+
+#if XPP_HAS_EXCEPTIONS
 /// A synchronous wait would reenter a callback or block its own event loop.
 struct BlockingAwaitError : std::logic_error {
-  BlockingAwaitError()
-      : std::logic_error("await() requires a synchronous caller or an xpp fiber. "
-                         "Return the promise, chain then(), or use co_await inside async code.") {}
+  BlockingAwaitError() : std::logic_error(_::blocking_await_message()) {}
   explicit BlockingAwaitError(const char *message) : std::logic_error(message) {}
 };
+#endif
 
 namespace _ {
 
 template <class Node> class LoopBoundNode;
+template <class T> class CheckedNode;
 template <class T> class JoinWait;
 class RacePoll;
 class StreamBudget;
@@ -63,11 +72,12 @@ class StreamBudget;
 class AwaitGuard {
 public:
   static void check_block_on() {
-    if (xEventLoopRunDepth() || active_wait()) throw BlockingAwaitError();
+    if (xEventLoopRunDepth() || active_wait())
+      XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
   }
 
   AwaitGuard() : m_active(active_wait()) {
-    if (m_active) throw BlockingAwaitError();
+    if (m_active) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     m_active = true;
   }
 
@@ -85,16 +95,17 @@ private:
     if (current && (*current)->fiber == xFiberCurrent()) {
       auto *owner = (*current)->loop.as_deref();
       if (!owner->is_current_loop()) {
-        if (owner->stopping()) throw TaskCancelled();
-        throw BlockingAwaitError();
+        if (owner->stopping()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
+        XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
       }
-      if (depth != (*current)->run_depth) throw BlockingAwaitError();
+      if (depth != (*current)->run_depth)
+        XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
       return (*current)->awaiting;
     }
 #endif
     // A worker waiting for another job on the same bounded pool can
     // starve it. Cover the C submission paths as well as xpp::work.
-    if (depth || xTaskIsWorker()) throw BlockingAwaitError();
+    if (depth || xTaskIsWorker()) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     static thread_local bool active = false;
     return active;
   }
@@ -126,6 +137,43 @@ public:
   PromiseContext(const PromiseContext &)            = delete;
   PromiseContext &operator=(const PromiseContext &) = delete;
 
+  /// A failed poll returns None and needs no wake. The nearest checked
+  /// consumer or task driver takes the failure before the next poll.
+  None fail(_::Failure failure) const {
+#if XPP_HAS_EXCEPTIONS
+    std::rethrow_exception(failure);
+#else
+    if (!m_failure) m_failure = failure;
+    return none;
+#endif
+  }
+
+  None cancel() const {
+#if XPP_HAS_EXCEPTIONS
+    throw TaskCancelled();
+#else
+    return fail(_::async_failure(AsyncError::Cancelled));
+#endif
+  }
+
+  bool failed() const noexcept {
+#if XPP_HAS_EXCEPTIONS
+    return false;
+#else
+    return static_cast<bool>(m_failure);
+#endif
+  }
+
+  _::Failure take_failure() const noexcept {
+#if XPP_HAS_EXCEPTIONS
+    return nullptr;
+#else
+    auto failure = m_failure;
+    m_failure    = nullptr;
+    return failure;
+#endif
+  }
+
   /** @brief The wake handle for this poll. Clone to store. */
   const PromiseWaker &waker() const {
     if (!m_waker) m_waker = m_route ? m_route->install() : PromiseWaker::create();
@@ -142,6 +190,7 @@ public:
   /// Check before a side effect. Pending operations leave their credit
   /// available for another branch in the same turn.
   bool has_budget() const {
+    if (failed()) return false;
     if (m_remaining) return true;
     reschedule();
     return false;
@@ -168,18 +217,20 @@ public:
     _::AwaitGuard guard;
     const auto   &state = *waker().state();
     if (auto *owner = state.loop.as_deref()) {
-      if (owner->stopping()) throw TaskCancelled();
-      if (!owner->is_current_loop()) throw BlockingAwaitError();
+      if (owner->stopping()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
+      if (!owner->is_current_loop()) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     }
 #if XPP_FIBER
     auto *current = _::fiber::current_waker();
     if (current) {
-      if (current->get() != &state) throw BlockingAwaitError();
-      return park_waiter();
+      if (current->get() != &state) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
+      if (!park_waiter()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
+      return;
     }
 #endif
     // A task waker schedules its driver and cannot wake a blocking caller.
-    if (state.resume || (!state.loop && !state.waiter)) throw BlockingAwaitError();
+    if (state.resume || (!state.loop && !state.waiter))
+      XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     park_waiter();
   }
 
@@ -191,7 +242,7 @@ public:
    * Used by an executor that supplies its own wake target for each poll.
    */
   explicit PromiseContext(const PromiseWaker &w) : m_waker(w) {
-    if (!w) throw std::invalid_argument("PromiseContext requires a live waker");
+    if (!w) XPP_THROW_AS(std::invalid_argument, "PromiseContext requires a live waker");
   }
 
   // An operation that still has to touch its loop (e.g. retry a syscall)
@@ -200,7 +251,7 @@ public:
   // cannot choose the loop for its next poll, so fail on a mismatch.
   bool require_loop(xEventLoop owner) const {
     if (owner == xEventLoopCurrent()) return true;
-    if (!m_blocking) throw std::logic_error("operation requires its owning event loop");
+    if (!m_blocking) XPP_THROW_AS(std::logic_error, "operation requires its owning event loop");
     m_undriven = true;
     return false;
   }
@@ -210,12 +261,14 @@ private:
   template <class T> friend class PromiseAwaiter;
   template <class T> friend class task::JoinSet;
   template <class Node> friend class _::LoopBoundNode;
+  template <class T> friend class _::CheckedNode;
   template <class T> friend class _::JoinWait;
   friend class _::RacePoll;
   friend class _::StreamBudget;
   friend struct _::WaitRelay;
   template <class T, class Output> friend struct _::SpawnState;
-  void park_waiter() const;
+  // False means the waiting fiber was cancelled by its owner.
+  bool park_waiter() const;
 
   void pending_on(const _::LoopState &owner) const {
     m_loop_pending = true;
@@ -226,6 +279,9 @@ private:
     virtual PromiseWaker install() = 0;
   };
   mutable Route   *m_route     = nullptr;
+#if !XPP_HAS_EXCEPTIONS
+  mutable _::Failure m_failure;
+#endif
   mutable unsigned m_remaining = 128;
 
   // Only a blocking await checks this flag. A task can yield to a caller
@@ -247,7 +303,7 @@ private:
  *  PromiseContext — implementation
  * ═══════════════════════════════════════════════════════════════════════ */
 
-inline void PromiseContext::park_waiter() const {
+inline bool PromiseContext::park_waiter() const {
   m_stream_turn = 0;
   m_remaining   = 128;
   using State   = _::WakeState;
@@ -261,13 +317,13 @@ inline void PromiseContext::park_waiter() const {
            s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified) {
       m_reschedule = false;
       if (s->aborted.load(std::memory_order_acquire) || s->loop.as_deref()->stopping())
-        throw TaskCancelled();
+        return false;
       s->parked = true;
       xFiberSwitch(s->resumer);
       if (s->aborted.load(std::memory_order_acquire) || s->loop.as_deref()->stopping())
-        throw TaskCancelled();
+        return false;
     }
-    return;
+    return true;
   }
 #endif
   if (auto *loop = s->loop.as_deref()) {
@@ -279,7 +335,7 @@ inline void PromiseContext::park_waiter() const {
       m_loop_pending = false;
       xEventLoopWake(xEventLoopCurrent());
       loop->wait();
-      return;
+      return true;
     }
     // A loop-bound result needs a dispatch. Only give an independent
     // producer a short handoff when this loop has no work or deadline.
@@ -305,6 +361,7 @@ inline void PromiseContext::park_waiter() const {
     while (s->notification.exchange(State::Idle, std::memory_order_acq_rel) != State::Notified)
       s->waiter->changed.wait(lock);
   }
+  return true;
 }
 
 } // namespace xpp

@@ -30,14 +30,15 @@ This complete C++11 client uses the same server and certificate.
 
 ```cpp
 #include <cstdio>
-#include <cstring>
 
 #include <xpp/event.h>
 #include <xpp/io/utils.h>
 #include <xpp/quic.h>
+#include <xpp/span.h>
 
 int main() {
   xpp::EventLoop loop;
+  if (!loop) return 1;
   xpp::WaitScope scope(loop);
   xpp::Vec<xpp::String> protocols;
   protocols.push(xpp::String::from_utf8("xpp-echo").unwrap());
@@ -45,16 +46,17 @@ int main() {
   auto endpoint = xpp::quic::Endpoint::client("127.0.0.1", 0, tls);
   if (!endpoint) return 1;
   auto connection = endpoint->connect("127.0.0.1", 4433, "localhost").await();
-  if (!connection) return 1;
+  if (!connection || !connection->alpn()) return 1;
   auto stream = connection->open_bi().await();
   if (!stream) return 1;
 
   const char message[] = "hello";
-  char reply[sizeof(message) - 1];
-  if (!xpp::io::write_all(*stream, message, sizeof(reply)).await()) return 1;
+  constexpr auto len = sizeof(message) - 1;
+  char reply[len];
+  if (!xpp::io::write_all(*stream, message, len).await()) return 1;
   if (!stream->finish()) return 1;
-  if (!xpp::io::read_exact(*stream, reply, sizeof(reply)).await()) return 1;
-  if (std::memcmp(reply, message, sizeof(reply))) return 1;
+  if (!xpp::io::read_exact(*stream, reply, len).await()) return 1;
+  if (xpp::Span<const char>(reply) != xpp::Span<const char>(message, len)) return 1;
   char extra;
   auto eof = stream->read(&extra, 1).await();
   if (!eof || *eof != 0) return 1;
@@ -100,7 +102,7 @@ Raw buffers must stay valid until completion or cancellation. A successful write
 When a task drops the last handle and operation on another worker, its join waits for the owner loop to release the underlying QUIC handle. If that loop belongs to the caller, drive it through cleanup or destroy it to complete outstanding joins.
 
 - A connect starts on first poll. Dropping its pending promise releases the attempted connection. If the owner loop opened a stream before its caller cancelled, the next open can reuse it.
-- Each accept queue and each read or write direction allows one pending consumer. A second overlapping poll raises `std::logic_error`. Multiple opens can wait for credit concurrently.
+- Each accept queue and each read or write direction allows one pending consumer. A second overlapping poll is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](promise/error.md#choose-an-exception-mode). Multiple opens can wait for credit concurrently.
 - A wake schedules another poll. Cancelling a pending `next()` or `read()`, even after a wake, leaves the item or bytes available for retry. Dropping a pending write releases its borrow. The owner loop may already have accepted bytes before the writer resumes. Retain the [operation](promise/combinators.md#resume-an-operation) across timeouts when the accepted count matters.
 - A multi-step helper such as `read_exact` may already have consumed a prefix when a timeout expires. Track partial progress with individual reads when you need resumable framing.
 
@@ -112,4 +114,6 @@ For transfers from another worker, the caller copies raw input in chunks of at m
 
 Releasing a stream finishes an open sender and stops unread input. Explicit `Endpoint::close()` shuts down all sessions. `Connection::close(code, reason)` closes one session. Wait for the required response before closing.
 
-`reset(code)` aborts the sending direction. `stop(code)` asks the peer to stop sending. Inspect `write_error()` or `read_error()` for the QUIC reason after an I/O failure. `Connection::error()` returns a snapshot with `status`, `kind`, `code`, `remote` and up to `reason_len` bytes of peer detail. A normal application close with code zero ends the incoming sequence. Other connection failures deliver one error before the sequence ends. Destroying the owner loop cancels outstanding promises with `xpp::TaskCancelled`.
+`reset(code)` aborts the sending direction. `stop(code)` asks the peer to stop sending. Inspect `write_error()` or `read_error()` for the QUIC reason after an I/O failure. `Connection::error()` returns a snapshot with `status`, `kind`, `code`, `remote` and up to `reason_len` bytes of peer detail. A normal application close with code zero ends the incoming sequence. Other connection failures deliver one error before the sequence ends.
+
+Destroying the owner loop cancels outstanding promises. [`.into_result()`](promise/error.md#handle-a-runtime-failure) reports `xpp::AsyncError::Cancelled` in the outer result. The inner result carries the QUIC or I/O outcome.

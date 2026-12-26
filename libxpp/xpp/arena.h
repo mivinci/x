@@ -29,6 +29,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
+
 namespace xpp {
 
 /* ── Inline threshold ──────────────────────────────────────────────── */
@@ -74,7 +76,7 @@ template <size_t N> struct ArenaStorage<N, true> {
 template <size_t N> struct ArenaStorage<N, false> {
   char *ptr;
 
-  ArenaStorage() : ptr(static_cast<char *>(::operator new(N))) {}
+  ArenaStorage() : ptr(static_cast<char *>(require_allocation(::operator new(N, std::nothrow)))) {}
   ~ArenaStorage() {
     if (ptr) ::operator delete(ptr);
   }

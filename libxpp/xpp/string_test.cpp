@@ -2,8 +2,11 @@
  * Unit tests for xpp::String — UTF-8 String.
  */
 
-#include <xpp/string.h>
+#include <cstring>
+#include <sstream>
+
 #include <gtest/gtest.h>
+#include <xpp/string.h>
 
 using xpp::Span;
 using xpp::String;
@@ -99,6 +102,22 @@ TEST(StringFromUtf8, AsciiString) {
     String s = r.unwrap();
     EXPECT_EQ(s.len(), std::strlen("hello world"));
     EXPECT_TRUE(s == "hello world");
+}
+
+TEST(StringFromUtf8, StreamInsertionPreservesUnicodeAndInteriorNul) {
+  const char          bytes[] = "a\0界\U0001f600";
+  const wchar_t       units[] = L"a\0界\U0001f600";
+  auto                text    = String::from_utf8(bytes, sizeof(bytes) - 1).unwrap();
+  std::ostringstream  narrow;
+  std::wostringstream wide;
+  narrow << text;
+  wide << text;
+  const auto utf8   = narrow.str();
+  const auto output = wide.str();
+  ASSERT_EQ(utf8.size(), sizeof(bytes) - 1);
+  ASSERT_EQ(output.size(), sizeof(units) / sizeof(*units) - 1);
+  EXPECT_EQ(std::memcmp(utf8.data(), bytes, sizeof(bytes) - 1), 0);
+  EXPECT_EQ(std::memcmp(output.data(), units, sizeof(units) - sizeof(*units)), 0);
 }
 
 TEST(StringFromUtf8, ChineseUTF8) {

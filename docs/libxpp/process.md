@@ -49,7 +49,7 @@ A missing executable reports an I/O error. A program that starts and exits with 
 
 Use `current_dir(path)` to change the child's working directory, `env(name, value)` to override one inherited variable and `env_clear()` to reset the child environment. The last assignment to a name wins. The command accepts `OsStr`, `OsString`, `Path` and `PathBuf` as well as text and C strings. POSIX preserves native bytes. Windows uses UTF-16 and quotes arguments for the Microsoft C runtime. An interior NUL or an empty environment name produces `io::ErrorKind::InvalidInput`.
 
-Launch requires membership in the current innermost scope. An unrelated task gets `std::logic_error`. If the scope has closed admission, launch throws `xpp::ExecutorClosed` before starting a child.
+Launch requires membership in the current innermost scope. Launching from an unrelated task is fatal by default. If the scope has stopped accepting children, launch returns an I/O error with `raw_xerrno() == xErrno_Cancelled` before starting an OS process. With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode), these cases throw `std::logic_error` and `xpp::ExecutorClosed`, respectively.
 
 ## Waiting and stopping
 
@@ -71,9 +71,9 @@ Choose `xpp::process::Stdio::Null`, `Inherit` or `Piped` with `stdin_mode`, `std
 This C++20 example sends a small message and collects the echo. Closing stdin tells `cat` to finish. The write and flush complete before the writer is closed.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/bytes.h>
 #include <xpp/io/utils.h>
+#include <xpp/panic.h>
 #include <xpp/process.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
@@ -97,8 +97,8 @@ xpp::Promise<xpp::io::Result<xpp::process::Output>> echo(xpp::task::Scope group)
 int main() {
     xpp::Runtime runtime(2);
     auto output = runtime.block_on([] { return xpp::task::scope(echo); });
-    assert(output && output->status.success());
-    assert(output->out == xpp::Bytes::from("hello"));
+    XPP_ASSERT(output && output->status.success(), "cat should exit successfully");
+    XPP_ASSERT(output->out == xpp::Bytes::from("hello"), "unexpected echo from cat");
 }
 ```
 

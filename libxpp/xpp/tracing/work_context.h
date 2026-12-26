@@ -7,9 +7,9 @@
 #ifndef XPP_TRACING_WORK_CONTEXT_H
 #define XPP_TRACING_WORK_CONTEXT_H
 
-#include <memory>
-
 #if X_TRACING
+#include <xpp/own.h>
+
 namespace xpp {
 namespace tracing {
 namespace _ {
@@ -20,7 +20,7 @@ struct WorkContext {
   virtual void invoke(void (*run)(void *), void *arg) = 0;
 };
 
-using CaptureWork = std::unique_ptr<WorkContext> (*)();
+using CaptureWork = Own<WorkContext> (*)();
 
 // Once installed by a tracing scope this remains cheap to query. Capture
 // still returns null when no explicit scope is active on this thread.
@@ -29,7 +29,7 @@ inline CaptureWork &work_capture() {
   return hook;
 }
 
-inline std::unique_ptr<WorkContext> capture_work_context();
+inline Own<WorkContext> capture_work_context();
 
 } // namespace _
 } // namespace tracing

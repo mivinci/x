@@ -22,9 +22,9 @@
 #define XPP_EVENT_H
 
 #include <cstdint>
-#include <exception>
 
 #include <xpp/handle.h>
+#include <xpp/promise/error.h>
 
 #include <x/base/event.h>
 #include <x/base/log.h>
@@ -41,6 +41,7 @@ namespace _ {
 // owns its exception until the backend has finished cleaning up the batch.
 class LoopDispatch {
 public:
+#if XPP_HAS_EXCEPTIONS
   static void run(xEventLoop loop, int mode) {
     LoopDispatch dispatch(mode == X_RUN_DEFAULT ? loop : nullptr);
     xEventLoopRun(loop, mode);
@@ -91,6 +92,23 @@ private:
   LoopDispatch      *m_previous;
   xEventLoop         m_run_until_stopped;
   std::exception_ptr m_failure;
+#else
+  static void run(xEventLoop loop, int mode) {
+    xEventLoopRun(loop, mode);
+  }
+
+  static bool step_until(xEventLoop loop, uint64_t target_ns) {
+    return xEventLoopStepUntil(loop, target_ns);
+  }
+
+  static void callback_failed() {
+    XPP_PANIC("unexpected exception in an event loop callback");
+  }
+
+  static void log_exception(const char *source, const Failure &failure) {
+    xLog(false, "Unhandled xpp %s failure: %s", source, failure.message);
+  }
+#endif
 };
 
 } // namespace _

@@ -161,7 +161,9 @@ xpp::Promise<int> run(xpp::net::SocketAddr address, Config config, xpp::Arc<exam
       char token[33];
       if (!make_key(token)) return xpp::resolve(example::fail("Cannot generate link"));
       auto router = routes(share, config, xpp::Bytes::from(token));
-      std::printf("Open http://%s/#%s\n", local.unwrap().to_string().c_str(), token);
+      auto text   = local.unwrap().to_string();
+      std::printf("Open http://%.*s/#%s\n", static_cast<int>(text.len()),
+                  reinterpret_cast<const char *>(text.as_bytes().data()), token);
       std::fflush(stdout);
       auto service =
         xpp::http::serve(std::move(bound).unwrap(), std::move(router), stop->signal.cancelled())

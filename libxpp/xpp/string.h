@@ -19,7 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <ostream>
+#include <iosfwd>
 #include <utility>
 
 #include <xpp/option.h>
@@ -106,6 +106,18 @@ inline size_t encode_one(char32_t cp, uint8_t* out) {
       out[1] = static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F));
       out[2] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
       out[3] = static_cast<uint8_t>(0x80 | (cp & 0x3F)); return 4; }
+}
+
+// Windows uses UTF-16 code units. A 32-bit stream accepts the scalar directly.
+template <class Ch> inline size_t encode_wide(char32_t cp, Ch (&units)[2]) noexcept {
+  if (sizeof(Ch) == 2 && cp > 0xffff) {
+    cp -= 0x10000;
+    units[0] = static_cast<Ch>(0xd800 + (cp >> 10));
+    units[1] = static_cast<Ch>(0xdc00 + (cp & 0x3ff));
+    return 2;
+  }
+  units[0] = static_cast<Ch>(cp);
+  return 1;
 }
 
 // Returns true if the byte at offset is the start of a code point.
@@ -739,20 +751,19 @@ inline String Str::to_string() const {
     return text;
 }
 
-/**
- * @brief Stream insertion for xpp::String — writes the raw UTF-8 bytes.
- *
- * Defined outside the class so the header can stay <ostream>-free by
- * default; users who need streaming pull <ostream> themselves. We place
- * it here unconditionally because serde::Error.message is a String and
- * gtest's EXPECT_EQ/ASSERT_TRUE << err.message pattern needs it.
- */
+/// Write UTF-8 to byte streams and whole code points to wide streams.
 template <class Ch, class Tr>
-std::basic_ostream<Ch, Tr>& operator<<(std::basic_ostream<Ch, Tr>& os,
-                                       const String& s) {
-    auto bytes = s.as_bytes();
-    return os.write(reinterpret_cast<const Ch*>(bytes.data()),
-                    static_cast<std::streamsize>(bytes.size()));
+std::basic_ostream<Ch, Tr> &operator<<(std::basic_ostream<Ch, Tr> &os, const String &s) {
+  if (s.empty()) return os;
+  if (sizeof(Ch) == 1)
+    return os.write(reinterpret_cast<const Ch *>(s.as_bytes().data()),
+                    static_cast<std::ptrdiff_t>(s.len()));
+  for (char32_t cp : s.chars()) {
+    Ch         units[2];
+    const auto count = _::encode_wide(cp, units);
+    if (!os.write(units, static_cast<std::ptrdiff_t>(count))) break;
+  }
+  return os;
 }
 
 } // namespace xpp

@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -20,6 +19,7 @@
 #include <xpp/result.h>
 #include <xpp/stream.h>
 #include <xpp/timer.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -183,9 +183,9 @@ TEST_F(ChannelTest, MultipleConnectionWaitersResolveTogether) {
   take_ok(exchange(offerer, answerer), "Could not exchange descriptions");
   auto connected =
     finish(xpp::all(std::move(first_offerer), std::move(second_offerer), std::move(answerer_wait)));
-  EXPECT_TRUE(std::get<0>(connected).is_ok());
-  EXPECT_TRUE(std::get<1>(connected).is_ok());
-  EXPECT_TRUE(std::get<2>(connected).is_ok());
+  EXPECT_TRUE(xpp::get<0>(connected).is_ok());
+  EXPECT_TRUE(xpp::get<1>(connected).is_ok());
+  EXPECT_TRUE(xpp::get<2>(connected).is_ok());
   offerer.close();
   answerer.close();
 }
@@ -255,8 +255,8 @@ TEST_F(ChannelTest, MultipleConcurrentChannelsKeepTheirOwnStreams) {
   auto        first_wait  = peers.offerer.open_channel("first");
   auto        second_wait = peers.offerer.open_channel("second");
   auto        opened      = finish(xpp::all(std::move(first_wait), std::move(second_wait)));
-  DataChannel first       = take(std::move(std::get<0>(opened)), "Could not open first");
-  DataChannel second      = take(std::move(std::get<1>(opened)), "Could not open second");
+  DataChannel first       = take(std::move(xpp::get<0>(opened)), "Could not open first");
+  DataChannel second      = take(std::move(xpp::get<1>(opened)), "Could not open second");
 
   auto incoming = peers.answerer.incoming_channels();
   auto remote_a = finish(incoming.next());
@@ -413,8 +413,8 @@ TEST_F(ChannelTest, NegotiatedStreamsCoverEveryChannelAndRejectExcessOpens) {
   // Refuse each request without leaving either opener waiting for an ACK.
   auto simultaneous =
     finish(all(pair.offerer.open_channel("left"), pair.answerer.open_channel("right")));
-  EXPECT_EQ(std::get<0>(simultaneous).unwrap_err(), Error::Closed);
-  EXPECT_EQ(std::get<1>(simultaneous).unwrap_err(), Error::Closed);
+  EXPECT_EQ(xpp::get<0>(simultaneous).unwrap_err(), Error::Closed);
+  EXPECT_EQ(xpp::get<1>(simultaneous).unwrap_err(), Error::Closed);
   channels.push(take(finish(pair.offerer.open_channel("last")), "last slot not reclaimed"));
   EXPECT_EQ(finish(pair.offerer.open_channel("excess")).unwrap_err(), Error::Transport);
   for (const auto &channel : channels) {

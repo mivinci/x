@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <tuple>
 #include <utility>
 
 #include <xpp/cli.h>
@@ -21,6 +20,7 @@
 #include <xpp/quic.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 namespace {
@@ -82,10 +82,10 @@ struct Exchange {
       xpp::io::write_all(stream, text.as_bytes().data(), reply.len())
         .then([this](xpp::io::Result<void> result) { return result && stream.finish(); });
     auto reading   = xpp::io::read_exact(stream, reply.data(), reply.len());
-    using Transfer = std::tuple<bool, xpp::io::Result<void>>;
+    using Transfer = xpp::Tuple<bool, xpp::io::Result<void>>;
     return xpp::timeout(10000, xpp::all(std::move(sending), std::move(reading)))
       .then([this](xpp::Option<Transfer> result) {
-        if (!result || !std::get<0>(result.unwrap()) || !std::get<1>(result.unwrap()))
+        if (!result || !xpp::get<0>(result.unwrap()) || !xpp::get<1>(result.unwrap()))
           return xpp::resolve(example::fail("Transfer failed or timed out"));
         return verify();
       });

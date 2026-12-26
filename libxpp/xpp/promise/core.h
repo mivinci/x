@@ -19,7 +19,6 @@
 #ifndef XPP_PROMISE_CORE_H
 #define XPP_PROMISE_CORE_H
 
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -27,8 +26,9 @@
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/panic.h>
-#include <xpp/promise/adapter.h>
+#include <xpp/promise/adapter/core.h>
 #include <xpp/promise/adapter/timer.h>
 #include <xpp/promise/adapter/work.h>
 #include <xpp/promise/node.h>
@@ -124,13 +124,24 @@ public:
   /// losing race or timeout. The operation still has a single consumer.
   Operation<T> into_operation() &&;
 
+  /// Observe runtime failures as Result<T, AsyncError>. A borrowed T& becomes
+  /// a T* with the same lifetime. Business errors stay inside the success value.
+  Promise<_::CheckedResult<T>> into_result() && {
+    using Result = _::CheckedResult<T>;
+    auto  source = _::_extract_node(std::move(*this), "into_result() on empty promise");
+    auto *pred   = source.get();
+    return Promise<Result>(
+      _::OwnPromiseNode<Result>(_::promise::append<_::CheckedNode<T>>(pred, std::move(source))));
+  }
+
   /**
    * @brief Consume this promise and chain a transformation on its value.
    *
    * A callable returning `U` or `Promise<U>` produces a `Promise<U>`.
    * The chain flattens a returned promise and keeps the callable alive.
-   * @throws std::logic_error if this promise is empty. An empty promise
-   *         returned by func raises the same error when the chain is polled.
+   * An empty source violates the contract immediately. An empty promise
+   * returned by func fails when polled. Both are fatal by default and
+   * throw std::logic_error when XPP_HAS_EXCEPTIONS is enabled.
    */
   template <class Func, class V = T, class = typename std::enable_if<!std::is_void<V>::value>::type>
   auto then(Func &&func) -> Promise<typename _::ReducePromise<_::StoredResult<Func, V>>::Type>;
@@ -181,23 +192,28 @@ public:
    * A single consumer calls await(). Other threads can complete
    * the promise through its resolver.
    *
-   * @throws BlockingAwaitError inside a task, worker, event callback or promise
-   *         continuation, before consuming or polling the promise. Return
-   *         the promise or use co_await there. An xpp fiber has its own
-   *         stack and can await from the fiber function.
-   * @throws BlockingAwaitError if a pending result needs a different loop
-   *         on this thread. Re-enter that loop and retry the named promise.
-   * @throws std::logic_error if this promise is empty, before the blocking
-   *         context guard runs.
+   * @par Failure
+   * Use std::move(promise).into_result().await() to handle a runtime rejection.
+   * Unchecked failures and invalid waits are fatal by default. Return the
+   * promise or use co_await inside a task, worker, callback or continuation.
+   * An xpp fiber has its own stack and can await from the fiber function.
+   *
+   * With XPP_HAS_EXCEPTIONS, an empty promise throws std::logic_error.
+   * A forbidden wait throws BlockingAwaitError before consuming the promise.
+   * If a pending result needs a different loop on this thread, catch
+   * BlockingAwaitError, enter the owning loop and retry the named promise.
    */
   ValueType await() {
-    if (!m_node) throw std::logic_error("await() on empty promise");
+    if (!m_node) XPP_THROW_AS(std::logic_error, "await() on empty promise");
     _::AwaitGuard  guard;
     auto           node = _::_extract_node(std::move(*this));
     PromiseContext cx;
     cx.m_blocking = true;
     while (true) {
       Option<ValueType> result = node->poll(cx);
+#if !XPP_HAS_EXCEPTIONS
+      if (cx.failed()) _::unhandled_error(cx.take_failure().message, __FILE__, __LINE__);
+#endif
       if (result.is_some()) {
         return std::move(result).unwrap();
       }
@@ -205,9 +221,10 @@ public:
         // The chain is still pending. Retain its progress for a retry on
         // the owner, including any already completed children of all().
         if (!m_node) *this = Promise(std::move(node));
-        throw BlockingAwaitError("await() needs the owning event loop. Enter its WaitScope first.");
+        XPP_THROW_AS(BlockingAwaitError,
+                     "await() needs the owning event loop. Enter its WaitScope first.");
       }
-      cx.park_waiter();
+      if (!cx.park_waiter()) return _::CancelledAwait<ValueType>::finish();
     }
   }
 
@@ -273,12 +290,12 @@ auto Promise<T>::then(Func &&func)
 
 class TimerAdapter;
 template <class T> class PromiseResolver;
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> async();
+template <class T> Pair<Promise<T>, PromiseResolver<T>> async();
 
 namespace _ {
 
 template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&p, const char *error) {
-  if (!p) throw std::logic_error(error);
+  if (!p) XPP_THROW_AS(std::logic_error, error);
   return OwnPromiseNode<U>(p.m_node.release());
 }
 
@@ -299,7 +316,7 @@ template <class T, class Adapter, class... Args> Promise<T> adapt_on_loop(Args &
                                                          std::forward<Args>(args)...);
 }
 
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
+template <class T> Pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
   using V       = typename FixVoid<T>::Type;
   auto state    = Arc<ResolveState<V>>::make();
   auto resolver = PromiseResolver<T>(Arc<ResolveState<V>>::downgrade(state));
@@ -360,7 +377,7 @@ auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>
 }
 
 /** Run synchronous work on the thread pool. Chain async steps on the returned
- *  Promise. Calling await() inside fn throws BlockingAwaitError. */
+ *  Promise. Calling await() inside fn violates the blocking wait contract. */
 template <class Func>
 auto work(Func &&fn) -> Promise<typename std::decay<_::StoredResult<Func>>::type> {
   using T        = typename std::decay<_::StoredResult<Func>>::type;
@@ -370,7 +387,7 @@ auto work(Func &&fn) -> Promise<typename std::decay<_::StoredResult<Func>>::type
 
 /* ── async() ────────────────────────────────────────────────────── */
 
-template <class T> std::pair<Promise<T>, PromiseResolver<T>> async() {
+template <class T> Pair<Promise<T>, PromiseResolver<T>> async() {
   return _::manual_promise<T>(nullptr);
 }
 

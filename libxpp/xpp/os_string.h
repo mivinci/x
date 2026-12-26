@@ -37,12 +37,10 @@ inline char32_t next_wide(Span<const OsChar> units, size_t &index) {
 }
 
 inline void push_wide(Vec<OsChar> &units, char32_t cp) {
-  if (cp > 0xffff) {
-    cp -= 0x10000;
-    units.push(static_cast<OsChar>(0xd800 + (cp >> 10)));
-    cp = 0xdc00 + (cp & 0x3ff);
-  }
-  units.push(static_cast<OsChar>(cp));
+  OsChar     encoded[2];
+  const auto count = encode_wide(cp, encoded);
+  for (size_t i = 0; i < count; ++i)
+    units.push(encoded[i]);
 }
 
 } // namespace _

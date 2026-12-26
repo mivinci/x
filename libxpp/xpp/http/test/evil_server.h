@@ -30,6 +30,7 @@
 #include <new>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/bytes.h>
 #include <xpp/net/addr.h>
 #include <xpp/own.h>
@@ -85,7 +86,7 @@ public:
   EvilServer(const EvilServer &)                = delete;
   EvilServer &operator=(const EvilServer &)     = delete;
 
-  explicit EvilServer(EvilSpec spec) : m_state(new State(spec)) {}
+  explicit EvilServer(EvilSpec spec) : m_state(xpp::_::new_object<State>(spec)) {}
 
   /** @brief The kernel-assigned port, or zero after close or move. */
   uint16_t port() const noexcept {

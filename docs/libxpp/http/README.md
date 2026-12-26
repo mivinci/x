@@ -81,7 +81,11 @@ Keep the client alive through the transfer. The send promise owns cancellation u
 
 ## Error handling
 
-By default, HTTP statuses from 400 through 599 produce `Error::Kind::Protocol` with a status code. Set [`error_for_status(false)`](client.md#status-handling) to read or forward these responses. A request can succeed initially and then fail while reading its body. Check both results. The server answers 500 for a handler error or an uncaught exception before a response is produced. The default router answers 404 for a missing path and 405 for a method mismatch.
+By default, HTTP statuses from 400 through 599 produce `Error::Kind::Protocol` with a status code. Set [`error_for_status(false)`](client.md#status-handling) to read or forward these responses. A request can succeed initially and then fail while reading its body. Check both results.
+
+Use [`.into_result()`](../promise/error.md#handle-a-runtime-failure) to handle runtime failures in either mode. For example, `client.get(url).into_result().await()` reports cancellation as `xpp::AsyncError::Cancelled` in the outer result. The inner `http::Result<Response>` carries the HTTP outcome. Directly awaiting a rejected promise is fatal by default.
+
+The server answers 500 when a handler returns `Err`. By default, xpp disables exception propagation and supports `-fno-exceptions`. Handle any exceptions inside callbacks. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode) (`-DXPP_ENABLE_EXCEPTIONS=1`), an uncaught handler exception before a response also produces 500. The default router answers 404 for a missing path and 405 for a method mismatch.
 
 ## Related
 

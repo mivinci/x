@@ -6,7 +6,7 @@
  * promise/combinators.h - Combine promises and drive asynchronous loops.
  *
  * all(Promise<Ts>...) waits for all input promises and collects results
- * into a std::tuple. All-void inputs return Promise<void>.
+ * into a Tuple. All-void inputs return Promise<void>.
  *
  * race(Promise<T>, Promise<T>...) resolves with the first ready promise,
  * discarding all others. Homogeneous types only. "First" is decided at
@@ -22,11 +22,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <iterator>
-#include <stdexcept>
-#include <tuple>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -34,11 +32,13 @@
 #include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/promise/core.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
 #include <xpp/promise/operation.h>
 #include <xpp/promise/relay.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 #include <xpp/void.h>
 
@@ -59,13 +59,6 @@ template <class Expected, class... Rest> struct AllSame : std::false_type {};
 template <class Expected> struct AllSame<Expected> : std::true_type {};
 template <class Expected, class... Rest>
 struct AllSame<Expected, Expected, Rest...> : AllSame<Expected, Rest...> {};
-
-template <size_t... Indices> struct IndexSequence {};
-template <size_t Count, size_t... Indices>
-struct MakeIndexSequence : MakeIndexSequence<Count - 1, Count - 1, Indices...> {};
-template <size_t... Indices> struct MakeIndexSequence<0, Indices...> {
-  using Type = IndexSequence<Indices...>;
-};
 
 // Split a large set of sleeping children without charging work credits
 // for empty polls. A real wake can coalesce with the request to run the
@@ -91,6 +84,7 @@ public:
   }
 
   bool allow(size_t i) {
+    if (m_cx.failed()) return false;
     if (m_scanned < kSlice && m_cx.remaining_budget()) {
       ++m_scanned;
       return true;
@@ -137,9 +131,9 @@ private:
  * results into a tuple.
  */
 template <class... Ts>
-class AllTuplePromiseNode : public PromiseNode<std::tuple<typename FixVoid<Ts>::Type...>> {
+class AllTuplePromiseNode : public PromiseNode<Tuple<typename FixVoid<Ts>::Type...>> {
 public:
-  using ResultType          = std::tuple<typename FixVoid<Ts>::Type...>;
+  using ResultType          = Tuple<typename FixVoid<Ts>::Type...>;
   static constexpr size_t N = sizeof...(Ts);
 
   explicit AllTuplePromiseNode(Promise<Ts> &&...promises)
@@ -150,8 +144,8 @@ public:
   }
 
 private:
-  std::tuple<_::OwnPromiseNode<Ts>...>              m_children;
-  std::tuple<Option<typename FixVoid<Ts>::Type>...> m_results;
+  Tuple<_::OwnPromiseNode<Ts>...>                   m_children;
+  Tuple<Option<typename FixVoid<Ts>::Type>...>      m_results;
   size_t                                            m_remaining = N;
   ScanCursor                                        m_cursor;
 
@@ -166,17 +160,17 @@ private:
       return none;
     }
     // Option<T&>::unwrap() preserves the reference even on an rvalue Option.
-    return Option<ResultType>(ResultType(std::move(std::get<Is>(m_results)).unwrap()...));
+    return Option<ResultType>(ResultType(std::move(xpp::get<Is>(m_results)).unwrap()...));
   }
 
   template <size_t I> bool poll_one(const PromiseContext &w, BranchScan &scan) {
-    if (I >= scan.start && !std::get<I>(m_results).is_some()) {
+    if (I >= scan.start && !xpp::get<I>(m_results).is_some()) {
       if (!scan.allow(I)) return false;
       unsigned before = w.remaining_budget();
-      auto r = std::get<I>(m_children)->poll(w);
+      auto     r      = xpp::get<I>(m_children)->poll(w);
       if (r.is_some()) {
         w.completed(before);
-        std::get<I>(m_results) = std::move(r);
+        xpp::get<I>(m_results) = std::move(r);
         m_remaining--;
       }
     }
@@ -241,6 +235,7 @@ public:
   // one-shot promise, including a pending pull alongside active children.
   template <class F>
   auto poll_branch(F &&poll_one) -> decltype(poll_one(std::declval<const PromiseContext &>())) {
+    if (m_cx.failed()) return none;
     m_cx.m_undriven = false;
     auto result     = poll_one(m_cx);
     // A completed input cannot wake a traversal that still has work.
@@ -329,6 +324,7 @@ public:
     if (!cx.has_budget()) return none;
     RacePoll race(cx);
     auto     result = race.poll(m_operation);
+    if (cx.failed()) return none;
     if (result) {
       m_timer.reset();
       return Option<Option<Value>>(std::move(result));
@@ -408,7 +404,7 @@ struct BatchRefill final : LoopTask {
     cancel = [](LoopTask *task) {
       Own<BatchRefill> entry(static_cast<BatchRefill *>(task));
       xListDel(entry.get());
-      if (entry->ready.is_pending()) entry->ready.reject(std::make_exception_ptr(TaskCancelled()));
+      if (entry->ready.is_pending()) entry->ready.reject(AsyncError::Cancelled);
     };
   }
 
@@ -421,10 +417,14 @@ struct BatchRefill final : LoopTask {
   static OwnPromiseNode<void> post(xEventLoop loop) {
     const auto      &owner = LoopState::get(loop);
     auto             next  = manual_promise<void>(&owner);
-    Own<BatchRefill> entry(new BatchRefill(std::move(next.second)));
-    if (xEventLoopPost(loop, resume, entry.get()) != xErrno_Ok)
-      throw std::runtime_error("could not schedule for_each_concurrent() refill");
-    owner->track(entry.release());
+    Own<BatchRefill> entry(new (std::nothrow) BatchRefill(std::move(next.second)));
+    if (!entry) {
+      next.second.reject(AsyncError::OutOfMemory);
+    } else if (xEventLoopPost(loop, resume, entry.get()) != xErrno_Ok) {
+      entry->ready.reject(submission_failure("could not schedule for_each_concurrent() refill"));
+    } else {
+      owner->track(entry.release());
+    }
     return _extract_node(std::move(next.first));
   }
 
@@ -478,6 +478,8 @@ public:
       }
       auto result = progress.poll(m_active[i]);
       if (!result) {
+        // The next comparison can block on a single-pass input iterator.
+        if (cx.failed()) return none;
         ++i;
         continue;
       }
@@ -514,11 +516,11 @@ private:
  * @brief Wait for all promises to resolve, collecting results into a tuple.
  *
  * Heterogeneous: each promise may have a different type.
- * - all(Promise<int>, Promise<string>) → Promise<tuple<int, string>>
- * - all(Promise<void>, Promise<int>)   → Promise<tuple<Void, int>>
+ * - all(Promise<int>, Promise<String>) → Promise<Tuple<int, String>>
+ * - all(Promise<void>, Promise<int>)   → Promise<Tuple<Void, int>>
  *
  * When ALL inputs are Promise<void>, returns Promise<void> instead of
- * Promise<tuple<Void, Void, ...>>.
+ * Promise<Tuple<Void, Void, ...>>.
  *
  * @code
  *   auto [a, b] = xpp::all(fetch_int(), fetch_str()).await();
@@ -537,11 +539,11 @@ auto all(Promise<Ts>... promises) ->
 template <class... Ts>
 auto all(Promise<Ts>... promises) ->
   typename std::enable_if<!_::AllSame<void, Ts...>::value,
-                          Promise<std::tuple<typename FixVoid<Ts>::Type...>>>::type {
+                          Promise<Tuple<typename FixVoid<Ts>::Type...>>>::type {
   static_assert(sizeof...(Ts) > 0, "all() requires at least one promise");
   auto *node = _::promise::allocate<_::AllTuplePromiseNode<Ts...>>(nullptr, std::move(promises)...);
-  return Promise<std::tuple<typename FixVoid<Ts>::Type...>>(
-    _::OwnPromiseNode<std::tuple<typename FixVoid<Ts>::Type...>>(node));
+  return Promise<Tuple<typename FixVoid<Ts>::Type...>>(
+    _::OwnPromiseNode<Tuple<typename FixVoid<Ts>::Type...>>(node));
 }
 
 /* ── Public API: race ─────────────────────────────────────────────── */
@@ -591,7 +593,8 @@ template <class Func> Promise<void> repeat_while(Func &&fn) {
 template <class Iterator, class Func>
 auto for_each_concurrent(Iterator first, Iterator last, size_t limit,
                          Func &&fn) -> _::StoredResult<Func, decltype(*first)> {
-  if (!limit) throw std::invalid_argument("for_each_concurrent() requires a positive limit");
+  if (!limit)
+    XPP_THROW_AS(std::invalid_argument, "for_each_concurrent() requires a positive limit");
   using Node = _::ForEachConcurrentNode<Iterator, typename std::decay<Func>::type>;
   using T    = typename Node::T;
   auto *node = _::promise::allocate<Node>(nullptr, std::move(first), std::move(last), limit,

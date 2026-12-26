@@ -15,12 +15,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/vec.h>
 
@@ -140,7 +141,7 @@ private:
       ++m_completed;
       m_node.reset();
       if (n.unwrap() && *n.unwrap() > len)
-        throw std::logic_error("I/O operation exceeded the requested byte count");
+        XPP_THROW_AS(std::logic_error, "I/O operation exceeded the requested byte count");
     } else {
       m_completed = 0;
     }
@@ -219,7 +220,7 @@ struct BufferedIo final : xpp::_::PromiseNode<Result<size_t>> {
 
   Option<Result<size_t>> poll(const PromiseContext &cx) override {
     if (inner->active && inner->active != this)
-      throw std::logic_error("another buffered I/O operation is pending");
+      XPP_THROW_AS(std::logic_error, "another buffered I/O operation is pending");
     if (len && !data) return Result<size_t>(err, Error(ErrorKind::InvalidInput));
     inner->active = this;
     auto n        = inner->transfer(cx, pending, data, len);

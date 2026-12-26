@@ -36,10 +36,11 @@
 #define XPP_SYNC_MPSC_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/pair.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/list.h>
@@ -128,7 +129,7 @@ public:
   void acquire(sys::_::Atomic<bool> &active) {
     if (m_active) return; // Resuming the pending receive.
     if (active.exchange(true, std::memory_order_acquire))
-      throw std::logic_error("mpsc receiver already has an active receive");
+      XPP_THROW_AS(std::logic_error, "mpsc receiver already has an active receive");
     m_active = &active;
   }
 
@@ -541,7 +542,7 @@ public:
 
 private:
   template <class U> friend class Receiver;
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(size_t cap);
+  template <class U> friend Pair<Sender<U>, Receiver<U>> channel(size_t cap);
 
   Arc<_::Chan<T>> m_chan;
   explicit Sender(Arc<_::Chan<T>> c) : m_chan(std::move(c)) {}
@@ -556,7 +557,7 @@ private:
  * @brief Receiver for the bounded MPSC channel. Move-only.
  *
  * One receive at a time. Polling a second recv() or calling try_recv()
- * during a pending receive throws std::logic_error.
+ * during a pending receive is a contract violation.
  *
  * @tparam T Value type.
  *
@@ -583,7 +584,7 @@ public:
   Result<T, TryRecvError> try_recv();
 
 private:
-  template <class U> friend std::pair<Sender<U>, Receiver<U>> channel(size_t cap);
+  template <class U> friend Pair<Sender<U>, Receiver<U>>      channel(size_t cap);
   _::ReadEnd<_::Chan<T>>                                      m_chan;
   explicit Receiver(Arc<_::Chan<T>> c) : m_chan(std::move(c)) {}
 };
@@ -653,7 +654,7 @@ template <class T> Result<T, TryRecvError> Receiver<T>::try_recv() {
  * auto v = co_await rx.recv();
  * @endcode
  */
-template <class T> std::pair<Sender<T>, Receiver<T>> channel(size_t cap) {
+template <class T> Pair<Sender<T>, Receiver<T>> channel(size_t cap) {
   auto queue = list::channel<T>(cap);
   auto chan  = Arc<_::Chan<T>>::make(std::move(queue.first), std::move(queue.second));
   return {Sender<T>(chan), Receiver<T>(std::move(chan))};
@@ -779,7 +780,7 @@ public:
 
 private:
   template <class U> friend class UnboundedReceiver;
-  template <class U> friend std::pair<UnboundedSender<U>, UnboundedReceiver<U>> channel();
+  template <class U> friend Pair<UnboundedSender<U>, UnboundedReceiver<U>> channel();
 
   Arc<_::UnboundedChan<T>> m_chan;
   explicit UnboundedSender(Arc<_::UnboundedChan<T>> c) : m_chan(std::move(c)) {}
@@ -793,7 +794,7 @@ private:
  * @brief Receiver for the unbounded MPSC channel. Move-only.
  *
  * One receive at a time. Polling a second recv() or calling try_recv()
- * during a pending receive throws std::logic_error.
+ * during a pending receive is a contract violation.
  *
  * @tparam T Value type.
  *
@@ -817,7 +818,7 @@ public:
   }
 
 private:
-  template <class U> friend std::pair<UnboundedSender<U>, UnboundedReceiver<U>> channel();
+  template <class U> friend Pair<UnboundedSender<U>, UnboundedReceiver<U>>      channel();
   _::ReadEnd<_::UnboundedChan<T>>                                               m_chan;
   explicit UnboundedReceiver(Arc<_::UnboundedChan<T>> c) : m_chan(std::move(c)) {}
 };
@@ -853,7 +854,7 @@ template <class T> void UnboundedSender<T>::close() {
  * @return A pair of UnboundedSender<T> (cloneable) and
  *         UnboundedReceiver<T> (move-only).
  */
-template <class T> std::pair<UnboundedSender<T>, UnboundedReceiver<T>> channel() {
+template <class T> Pair<UnboundedSender<T>, UnboundedReceiver<T>> channel() {
   auto queue = list::unbounded_channel<T>();
   auto chan  = Arc<_::UnboundedChan<T>>::make(std::move(queue.first), std::move(queue.second));
   return {UnboundedSender<T>(chan), UnboundedReceiver<T>(std::move(chan))};

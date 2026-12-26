@@ -1,255 +1,192 @@
-# CODEBUDDY.md
+# AGENTS.md
 
-This file provides guidance to CodeBuddy Code when working with code in this repository.
+X provides C99 libraries in `libx/` and header-only C++ bindings in `libxpp/`.
+Run commands from the repository root. Start with the public header, its callers and
+the nearest test. Use the CMake targets to identify which backends the build selects.
 
-## Build & Test
+## Module boundaries
 
-```bash
-# Configure and build (macOS)
-cmake -B build -G Ninja && cmake --build build -j
+- `libx/x/<module>/` owns the C API, data structures, backends and C++ Google Tests.
+  `xbase` provides the event loop, timers, scheduler, task groups, allocation and OS
+  primitives. Networking and HTTP build on that foundation. Link individual targets
+  such as `xhttp` or the aggregate `x` target.
+- `libxpp/xpp/` provides the `xpp` interface target. Reuse the C implementation for
+  scheduling, timers, I/O and platform differences. Give each native resource a
+  single C++ owner and document who releases it on success, failure and cancellation.
+- When `xpp/foo.h` and `xpp/foo/` coexist, keep the header export-only. Put declarations,
+  definitions and implementation macros in the member headers. Members include their
+  direct dependencies and avoid including their own umbrella. Verify public headers
+  in a translation unit where the header under test is the first include.
+- Add an umbrella when callers need a common entry point. A focused feature can
+  live under an existing module, as in `<xpp/task/work_pool.h>`. Use direct includes
+  such as `<xpp/test/runtime.h>` for specialized facilities. Run
+  `cmake -P libxpp/check-module-headers.cmake` to check the structure.
+- Keep common code usable in C++11. Guard coroutines with `XPP_HAS_COROUTINES`,
+  stackful fibers with `XPP_FIBER` and native trace hooks with `X_TRACING`.
+  Check both configurations when editing an optional feature.
 
-# Run all tests
-cd build && ctest --output-on-failure
+## Code style
 
-# Run a single test executable
-./build/libx/x/base/xbase_test
-./build/libx/x/http/xhttp_test
+- Follow the local copyright header and use path-derived include guards such as
+  `XPP_TASK_WORK_POOL_H`. Use snake_case filenames, `*_test.cpp` for tests,
+  `*_bench.cpp` for benchmarks and `*_private.h` for shared C internals.
+- Follow `.clang-format` for new code. Use two spaces, a 100-column limit, attached
+  braces and right-aligned pointers and references (`T *value`, `const T &value`).
+  Group includes by corresponding header, C headers, C++ headers, then external and
+  project dependencies. Sort within groups. Include the header defining each symbol.
+- In C use the existing prefixes and casing, for example `xEventLoop`,
+  `xEventLoopPost`, `xErrno_Ok` and `X_RUN_NOWAIT`. Keep file-local helpers
+  `static`. Use `XDEF_HANDLE` or `XDEF_HANDLE_EXPLICIT` for opaque handles. Return
+  `xErrno` where the surrounding API does and check the exact error.
+- In C++ use PascalCase types, snake_case functions and variables, `m_` for private
+  data members, and `kName` for named constants where that convention is used.
+  Keep implementation details in the module's `_` namespace. Prefix public macros
+  with `XPP_`. Prefer named casts, `nullptr`, RAII and explicit move-only ownership.
+- Write comments in English. Explain invariants, ownership transfers, callback
+  reentrancy, locking order and non-obvious memory ordering. Public API comments
+  should tell callers when work starts, which thread owns it and what dropping it does.
+- Format the lines you edit and inspect the diff for unrelated changes. The optional
+  `.githooks/pre-commit` hook formats and re-stages files under `libx/` only.
+  The CI format job is disabled. `scripts/run-clang-tidy.sh` defaults to C-layer
+  test sources and accepts individual paths. It uses `build/compile_commands.json`.
 
-# Run a specific test by filter
-cd build && ctest -R "server_h1" --output-on-failure
+## Choosing C++ types
 
-# macOS test script (with ASan, TLS backend selection)
-zsh scripts/test-mac.sh -t openssl -j $(sysctl -n hw.ncpu) --asan
+Use the project's types in public APIs, examples and manual snippets when they
+express the required semantics. Keep standard facilities such as `std::move`,
+algorithms, type traits and types required by an external signature.
 
-# Linux test script
-bash scripts/test-linux.sh -t openssl -j $(nproc) --asan
+| Use | Owned | Borrowed |
+| --- | --- | --- |
+| Valid UTF-8 text | `String` | `Str` |
+| Native OS strings | `OsString` | `OsStr` |
+| Filesystem paths | `PathBuf` | `Path` |
+| NUL-terminated C strings | `CString` | `CStr` |
+| Contiguous elements | `Vec<T>` | `Span<T>` |
+
+- Preserve native path and argument data until the OS boundary. Use `Bytes` for
+  shared immutable bytes. Keep the backing storage alive and stable for each view,
+  especially across a suspension, a callback or transfer to a worker.
+- Use `Box<T>` for non-null unique ownership, `Own<T>` for nullable ownership,
+  `Rc<T>` for local sharing and `Arc<T>` across threads. Reference counting keeps
+  data alive. Protect concurrent mutation separately.
+- Use `Pair<A, B>` for two values accessed through `.first` and `.second`.
+  Use `Tuple<T...>` and `xpp::get<I>` for indexed results such as those from
+  `all()`. Prefer a named struct when the fields have domain-specific meanings.
+- Use `Option<T>` for absence and `Result<T, E>` for recoverable errors. Use
+  `XPP_IF_SOME` or `XPP_IF_OK` to bind a value in a C++11 conditional. Inspect
+  errors before unwrapping. Reserve `XPP_ASSERT` for invariants that must hold in
+  release builds and `XPP_DEBUG_ASSERT` for debug diagnostics.
+- Keep xpp usable with `-fno-exceptions`. Return domain errors in `Result` and
+  propagate runtime failures through the poll context. Call `.into_result()`
+  at the boundary that can handle cancellation or submission failure. Reserve
+  the fatal handler for violated contracts and unchecked failures. Guard code
+  that needs C++ exception handling with `XPP_HAS_EXCEPTIONS`.
+
+## Async work and teardown
+
+- Use synchronous `.await()` at a blocking entry point or inside an xpp fiber.
+  Inside tasks return a promise or a `.then()` chain, or use C++20 `co_await`.
+  Use `xpp::work(fn)` for shared blocking work and `WorkPool` when a workload
+  needs its own worker and queue limits.
+- Allow for migration between polls on a multithreaded runtime. Pin thread-bound
+  work with `spawn_local` or an `Executor`. Use the group's spawn methods inside
+  `task::scope` for children that must finish cleanup before the scope returns.
+  Dropping a join handle releases the consumer's interest. Explicitly request
+  cancellation or abort when the task itself should stop.
+- Keep `sys::Mutex` critical sections short. Release blocking guards before
+  suspension, invoking user code, waking another task or destroying a value that
+  can reenter the same code. Use `sync::Mutex` for asynchronous locking.
+- Treat a C callback as potentially synchronous. Establish ownership before
+  registration, account for immediate rejection and settle each operation once.
+  Keep C++ exceptions inside C++ boundaries. Verify late callbacks, dropped
+  consumers and loop shutdown. A pending poll needs a wakeup or reschedule.
+
+## Build and test
+
+Install dependencies for your platform from `README.md` and the matching job in
+`.github/workflows/ci.yml`. Use separate build directories for compiler standards,
+TLS backends and sanitizers.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_STANDARD=20 -DX_TLS_BACKEND=openssl
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-## Formatting
+For C++ changes build the bindings' tests and the libraries they depend on.
 
-The repo ships a `.clang-format` config at the root. It enforces Google-style include ordering plus layout rules (2-space indent, 100-char column limit, alignment, etc.).
-
-**Include ordering** (Google style, strict):
-
-1. Corresponding header (`"foo.h"` in `foo.c`)
-2. C system headers (`<stdio.h>`)
-3. C++ system headers (`<vector>`)
-4. Other library headers (`<openssl/ssl.h>`, `<gtest/gtest.h>`)
-5. Project headers (`"foo_private.h"`, `<x/base/log.h>`)
-
-Each group separated by a blank line; entries sorted alphabetically within each group. Project headers go last so missing dependencies in `<x/...>` headers surface early.
-
-```bash
-# Format all C/C++ source files
-find libx \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
-  | xargs -0 clang-format -i
-
-# Check formatting without modifying (used by CI)
-find libx \( -name '*.c' -o -name '*.h' -o -name '*.cpp' \) -print0 \
-  | xargs -0 clang-format --dry-run --Werror
+```sh
+cmake --build build --target xpp_tests -j 4
+ctest --test-dir build -L '^xpp$' --output-on-failure --no-tests=error
 ```
 
-CI runs the dry-run check on every push/PR (the `clang-format` lane in `.github/workflows/ci.yml`).
+- Each xpp test source becomes an executable. The target for
+  `libxpp/xpp/task/work_pool_test.cpp` is `task_work_pool_test`. Register higher
+  standard requirements by relative source path in `libxpp/xpp/CMakeLists.txt`.
+  C modules group suites into executables such as `xbase_test`. Use CTest `-R`
+  for target names and Google Test `--gtest_filter` for cases within an executable.
+- Examples are explicit targets. Build the example that uses the changed API.
 
-### Pre-commit hook (optional)
-
-The repo includes a `.githooks/pre-commit` script that auto-formats staged C/C++ files on every `git commit`. To enable it (run once per clone):
-
-```bash
-git config core.hooksPath .githooks
+```sh
+cmake --build build --target task_work_pool_test xbase_test xpp_runtime -j 4
+ctest --test-dir build -R '^(task_work_pool_test|xpp_module_headers)$' --no-tests=error --output-on-failure
+./build/libx/x/base/xbase_test --gtest_filter='EventLifecycle.*'
 ```
 
-The hook runs `clang-format -i` on each staged `.c`/`.h`/`.cpp` file under `libx/`, then re-stages the result. If no formatting is needed, the commit proceeds untouched. To bypass for a single commit: `git commit --no-verify`.
+- Use `test::Runtime` for deterministic timers. Call `run_until_idle()` to reach
+  a suspension, `advance(ms)` to dispatch through a deadline, and `elapse(ms)`
+  to advance without dispatch. A single `RunMode::NoWait` can leave runnable
+  tasks queued. External I/O and threads still use real time. Coordinate them
+  with explicit readiness signals. See `issues/task-deadline-test-timing.md`.
+- Verify compiler flags in the compilation database for C++11 coverage. An
+  imported GoogleTest target can raise the language standard. Match its headers
+  and library, including the sanitizer configuration, when diagnosing failures.
+- Run ASan for lifetime changes and TSan separately for concurrency changes.
+  Both test scripts accept `-B`, `-t`, `-j` and either `--asan` or `--tsan`.
+- `XPP_ENABLE_EXCEPTIONS` defaults off. Set it consistently across translation
+  units. The `xpp_no_exceptions_test` target exercises the default policy even
+  in an exception-enabled build. Run its two CTest cases with
+  `ctest --test-dir build -R '^xpp_no_exceptions_' --output-on-failure`.
 
-## CMake Options
-
-| Option | Default | Description |
-| -------- | --------- | ------------- |
-| `X_BUILD_STATIC` | `OFF` | Build static libraries |
-| `X_BUILD_SHARED` | `OFF` | Enable symbol-visibility control (POSIX `-fvisibility=hidden` + Windows `dllexport`/`dllimport`). When OFF (default), all symbols are exported. When ON, only `XCAPI`-marked symbols are public. |
-| `X_BUILD_TESTS` | `ON` | Build tests |
-| `X_TLS_BACKEND` | `auto` | TLS backend: `auto`, `openssl`, `mbedtls`, `none` |
-| `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0-3) |
-| `X_WS_DEFLATE` | `ON` | WebSocket permessage-deflate (zlib) |
-| `X_BUILD_BENCHMARKS` | `OFF` | Build benchmarks |
-
-Per-module test toggles (e.g. `-DXBASE_BUILD_TESTS=OFF`) inherit from `X_BUILD_TESTS` by default.
-Per-module benchmark toggles (e.g. `-DXBASE_BUILD_BENCHMARKS=ON`) inherit from `X_BUILD_BENCHMARKS`.
-
-```bash
-# Build with benchmarks (requires Google Benchmark)
-cmake -B build -G Ninja -DX_BUILD_BENCHMARKS=ON && cmake --build build -j
+```sh
+zsh scripts/test-mac.sh -B build-asan -t openssl -j 4 --asan
+bash scripts/test-linux.sh -B build-tsan -t mbedtls -j 4 --tsan
 ```
 
-## Sanitizers
+## Build options and CI
 
-ASan is available via the test scripts (`--asan` flag). LSAN suppressions for known false positives (OpenSSL TLS state, libcurl) are in `scripts/lsan_suppressions.txt`.
+- `X_BUILD_TESTS` defaults on. Module switches and `XPP_BUILD_TESTS` inherit its
+  value at configuration. `X_TLS_BACKEND` selects `auto`, `openssl`, `mbedtls`
+  or `none`. Plaintext builds omit P2P. `X_HTTP3` requires `X_QUIC` and TCP TLS.
+  `X_TRACING` adds `xtrace`. See the root CMake file for feature dependencies.
+- `X_BUILD_STATIC` selects static libraries. `X_BUILD_SHARED` enables explicit
+  symbol visibility. Declare public C functions and variables with `XCAPI(T)`,
+  cross-file helpers internal to one library with `XCAPI_LOCAL(T)` and header
+  inline functions with `XCAPI_INLINE(T)`. Tests and other modules need exported
+  symbols. Check shared builds with `scripts/check-exports.sh` and the allowlist
+  in `scripts/export-allowlist.txt`. CMake supplies `X_BUILDING_LIB`.
+- For migration rules, captures or changes to task entry points, use
+  `-DXPP_BUILD_CHECK=ON -DXPP_CHECK_BUILD_TESTS=ON` with Clang development
+  libraries. Build the checker and its runtime test, then run
+  `ctest --test-dir build -L xpp-check --no-tests=error --output-on-failure`.
+  See `tools/xpp-check/README.md` for toolchain setup.
+- The code workflow skips documentation-only changes. Changes confined to xpp
+  and its checker select the xpp test target and label. C changes, build scripts
+  and mixed changes get full coverage. The checker has a separate job.
+- For benchmarks use a Release build with Google Benchmark and
+  `XPP_BUILD_BENCHMARKS=ON` or `X_BUILD_BENCHMARKS=ON`. Record hardware, compiler
+  flags, worker counts, workload, units and repeated measurements. Compare the
+  same amount of work. See `docs/libxpp/promise/benchmarks.md`.
 
-TSan is available via the test scripts (`--tsan` flag). Its separate CI lane runs the full libx and xpp test suite on Linux and macOS. Use separate build directories for ASan and TSan because their runtimes are incompatible. For a local run focused on the C++ concurrency core, use `ctest --test-dir build-tsan -L xpp --output-on-failure`. The timer, network and P2P regression history is in `issues/tsan-preexisting-races.md`.
+## Documentation and investigations
 
-UBSan is not currently configured.
-
-## Symbol Visibility
-
-When `X_BUILD_SHARED=ON`, the build system applies `-fvisibility=hidden` (GCC/Clang) so only `XCAPI`-marked symbols are exported. `XCAPI_LOCAL` symbols are hidden from the dynamic symbol table.
-
-```bash
-# Build with visibility control
-cmake -B build -G Ninja -DX_BUILD_SHARED=ON && cmake --build build -j
-
-# Verify exported symbols (should only be XCAPI-marked)
-nm build/libx/x/http/libxhttp.dylib | grep " T " | wc -l
-```
-
-**Key rules:**
-
-- All public API functions/variables: declare with `XCAPI(T)`
-- Internal helpers in `*_private.h` called only within the same module: declare with `XCAPI_LOCAL(T)`
-- Internal helpers called from tests or other modules: declare with `XCAPI(T)` (privacy by convention, not visibility)
-- Inline functions: declare with `XCAPI_INLINE(T)` (no export marker)
-- `X_BUILDING_LIB` is defined automatically when building the library; consumers never define it
-
-## Issues & TODOs
-
-Investigation records and future work live in two flat directories (one Markdown file per topic, kebab-case names, no subdirectories):
-
-- **`issues/`** — problem investigation records: bugs, races, crashes. A typical file covers symptoms, root-cause analysis, fix (or current workaround), verification, and repro steps for whoever picks it up next. Update the status line when resolved; keep the record for archaeology.
-- **`todos/`** — future work items: enhancements and refactors that are deliberately deferred. A typical file covers motivation, scope (including non-goals), and trigger conditions (when to actually do it), so entries don't rot into permanent debt.
-
-When a fix reveals follow-up work, file it as a `todos/` entry and reference it from the `issues/` record.
-
-## Linting (clang-tidy)
-
-The repo ships a `.clang-tidy` config at the root. Currently enforces `google-readability-casting` (no C-style casts in C++ — use `static_cast` / `reinterpret_cast` / `const_cast` instead). Adding new checks requires fixing all existing violations first; see the comment block in `.clang-tidy` for the policy.
-
-```bash
-# Run locally (requires build/compile_commands.json)
-cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-./scripts/run-clang-tidy.sh -j $(nproc)
-
-# Scan a single file
-./scripts/run-clang-tidy.sh libx/x/http/ws_test.cpp
-```
-
-CI runs the same script on every push/PR (the `clang-tidy` lane in `.github/workflows/ci.yml`). On macOS with Homebrew LLVM, the script passes `--extra-arg=-stdlib=libc++` and `--sysroot` so clang-tidy can find libc++ headers.
-
-## Dependencies (macOS)
-
-```bash
-brew install googletest llhttp nghttp2 mbedtls libusrsctp
-```
-
-## Platform Notes
-
-**Windows**: Uses WSAPoll event backend and static library. The DNS module links `iphlpapi ws2_32`. No Windows CI is configured, but the CMake build system supports MSVC with `_WIN32_WINNT=0x0601`.
-
-## Architecture
-
-### Module Layering (bottom-up)
-
-```text
-xbase   — Core primitives: event loop, memory (VTable/slab/MPSC), strings, containers, OS abstraction
- xlog   — Async logger (depends on xbase)
- xbuf   — Buffer primitives: linear, ring, block-chain IO buffers (depends on xbase)
- xnet   — TCP/TLS/DNS/URL (depends on xbase, xbuf)
- xcrypto — MD5, SHA1, SHA256, HMAC (depends on xbase)
- xdns    — DNS client & server, packet parsing (depends on xbase)
- xp2p    — WebRTC: ICE, STUN, TURN, DTLS, SCTP, peer connection (depends on xbase, xnet, xcrypto)
- xhttp  — HTTP/1.1 (llhttp), HTTP/2 (nghttp2), WebSocket, SSE client & server (depends on xbase, xbuf, xnet)
- xfs    — Filesystem operations (depends on xbase)
-```
-
-An aggregated `x` INTERFACE target links all modules: `target_link_libraries(myapp x)`. Fine-grained linking (`xbase`, `xhttp`, etc.) is also supported.
-
-### Core Pattern: Backend Selection
-
-The project compiles only the backend files for detected/configured platforms. Example from event loop:
-
-- `event.c` + `event.h` — public API (always compiled)
-- `event_private.h` — internal dispatch table and state shared by all backends
-- `event_kqueue.c` / `event_epoll.c` / `event_poll.c` / `event_wsapoll.c` — one selected per platform via `#ifdef X_HAS_KQUEUE` etc. in CMake
-
-Same pattern applies to TLS (`tls_openssl.c` / `tls_mbedtls.c`), WS crypto (`ws_crypto_openssl.c` / `ws_crypto_mbedtls.c` / `ws_crypto_builtin.c`), transport (`transport_openssl.c` / `transport_mbedtls.c` / `transport_plain.c`), SHA (`sha1_openssl.c` / `sha1_mbedtls.c` / `sha1_builtin.c`), and DTLS (`dtls_openssl.c` / `dtls_mbedtls.c`). WebSocket permessage-deflate (`ws_deflate.c`) is conditionally compiled when zlib is available (`X_WS_DEFLATE=ON`).
-
-### xlog (`libx/x/log/logger.h`)
-
-- **Three flush modes**: `xLogMode_Timer` (periodic, default 100ms), `xLogMode_Notify` (pipe-based immediate), `xLogMode_Mixed` (timer + pipe for high-severity)
-- **Five levels**: Debug, Info, Warn, Error, Fatal — Fatal triggers abort after sync write
-- **Thread-local context**: `xLoggerEnter/Leave/Current()` with convenience macros `XLOG_DEBUG()`, `XLOG_INFO()`, `XLOG_WARN()`, `XLOG_ERROR()`, `XLOG_FATAL()`
-- **File rotation**: Automatic by `max_size` and `max_files`
-- **Async queue**: Lock-free MPSC queue for enqueue; event loop drains and writes to disk
-
-### Memory Management (`libx/x/base/`)
-
-- **VTable-based allocation** (`memory.h`): `xAlloc/xFree` with ctor/dtor lifecycle via `XDEF_VTABLE(T)`, `XDEF_CTOR(T)`, `XDEF_DTOR(T)` macros. Supports `xRetain/xRelease` reference counting and `xCopy/xMove`.
-- **Slab allocator** (`slab.h`): Fixed-size object pool. `xSlab` (single-thread), `xSlabMt` (multi-thread, lock-free Treiber stack freelist). `xSlabReset()` for bulk reclaim without freeing chunks.
-- **MPSC queue** (`mpsc.h`): Multi-producer, single-consumer lock-free queue — used by the event loop's done queue and xlog.
-- **xString** (`string.h`): Dynamic string based on SDS pattern.
-
-### Code Conventions
-
-- **Language**: C99 core library, C++ test files
-- **Naming**: All public symbols prefixed with `x` (types `xFoo`, functions `xFooBar`, enums `xErrno_Ok`, macros `XDEF_STRUCT`)
-- **Opaque handles**: Public types use `XDEF_HANDLE(T)` (void pointer) or `XDEF_HANDLE_EXPLICIT(T)` (forward-declared struct); internal state is hidden behind the pointer
-- **Error handling**: Functions return `xErrno` (0 = success), defined in `libx/x/base/error.h`
-- **C-linkage macros** (defined in `libx/x/base/base.h`):
-  - `XCAPI(T)` — public API. C linkage + `extern` storage + export marker. Use for all public function and variable declarations.
-  - `XCAPI_LOCAL(T)` — private API. C linkage + `extern` storage + hidden visibility. Use for internal helpers in `*_private.h` that are called across TUs but should not appear in the dynamic symbol table. **Do NOT use** for functions called from tests or other modules (those must be `XCAPI`).
-  - `XCAPI_INLINE(T)` — inline function. C linkage + `inline`, no export marker. Use for header-defined inline functions.
-  - When `X_BUILD_SHARED=OFF` (default), all three expand identically to pre-visibility behavior (no export markers).
-- **Formatting**: LLVM-based, 2-space indent, 100-char column limit (see `.clang-format`)
-- **clangd**: Compilation database at `build/compile_commands.json` (`.clangd` points there)
-
-### Event Loop (`libx/x/base/event.h`)
-
-The event loop is the heart of the library. All async I/O, timers, signals, and offloaded work are built on it. Key concepts:
-
-- **Backends**: kqueue (macOS/BSD), epoll (Linux), poll (POSIX fallback), WSAPoll (Windows) — all edge-triggered
-- **Run modes**: `X_RUN_DEFAULT` (block until stop), `X_RUN_ONCE` (one iteration), `X_RUN_NOWAIT` (non-blocking poll)
-- **Thread safety**: `xEventLoopPost()` for cross-thread callbacks; `xWorkSubmit()` for offloading blocking work to a thread pool
-- **Per-iteration order**: drain done queue → poll I/O → drain done queue again → fire timers → sweep deleted sources
-- See `libx/x/base/EVENT.md` for detailed API reference and usage patterns
-
-### Benchmarks
-
-Benchmarks use [Google Benchmark](https://github.com/google/benchmark). Build with `-DX_BUILD_BENCHMARKS=ON`.
-
-```bash
-# Build and run benchmarks
-cmake -B build -G Ninja -DX_BUILD_BENCHMARKS=ON && cmake --build build -j
-
-# Micro-benchmarks
-./build/libx/x/base/event_bench
-./build/libx/x/base/slab_bench
-./build/libx/x/base/mpsc_bench
-
-# End-to-end TCP/HTTP benchmarks (requires wrk for HTTP)
-cd libx/bench && bash run_bench.sh
-```
-
-Benchmark targets: event loop, memory/slab/map/heap/MPSC/task (xbase), buffers (xbuf), TCP echo, DNS, HTTP/WS server (libx/bench).
-
-### Test Structure
-
-- Tests use Google Test (gtest), written in C++ (`*_test.cpp` files)
-- Each module has a single test executable (e.g. `xbase_test`, `xhttp_test`) that compiles all `*_test.cpp` files in its directory tree
-- Tests are added to CTest by `add_test()` in each module's `CMakeLists.txt`
-- CI runs with ASan (`--asan` flag in test scripts) on both Linux and macOS, with both openssl and mbedtls TLS backends
-
-### CI
-
-GitHub Actions runs a 4-config matrix (Linux/macOS x openssl/mbedtls) with ASan on every push/PR to `main` (`.github/workflows/ci.yml`). Docs are deployed to GitHub Pages on pushes to docs (`.github/workflows/docs.yml`).
-
-```bash
-# Run CI locally in Docker
-bash .container/run-ci.sh
-```
-
-### Documentation
-
-Docs are in `docs/`, built with [mdBook](https://rust-lang.github.io/mdBook/) and mermaid diagrams. Covers ~27 pages across all modules: event loop, memory, slab, strings, DNS, TCP/TLS, HTTP client/server, WebSocket, SSE, ICE, peer connection, and more. See `docs/SUMMARY.md` for the full TOC.
-
-```bash
-# Build and serve docs locally
-cd docs && mdbook serve
-```
+- Keep examples buildable from public includes. Update `docs/SUMMARY.md` when
+  adding or moving pages and check links and anchors. Run `mdbook build docs`
+  with mdbook-mermaid installed. The Pages workflow also generates both API
+  references from `docs/Doxyfile.libx` and `docs/Doxyfile.libxpp`.
+- Keep one kebab-case Markdown file per topic directly in `issues/` for
+  investigations and `todos/` for deferred work. Record symptoms, cause,
+  reproduction and verification for a fix. Update its status when resolved.
+  Describe scope and a concrete trigger for deferred work and cross-link
+  related records.

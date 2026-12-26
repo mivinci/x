@@ -9,15 +9,20 @@
 #ifndef XPP_TRACING_H
 #define XPP_TRACING_H
 
+// IWYU pragma: begin_exports
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/dispatch.h>
 #include <xpp/tracing/event.h>
+#include <xpp/tracing/field.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/instrument.h>
+#include <xpp/tracing/layer.h>
 #include <xpp/tracing/metrics.h>
 #include <xpp/tracing/output.h>
 #include <xpp/tracing/perfetto.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/subscriber.h>
+#include <xpp/tracing/writer.h>
+// IWYU pragma: end_exports
 
 #endif // XPP_TRACING_H

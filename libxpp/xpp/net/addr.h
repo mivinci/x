@@ -24,10 +24,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
+#include <utility>
 
 #include <xpp/enum.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/result.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
@@ -72,7 +73,7 @@ struct IpText {
   char data[INET6_ADDRSTRLEN];
 };
 
-inline Span<const char> address_text(const String &text) {
+inline Span<const char> address_text(Str text) {
   return Span<const char>(reinterpret_cast<const char *>(text.as_bytes().data()), text.len());
 }
 
@@ -105,6 +106,16 @@ inline const char *format_ipv6(IpText &out, const uint8_t octets[16]) {
   struct in6_addr in;
   memcpy(&in, octets, 16);
   return inet_ntop(AF_INET6, &in, out.data, sizeof(out.data));
+}
+
+inline String format_socket(const char *ip, uint16_t port, bool ipv6) {
+  XPP_ASSERT(ip, "inet_ntop failed to format the IP address");
+  // INET6_ADDRSTRLEN includes the terminator. Allow brackets, a colon and five port digits.
+  char text[INET6_ADDRSTRLEN + 8];
+  int  len =
+    std::snprintf(text, sizeof(text), ipv6 ? "[%s]:%u" : "%s:%u", ip, static_cast<unsigned>(port));
+  XPP_ASSERT(len > 0 && static_cast<size_t>(len) < sizeof(text), "invalid socket address length");
+  return String::from_utf8(text, static_cast<size_t>(len)).unwrap();
 }
 
 } // namespace _
@@ -193,13 +204,13 @@ public:
   }
 
   /** @overload */
-  static inline Result<Ipv4Addr, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<Ipv4Addr, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
 
   /** @overload */
   static inline Result<Ipv4Addr, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Four octet representation of an Ipv4Addr. */
@@ -261,9 +272,9 @@ public:
   inline Ipv6Addr to_ipv6_compatible() const noexcept;
 
   /** @brief Returns the string representation ("a.b.c.d"). */
-  inline std::string to_string() const {
+  inline String to_string() const {
     _::IpText text;
-    return std::string(_::format_ipv4(text, octets().data));
+    return String::from_utf8(_::format_ipv4(text, octets().data)).unwrap();
   }
 
   constexpr bool operator==(Ipv4Addr o) const noexcept {
@@ -348,13 +359,13 @@ public:
   }
 
   /** @overload */
-  static inline Result<Ipv6Addr, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<Ipv6Addr, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
 
   /** @overload */
   static inline Result<Ipv6Addr, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Eight 16-bit segment representation of an Ipv6Addr. */
@@ -422,9 +433,9 @@ public:
   }
 
   /** @brief Returns the string representation. */
-  inline std::string to_string() const {
+  inline String to_string() const {
     _::IpText text;
-    return std::string(_::format_ipv6(text, m_octets));
+    return String::from_utf8(_::format_ipv6(text, m_octets)).unwrap();
   }
 
   bool operator==(Ipv6Addr o) const noexcept {
@@ -511,13 +522,13 @@ public:
   }
 
   /** @overload */
-  static inline Result<IpAddr, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<IpAddr, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
 
   /** @overload */
   static inline Result<IpAddr, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Returns true if this holds an Ipv4Addr. */
@@ -558,7 +569,7 @@ public:
   }
 
   /** @brief Returns the string representation. */
-  inline std::string to_string() const;
+  inline String to_string() const;
 
   bool operator==(const IpAddr &o) const noexcept {
     if (m_data.index() != o.m_data.index()) return false;
@@ -583,9 +594,9 @@ inline const char *format_ip(IpText &out, const IpAddr &addr) {
 
 } // namespace _
 
-inline std::string IpAddr::to_string() const {
+inline String IpAddr::to_string() const {
   _::IpText text;
-  return std::string(_::format_ip(text, *this));
+  return String::from_utf8(_::format_ip(text, *this)).unwrap();
 }
 
 /* ── SocketAddrV4 ──────────────────────────────────────────────────── */
@@ -643,12 +654,12 @@ public:
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
-  static inline Result<SocketAddrV4, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<SocketAddrV4, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
   /** @overload */
   static inline Result<SocketAddrV4, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Returns the IP address. */
@@ -670,12 +681,9 @@ public:
   }
 
   /** @brief Returns the string representation ("a.b.c.d:port"). */
-  inline std::string to_string() const {
-    std::string s = m_ip.to_string();
-    char        port_buf[8];
-    snprintf(port_buf, sizeof(port_buf), ":%u", m_port);
-    s += port_buf;
-    return s;
+  inline String to_string() const {
+    _::IpText text;
+    return _::format_socket(_::format_ipv4(text, m_ip.octets().data), m_port, false);
   }
 
   constexpr bool operator==(SocketAddrV4 o) const noexcept {
@@ -752,12 +760,12 @@ public:
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
-  static inline Result<SocketAddrV6, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<SocketAddrV6, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
   /** @overload */
   static inline Result<SocketAddrV6, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Returns the IP address. */
@@ -791,13 +799,9 @@ public:
   }
 
   /** @brief Returns the string representation ("[::1]:port"). */
-  inline std::string to_string() const {
-    std::string s = "[";
-    s += m_ip.to_string();
-    char port_buf[8];
-    snprintf(port_buf, sizeof(port_buf), "]:%u", m_port);
-    s += port_buf;
-    return s;
+  inline String to_string() const {
+    _::IpText text;
+    return _::format_socket(_::format_ipv6(text, m_ip.octets().data), m_port, true);
   }
 
   bool operator==(SocketAddrV6 o) const noexcept {
@@ -877,12 +881,12 @@ public:
     return parse(Span<const char>(s, strlen(s)));
   }
   /** @overload */
-  static inline Result<SocketAddr, AddrParseError> parse(const std::string &s) {
-    return parse(Span<const char>(s.data(), s.size()));
+  static inline Result<SocketAddr, AddrParseError> parse(Str s) {
+    return parse(_::address_text(s));
   }
   /** @overload */
   static inline Result<SocketAddr, AddrParseError> parse(const String &s) {
-    return parse(_::address_text(s));
+    return parse(s.as_str());
   }
 
   /** @brief Returns true if this holds a SocketAddrV4. */
@@ -928,7 +932,7 @@ public:
   }
 
   /** @brief Returns the string representation. */
-  inline std::string to_string() const {
+  inline String to_string() const {
     return is_ipv4() ? as_v4().to_string() : as_v6().to_string();
   }
 

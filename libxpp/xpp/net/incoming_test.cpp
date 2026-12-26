@@ -10,13 +10,14 @@
 
 #include <gtest/gtest.h>
 #include <xpp/net/tcp.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 
 namespace xpp {
 namespace net {
 namespace {
 
-using Connection = io::Result<std::pair<TcpStream, SocketAddr>>;
+using Connection = io::Result<xpp::Pair<TcpStream, SocketAddr>>;
 
 TEST(IncomingTest, InvalidListenerReportsOneErrorThenPermanentEof) {
   auto peers = incoming(TcpListener());

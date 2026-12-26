@@ -11,10 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <utility>
 
-#include <xpp/runtime.h>
+#include <xpp/panic.h>
+#include <xpp/runtime/core.h>
 
 namespace xpp {
 namespace test {
@@ -79,8 +79,8 @@ public:
 private:
   void check_current() const {
     if (m_executors[0].is_current()) return;
-    if (m_executors[0].is_closed()) throw ExecutorClosed();
-    throw std::logic_error("test runtime requires its current owner loop");
+    if (m_executors[0].is_closed()) XPP_THROW(ExecutorClosed(), "xpp executor closed");
+    XPP_THROW_AS(std::logic_error, "test runtime requires its current owner loop");
   }
 
   void drive(uint64_t target_ns, size_t max_turns) {
@@ -91,7 +91,7 @@ private:
     for (size_t turn = 0; turn < max_turns; ++turn) {
       if (!_::LoopDispatch::step_until(loop, target_ns)) return;
     }
-    throw std::runtime_error("test runtime exceeded its event loop turn limit");
+    XPP_THROW_AS(std::runtime_error, "test runtime exceeded its event loop turn limit");
   }
 
   WaitScope m_binding;

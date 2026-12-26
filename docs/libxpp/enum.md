@@ -39,14 +39,14 @@ Construction selects one alternative. If a replacement constructor throws after 
 
 ## Usage Examples
 
-Include `<xpp/enum.h>` and `<xpp/string.h>`.
+Include `<xpp/enum.h>`, `<xpp/panic.h>` and `<xpp/string.h>`.
 
 ### Basic usage
 
 ```cpp
 xpp::Enum<int, float, xpp::String> v(42);
-assert(v.is<int>());
-assert(v.index() == 0);
+XPP_ASSERT(v.is<int>(), "expected an int");
+XPP_ASSERT(v.index() == 0, "int should be the first alternative");
 
 int x = v.get<int>();  // 42
 // v.get<float>();     // panics: holding int, not float
@@ -58,8 +58,8 @@ int x = v.get<int>();  // 42
 xpp::Enum<int, int> a(xpp::InPlaceIndex<0>{}, 42);  // first int
 xpp::Enum<int, int> b(xpp::InPlaceIndex<1>{}, 99);  // second int
 
-assert(a.get<0>() == 42);
-assert(b.get<1>() == 99);
+XPP_ASSERT(a.get<0>() == 42, "expected 42 at index 0");
+XPP_ASSERT(b.get<1>() == 99, "expected 99 at index 1");
 ```
 
 ### In-place construction
@@ -67,7 +67,7 @@ assert(b.get<1>() == 99);
 ```cpp
 xpp::Enum<int, xpp::String> v(
     xpp::InPlaceIndex<1>{}, xpp::String::from_utf8("hello world").unwrap());
-assert(v.get<xpp::String>() == "hello world");
+XPP_ASSERT(v.get<xpp::String>() == "hello world", "unexpected string value");
 ```
 
 ### Matching alternatives
@@ -75,10 +75,10 @@ assert(v.get<xpp::String>() == "hello world");
 `xpp::match` calls one typed handler for the active alternative. Supply one unary lambda per distinct type, in any order. The compiler checks the declared argument types and requires identical return types across handlers, including references and `void`. An `int` handler covers only `int`, even when another alternative can convert to it.
 
 ```cpp
-#include <cassert>
 #include <cstddef>
 
 #include <xpp/enum.h>
+#include <xpp/panic.h>
 #include <xpp/string.h>
 
 int main() {
@@ -86,7 +86,7 @@ int main() {
   size_t count = xpp::match(value,
     [](const xpp::String &text) { return text.len(); },
     [](size_t n) { return n; });
-  assert(count == 5);
+  XPP_ASSERT(count == 5, "expected a five-byte string");
 }
 ```
 
@@ -143,39 +143,20 @@ Compile-time recursive template: finds the position of `T` in `Types...`. When `
 
 ### Visit by index (internal)
 
-Copy, move, and destroy use a compile-time visitor dispatch (`VisitByIndex`) that maps the runtime `m_index` to a typed operation:
-
-```cpp
-template <class Tuple, size_t N>
-struct VisitByIndex {
-    template <class Fn, class Storage>
-    static void run(size_t i, Storage &storage, Fn &&fn) {
-        if (i == N - 1) {
-            using T = typename std::tuple_element<N - 1, Tuple>::type;
-            fn(reinterpret_cast<T*>(&storage));
-            return;
-        }
-        VisitByIndex<Tuple, N - 1>::run(i, storage, fn);
-    }
-};
-```
-
-This is a linear scan (O(N)) that beats `std::visit` for small N (2–4 types, which covers all current use cases: `Result<T, E>` and `Result<void, E>`). For larger variants, a jump table would be faster, but libxpp doesn't need one.
+Copy, move and destruction dispatch on `m_index`. At each step, `VisitByIndex<N, Types...>` uses `TupleAt<N - 1, Types...>` to identify the alternative at that index. The visitor receives a pointer to the active object and preserves the constness of the storage. Dispatch takes at most one comparison per alternative.
 
 ### Exception safety
 
-Copy assignment uses copy-and-swap:
+With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode), copy assignment constructs the replacement before releasing the current value.
 
 ```cpp
 Enum& operator=(const Enum &o) {
     if (this != &o) {
-        Enum tmp(o);     // Copy first (may throw)
-        destroy();          // Only then destroy old value
-        m_index = tmp.m_index;
-        move_from(std::move(tmp));  // Move tmp's value in
+        Enum tmp(o);
+        *this = std::move(tmp);
     }
     return *this;
 }
 ```
 
-If `copy_from` throws, `*this` is left unchanged. If it succeeds, the destroy-move sequence is noexcept for moveable types, providing the strong exception-safety guarantee.
+If copying fails, the original alternative survives. If moving from the temporary throws, the destination becomes valueless. Move construction and assignment are `noexcept` when every alternative is nothrow move-constructible.

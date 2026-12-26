@@ -68,17 +68,17 @@ xpp::Promise<xpp::ws::Result<void>> echo(xpp::ws::WebSocket socket) {
 
 ## Routing and connection lifetime
 
-Return `xpp::ws::upgrade(handler, options)` from a regular [route](server.md). Middleware and path parameters run before the protocol switch. A route can inspect the request and return a normal HTTP response to decline the upgrade. A plain GET to the echo route above receives HTTP 400. A successful switch starts the handler with an owned socket. The handler may return `void`, `xpp::ws::Result<void>` or a promise of either. Keep the session's work in that return value. Returning successfully starts a 1000 close, and an error or exception starts a 1011 close while the socket is open. A disconnect wakes the session and releases pending handler work.
+Return `xpp::ws::upgrade(handler, options)` from a regular [route](server.md). Middleware and path parameters run before the protocol switch. A route can inspect the request and return a normal HTTP response to decline the upgrade. A plain GET to the echo route above receives HTTP 400. A successful switch starts the handler with an owned socket. The handler may return `void`, `xpp::ws::Result<void>` or a promise of either. Keep the session's work in that return value. While the socket is open, success starts a 1000 close and `Err` starts a 1011 close. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), an uncaught handler exception also starts a 1011 close. A disconnect wakes the session and releases pending handler work.
 
 `xpp::ws::connect(url, options)` starts immediately on the current loop. DNS, TCP, TLS and the Upgrade response share a single deadline. Dropping the pending promise cancels the handshake. For `wss://`, use the default certificate verification or pass a [TLS configuration](../net/tls.md) as the third argument. A private CA can be supplied with `xpp::net::TlsConfig::client().with_ca(ca_path)`. The call consumes the URL and configuration synchronously. Use [`ServerBuilder::tls`](server.md#server-handle-api) for a TLS listener.
 
-Keep socket copies, pulls and operations on their owner loop. Copies share one connection. A message stream and outstanding operations also hold the connection alive. Dropping its last owner aborts an open transport. Loop shutdown cancels unfinished operations with `xpp::TaskCancelled`.
+Keep socket copies, pulls and operations on their owner loop. Copies share one connection. A message stream and outstanding operations also hold the connection alive. Dropping its last owner aborts an open transport. Loop shutdown cancels unfinished operations. [`.into_result()`](../promise/error.md#handle-a-runtime-failure) reports `xpp::AsyncError::Cancelled`.
 
 ## Flow control and cancellation
 
 | Operation | Behavior |
 | --- | --- |
-| `socket.messages()` | Creates the single reader across all copies. A second live reader throws `std::logic_error`. Release the first stream and its pulls before creating another. |
+| `socket.messages()` | Creates the single reader across all copies. Release the first stream and its pulls before creating another. A second live reader is fatal by default and throws `std::logic_error` with xpp exceptions enabled. |
 | `messages.next_result()` | A complete message fills one slot and pauses incoming delivery. Taking the message resumes reads. Dropping a waiting pull releases its waiter and preserves the slot. |
 | `socket.send(message)` | Starts on first poll. One writer can wait at a time. Another receives `Error::Kind::Busy`. Success means the local queue drained. Peer acknowledgement requires an application reply. |
 | `socket.close(code)` | Starts on first poll, defaults to 1000 and waits for the peer or the close deadline. Only one close waiter can be active. |

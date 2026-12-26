@@ -14,17 +14,18 @@
 #include <functional>
 #include <stdexcept>
 #include <thread>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/operation.h>
 #include <xpp/quic.h>
 #include <xpp/runtime.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task.h>
+#include <xpp/tuple.h>
 
 #include <x/quic/test_cert.h>
 
@@ -48,9 +49,9 @@ public:
   }
 
 private:
-  sys::_::Mutex           mutex;
-  std::condition_variable changed;
-  bool                    signalled = false;
+  sys::_::Mutex               mutex;
+  std::condition_variable_any changed;
+  bool                        signalled = false;
 };
 
 // Occupy one worker until released.
@@ -102,7 +103,7 @@ struct Bell {
   }
 
   std::atomic<int>                                uses{0};
-  std::pair<Promise<void>, PromiseResolver<void>> wake = async<void>();
+  xpp::Pair<Promise<void>, PromiseResolver<void>> wake = async<void>();
 };
 
 // Poll a promise by hand, choosing the thread for every step.
@@ -170,8 +171,8 @@ protected:
                                         listener.incoming().next_result()))
                   .await()
                   .unwrap();
-    return Link{std::move(std::get<0>(pair)).unwrap(),
-                std::move(std::get<1>(pair)).unwrap().unwrap()};
+    return Link{std::move(xpp::get<0>(pair)).unwrap(),
+                std::move(xpp::get<1>(pair)).unwrap().unwrap()};
   }
 
   template <class T> T wait(Promise<T> promise) {
@@ -216,8 +217,8 @@ Promise<bool> exchange(const Connection &peer, size_t index, size_t size) {
       });
     auto reading = io::read_exact(state->stream, state->received.data(), size);
     return all(std::move(sending), std::move(reading))
-      .then([state](std::tuple<bool, io::Result<void>> result) {
-        return std::get<0>(result) && std::get<1>(result).is_ok() &&
+      .then([state](xpp::Tuple<bool, io::Result<void>> result) {
+        return xpp::get<0>(result) && xpp::get<1>(result).is_ok() &&
                std::memcmp(state->sent.data(), state->received.data(), state->sent.len()) == 0;
       });
   });
@@ -772,7 +773,7 @@ TEST_F(QuicMigrationTest, HandlesOutliveAnOwnerThatStopsWhileTheyAreInUse) {
                                   server.incoming().next_result())
                     .await();
       link =
-        Link{std::move(std::get<0>(pair)).unwrap(), std::move(std::get<1>(pair)).unwrap().unwrap()};
+        Link{std::move(xpp::get<0>(pair)).unwrap(), std::move(xpp::get<1>(pair)).unwrap().unwrap()};
       listener = std::move(server);
       ready.set();
       after(static_cast<uint64_t>(5 + round % 4)).await();
@@ -816,8 +817,8 @@ TEST_F(QuicMigrationTest, RuntimeStopsWhileItsTasksUseTheCallersLoop) {
                                         server.incoming().next_result()))
                 .await()
                 .unwrap();
-  auto client = Arc<Connection>::make(std::move(std::get<0>(pair)).unwrap());
-  auto peer   = Arc<Connection>::make(std::move(std::get<1>(pair)).unwrap().unwrap());
+  auto client = Arc<Connection>::make(std::move(xpp::get<0>(pair)).unwrap());
+  auto peer   = Arc<Connection>::make(std::move(xpp::get<1>(pair)).unwrap().unwrap());
   {
     Runtime runtime(2);
     auto   *pool = &runtime;
@@ -841,8 +842,8 @@ TEST_F(QuicMigrationTest, EndpointClosesFromAnotherThread) {
   auto    sessions = listener.incoming();
   auto    pair =
     wait(all(dialer.connect("127.0.0.1", listener.port(), "localhost"), sessions.next_result()));
-  auto                              client = std::move(std::get<0>(pair)).unwrap();
-  auto                              server = std::move(std::get<1>(pair)).unwrap().unwrap();
+  auto                              client = std::move(xpp::get<0>(pair)).unwrap();
+  auto                              server = std::move(xpp::get<1>(pair)).unwrap().unwrap();
   Steps<Option<Result<Connection>>> accepting(sessions.next());
   Steps<Result<Option<BiStream>>>   streams(server.incoming_bi().next_result());
   ASSERT_FALSE(accepting.poll_on_new_thread());

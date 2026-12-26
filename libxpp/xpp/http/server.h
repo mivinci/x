@@ -37,12 +37,13 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
-#include <functional>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/c_string.h>
+#include <xpp/compiler.h>
+#include <xpp/http/callback.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/router.h>
@@ -53,6 +54,8 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/error.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/sync/cancellation_token.h>
@@ -82,7 +85,7 @@ struct ServeOptions {
   uint64_t               idle_timeout_ms = 60000;
   Option<net::TlsConfig> tls;
   /// Called once on the listener loop after all workers have opened.
-  std::function<void()> on_ready;
+  Callback<void()> on_ready;
   /// Resolve to stop accepting and drain all active connections.
   Promise<void> shutdown;
 };
@@ -166,7 +169,7 @@ public:
     xHttpServerDestroy(server);
     if (rebind) xEventLoopLeave();
     if (cancelled && lifetime->stop_resolver) {
-      lifetime->stop_resolver.take().unwrap().reject(std::make_exception_ptr(TaskCancelled()));
+      lifetime->stop_resolver.take().unwrap().reject(AsyncError::Cancelled);
     } else {
       lifetime->stop();
     }
@@ -234,11 +237,17 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
           finish(false);
         break;
       }
+      if (cx.failed()) return none;
       if (!buffered) {
         Option<io::Result<size_t>> n;
-        try {
+        bool                       failed = false;
+        XPP_TRY {
           n = pending.read(cx, body, buffer, sizeof(buffer));
-        } catch (...) {
+        }
+        XPP_CATCH(...) {
+          failed = true;
+        }
+        if (failed || cx.take_failure()) {
           if (!conn->closed) finish(true);
           break;
         }
@@ -320,8 +329,9 @@ struct ServerHandler final : xpp::_::PromiseNode<void> {
       child           = xpp::_::_extract_node(endpoint(std::move(request)));
     }
     auto result = child->poll(cx);
+    if (cx.failed()) return none;
     if (conn->server->cancel_handlers) {
-      if (conn->closed) throw xpp::_::CancelledJoin();
+      if (conn->closed) return cx.fail(xpp::_::cancelled_join());
       if (!result) conn->waiter = cx.waker();
     }
     if (!result) return none;
@@ -392,7 +402,7 @@ struct RequestOutput {
     driver.release()->schedule(owner);
   }
 
-  void operator()(Option<Void> &&, std::exception_ptr failure, bool) {
+  void operator()(Option<Void> &&, xpp::_::Failure failure, bool) {
     auto *state     = request.get();
     state->failed   = static_cast<bool>(failure);
     state->dispatch = &deliver;
@@ -404,7 +414,7 @@ struct RequestOutput {
     auto conn   = static_cast<ReqState *>(entry)->queued.take();
     conn->group = none;
     if (!closing && !conn->closed) {
-      try {
+      XPP_TRY {
         if (conn->failed) {
           fail_request(*conn);
         } else if (conn->reply) {
@@ -417,7 +427,8 @@ struct RequestOutput {
             xHttpCtxSend(conn->ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
           }
         }
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         fail_request(*conn);
       }
     }
@@ -445,7 +456,7 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
   auto *impl = static_cast<ServerImpl *>(arg);
   if (!impl->m_server) return 1;
 
-  try {
+  XPP_TRY {
     auto parsed = make_request(ctx);
     if (parsed.is_err()) {
       xHttpCtxSetStatus(ctx, 400);
@@ -462,7 +473,8 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
     conn->upload = conn;
     xHttpCtxSetUser(ctx, conn.get());
     return 0;
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     return 1; // libx sends 500 and skips on_data/on_done.
   }
 }
@@ -471,7 +483,7 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
   auto &upload  = *static_cast<ReqState *>(arg);
   auto &request = upload.input;
   if (request.finished) return 0;
-  try {
+  XPP_TRY {
     auto sent = request.push(Bytes::copy(data, len));
     if (sent.is_ok()) return 0;
     auto &failure = sent.unwrap_err();
@@ -486,7 +498,8 @@ inline int srv_on_data_cb(const char *data, size_t len, void *arg) {
       }));
       return 0;
     }
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     return 1;
   }
   // An early reply can drop the reader. Consume the rest of this upload
@@ -557,10 +570,10 @@ struct Serve final : xpp::_::PromiseNode<Result<void>> {
   }
 
   Option<Result<void>> poll(const PromiseContext &cx) override {
-    if (server.lifetime->destroyed) throw TaskCancelled();
+    if (server.lifetime->destroyed) return cx.cancel();
     if (!server.m_server) {
       const auto rc = server.open();
-      if (rc == xErrno_Cancelled) throw TaskCancelled();
+      if (rc == xErrno_Cancelled) return cx.cancel();
       if (rc != xErrno_Ok) return fail("cannot create HTTP server on this loop");
       auto raw = std::move(listener).into_raw();
       if (!raw) return fail("serve requires an idle TCP listener on its owning loop");
@@ -605,7 +618,7 @@ struct WorkerConfig {
   PromiseResolver<void>        ready;
 };
 
-using RouterFactory = std::function<Router()>;
+using RouterFactory = Callback<Router()>;
 using FdReceiver    = net::_::AcceptQueue::Receiver;
 
 inline Error serve_error(const char *reason, Error::Kind kind = Error::Kind::Io) {
@@ -637,10 +650,10 @@ struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
 #endif
 
   Option<Result<void>> poll(const PromiseContext &cx) override {
-    if (server.lifetime->destroyed) throw TaskCancelled();
+    if (server.lifetime->destroyed) return cx.cancel();
     if (!server.m_server) {
       auto rc = server.open();
-      if (rc == xErrno_Cancelled) throw TaskCancelled();
+      if (rc == xErrno_Cancelled) return cx.cancel();
       if (rc != xErrno_Ok) return Result<void>(err, serve_error("cannot create HTTP worker"));
       if (config->tls &&
           xHttpServerSetTls(server.m_server, config->tls.unwrap().raw()) != xErrno_Ok)
@@ -723,7 +736,10 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
       return;
     }
     const auto &owner = xpp::_::LoopState::get(loop);
-    if (owner->stopping()) throw TaskCancelled();
+    if (owner->stopping()) {
+      cancelled = true;
+      return;
+    }
     raw = std::move(listener).into_raw();
     if (!raw) {
       failure = serve_error("serve requires an idle TCP listener on its owning loop");
@@ -748,27 +764,38 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
     factory = nullptr;
   }
 
+  void poll_listener(const PromiseContext &cx) {
+    if (!loop) bind();
+    if (raw && shutdown && shutdown->poll(cx)) {
+      stop();
+      shutdown.reset();
+    }
+    if (cx.failed()) return;
+    if (raw && !workers.empty()) launch();
+    if (raw && ready && ready->poll(cx)) ready.reset();
+    if (!raw || ready) return;
+    if (connections.arm(raw, cx) != xErrno_Ok)
+      failure = serve_error("cannot update HTTP listener");
+    else if (options.on_ready && !cx.failed()) {
+      auto notify = std::move(options.on_ready);
+      notify();
+    }
+  }
+
+  // Consume every failed poll so the remaining joins can make progress.
+  // Cancellation of a sibling must not replace the original error.
+  void record_failure(xpp::_::Failure error) {
+    if (!failure && !exception) exception = std::move(error);
+  }
+
   Option<Result<void>> poll(const PromiseContext &cx) override {
     if (loop && raw && !cx.require_loop(loop)) return none;
-    try {
-      if (!loop) bind();
-      if (raw && shutdown && shutdown->poll(cx)) {
-        stop();
-        shutdown.reset();
-      }
-      if (raw && !workers.empty()) launch();
-      if (raw && ready && ready->poll(cx)) ready.reset();
-      if (raw && !ready) {
-        if (connections.arm(raw, cx) != xErrno_Ok)
-          failure = serve_error("cannot update HTTP listener");
-        else if (options.on_ready) {
-          auto notify      = std::move(options.on_ready);
-          options.on_ready = nullptr;
-          notify();
-        }
-      }
-    } catch (...) {
-      exception = std::current_exception();
+    XPP_TRY {
+      poll_listener(cx);
+      if (cx.failed()) record_failure(cx.take_failure());
+    }
+    XPP_CATCH(...) {
+      record_failure(xpp::_::current_failure());
     }
     for (;;) {
       if (failure || exception) {
@@ -777,18 +804,23 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
       }
       if (jobs.empty()) break;
       if (!joined) joined = xpp::_::_extract_node(jobs.join_next());
-      try {
+      XPP_TRY {
         auto result = joined->poll(cx);
-        if (!result) return none;
-        auto status = std::move(result).unwrap().unwrap();
-        if (!failure && !exception && !status) failure = std::move(status).unwrap_err();
-      } catch (...) {
-        if (!failure && !exception) exception = std::current_exception();
+        if (cx.failed()) {
+          record_failure(cx.take_failure());
+        } else {
+          if (!result) return none;
+          auto status = std::move(result).unwrap().unwrap();
+          if (!failure && !exception && !status) failure = std::move(status).unwrap_err();
+        }
+      }
+      XPP_CATCH(...) {
+        record_failure(xpp::_::current_failure());
       }
       joined.reset();
     }
-    if (cancelled) throw TaskCancelled();
-    if (exception) std::rethrow_exception(exception);
+    if (cancelled) return cx.cancel();
+    if (exception) return cx.fail(std::move(exception));
     if (failure) return Result<void>(err, failure.take().unwrap());
     return Result<void>(ok);
   }
@@ -805,7 +837,7 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
   net::_::AcceptQueue                          connections;
   bool                                         cancelled = false;
   Option<Error>                                failure;
-  std::exception_ptr                           exception;
+  xpp::_::Failure                              exception;
 };
 
 // Start on the loop that polls the listener. On abort the enclosing
@@ -853,14 +885,14 @@ inline Promise<Result<void>> serve(net::TcpListener listener, Router app, Promis
 /// copy of the factory. Poll the service on the listener's loop. Resolving
 /// options.shutdown drains every worker, dropping the promise aborts them.
 inline Promise<Result<void>> serve(net::TcpListener listener, Vec<Executor> workers,
-                                   std::function<Router()> factory, ServeOptions options = {}) {
+                                   Callback<Router()> factory, ServeOptions options = {}) {
   return task::scope(
     _::ServeGroup{std::move(listener), std::move(workers), std::move(factory), std::move(options)});
 }
 
 /// Construct one router per worker of the runtime driving the listener.
 /// On a standalone loop the factory runs once on that loop.
-inline Promise<Result<void>> serve(net::TcpListener listener, std::function<Router()> factory,
+inline Promise<Result<void>> serve(net::TcpListener listener, Callback<Router()> factory,
                                    ServeOptions options = {}) {
   return task::scope(
     _::ServeGroup{std::move(listener), none, std::move(factory), std::move(options)});
@@ -1042,7 +1074,7 @@ public:
           Error(Error::Kind::Protocol,
                 String::from_utf8("HTTP/3 requires a valid TLS certificate and key").unwrap()));
     }
-    auto impl               = Own<_::ServerImpl>(new _::ServerImpl());
+    auto impl               = Own<_::ServerImpl>(xpp::_::new_object<_::ServerImpl>());
     impl->m_host            = m_host.unwrap();
     impl->m_port            = m_port;
     impl->m_idle_timeout_ms = m_idle_timeout_ms;

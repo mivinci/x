@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/path.h>
 #include <xpp/process/child.h>
 
@@ -174,7 +175,13 @@ private:
     auto state = Arc<_::ProcessState>::make(owner, method == Launch::Status);
     auto driver =
       xpp::_::submit(owner, xpp::_::make_pending<void, _::Driver>(nullptr, state), options);
-    if (driver.is_finished()) throw ExecutorClosed();
+    if (driver.is_finished()) {
+#if XPP_HAS_EXCEPTIONS
+      XPP_THROW(ExecutorClosed(), "xpp executor closed");
+#else
+      return err(_::process_error(xErrno_Cancelled));
+#endif
+    }
     auto rc = state->start(conf);
     if (rc != xErrno_Ok) return err(_::process_error(rc));
     return ok(Child(state, std::move(driver)));

@@ -27,6 +27,46 @@ static_assert(sizeof(xpp::Promise<Incomplete>) == sizeof(void *), "opaque promis
 static_assert(sizeof(xpp::Promise<xpp::Result<Incomplete, Incomplete>>) == sizeof(void *),
               "matching a Result must not instantiate its storage");
 
+TEST(PromiseResult, IntoResultWrapsValuesAndVoid) {
+  xpp::Result<int, xpp::AsyncError> value = xpp::resolve(42).into_result().await();
+  ASSERT_TRUE(value.is_ok());
+  EXPECT_EQ(value.unwrap(), 42);
+
+  xpp::Result<void, xpp::AsyncError> done = xpp::resolve().into_result().await();
+  EXPECT_TRUE(done.is_ok());
+}
+
+TEST(PromiseResult, IntoResultPreservesDomainErrorAsSuccessfulPayload) {
+  auto result = xpp::resolve(Number(xpp::err, 7)).into_result().await();
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.unwrap().is_err());
+  EXPECT_EQ(result.unwrap().unwrap_err(), 7);
+}
+
+TEST(PromiseResult, IntoResultReportsRuntimeRejections) {
+  using Error          = xpp::AsyncError;
+  const Error errors[] = {Error::Cancelled, Error::ExecutorClosed, Error::WorkPoolFull,
+                          Error::OutOfMemory, Error::SubmissionFailed};
+  for (auto error : errors) {
+    auto pending = xpp::async<int>();
+    pending.second.reject(error);
+    auto result = std::move(pending.first).into_result().await();
+    ASSERT_TRUE(result.is_err()) << "expected AsyncError " << static_cast<int>(error);
+    EXPECT_EQ(result.unwrap_err(), error);
+  }
+}
+
+TEST(PromiseResult, IntoResultRethrowsUserExceptionsWithTheirOriginalType) {
+  struct UserError {};
+  auto failed = xpp::resolve().then([] { throw UserError{}; }).into_result();
+  EXPECT_THROW(failed.await(), UserError);
+
+  auto pending = xpp::async<int>();
+  pending.second.reject(std::make_exception_ptr(std::range_error("user error")));
+  auto rejected = std::move(pending.first).into_result();
+  EXPECT_THROW(rejected.await(), std::range_error);
+}
+
 TEST(PromiseResult, ConsumesImmediatelyAndCallsOnlyWhenPolled) {
   int  calls  = 0;
   auto source = xpp::resolve(Number(xpp::ok, 21));

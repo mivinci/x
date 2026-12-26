@@ -2,7 +2,15 @@
 
 `xpp::io::Result<T>` is an alias for `xpp::Result<T, xpp::io::Error>`. A fallible asynchronous read returns `Promise<io::Result<size_t>>`. Check the result before using the count. When the destination has room, `Ok(0)` indicates EOF. A failed read returns `Err(error)`, including when an earlier read succeeded.
 
-Use `kind()` to decide what to do. Use `message()` for diagnostics and the raw accessors to inspect the original code. The error travels with the result, so it survives suspension and thread changes. A task cancelled by its runtime raises [`TaskCancelled`](../promise/error.md).
+Use `kind()` to decide what to do. Use `message()` for diagnostics and the raw accessors to inspect the original code. The error travels with the result, so it survives suspension and thread changes.
+
+## Runtime failures and contract violations
+
+Use [`.into_result()`](../promise/error.md#handle-a-runtime-failure) to handle runtime failures in either mode. For example, `reader.read(buf, len).into_result().await()` returns `xpp::Result<xpp::io::Result<size_t>, xpp::AsyncError>`. Check the outer result for cancellation (`xpp::AsyncError::Cancelled`), then the inner result for an I/O error or byte count.
+
+By default, xpp disables exception propagation and supports `-fno-exceptions`. Directly awaiting a rejected promise is fatal in this mode. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode) (`-DXPP_ENABLE_EXCEPTIONS=1`), a direct wait rethrows the failure, such as `xpp::TaskCancelled`.
+
+I/O contract violations are [fatal by default](../panic.md#fatal-error-handler), even with `.into_result()`. With xpp exceptions enabled, polling an occupied slot or reporting more bytes than requested throws `std::logic_error`. A blocking wait inside an ordinary task, callback or coroutine throws `xpp::BlockingAwaitError` in that mode.
 
 ## Handle a missing path
 
@@ -75,21 +83,22 @@ An `Error` stores one 32-bit code. `kind()` derives the category from it. `messa
 `from_errno` accepts positive codes below `0x40000000`. A zero, a negative return value such as `-1`, or a code outside that range produces `Other` with no raw error. `from_xerrno(xErrno_Ok)` also produces `Other`. Represent success with `Ok`. When adapting a system call, save `errno` immediately on failure.
 
 ```cpp
-#include <cassert>
 #include <cerrno>
 
 #include <xpp/io/error.h>
+#include <xpp/panic.h>
 
 int main() {
     using xpp::io::Error;
     using xpp::io::ErrorKind;
     auto system = Error::from_errno(ECONNREFUSED);
-    assert(system.kind() == ErrorKind::ConnectionRefused);
-    assert(system.raw_os_error() == ECONNREFUSED);
+    XPP_ASSERT(system.kind() == ErrorKind::ConnectionRefused &&
+               system.raw_os_error() == ECONNREFUSED, "expected the original OS error");
     auto dns = Error::from_xerrno(xErrno_DnsNotFound);
-    assert(dns.kind() == ErrorKind::HostNotFound);
-    assert(dns.raw_xerrno() == xErrno_DnsNotFound);
+    XPP_ASSERT(dns.kind() == ErrorKind::HostNotFound && dns.raw_xerrno() == xErrno_DnsNotFound,
+               "expected the original DNS error");
     auto data = Error::from_kind(ErrorKind::InvalidData);
-    assert(data.raw_os_error() == 0 && data.raw_xerrno() == xErrno_Ok);
+    XPP_ASSERT(data.raw_os_error() == 0 && data.raw_xerrno() == xErrno_Ok,
+               "a kind alone has no raw error code");
 }
 ```

@@ -15,12 +15,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/io/utils.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/vec.h>
 
@@ -45,7 +45,7 @@ struct RingBuf {
   Waiter      *writer = nullptr;
 
   explicit RingBuf(size_t size) {
-    if (!size) throw std::invalid_argument("pipe capacity must be positive");
+    if (!size) XPP_THROW_AS(std::invalid_argument, "pipe capacity must be positive");
     buf.resize(size, static_cast<uint8_t>(0));
   }
 
@@ -71,7 +71,8 @@ template <class Owner> struct PipeOperation : xpp::_::PromiseNode<Result<size_t>
   }
 
   Option<Result<size_t>> poll(const PromiseContext &cx) final {
-    if (slot && slot != this) throw std::logic_error("pipe already has a waiter in this direction");
+    if (slot && slot != this)
+      XPP_THROW_AS(std::logic_error, "pipe already has a waiter in this direction");
     auto result = transfer();
     if (result) {
       slot  = nullptr;

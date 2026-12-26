@@ -5,8 +5,8 @@
 ## Run a timer
 
 ```cpp
-#include <cassert>
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/timer.h>
 
 int main() {
@@ -19,7 +19,7 @@ int main() {
     });
     if (!timer) return 2;
     loop.run();
-    assert(ticks == 3);
+    XPP_ASSERT(ticks == 3, "loop should stop on the third tick");
 }
 ```
 
@@ -41,7 +41,7 @@ A task parked on a channel alone may outlive a default run. To wait for a partic
 ## Await a callback result
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/timer.h>
 
@@ -53,38 +53,39 @@ int main() {
     xpp::Timer timer(1, 0, [&] { pair.second.resolve(42); });
     if (!timer) return 2;
     int value = pair.first.await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "expected the timer callback's result");
 }
 ```
 
 On the main stack, a pending `.await()` drives the bound loop with `X_RUN_WAIT`. Inside `xpp::fiber`, it switches back to the current resumer and a later wake schedules the fiber on its owner. A thread without a bound loop can wait for a producer on another thread through a condition variable. See [Waiting for a promise](promise/await.md).
 
-Inside a callback, resolve a promise or schedule work and return. A synchronous `.await()` there throws `BlockingAwaitError`, even after rebinding the loop. Callbacks registered directly with libx must catch their exceptions. The C++ `Timer` and `PromiseWaker` wrappers report callback failures to the enclosing C++ run after batch cleanup. See [Error handling](promise/error.md).
+Inside a callback, resolve a promise or schedule work and return. A synchronous `.await()` there is fatal by default, even after rebinding the loop. Callbacks must handle errors before returning to libx. With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode), an invalid wait throws `BlockingAwaitError`, and the C++ `Timer` and `PromiseWaker` wrappers report callback exceptions to the enclosing C++ run after batch cleanup.
 
 ## Wake an idle loop from another thread
 
 ```cpp
-#include <atomic>
-#include <thread>
 #include <xpp/event.h>
+#include <xpp/runtime.h>
+#include <xpp/sync/cancellation_token.h>
 
 int main() {
     xpp::EventLoop loop;
     if (!loop) return 1;
     xpp::WaitScope scope(loop);
-    std::atomic<bool> done(false);
-    std::thread worker([&] {
-        done.store(true, std::memory_order_release);
+    xpp::Runtime worker(1);
+    xpp::sync::CancellationToken stop;
+    auto job = worker.spawn([stop, &loop] {
+        stop.cancel();
         loop.wake();
     });
-    while (!done.load(std::memory_order_acquire)) {
+    while (!stop.is_cancelled()) {
         loop.run(xpp::RunMode::Wait);
     }
-    worker.join();
+    job.join().await();
 }
 ```
 
-Publish the condition before calling `wake()`. The wake interrupts a current or future poll. It carries no data. For a callback on the owner thread, use `xEventLoopPost(loop.handle(), fn, arg)` or submit a callable to a captured [Executor](promise/executor.md).
+The worker signals the [cancellation token](channels/cancellation_token.md) before calling `wake()`. The token stores the stop request across polls. The wake interrupts a current or future poll. For a callback on the owner thread, use `xEventLoopPost(loop.handle(), fn, arg)` or submit a callable to a captured [Executor](promise/executor.md).
 
 ## Ownership and C interop
 

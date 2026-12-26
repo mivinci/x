@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
 
@@ -25,20 +26,19 @@ TEST(SelectTest, FirstReadyPrioritySkipsOrdinaryInputsAndRandomDraws) {
   inbox.first.try_send(7).unwrap();
   sync::CancellationToken stop;
   stop.cancel();
-  auto before = _::select_engine();
+  auto before = _::select_seed();
   auto result =
     XPP_SELECT((inbox.second.recv(), [](Option<int> message) { return message.unwrap(); }),
                (priority(stop.cancelled()), [] { return resolve(1); }),
                (priority(resolve()), [] { return 2; }));
   EXPECT_EQ(result.await(), 1);
-  EXPECT_TRUE(_::select_engine() == before);
+  EXPECT_EQ(_::select_seed(), before);
   EXPECT_EQ(inbox.second.try_recv().unwrap(), 7);
   EXPECT_EQ(race(resolve(1), resolve(2)).await(), 1);
 }
 
 TEST(SelectTest, OrdinaryInputsIncludeTheFirstAndSkipSleepingBranches) {
-  auto &engine = _::select_engine();
-  engine.seed(619);
+  _::select_seed() = 619;
   unsigned wins[3] = {};
   for (int i = 0; i < 3000; ++i) {
     auto blocked = async<int>();
@@ -58,14 +58,13 @@ TEST(SelectTest, OrdinaryInputsIncludeTheFirstAndSkipSleepingBranches) {
 }
 
 TEST(SelectTest, FirstReadyOrdinaryInputNeedsOnlyOneDraw) {
-  auto &engine = _::select_engine();
-  engine.seed(71);
-  auto expected = engine;
-  auto index    = std::uniform_int_distribution<size_t>(0, 2)(expected);
+  _::select_seed() = 71;
+  auto expected    = _::select_seed();
+  auto index       = _::select_index(expected, 3);
   auto chosen   = XPP_SELECT((resolve(), [] { return 0u; }), (resolve(), [] { return 1u; }),
                              (resolve(), [] { return 2u; }));
   EXPECT_EQ(chosen.await(), index);
-  EXPECT_TRUE(engine == expected);
+  EXPECT_EQ(_::select_seed(), expected);
 }
 
 TEST(SelectTest, ReleasesLosersBeforeTheOnlyHandlerStartsAndSuspends) {
@@ -126,8 +125,8 @@ TEST(SelectTest, MoveOnlyHandlerInputAndResultCanBeNested) {
   EXPECT_EQ(*selected.await(), 42);
   int  a = 2, b = 3;
   auto nested = XPP_SELECT((resolve(), [a, b] {
-    return XPP_SELECT((resolve<std::pair<int, int>>({a, b}),
-                       [](std::pair<int, int> p) { return p.first + p.second; }));
+    return XPP_SELECT((resolve<xpp::Pair<int, int>>({a, b}),
+                       [](xpp::Pair<int, int> p) { return p.first + p.second; }));
   }));
   EXPECT_EQ(nested.await(), 5);
   XPP_SELECT((resolve<int &>(a), [](int &i) { ++i; })).await();
@@ -172,7 +171,7 @@ struct Probe : _::PromiseNode<int> {
 TEST(SelectTest, SplitPassResumesOnAnotherThreadAndPreservesThePermutation) {
   Trace trace;
   auto  input = [&](int id) {
-    return std::make_pair(_::make_pending<int, Probe>(nullptr, trace, id), [](int v) { return v; });
+    return xpp::make_pair(_::make_pending<int, Probe>(nullptr, trace, id), [](int v) { return v; });
   };
   auto node = _::_extract_node(xpp::select(input(0), input(1), input(2), input(3)));
   auto part = [&](unsigned credits) {
@@ -200,10 +199,13 @@ TEST(SelectTest, CoroutineHandlerRetainsItsClosureAcrossSuspension) {
   EventLoop loop;
   WaitScope scope(loop);
   auto      operation = []() -> Promise<int> {
-    co_return co_await XPP_SELECT((resolve(3), [add = Own<int>(new int(4))](int v) -> Promise<int> {
+    // End the temporary closure's lifetime before suspension. GCC 12 can
+    // destroy an init-capture twice when constructed inside co_await.
+    auto choice = XPP_SELECT((resolve(3), [add = Own<int>(new int(4))](int v) -> Promise<int> {
       co_await after(1);
       co_return v + *add;
     }));
+    co_return co_await std::move(choice);
   };
   EXPECT_EQ(operation().await(), 7);
 }

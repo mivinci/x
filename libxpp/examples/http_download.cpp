@@ -22,6 +22,7 @@
 #include <xpp/fs/file.h>
 #include <xpp/http/client.h>
 #include <xpp/io/utils.h>
+#include <xpp/pair.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/rc.h>
@@ -34,7 +35,7 @@ struct Args : xpp::cli::Parser<Args> {
   uint64_t max_bytes  = UINT64_MAX;
   uint32_t timeout_ms = 30000;
 
-  xpp::Vec<std::pair<xpp::CString, xpp::PathBuf>> files;
+  xpp::Vec<xpp::Pair<xpp::CString, xpp::PathBuf>> files;
 
   static void cli(Command &cmd) {
     cmd.arg("max-bytes", &Args::max_bytes).short_name('m').help("Size limit per file in bytes");

@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 
@@ -72,7 +73,7 @@ protected:
   int                      connections = 0;
   xHttpCtx                *held        = nullptr;
 
-  std::pair<Promise<void>, PromiseResolver<void>> closed = xpp::async<void>();
+  xpp::Pair<Promise<void>, PromiseResolver<void>> closed = xpp::async<void>();
 
   void start(size_t streams = 2, size_t limit = 2, size_t connection_limit = 1,
              uint64_t timeout_ms = 15000) {

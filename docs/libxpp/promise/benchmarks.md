@@ -83,7 +83,7 @@ The probe armed a timer before starting four tasks. Each cell gives the median t
 
 On `68cb4e9`, 60 of 150 waits ended early, covering every sample in both yielding cases. On `5ba7ac5`, all 150 waits lasted at least 5,000,000 ns. A synchronous call can still occupy a worker until it returns, even past the [scheduler's batch target](internals.md#wait-steps-and-fairness).
 
-For a call you cannot split, such as `std::sort`, [`xpp::CpuPool`](executor.md#isolate-cpu-work) can free the runtime workers. A separate `5ba7ac5` probe repeated the longest uninterrupted case 30 times per mode. Moving the four jobs from `Runtime(4)` to `CpuPool(4, 16)` cut the timer wait from 102.37 to 6.31 ms. The last job finished at 102.44 ms on the runtime and 102.45 ms on the pool. The pool used **four additional compute threads** and had room for 16 queued jobs.
+For a call you cannot split, such as `std::sort`, [`xpp::WorkPool`](executor.md#isolate-synchronous-work) can free the runtime workers. A separate `5ba7ac5` probe repeated the longest uninterrupted case 30 times per mode. Moving the four jobs from `Runtime(4)` to a dedicated pool with **four additional workers** and 16 queue slots cut the timer wait from 102.37 to 6.31 ms. The last job finished at 102.44 ms on the runtime and 102.45 ms on the pool.
 
 ## Mixed load on the event loops
 

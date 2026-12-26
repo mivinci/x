@@ -13,11 +13,11 @@
 
 #include <cstddef>
 #include <new>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/panic.h>
+#include <xpp/tuple.h>
 
 namespace xpp {
 
@@ -61,18 +61,18 @@ template <class T, class Storage> struct PointerCast {
   using Type = typename std::conditional<std::is_const<Storage>::value, const T *, T *>::type;
 };
 
-template <class Tuple, size_t N> struct VisitByIndex {
+template <size_t N, class... Types> struct VisitByIndex {
   template <class Fn, class Storage> static void run(size_t i, Storage &storage, Fn &&fn) {
     if (i == N - 1) {
-      using T = typename std::tuple_element<N - 1, Tuple>::type;
+      using T = TupleAt<N - 1, Types...>;
       using P = typename PointerCast<T, Storage>::Type;
       fn(reinterpret_cast<P>(&storage));
       return;
     }
-    VisitByIndex<Tuple, N - 1>::run(i, storage, std::forward<Fn>(fn));
+    VisitByIndex<N - 1, Types...>::run(i, storage, std::forward<Fn>(fn));
   }
 };
-template <class Tuple> struct VisitByIndex<Tuple, 0> {
+template <class... Types> struct VisitByIndex<0, Types...> {
   template <class Fn, class Storage> static void run(size_t, Storage &, Fn &&) {}
 };
 
@@ -117,7 +117,10 @@ template <class Storage> struct MoveConstructVisitor {
 template <class... Types> class Enum {
   static constexpr size_t k_count = sizeof...(Types);
   static_assert(k_count >= 2, "Enum requires at least two types");
-  using Tuple = std::tuple<Types...>;
+  using Visit                           = _::VisitByIndex<k_count, Types...>;
+  template <size_t N> using Alternative = _::TupleAt<N, Types...>;
+  static constexpr bool k_nothrow_move =
+    _::TupleAll<std::is_nothrow_move_constructible<Types>::value...>::value;
 
 public:
   /** Construct from a value of one of the Types. */
@@ -144,7 +147,7 @@ public:
    */
   template <size_t N, class... Args> Enum(InPlaceIndex<N>, Args &&...args) : m_index(N) {
     static_assert(N < k_count, "InPlaceIndex out of range");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     new (&m_storage) T(std::forward<Args>(args)...);
   }
 
@@ -152,7 +155,7 @@ public:
     copy_from(o);
   }
 
-  Enum(Enum &&o) noexcept(std::is_nothrow_move_constructible<Tuple>::value) : m_index(o.m_index) {
+  Enum(Enum &&o) noexcept(k_nothrow_move) : m_index(o.m_index) {
     move_from(std::move(o));
   }
 
@@ -169,7 +172,7 @@ public:
     return *this;
   }
 
-  Enum &operator=(Enum &&o) noexcept(std::is_nothrow_move_constructible<Tuple>::value) {
+  Enum &operator=(Enum &&o) noexcept(k_nothrow_move) {
     if (this != &o) {
       destroy();
       // Preserve destroy()'s empty index until construction succeeds.
@@ -239,24 +242,24 @@ public:
    * contains duplicates (e.g. Enum<int, int>), where get<T>() is
    * unambiguous only for unique T.
    */
-  template <size_t N> typename std::tuple_element<N, Tuple>::type &get() & {
+  template <size_t N> Alternative<N> &get() & {
     static_assert(N < k_count, "index out of range");
     XPP_ASSERT(m_index == N, "get<N>() on Enum holding a different alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return *reinterpret_cast<T *>(&m_storage);
   }
 
-  template <size_t N> const typename std::tuple_element<N, Tuple>::type &get() const & {
+  template <size_t N> const Alternative<N> &get() const & {
     static_assert(N < k_count, "index out of range");
     XPP_ASSERT(m_index == N, "get<N>() on Enum holding a different alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return *reinterpret_cast<const T *>(&m_storage);
   }
 
-  template <size_t N> typename std::tuple_element<N, Tuple>::type &&get() && {
+  template <size_t N> Alternative<N> &&get() && {
     static_assert(N < k_count, "index out of range");
     XPP_ASSERT(m_index == N, "get<N>() on Enum holding a different alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return std::move(*reinterpret_cast<T *>(&m_storage));
   }
 
@@ -266,25 +269,24 @@ public:
    * Debug builds assert; release builds elide the check. Caller must
    * ensure is<N>().
    */
-  template <size_t N> typename std::tuple_element<N, Tuple>::type &get_unchecked() & noexcept {
+  template <size_t N> Alternative<N> &get_unchecked() & noexcept {
     static_assert(N < k_count, "index out of range");
     XPP_DEBUG_ASSERT(m_index == N, "internal: Enum must hold N-th alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return *reinterpret_cast<T *>(&m_storage);
   }
 
-  template <size_t N>
-  const typename std::tuple_element<N, Tuple>::type &get_unchecked() const & noexcept {
+  template <size_t N> const Alternative<N> &get_unchecked() const & noexcept {
     static_assert(N < k_count, "index out of range");
     XPP_DEBUG_ASSERT(m_index == N, "internal: Enum must hold N-th alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return *reinterpret_cast<const T *>(&m_storage);
   }
 
-  template <size_t N> typename std::tuple_element<N, Tuple>::type &&get_unchecked() && noexcept {
+  template <size_t N> Alternative<N> &&get_unchecked() && noexcept {
     static_assert(N < k_count, "index out of range");
     XPP_DEBUG_ASSERT(m_index == N, "internal: Enum must hold N-th alternative");
-    using T = typename std::tuple_element<N, Tuple>::type;
+    using T = Alternative<N>;
     return std::move(*reinterpret_cast<T *>(&m_storage));
   }
 
@@ -299,18 +301,16 @@ private:
   }
 
   void destroy() {
-    _::VisitByIndex<Tuple, k_count>::run(m_index, m_storage, _::DestroyVisitor{});
+    Visit::run(m_index, m_storage, _::DestroyVisitor{});
     m_index = k_count;
   }
 
   void copy_from(const Enum &o) {
-    _::VisitByIndex<Tuple, k_count>::run(o.m_index, o.m_storage,
-                                         _::CopyConstructVisitor<Storage>{&m_storage});
+    Visit::run(o.m_index, o.m_storage, _::CopyConstructVisitor<Storage>{&m_storage});
   }
 
   void move_from(Enum &&o) {
-    _::VisitByIndex<Tuple, k_count>::run(o.m_index, o.m_storage,
-                                         _::MoveConstructVisitor<Storage>{&m_storage});
+    Visit::run(o.m_index, o.m_storage, _::MoveConstructVisitor<Storage>{&m_storage});
   }
 
   using Storage = typename std::aligned_union<0, Types...>::type;
@@ -353,8 +353,8 @@ template <class... Types, class... F> struct EnumMatch<Enum<Types...>, F...> {
   static_assert(sizeof...(F) == MatchDistinct<typename std::decay<Types>::type...>::k_count,
                 "match requires one handler per distinct Enum alternative type");
 
-  using Handlers = std::tuple<F &...>;
-  using First    = typename std::tuple_element<0, Handlers>::type;
+  using Handlers = Tuple<F &...>;
+  using First    = TupleAt<0, F...>;
   using Result   = typename MatchHandler<First>::Result;
 
   template <size_t I, class E> static Result invoke(E &&value, const Handlers &handlers) {
@@ -363,7 +363,7 @@ template <class... Types, class... F> struct EnumMatch<Enum<Types...>, F...> {
     auto &arg     = value.template get_unchecked<I>();
     using T       = typename std::remove_reference<decltype(arg)>::type;
     using Ref     = typename std::conditional<std::is_lvalue_reference<E>::value, T &, T &&>::type;
-    auto &handler = std::get<MatchIndex<T, F...>::k_value>(handlers);
+    auto &handler = xpp::get<MatchIndex<T, F...>::k_value>(handlers);
     static_assert(std::is_same<Result, typename MatchHandler<decltype(handler)>::Result>::value,
                   "match handlers must have identical return types");
     return handler(std::forward<Ref>(arg));
@@ -397,7 +397,8 @@ template <class E, class... F>
 auto match(E &&value, F &&...handlers) ->
   typename _::EnumMatch<typename std::decay<E>::type, F...>::Result {
   using Match = _::EnumMatch<typename std::decay<E>::type, F...>;
-  return Match::run(std::forward<E>(value), std::tie(handlers...), InPlaceIndex<Match::k_last>{});
+  return Match::run(std::forward<E>(value), typename Match::Handlers(handlers...),
+                    InPlaceIndex<Match::k_last>{});
 }
 
 } // namespace xpp

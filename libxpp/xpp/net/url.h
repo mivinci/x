@@ -6,7 +6,7 @@
  * url.h - xpp::net::Url: RAII wrapper around xUrl.
  *
  * Url::parse() returns Result<Url, UrlParseError>. The destructor calls
- * xUrlFree. Accessors return std::string / uint16_t.
+ * xUrlFree. Each component is an owned, NUL-terminated copy of the original bytes.
  *
  * C++11-compatible. Header-only.
  */
@@ -14,13 +14,13 @@
 #ifndef XPP_NET_URL_H
 #define XPP_NET_URL_H
 
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <string>
 #include <utility>
 
 #include <xpp/c_string.h>
 #include <xpp/result.h>
+#include <xpp/span.h>
 #include <xpp/string.h>
 
 #include <x/base/error.h>
@@ -79,19 +79,24 @@ public:
     return Result<Url, UrlParseError>(xpp::ok, std::move(u));
   }
 
-  /** @brief Parse a URL from a std::string. */
-  static Result<Url, UrlParseError> parse(const std::string &raw) {
-    if (raw.find('\0') != std::string::npos)
-      return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
-    return parse(raw.c_str());
+  /** @brief Parse raw bytes, excluding the terminator. Reject any embedded NUL. */
+  static Result<Url, UrlParseError> parse(Span<const char> raw) {
+    if (raw.empty()) return err(UrlParseError::Empty);
+    if (!raw.data() || raw.size() == SIZE_MAX) return err(UrlParseError::InvalidFormat);
+    auto text = CString::from_bytes(raw.data(), raw.size());
+    if (!text) return err(UrlParseError::InvalidFormat);
+    return parse(text->c_str());
+  }
+
+  /** @brief Parse the entire UTF-8 view. The input need only live through this call. */
+  static Result<Url, UrlParseError> parse(Str raw) {
+    return parse(
+      Span<const char>(reinterpret_cast<const char *>(raw.as_bytes().data()), raw.len()));
   }
 
   /** @brief Parse a URL from an xpp::String. */
   static Result<Url, UrlParseError> parse(const String &raw) {
-    if (raw.empty()) return Result<Url, UrlParseError>(xpp::err, UrlParseError::Empty);
-    auto text = CString::from_string(raw);
-    if (!text) return Result<Url, UrlParseError>(xpp::err, UrlParseError::InvalidFormat);
-    return parse(text->c_str());
+    return parse(raw.as_str());
   }
 
   Url() = default;
@@ -117,32 +122,32 @@ public:
   /* ── Accessors ─────────────────────────────────────────────────── */
 
   /** @brief URL scheme (e.g. "https"). */
-  std::string scheme() const {
-    return str(m_url.scheme, m_url.scheme_len);
+  CString scheme() const {
+    return component(m_url.scheme, m_url.scheme_len);
   }
   /** @brief User info (e.g. "user:pass"). */
-  std::string userinfo() const {
-    return str(m_url.userinfo, m_url.userinfo_len);
+  CString userinfo() const {
+    return component(m_url.userinfo, m_url.userinfo_len);
   }
   /** @brief Hostname. */
-  std::string host() const {
-    return str(m_url.host, m_url.host_len);
+  CString host() const {
+    return component(m_url.host, m_url.host_len);
   }
   /** @brief Port as a string (e.g. "443"). */
-  std::string port() const {
-    return str(m_url.port, m_url.port_len);
+  CString port() const {
+    return component(m_url.port, m_url.port_len);
   }
   /** @brief URL path (e.g. "/api/v1"). */
-  std::string path() const {
-    return str(m_url.path, m_url.path_len);
+  CString path() const {
+    return component(m_url.path, m_url.path_len);
   }
   /** @brief Query string without '?' (e.g. "key=val"). */
-  std::string query() const {
-    return str(m_url.query, m_url.query_len);
+  CString query() const {
+    return component(m_url.query, m_url.query_len);
   }
   /** @brief Fragment without '#' (e.g. "section1"). */
-  std::string fragment() const {
-    return str(m_url.fragment, m_url.fragment_len);
+  CString fragment() const {
+    return component(m_url.fragment, m_url.fragment_len);
   }
 
   /** @brief Numeric port — explicit if present, else scheme default. */
@@ -150,17 +155,19 @@ public:
     return xUrlPort(&m_url);
   }
 
-  /** @brief Raw xUrl (for advanced use). */
-  const xUrl &raw() const {
+  /** @brief Borrow the native fields until this Url is moved, replaced or destroyed. */
+  const xUrl &raw() const & {
     return m_url;
   }
+  const xUrl &raw() const && = delete;
 
 private:
   xUrl m_url{};
 
-  static std::string str(const char *p, size_t len) {
-    if (!p || len == 0) return std::string();
-    return std::string(p, len);
+  static CString component(const char *data, size_t len) {
+    // xUrl splits a C string into unterminated slices. They are NUL-free
+    // but may contain bytes that are invalid UTF-8.
+    return CString::from_bytes(data, len).unwrap();
   }
 };
 

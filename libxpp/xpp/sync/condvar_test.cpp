@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
+#include <xpp/pair.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/vec.h>
@@ -275,7 +276,7 @@ TEST(CondvarTest, WaitsOwnTheConditionAndGuardsOwnOnlyTheMutex) {
     // The capture only observes the lifetime of the predicate.
     auto ready =
       store.condvar([capture](const Tracked &stock) noexcept { return stock.units > 0; });
-    return std::make_pair(store, xpp::_::_extract_node(ready.wait()));
+    return xpp::make_pair(store, xpp::_::_extract_node(ready.wait()));
   };
   {
     auto           pending = make_wait();

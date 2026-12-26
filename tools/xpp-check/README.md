@@ -130,7 +130,7 @@ ctest --test-dir build -L xpp-check --output-on-failure
   be captured by value or declared as a global constant. `Local::get()`
   returns a snapshot. The allowed `Option` operations are `is_some`,
   `is_none`, boolean conversion and `unwrap_or`.
-- **Selection.** Use `XPP_SELECT` or write the `std::make_pair(input, handler)`
+- **Selection.** Use `XPP_SELECT` or write the `xpp::make_pair(input, handler)`
   calls directly in `xpp::select`. The checker follows every input, including
   `xpp::priority` inputs, and checks each handler against the value it will
   receive. A stored pair or an indirect handler fails the check.

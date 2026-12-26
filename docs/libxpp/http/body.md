@@ -86,7 +86,7 @@ A [server handler](server.md#request-body) can consume `req.into_body()` as chun
 
 The [client](client.md#request-bodies) accepts channel bodies for uploads. Both client responses and server requests keep streaming semantics even when all bytes arrive in one chunk before the reader starts. In that case, `bytes()` can take the remaining chunk directly. Partial reads advance the same cursor. A recorded transfer error still makes `bytes()` fail.
 
-For a body created with `from_channel`, the reader skips empty chunks. The optional `on_drain` callback runs once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
+For a body created with `from_channel`, the reader skips empty chunks. The optional second argument, `on_drain`, is an [`xpp::http::Callback<void()>`](server.md#middleware). It runs on the reader's thread once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
 
 ## Streaming response bodies
 

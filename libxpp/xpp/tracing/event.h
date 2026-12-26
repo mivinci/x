@@ -14,9 +14,13 @@
 #include <new>
 #include <utility>
 
-#include <xpp/arc.h>
+#include <xpp/allocator.h>
+#include <xpp/compiler.h>
 #include <xpp/own.h>
+#include <xpp/panic.h>
+#include <xpp/span.h>
 #include <xpp/tracing/field.h>
+#include <xpp/vec.h>
 
 namespace xpp {
 namespace tracing {
@@ -90,6 +94,21 @@ struct SpanData {
 };
 
 namespace _ {
+
+// Preserve bad_alloc for throwing callers. Without exceptions the caller
+// can skip the affected trace without publishing a partial snapshot.
+inline bool check_allocation(bool success) {
+#if XPP_HAS_EXCEPTIONS
+  if (!success) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+#endif
+  return success;
+}
+
+inline bool try_copy_text(Vec<uint8_t> &stored, Text text) {
+  stored.clear();
+  const xpp::Span<const uint8_t> bytes(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+  return stored.try_extend_from_slice(bytes).is_ok();
+}
 
 inline void validate(Fields fields) {
   XPP_ASSERT(fields.data() || fields.empty(), "tracing fields: null data with nonzero length");
@@ -177,8 +196,11 @@ public:
   const Event &event() const noexcept {
     return m_event;
   }
+  bool valid() const noexcept {
+    return m_bytes == 0 || m_data;
+  }
   size_t size_bytes() const noexcept {
-    return m_bytes;
+    return m_data ? m_bytes : 0;
   }
 
 private:
@@ -191,7 +213,12 @@ private:
       m_bytes = add_size(m_bytes, text_size(event.metadata().target));
       if (event.metadata().file) m_bytes = add_size(m_bytes, original_file.size() + 1);
     }
-    allocate();
+    if (!allocate()) {
+      // Keep the requested size to distinguish failure from an empty snapshot.
+      m_event = empty_event();
+      m_count = 0;
+      return;
+    }
     size_t offset = m_count * sizeof(Field);
     Field *array  = fields_mut();
     for (size_t i = 0; i < m_count; ++i)
@@ -225,13 +252,14 @@ private:
     return result;
   }
 
-  void allocate() {
-    if (!m_bytes) return;
+  bool allocate() {
+    if (!m_bytes) return true;
     const GlobalAllocator allocator;
     auto                  allocation = allocator.allocate(Layout::array(m_bytes, alignof(Field)));
-    if (allocation.is_err()) throw std::bad_alloc();
+    if (!check_allocation(allocation.is_ok())) return false;
     m_data =
       Own<unsigned char>(static_cast<unsigned char *>(allocation.unwrap().data()), allocator);
+    return true;
   }
 
   Field *fields_mut() {
@@ -268,6 +296,10 @@ public:
   OwnedFields(const OwnedFields &)                = delete;
   OwnedFields &operator=(const OwnedFields &)     = delete;
 
+  /// A failed allocation without exceptions leaves an empty view.
+  bool valid() const noexcept {
+    return m_store.valid();
+  }
   Fields view() const noexcept {
     return m_store.fields();
   }
@@ -290,6 +322,10 @@ public:
   OwnedEvent(const OwnedEvent &)                = delete;
   OwnedEvent &operator=(const OwnedEvent &)     = delete;
 
+  /// A failed allocation without exceptions leaves an empty event.
+  bool valid() const noexcept {
+    return m_store.valid();
+  }
   const Event &event() const noexcept {
     return m_store.event();
   }

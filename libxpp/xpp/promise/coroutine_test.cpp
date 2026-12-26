@@ -20,6 +20,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/runtime.h>
+#include <xpp/tuple.h>
 
 #include <x/base/event.h>
 
@@ -87,7 +88,7 @@ static Promise<int> outer_coro() {
 
 static Promise<int> await_all() {
   auto t = co_await all(resolve(10), resolve(std::string("hi")));
-  co_return std::get<0>(t) + static_cast<int>(std::get<1>(t).size());
+  co_return xpp::get<0>(t) + static_cast<int>(xpp::get<1>(t).size());
 }
 
 static Promise<int> await_race() {

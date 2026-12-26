@@ -10,6 +10,7 @@
 #include <atomic>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/promise/context.h>
 
 namespace xpp {
@@ -26,7 +27,7 @@ struct WaitRelay {
 
   static PromiseWaker make_waker() {
     auto state      = Arc<WakeState>::make();
-    state->wake_arg = new Signal();
+    state->wake_arg = new_object<Signal>();
     state->wake_cb  = [](void *arg) {
       auto *signal = static_cast<Signal *>(arg);
       signal->notified.store(true, std::memory_order_release);

@@ -11,9 +11,10 @@
 
 #include <atomic>
 #include <cstddef>
-#include <random>
+#include <cstdint>
 #include <utility>
 
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 
 #include <x/base/time.h>
@@ -64,20 +65,34 @@ template <class P> struct SelectInput {
 };
 
 template <class T, class F>
-SelectInput<typename SelectHandler<T, F>::Next> select_input(std::pair<Promise<T>, F> item) {
+SelectInput<typename SelectHandler<T, F>::Next> select_input(Pair<Promise<T>, F> item) {
   return {item.first.then(SelectHandler<T, F>{std::move(item.second)}), false};
 }
 
 template <class T, class F>
-SelectInput<typename SelectHandler<T, F>::Next> select_input(std::pair<PriorityInput<T>, F> item) {
+SelectInput<typename SelectHandler<T, F>::Next> select_input(Pair<PriorityInput<T>, F> item) {
   return {item.first.input.then(SelectHandler<T, F>{std::move(item.second)}), true};
 }
 
-inline std::minstd_rand &select_engine() {
-  static std::atomic<unsigned>         sequence{0};
-  static thread_local std::minstd_rand engine(static_cast<unsigned>(xMonoNs()) +
-                                              sequence.fetch_add(1, std::memory_order_relaxed));
-  return engine;
+inline uint64_t &select_seed() {
+  static std::atomic<uint64_t> sequence{0};
+  static thread_local uint64_t seed = xMonoNs() + sequence.fetch_add(1, std::memory_order_relaxed);
+  return seed;
+}
+
+// SplitMix64 for branch ordering. Discard the short initial range so that
+// every index has exactly the same number of possible draws.
+inline size_t select_index(uint64_t &seed, size_t count) {
+  const uint64_t threshold = (uint64_t{0} - count) % count;
+  uint64_t       draw;
+  do {
+    seed += UINT64_C(0x9e3779b97f4a7c15);
+    draw = seed;
+    draw = (draw ^ (draw >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    draw = (draw ^ (draw >> 27)) * UINT64_C(0x94d049bb133111eb);
+    draw ^= draw >> 31;
+  } while (draw < threshold);
+  return static_cast<size_t>(draw % count);
 }
 
 template <class P, size_t N> class SelectNode final : public RacePromiseNode<Selected<P>, N> {
@@ -101,7 +116,7 @@ public:
       // Incremental Fisher-Yates. A budget yield resumes the same pass.
       // Once all inputs have slept, later wakes reuse the permutation.
       if (i < m_ordered || i + 1 == N) return;
-      size_t pick = std::uniform_int_distribution<size_t>(i, N - 1)(select_engine());
+      size_t pick = i + select_index(select_seed(), N - i);
       if (pick != i) std::swap(this->m_children[i], this->m_children[pick]);
       ++m_ordered;
     });
@@ -153,7 +168,7 @@ auto select(First first,
 #define XPP_SELECT_DETAIL_NEXT(...) \
   XPP_SELECT_DETAIL_NEXT_(__VA_ARGS__, XPP_SELECT_DETAIL_END, unused)
 #define XPP_SELECT_DETAIL_PAIR(pair, next, ...) \
-  ::std::make_pair pair XPP_SELECT_DETAIL_NEXT(XPP_SELECT_DETAIL_PAREN next)(next, __VA_ARGS__)
+  ::xpp::make_pair pair XPP_SELECT_DETAIL_NEXT(XPP_SELECT_DETAIL_PAREN next)(next, __VA_ARGS__)
 #define XPP_SELECT_DETAIL_EXPAND1(...) __VA_ARGS__
 #define XPP_SELECT_DETAIL_EXPAND3(...) \
   XPP_SELECT_DETAIL_EXPAND1(XPP_SELECT_DETAIL_EXPAND1(XPP_SELECT_DETAIL_EXPAND1(__VA_ARGS__)))

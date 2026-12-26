@@ -181,6 +181,8 @@ Iterators are raw pointers — compatible with C++11 range-for and STL algorithm
 
 ## Usage Examples
 
+Include `<xpp/vec.h>` for `Vec` and `<xpp/panic.h>` for `XPP_ASSERT`.
+
 ### Basic push / pop
 
 ```cpp
@@ -204,10 +206,10 @@ auto x = v.pop();                // Option<int>: Some(99)
 
 ```cpp
 xpp::Vec<int> empty;
-assert(empty.pop().is_none());   // None, not UB
-assert(empty.first().is_none()); // None, not UB
-assert(empty.last().is_none());  // None, not UB
-assert(empty.get(0).is_none());  // None, not UB
+XPP_ASSERT(empty.pop().is_none(), "an empty vector has nothing to pop");
+XPP_ASSERT(empty.first().is_none(), "an empty vector has no first element");
+XPP_ASSERT(empty.last().is_none(), "an empty vector has no last element");
+XPP_ASSERT(empty.get(0).is_none(), "index 0 should be out of bounds");
 ```
 
 ### Explicit error handling
@@ -334,9 +336,9 @@ CountingAlloc ca{&counts};
     xpp::Vec<int, CountingAlloc> v(ca);
     v.push(1);
     v.push(2);
-    assert(counts.allocs == 1);
+    XPP_ASSERT(counts.allocs == 1, "both pushes should share one allocation");
 }
-assert(counts.frees == counts.allocs);
+XPP_ASSERT(counts.frees == counts.allocs, "allocation and free counts should match");
 ```
 
 ## Comparison
@@ -393,7 +395,7 @@ Growth and nonempty `try_shrink_to_fit()` share `reallocate()`. Shrinking an emp
 2. Copy trivial elements with `memcpy`. For other types, construct each destination element with `std::move_if_noexcept`. This selects a copy when moving could throw and copying is available.
 3. Once all elements are constructed, destroy the old elements and release the old buffer.
 
-If relocation throws, `Vec` destroys the constructed destination elements and releases the new buffer. The original buffer, length and capacity survive. Copying preserves the original values. If a move-only element throws during a move, some original values may be moved from. If construction of a new element throws after relocation, the new capacity and any elements already appended by `resize` can remain.
+Use nonthrowing element operations with `-fno-exceptions`. When the compiler supports exceptions and relocation throws, `Vec` destroys the constructed destination elements and releases the new buffer. The original buffer, length and capacity survive. Copying preserves the original values. If a move-only element throws during a move, some original values may be moved from. If construction of a new element throws after relocation, the new capacity and any elements already appended by `resize` can remain.
 
 `v.push(v[0])` and `v.resize(n, v[0])` remember the source index across growth. `v.push(std::move(v[0]))` moves from the relocated element. Reallocation invalidates previously borrowed references and iterators.
 

@@ -114,23 +114,23 @@ A full specialization of `Option<Rc<T>>` at `sizeof(T*)` via the niche (nullptr 
 
 ## Usage Examples
 
-These snippets use `<xpp/rc.h>`, `<xpp/weak.h>`, `<xpp/string.h>`, `<xpp/vec.h>`,
-`<cassert>` and `<utility>`. Types from `xpp` are qualified explicitly with
+These snippets use `<utility>`, `<xpp/option.h>`, `<xpp/panic.h>`, `<xpp/rc.h>`,
+`<xpp/string.h>`, `<xpp/vec.h>` and `<xpp/weak.h>`. Types from `xpp` are qualified explicitly with
 `xpp::`.
 
 ### Basic lifecycle
 
 ```cpp
 auto r1 = xpp::Rc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
-assert(r1.strong_count() == 1);
+XPP_ASSERT(r1.strong_count() == 1, "a new Rc should have one owner");
 
 {
     auto r2 = r1;                    // copy — strong += 1
-    assert(r1.strong_count() == 2);
-    assert(*r2 == "hello");
+    XPP_ASSERT(r1.strong_count() == 2, "copying an Rc should add an owner");
+    XPP_ASSERT(*r2 == "hello", "the copy should read the same string");
 }                                    // r2 dropped — strong -= 1
 
-assert(r1.strong_count() == 1);
+XPP_ASSERT(r1.strong_count() == 1, "r1 should be the sole owner again");
 ```
 
 ### Covariant upcast
@@ -148,10 +148,10 @@ xpp::Rc<Base>    base    = derived;               // implicit covariant copy
 
 ```cpp
 xpp::Option<xpp::Rc<int>> opt = xpp::Rc<int>::make(42);  // Some
-assert(opt.is_some());
+XPP_ASSERT(opt.is_some(), "expected an Rc in the option");
 
 xpp::Rc<int> taken = std::move(opt).unwrap();            // Move out
-assert(opt.is_none());                            // Niche preserved
+XPP_ASSERT(opt.is_none(), "moving out the Rc should leave None");
 
 static_assert(sizeof(xpp::Option<xpp::Rc<int>>) == sizeof(int*), "niche check");
 ```
@@ -172,7 +172,7 @@ child->parent = xpp::Rc<Node>::downgrade(root);   // weak += 1, strong unchanged
 
 // Walk up:
 if (auto p = child->parent.upgrade()) {
-    assert(p.as_deref()->children.size() == 1);
+    XPP_ASSERT(p.as_deref()->children.size() == 1, "the parent should have one child");
 }
 
 // When root goes out of scope:

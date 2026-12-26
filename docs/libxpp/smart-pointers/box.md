@@ -119,12 +119,26 @@ auto doubled = std::move(maybe_box)
 
 ### Custom allocator
 
+`Box<void>` passes a sentinel layout to its allocator. A fixed-size buffer can supply the original layout when it releases the storage.
+
 ```cpp
-struct FreeAlloc {
-    void deallocate(void* p, xpp::Layout) const noexcept { std::free(p); }
+#include <xpp/allocator.h>
+#include <xpp/box.h>
+
+struct PageAlloc {
+    static xpp::Layout layout() { return xpp::Layout::array(4096, 1); }
+
+    void deallocate(void *ptr, xpp::Layout) const noexcept {
+        xpp::GlobalAllocator{}.deallocate(ptr, layout());
+    }
 };
-auto box = xpp::Box<void, FreeAlloc>::try_from_raw(std::malloc(4096), FreeAlloc{});
-// sizeof(Box<void, FreeAlloc>) == sizeof(void*)  (FreeAlloc is empty → EBO)
+
+int main() {
+    auto page = xpp::GlobalAllocator{}.allocate(PageAlloc::layout());
+    if (!page) return 1;
+    auto box = xpp::Box<void, PageAlloc>::from_raw(page->data(), PageAlloc{});
+    static_assert(sizeof(box) == sizeof(void *), "empty allocator");
+}
 ```
 
 ## Compile-Time Size Guarantees

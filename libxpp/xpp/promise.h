@@ -17,6 +17,7 @@
 #include <xpp/promise/adapter.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/core.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/operation.h>
 #include <xpp/promise/utils.h>
 

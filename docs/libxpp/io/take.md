@@ -12,11 +12,10 @@ bytes returned. An error or early EOF leaves the remaining count intact.
 **A limit is an upper bound.** For a fixed-length body, check both the
 collection result and `remaining()` to detect truncation.
 
-`Take` is move-only and poll-driven in C++11 and C++20. Use `.await()` at a
+`Take` is move-only and poll-driven in C++11 and C++20. Use [`.await()`](../promise/await.md) at a
 synchronous entry point or in an independent `xpp::fiber`. Return or chain
 the promise in an ordinary `spawn` task or `.then()` callback. Use `co_await`
-in a C++20 coroutine. Calling `.await()` in those tasks, callbacks or
-coroutines throws `xpp::BlockingAwaitError`.
+in a C++20 coroutine.
 
 ## Example — `.await()`
 
@@ -95,8 +94,8 @@ destruction of `Take`. Keep the destination alive and writable until
 completion or until you drop the promise. Helpers such as `read_all(limit)`
 also borrow the wrapper, so keep it alive and unmoved for the whole transfer.
 
-Polling a second nonempty read while one is pending throws `std::logic_error`.
-The same exception signals an inner count larger than the capped request.
+Polling a second nonempty read while one is pending or reporting more bytes
+than the capped request is a [contract violation](error.md#runtime-failures-and-contract-violations).
 Completion, cancellation or dropping the pending promise releases the slot.
 Cancelling a pending read preserves the unused limit. Cancelling a helper
 leaves earlier successful reads consumed.

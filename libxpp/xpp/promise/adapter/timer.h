@@ -16,12 +16,12 @@
 #define XPP_PROMISE_ADAPTER_TIMER_H
 
 #include <cstdint>
-#include <exception>
-#include <stdexcept>
+#include <new>
 #include <utility>
 
 #include <xpp/own.h>
-#include <xpp/promise/adapter.h>
+#include <xpp/promise/adapter/core.h>
+#include <xpp/promise/error.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>
@@ -33,13 +33,16 @@ namespace xpp {
 class TimerAdapter {
 public:
   TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms) {
-    Own<Resolver> pending(new Resolver(std::move(resolver)));
+    Own<Resolver> pending(new (std::nothrow) Resolver(std::move(resolver)));
+    if (!pending) {
+      resolver.reject(AsyncError::OutOfMemory);
+      return;
+    }
     auto          result = _::start_managed_timer(&fire, std::move(pending), &cancel, ms, 0);
     if (result.is_ok())
       m_handle = result.unwrap();
     else
-      result.unwrap_err()->reject(
-        std::make_exception_ptr(std::runtime_error("xTimerStart failed")));
+      result.unwrap_err()->reject(_::submission_failure("xTimerStart failed"));
   }
 
   ~TimerAdapter() {
@@ -59,7 +62,7 @@ private:
   }
   static void cancel(void *arg) {
     Own<Resolver> resolver(static_cast<Resolver *>(arg));
-    if (resolver->is_pending()) resolver->reject(std::make_exception_ptr(TaskCancelled()));
+    if (resolver->is_pending()) resolver->reject(AsyncError::Cancelled);
   }
 
   xTimer m_handle = nullptr;

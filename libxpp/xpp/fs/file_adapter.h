@@ -10,7 +10,6 @@
 #define XPP_FS_FILE_ADAPTER_H
 
 #include <cstdint>
-#include <exception>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -18,6 +17,7 @@
 #include <xpp/io/error.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
+#include <xpp/promise/error.h>
 #include <xpp/vec.h>
 
 #include <x/fs/fs.h>
@@ -174,7 +174,7 @@ private:
 
   static void cancel(xFsReq *req) {
     auto state = static_cast<Request *>(req)->pending.take();
-    state->resolver.reject(std::make_exception_ptr(TaskCancelled()));
+    state->resolver.reject(AsyncError::Cancelled);
   }
 
   Arc<Request> m_req;

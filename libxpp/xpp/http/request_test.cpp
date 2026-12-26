@@ -52,22 +52,24 @@ TEST(HttpRequestTest, InvalidTextReturnsAnErrorAndAReplacementUrlCanRecover) {
   EXPECT_EQ(builder.url("/\xff").body().unwrap_err().kind(), Error::Kind::InvalidUrl);
   auto url = String::from_utf8("/a\0b", 4).unwrap();
   EXPECT_EQ(builder.url(url).body().unwrap_err().kind(), Error::Kind::InvalidUrl);
+  EXPECT_EQ(builder.url(url.as_str()).body().unwrap_err().kind(), Error::Kind::InvalidUrl);
   EXPECT_EQ(builder.url("/ok").body().unwrap().url(), "/ok");
   EXPECT_EQ(Request::builder().header("X", "\xff").body().unwrap_err().kind(),
             Error::Kind::Protocol);
   EXPECT_EQ(Request::builder().bearer_auth(url).body().unwrap_err().kind(), Error::Kind::Protocol);
 }
 
-#if __cpp_lib_string_view
-TEST(HttpRequestTest, BuilderSetsUrlStringView) {
-  auto r =
-    Request::builder().url(std::string_view("https://example.com/extra", 19)).body().unwrap();
-  EXPECT_EQ(r.url(), String::from_utf8("https://example.com").unwrap());
-  auto invalid = Request::builder().url(std::string_view("/a\0b", 4)).body();
-  ASSERT_TRUE(invalid.is_err());
-  EXPECT_EQ(invalid.unwrap_err().kind(), Error::Kind::InvalidUrl);
+TEST(HttpRequestTest, BuilderCopiesUrlSliceBeforeItsOwnerIsDropped) {
+  auto builder = Request::builder();
+  {
+    auto backing = String::from_utf8("https://example.com/extra");
+    ASSERT_TRUE(backing.is_ok());
+    builder.url(backing->as_str().substr(0, 19));
+  }
+  auto request = builder.body();
+  ASSERT_TRUE(request.is_ok());
+  EXPECT_EQ(request->url(), "https://example.com");
 }
-#endif
 
 TEST(HttpRequestTest, BuilderSetsHeader) {
   auto r = Request::builder()

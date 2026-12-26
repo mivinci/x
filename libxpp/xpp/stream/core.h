@@ -8,10 +8,10 @@
 #define XPP_STREAM_CORE_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/stream/consume.h>
 #include <xpp/stream/source.h>
 #include <xpp/stream/transform.h>
@@ -41,7 +41,7 @@ public:
   /// Pull on first poll. Only one request may be pending at a time.
   /// Dropping it cancels the wait. None denotes permanent end of stream.
   Promise<Option<T>> next() {
-    if (!m_cursor) throw std::logic_error("next() on a moved stream");
+    if (!m_cursor) XPP_THROW_AS(std::logic_error, "next() on a moved stream");
     auto *node = _::promise::allocate<_::StreamNext<T>>(nullptr, m_cursor);
     return Promise<Option<T>>(_::OwnPromiseNode<Option<T>>(node));
   }
@@ -97,7 +97,7 @@ public:
    * const T& may borrow the item for the lifetime of its returned promise.
    */
   template <class F> auto for_each_concurrent(size_t limit, F &&fn) && -> _::StoredResult<F, T> {
-    if (!limit) throw std::invalid_argument("stream concurrency limit must be positive");
+    if (!limit) XPP_THROW_AS(std::invalid_argument, "stream concurrency limit must be positive");
     using Node   = _::StreamForEach<T, typename std::decay<F>::type>;
     using Output = typename Node::Output;
     auto *node =

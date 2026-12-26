@@ -68,8 +68,9 @@ Use `.http3_only()` to require HTTPS and HTTP/3 on every hop, even when a TCP co
 
 ```cpp
 auto client = xpp::http::Client::builder().http3().timeout(5000).build().unwrap();
-auto request = xpp::http::Request::builder().url(url).http3_only().body().unwrap();
-auto result = client.send(std::move(request)).await();
+auto request = xpp::http::Request::builder().url(url).http3_only().body();
+if (!request) return 1;
+auto result = client.send(std::move(request).unwrap()).await();
 if (!result) return 1;
 auto response = std::move(result).unwrap();
 if (response.version() != xpp::http::Version::H3) return 1;
@@ -97,9 +98,9 @@ Check `response.status_code()` on success. Connection errors and failures while 
 
 ## Making requests
 
-`get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<xpp::http::Result<xpp::http::Response>>`. The URL can be a C string, `xpp::String` or `std::string_view` when available. The next examples take a URL pointing at a POST endpoint that echoes the request body.
+`get`, `post`, `put`, `del`, `patch` and `head` all return `xpp::Promise<xpp::http::Result<xpp::http::Response>>`. They accept the same URLs as `RequestBuilder::url`. Pass a UTF-8 C string, `xpp::String` or `xpp::Str`. The builder copies a borrowed URL during the call. The next examples take a URL pointing at a POST endpoint that echoes the request body.
 
-Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `xpp::http::Result<xpp::http::Request>`. Invalid UTF-8 in a URL or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same checks apply to defaults passed to `ClientBuilder::header` when building the client.
+Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `xpp::http::Result<xpp::http::Request>`. A null URL, invalid UTF-8 or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same header checks apply to defaults passed to `ClientBuilder::header` when building the client.
 
 ```cpp
 auto request = xpp::http::Request::builder()
@@ -107,8 +108,9 @@ auto request = xpp::http::Request::builder()
     .url(url)
     .header("Content-Type", "application/json")
     .header("Accept", "application/json")
-    .body(R"({"k":"v"})").unwrap();
-auto pending = client.send(std::move(request));
+    .body(R"({"k":"v"})");
+if (!request) return 1;
+auto pending = client.send(std::move(request).unwrap());
 ```
 
 The request is already submitted. Choose one of the following functions to transform its response. Both return the HTTP status or the original error.
@@ -159,7 +161,9 @@ For an end-to-end [timeout](../promise/timers.md#apply-a-timeout), include body 
 
 ## Request bodies
 
-`post(url, body)`, `put(url, body)`, `patch(url, body)` and `RequestBuilder::body` accept a C string, `xpp::String`, `xpp::Bytes`, `xpp::Vec<uint8_t>` or `xpp::http::Body`. For example, these calls submit the same three bytes.
+`post(url, body)`, `put(url, body)`, `patch(url, body)` and `RequestBuilder::body` accept a non-null C string, `xpp::String`, `xpp::Bytes`, `xpp::Vec<uint8_t>` or `xpp::http::Body`. Use `body()` for an empty request body. `RequestBuilder::body(nullptr)` fails an [assertion](../panic.md#xpp_assert) in both modes.
+
+These calls submit the same three bytes.
 
 ```cpp
 auto a = client.post(url, "abc");
@@ -181,7 +185,7 @@ This example uses a synchronous entry point. In a task, return the promise chain
 
 The server can start a successful response while the upload is still open. Keep driving the producer during the response. If you finish producing after seeing the response status, close the sender before waiting for the response body to reach EOF. Otherwise each side can wait for the other to finish.
 
-The client reads ahead into one 8 KiB buffer on its event loop. If the producer has no data ready, only that upload pauses. A transfer timeout includes time spent waiting for input. Dropping the pending upload promise cancels the request on the owner loop. Completion, cancellation and client destruction release the receiver, waking any blocked producers. If the loop itself shuts down, a pending request raises `xpp::TaskCancelled`.
+The client reads ahead into one 8 KiB buffer on its event loop. If the producer has no data ready, only that upload pauses. A transfer timeout includes time spent waiting for input. Dropping the pending upload promise cancels the request on the owner loop. Completion, cancellation and client destruction release the receiver, waking any blocked producers. If the loop shuts down while the request is pending, [`.into_result()`](./#error-handling) reports `xpp::AsyncError::Cancelled`.
 
 Let the client choose HTTP/1.1 chunked framing or HTTP/2 and HTTP/3 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source also produces a body error.
 

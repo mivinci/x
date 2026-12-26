@@ -18,16 +18,41 @@
 #ifndef XPP_PANIC_H
 #define XPP_PANIC_H
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include <xpp/compiler.h>
+
+#if XPP_HAS_EXCEPTIONS
+// XPP_THROW_AS instantiates the standard error types only in this mode.
+#include <exception>
+#include <stdexcept>
+#endif
 
 #include <x/base/log.h>
 
 namespace xpp {
+
+/// A terminal handler for unchecked xpp errors. The message is borrowed
+/// for this call. A handler can run on any thread and must not return.
+using ThrowHandler = void (*)(const char *message, const char *file, int line);
+
 namespace _ {
+
+inline std::atomic<ThrowHandler> &throw_handler() noexcept {
+  static std::atomic<ThrowHandler> handler{nullptr};
+  return handler;
+}
+
+inline void notify_throw(const char *message, const char *file, int line) noexcept {
+  if (auto handler = throw_handler().load(std::memory_order_acquire)) {
+    handler(message, file, line);
+    std::abort();
+  }
+}
 
 /**
  * @brief Dispatch a panic message and terminate the process.
@@ -51,6 +76,7 @@ do_panic(const char *file, int line, const char *condition, const char *fmt, ...
   va_start(ap, fmt);
   std::vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
+  notify_throw(message, file, line);
   if (condition)
     xLog(true, "panic at %s:%d: assertion failed: %s — %s", file, line, condition, message);
   else
@@ -58,8 +84,36 @@ do_panic(const char *file, int line, const char *condition, const char *fmt, ...
   std::abort();
 }
 
+XPP_NORETURN inline void unhandled_error(const char *message, const char *file, int line) {
+  do_panic(file, line, nullptr, "%s", message);
+}
+
+#if XPP_HAS_EXCEPTIONS
+template <class Error>
+XPP_NORETURN inline void throw_error(Error &&error, const char *file, int line) {
+  notify_throw(error.what(), file, line);
+  throw std::forward<Error>(error);
+}
+#endif
+
 } // namespace _
+
+/// Replace the process-wide handler and return the previous one. Passing
+/// nullptr restores typed throws when enabled and a panic otherwise.
+inline ThrowHandler set_throw_handler(ThrowHandler handler) noexcept {
+  return _::throw_handler().exchange(handler, std::memory_order_acq_rel);
+}
+
 } // namespace xpp
+
+// Keep exception constructors and their allocations out of the default
+// build, including on the terminal error path.
+#if XPP_HAS_EXCEPTIONS
+#define XPP_THROW(error, message) ::xpp::_::throw_error((error), __FILE__, __LINE__)
+#else
+#define XPP_THROW(error, message) ::xpp::_::unhandled_error((message), __FILE__, __LINE__)
+#endif
+#define XPP_THROW_AS(type, message) XPP_THROW(type(message), message)
 
 /**
  * @brief Unconditionally panic with a printf-style message.

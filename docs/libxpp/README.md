@@ -2,17 +2,19 @@
 
 libxpp is a header-only C++11 binding for libx. Asynchronous operations return `Promise<T>`. Use `.then()` in C++11 or `co_await` in C++20 to compose the same operations.
 
+Include a module header such as `<xpp/ws.h>` for its public API, or select just the client with `<xpp/ws/connect.h>` or the server upgrade with `<xpp/ws/upgrade.h>`. For HTTP, I/O and synchronization, include the component you use, such as `<xpp/http/client.h>`, `<xpp/io/buf_reader.h>` or `<xpp/sync/mpsc.h>`.
+
 ## At a Glance
 
 A default [Runtime](promise/executor.md) drives the root task on the calling thread. Pass a function to `block_on` so the runtime starts the work on its own event loop. The optional fiber section runs when `XPP_FIBER` is enabled.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/fiber.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/runtime.h>
@@ -41,11 +43,11 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected twice the fetched value");
     auto count = checked_count(result);
     if (count.is_err()) return 2;
     xpp::Option<xpp::Arc<int>> cached(xpp::Arc<int>::make(count.unwrap()));
-    assert(cached && *cached.as_deref() == 42);
+    XPP_ASSERT(cached && *cached.as_deref() == 42, "expected a cached count of 42");
 
 #if XPP_FIBER
     int sum = runtime.block_on([] {
@@ -55,18 +57,37 @@ int main() {
             return a + b;
         });
     });
-    assert(sum == result);
+    XPP_ASSERT(sum == result, "fiber sum differs from the computed result");
 #endif
 }
 ```
 
 `fetch_value()` submits the worker before either version of `compute` receives its promise. The chain runs its callback once the input is ready. The coroutine starts on its first poll and suspends if it needs to wait for the input.
 
-The root task returns a promise and `block_on` returns its result to `main`. Inside tasks, use `.then()` or `co_await`. The fiber above can call `.await()` because it has its own stack. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
+The root task returns a promise and `block_on` returns its result to `main`. Inside tasks, use `.then()` or `co_await`. The fiber above can call `.await()` because it has its own stack. A blocking wait on a callback stack fails before polling. See [Waiting for a promise](promise/await.md).
+
+xpp disables exceptions by default. Applications that use exceptions must catch them inside callbacks passed to xpp or [enable exception propagation](promise/error.md#choose-an-exception-mode) in every translation unit.
+
+## Returning several values
+
+Channel constructors and `xpp::async<T>()` return an `xpp::Pair<A, B>` with public `first` and `second` members. [`xpp::all()`](promise/combinators.md) collects heterogeneous values in an `xpp::Tuple<T...>`. Both store their elements inline and support structured bindings from C++17.
+
+```cpp
+#include <xpp/pair.h>
+#include <xpp/tuple.h>
+
+int main() {
+    auto range = xpp::make_pair(4, 9);
+    auto values = xpp::make_tuple(range.first, range.second, true);
+    return xpp::get<2>(values) && xpp::get<1>(values) == 9 ? 0 : 1;
+}
+```
+
+The factories copy lvalues and move rvalues. Use an explicit reference element, such as `xpp::Tuple<int &>`, to borrow an existing object. Keep it alive as long as the reference is used. When migrating code with explicit result types, use `xpp::Pair`, `xpp::Tuple` and `xpp::get<I>`. Existing `auto` declarations and structured bindings work directly.
 
 ## Build the example applications
 
-From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations.
+From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations. The `xpp_drop` target requires `xp2p`. Omit it when building with `-DX_TLS_BACKEND=none`.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
@@ -147,6 +168,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Executors and tasks](promise/executor.md) — `Executor`, `Runtime`, joining and cancellation
   - [Task scopes and cancellation](promise/structured.md) — child lifetimes, deadlines and task-local values
   - [Task groups and concurrency limits](promise/tasks.md) — `JoinSet` and `Semaphore`
+  - [Error handling](promise/error.md) — domain errors, `AsyncError` and exception modes
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
   - [Timers & Timeouts](promise/timers.md) — `after()` and `timeout()`
   - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`, `for_each_concurrent()`
@@ -182,6 +204,6 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages
   - [Server-sent events](http/sse.md) — Stream events, reconnect and resume from a committed ID
 - [WebRTC DataChannels](p2p.md) — Exchange descriptions, open channels, send messages and share files with a browser
-- [Panic](panic.md) — Assert macros
+- [Panic](panic.md) — Assertions and the fatal error handler
 - [Compiler Macros](compiler.md) — Attribute/deprecation helpers
 - [Opaque Handle Wrapper](handle.md) — RAII for `XDEF_HANDLE` typedefs

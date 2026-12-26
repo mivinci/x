@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <xpp/pair.h>
 #include <xpp/tracing/dispatch.h>
 
 #include <x/base/trace.h>
@@ -42,7 +43,7 @@ struct LifecycleState {
   std::vector<SpanId>                         entered;
   std::vector<SpanId>                         exited;
   std::vector<SpanId>                         closed;
-  std::vector<std::pair<SpanId, std::string>> updates;
+  std::vector<xpp::Pair<SpanId, std::string>> updates;
 };
 
 struct LifecycleLayer {
@@ -59,8 +60,8 @@ struct LifecycleLayer {
     std::lock_guard<std::mutex> lock(state->mutex);
     for (const xpp::tracing::Field &field : fields)
       if (field.value.kind() == xpp::tracing::Kind::String)
-        state->updates.emplace_back(
-          id, std::string(field.value.as_string().data(), field.value.as_string().size()));
+        state->updates.push_back(
+          {id, std::string(field.value.as_string().data(), field.value.as_string().size())});
   }
   void on_enter(SpanId id) {
     std::lock_guard<std::mutex> lock(state->mutex);

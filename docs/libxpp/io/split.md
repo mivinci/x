@@ -20,14 +20,14 @@ count before using either buffer.
 
 ```cpp
 #include <cstddef>
-#include <cstring>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/split.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
+#include <xpp/tuple.h>
 
 bool transferred(const xpp::io::Result<size_t> &result, size_t expected) {
   return result.is_ok() && *result == expected;
@@ -46,10 +46,11 @@ int main() {
   auto results = xpp::all(halves.first.read(incoming, 2), halves.second.write("hi", 2),
                           peer.write("in", 2), peer.read(outgoing, 2))
                    .await();
-  if (!transferred(std::get<0>(results), 2) || !transferred(std::get<1>(results), 2)) return 2;
-  if (!transferred(std::get<2>(results), 2) || !transferred(std::get<3>(results), 2)) return 3;
-  if (std::memcmp(incoming, "in", 2) != 0) return 4;
-  return std::memcmp(outgoing, "hi", 2) == 0 ? 0 : 5;
+  if (!transferred(xpp::get<0>(results), 2) || !transferred(xpp::get<1>(results), 2)) return 2;
+  if (!transferred(xpp::get<2>(results), 2) || !transferred(xpp::get<3>(results), 2)) return 3;
+  using View = xpp::Span<const char>;
+  if (View(incoming) != View("in", 2)) return 4;
+  return View(outgoing) == View("hi", 2) ? 0 : 5;
 }
 ```
 
@@ -76,7 +77,7 @@ The halves forward operations directly. The stream determines how many
 operations can be pending at once, when they wake and how they report EOF or
 errors. A split `DuplexStream` still allows one pending read and one pending
 write on that endpoint. Polling a second operation that needs an occupied
-slot throws `std::logic_error`.
+slot is a [contract violation](error.md#runtime-failures-and-contract-violations).
 
 `WriteHalf` exposes `write()` and `flush()` only. Dropping the write half
 releases its reference. The read half still owns the stream. In particular,
@@ -137,13 +138,13 @@ int main() {
 
 Use [`.await()`](../promise/await.md) at a synchronous entry point or in
 an independent `xpp::fiber`. In an ordinary task or continuation, return or
-chain the promise. A blocking wait there throws `xpp::BlockingAwaitError`.
+chain the promise.
 
 ## API Reference
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `split(stream)` | `std::pair<ReadHalf<T>, WriteHalf<T>>` | Share one stream between two move-only halves. |
+| `split(stream)` | `xpp::Pair<ReadHalf<T>, WriteHalf<T>>` | Share one stream between two move-only halves. |
 | `ReadHalf::read(buf, len)` | `Promise<io::Result<size_t>>` | Read up to `len` bytes from the shared stream. |
 | `WriteHalf::write(buf, len)` | `Promise<io::Result<size_t>>` | Write up to `len` bytes to the shared stream. |
 | `WriteHalf::flush()` | `Promise<io::Result<void>>` | Forward the flush to the shared stream. |

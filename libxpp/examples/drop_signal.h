@@ -8,7 +8,6 @@
 #define XPP_EXAMPLES_DROP_SIGNAL_H
 
 #include <cstdio>
-#include <tuple>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -16,6 +15,7 @@
 #include <xpp/promise.h>
 #include <xpp/serde/json.h>
 #include <xpp/serde/macros.h>
+#include <xpp/tuple.h>
 #include <xpp/ws.h>
 
 namespace example {
@@ -94,14 +94,14 @@ xpp::Promise<void> signal(xpp::ws::WebSocket socket, const xpp::p2p::Options &op
   }
   auto sending = send_offer(socket, peer, std::move(offer));
   auto opening = xpp::all(std::move(sending), peer.open_channel("xpp-drop"));
-  using Open   = std::tuple<xpp::ws::Result<void>, xpp::p2p::Result<xpp::p2p::DataChannel>>;
+  using Open   = xpp::Tuple<xpp::ws::Result<void>, xpp::p2p::Result<xpp::p2p::DataChannel>>;
   auto transfer =
     xpp::timeout(30000, std::move(opening)).then([handler](xpp::Option<Open> result) mutable {
-      if (!result || !std::get<0>(result.unwrap()) || !std::get<1>(result.unwrap())) {
+      if (!result || !xpp::get<0>(result.unwrap()) || !xpp::get<1>(result.unwrap())) {
         std::fprintf(stderr, "Data channel negotiation failed\n");
         return xpp::resolve();
       }
-      return handler(std::move(std::get<1>(result.unwrap())).unwrap());
+      return handler(std::move(xpp::get<1>(result.unwrap())).unwrap());
     });
   return xpp::race(receive_signals(socket, peer), std::move(transfer));
 }

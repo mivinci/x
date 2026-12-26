@@ -17,6 +17,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
@@ -88,7 +89,7 @@ struct Session {
 };
 
 struct EchoServer {
-  using Peer = xpp::io::Result<std::pair<xpp::net::TcpStream, xpp::net::SocketAddr>>;
+  using Peer = xpp::io::Result<xpp::Pair<xpp::net::TcpStream, xpp::net::SocketAddr>>;
 
   xpp::Promise<void> accept(Peer peer) {
     if (!peer) {

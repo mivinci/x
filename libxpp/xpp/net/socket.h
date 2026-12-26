@@ -13,14 +13,18 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <condition_variable>
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
+#include <xpp/allocator.h>
+#include <xpp/compiler.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/net/tls_io.h>
+#include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/panic.h>
+#include <xpp/promise/context.h>
+#include <xpp/sys/internal.h>
 #include <xpp/task/state.h>
 
 #include <x/base/socket.h>
@@ -55,7 +59,7 @@ public:
   SocketState(int fd, xTcpConn conn)
       : descriptor(fd), connection(conn), loop(xEventLoopCurrent()),
         owner(xpp::_::LoopState::get(loop)) {
-    if (conn && xTcpConnTransport(conn)->handshake) tls.reset(new TlsIo());
+    if (conn && xTcpConnTransport(conn)->handshake) tls.reset(xpp::_::new_object<TlsIo>());
     cancel   = [](LoopTask *task) { static_cast<SocketState *>(task)->close(true); };
     dispatch = [](ReadyTask *entry, bool stopping) {
       auto *state = static_cast<SocketState *>(entry);
@@ -98,7 +102,11 @@ public:
 
   bool can_retry(const PromiseContext &cx) {
     sys::_::Lock lock(gate);
-    if (cancelled) throw TaskCancelled();
+    if (cancelled) {
+      lock.unlock();
+      cx.cancel();
+      return false;
+    }
     return closing || !owner->is_owner() || cx.require_loop(loop);
   }
 
@@ -299,17 +307,17 @@ private:
     wake.notify();
   }
 
-  const xEventLoop        loop;
-  const xpp::_::LoopRef   owner;
-  xSocket                 socket = nullptr;
-  sys::_::Mutex           gate;
-  std::condition_variable drained;
-  unsigned                users     = 0;
-  bool                    closing   = false;
-  bool                    cancelled = false;
-  Slot                    reader, writer;
-  Option<SocketRef>       registration, queued;
-  xpp::_::TaskCleanup     cleanup;
+  const xEventLoop      loop;
+  const xpp::_::LoopRef owner;
+  xSocket               socket = nullptr;
+  sys::_::Mutex         gate;
+  sys::_::Condvar       drained;
+  unsigned              users     = 0;
+  bool                  closing   = false;
+  bool                  cancelled = false;
+  Slot                  reader, writer;
+  Option<SocketRef>     registration, queued;
+  xpp::_::TaskCleanup   cleanup;
 };
 // The address of the request is its slot identity. Destruction only
 // retracts that identity. A later request can immediately reuse the slot,
@@ -346,14 +354,14 @@ public:
   template <class T, class Func>
   Option<io::Result<T>> poll(const PromiseContext *cx, Func &fn, bool wait) {
     if (failure) {
-      if (cx) throw std::logic_error(failure);
+      if (cx) XPP_THROW_AS(std::logic_error, failure);
       return none;
     }
     Option<PromiseWaker> old;
     sys::_::Lock         lock(state->gate);
     auto                &s = state->slot(direction);
     if (state->closing) {
-      if (active && state->cancelled) throw TaskCancelled();
+      if (active && state->cancelled) return report_cancel(cx, lock);
       if (active) clear(s);
       if (state->registration_error != xErrno_Ok)
         return io::Result<T>(err, io::Error::from_xerrno(state->registration_error));
@@ -377,7 +385,7 @@ public:
           return result;
         }
         if (state->closing) {
-          if (state->cancelled) throw TaskCancelled();
+          if (state->cancelled) return report_cancel(cx, lock);
           clear(s);
           return fn.closed();
         }
@@ -392,14 +400,14 @@ public:
   Option<io::Result<size_t>> poll_tls(const PromiseContext *cx, void *out, const void *in,
                                       size_t len) {
     if (failure) {
-      if (cx) throw std::logic_error(failure);
+      if (cx) XPP_THROW_AS(std::logic_error, failure);
       return none;
     }
     Option<PromiseWaker> old;
     sys::_::Lock         lock(state->gate);
     auto                &s = state->slot(direction);
     if (state->closing) {
-      if (active && state->cancelled) throw TaskCancelled();
+      if (active && state->cancelled) return report_cancel(cx, lock);
       if (active) clear(s);
       auto rc = state->registration_error;
       return io::Result<size_t>(err, rc == xErrno_Ok ? io::Error::from_errno(EBADF)
@@ -431,6 +439,13 @@ public:
   }
 
 private:
+  static None report_cancel(const PromiseContext *cx, sys::_::Lock &lock) {
+    lock.unlock();
+    // A constructor probe has no context. Keep the slot active so the first
+    // real poll observes cancellation even if shutdown raced the syscall.
+    return cx ? cx->cancel() : none;
+  }
+
   void clear(SocketState::Slot &s) {
     s.operation = nullptr;
     s.tls       = false;
@@ -495,16 +510,24 @@ class OwnedSocket {
 public:
   OwnedSocket() = default;
 
-  explicit OwnedSocket(int fd) try { init(fd, nullptr); } catch (...) {
-    ::close(fd);
-    throw;
+  explicit OwnedSocket(int fd) {
+    XPP_TRY {
+      init(fd, nullptr);
+    }
+    XPP_CATCH(...) {
+      ::close(fd);
+      XPP_RETHROW();
+    }
   }
 
-  explicit OwnedSocket(xTcpConn conn) try {
-    init(xSocketFd(xTcpConnSocket(conn)), conn);
-  } catch (...) {
-    xTcpConnClose(conn);
-    throw;
+  explicit OwnedSocket(xTcpConn conn) {
+    XPP_TRY {
+      init(xSocketFd(xTcpConnSocket(conn)), conn);
+    }
+    XPP_CATCH(...) {
+      xTcpConnClose(conn);
+      XPP_RETHROW();
+    }
   }
 
   ~OwnedSocket() {

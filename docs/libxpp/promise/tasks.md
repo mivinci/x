@@ -20,9 +20,9 @@ A move-only `xpp::task::JoinSet<T>` accepts callables returning an owned `T` or 
 In this C++11 example the first task waits for a signal, so the second result arrives first. A zero-duration [timeout](timers.md#apply-a-timeout) checks for a completion and releases the pending wait. Both tasks remain available to join.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/task/join_set.h>
 
@@ -35,16 +35,16 @@ int main() {
     jobs.spawn([] { return 2; });
 
     auto check = xpp::timeout(0, jobs.join_next()).await();
-    assert(!check && jobs.size() == 2);
+    XPP_ASSERT(!check && jobs.size() == 2, "timeout should leave both jobs in the set");
     auto first = jobs.join_next().await();
-    assert(first && first.unwrap() == 2);
+    XPP_ASSERT(first && first.unwrap() == 2, "the second job should finish first");
     signal.second.resolve(1);
     auto second = jobs.join_next().await();
-    assert(second && second.unwrap() == 1 && jobs.empty());
+    XPP_ASSERT(second && second.unwrap() == 1 && jobs.empty(), "expected job 1 to finish last");
 }
 ```
 
-Use one consumer. Polling another `join_next()` while one wait is pending raises `std::logic_error`. Dropping a pending wait removes just that waiter. If publication races with the drop, the set retains the completion for the next call. With `timeout(ms, jobs.join_next())`, the outer `None` means expiry and `Some(None)` means an empty set.
+Use one consumer. Polling another `join_next()` while one wait is pending is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](error.md#choose-an-exception-mode). Dropping a pending wait removes just that waiter. If publication races with the drop, the set retains the completion for the next call. With `timeout(ms, jobs.join_next())`, the outer `None` means expiry and `Some(None)` means an empty set.
 
 ## Cancellation and errors
 
@@ -52,17 +52,18 @@ Use one consumer. Polling another `join_next()` while one wait is pending raises
 
 Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. Give tasks ownership of data they may still need. Each job isolates failures within its own subtree. For a set attached to a scope, cancellation reaches the jobs and the [parent join](structured.md#joining-a-subtree) waits for cleanup. To let children run to completion after the body returns, use `group.spawn` directly.
 
-For expected errors, use [`xpp::task::JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
+For expected errors, use [`xpp::task::JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A domain error reaches `join_next()` as `Some(Err(e))`.
+
+Use `jobs.join_next().into_result()` to [handle runtime rejections](error.md#handle-a-runtime-failure) while draining. `Ok(None)` means the set is empty. An aborted task yields `Err(AsyncError::Cancelled)` and a submission to a closed executor yields `Err(AsyncError::ExecutorClosed)`. Each consumes one entry, so you can keep joining. A direct `.await()` on a rejected entry is fatal by default. With xpp exceptions enabled, it rethrows the stored exception, including an exception from user code, and consumes only that entry.
 
 ## Limit concurrency with a semaphore
 
-Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit count. Zero raises `std::invalid_argument`. Copies share the same pool, including across worker loops.
+Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit count. Zero is fatal by default and throws `std::invalid_argument` with xpp exceptions enabled. Copies share the same pool, including across worker loops.
 
 In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the operation inside `fn` so admission controls when it starts. Here four tasks share two permits, with each permit held until its timer and continuation finish.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
@@ -80,8 +81,15 @@ int main() {
     }
 
     int sum = 0;
-    while (auto next = jobs.join_next().await()) sum += next.unwrap();
-    assert(sum == 10 && slots.available_permits() == 2);
+    for (;;) {
+        auto next = jobs.join_next().into_result().await();
+        if (next.is_err()) return 1;
+        auto &entry = next.unwrap();
+        if (!entry) break;
+        sum += entry.unwrap();
+    }
+    XPP_ASSERT(sum == 10 && slots.available_permits() == 2,
+               "expected all four results and both permits back");
 }
 ```
 
@@ -100,10 +108,10 @@ Place `timeout` around `slots.with_permit(fn)` to include time spent waiting for
 A move-only `Permit` returns its slot on destruction. Keep it in a coroutine local to cover several awaits. Leaving the block or destroying the suspended frame releases it. Here the task owns a coroutine lambda with a move-only capture. The input and permit both survive the timer wait.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
 
@@ -116,11 +124,12 @@ int main() {
     jobs.spawn([slots, value = std::move(input)]() -> xpp::Promise<int> {
         auto permit = co_await slots.acquire();
         co_await xpp::after(1);
-        assert(!slots.try_acquire());
+        auto extra = slots.try_acquire();
+        XPP_ASSERT(!extra, "permit released during suspension");
         co_return *value;
     });
     auto result = jobs.join_next().await();
-    assert(result && result.unwrap() == 42);
-    assert(slots.available_permits() == 1);
+    XPP_ASSERT(result && result.unwrap() == 42, "expected the captured value");
+    XPP_ASSERT(slots.available_permits() == 1, "the task should return its permit");
 }
 ```

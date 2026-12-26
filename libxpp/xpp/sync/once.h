@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/wait_queue.h>
@@ -145,7 +146,7 @@ struct OnceNode final : xpp::_::PromiseNode<typename Policy::Output>, Waiter {
       cx.completed(before);
       return Policy::load(*state);
     }
-    try {
+    XPP_TRY {
       if (!pending) {
         participating = true;
         if (!state->enter(*this, cx)) return none;
@@ -157,6 +158,10 @@ struct OnceNode final : xpp::_::PromiseNode<typename Policy::Output>, Waiter {
         pending = xpp::_::_extract_node(factory(), "Once initializer returned an empty promise");
       }
       auto result = pending->poll(cx);
+      if (cx.failed()) {
+        release();
+        return none;
+      }
       if (!result) return none;
       pending.reset();
       auto output = Policy::finish(*state, std::move(result).unwrap());
@@ -164,9 +169,10 @@ struct OnceNode final : xpp::_::PromiseNode<typename Policy::Output>, Waiter {
       release();
       cx.completed(before);
       return Option<Output>(std::move(output));
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       release();
-      throw;
+      XPP_RETHROW();
     }
   }
 

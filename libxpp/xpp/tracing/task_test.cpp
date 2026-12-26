@@ -12,7 +12,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,6 +23,7 @@
 #include <xpp/task/spawn.h>
 #include <xpp/tracing/dispatch.h>
 #include <xpp/tracing/instrument.h>
+#include <xpp/tuple.h>
 
 namespace xpp {
 namespace {
@@ -236,22 +236,22 @@ Observations run_observations(Runtime &runtime, const Subscriber &override_sub) 
                 [] { return task::yield_now().then([] { return checkpoint(); }); });
             });
             return all(structured_child.join(), independent.join())
-              .then([structured](std::tuple<Checkpoint, Checkpoint> children) {
-                return std::make_tuple(std::get<0>(children), std::get<1>(children),
+              .then([structured](xpp::Tuple<Checkpoint, Checkpoint> children) {
+                return xpp::make_tuple(xpp::get<0>(children), xpp::get<1>(children),
                                        structured.id());
               });
           });
           return all(inherited.join(), std::move(overridden), std::move(structured_and_independent))
             .then([observations](
-                    std::tuple<Checkpoint, Checkpoint, std::tuple<Checkpoint, Checkpoint, uint64_t>>
+                    xpp::Tuple<Checkpoint, Checkpoint, xpp::Tuple<Checkpoint, Checkpoint, uint64_t>>
                       observed) mutable {
               observations.scope_after_children    = checkpoint();
-              observations.inherited               = std::get<0>(observed);
-              observations.structured_with_default = std::get<1>(observed);
-              const auto &nested                   = std::get<2>(observed);
-              observations.structured_with_span    = std::get<0>(nested);
-              observations.independent             = std::get<1>(nested);
-              observations.explicit_span           = std::get<2>(nested);
+              observations.inherited               = xpp::get<0>(observed);
+              observations.structured_with_default = xpp::get<1>(observed);
+              const auto &nested                   = xpp::get<2>(observed);
+              observations.structured_with_span    = xpp::get<0>(nested);
+              observations.independent             = xpp::get<1>(nested);
+              observations.explicit_span           = xpp::get<2>(nested);
               return observations;
             });
         });
@@ -351,9 +351,9 @@ TEST(TracingRuntimeTaskTest, ParallelBranchesKeepTheirSubscribersAfterYield) {
                });
              });
              return all(override_branch.join(), default_branch.join())
-               .then([r](std::tuple<Checkpoint, Checkpoint> observed) mutable {
-                 r.override_branch = std::get<0>(observed);
-                 r.default_branch  = std::get<1>(observed);
+               .then([r](xpp::Tuple<Checkpoint, Checkpoint> observed) mutable {
+                 r.override_branch = xpp::get<0>(observed);
+                 r.default_branch  = xpp::get<1>(observed);
                  r.scope_restored  = checkpoint();
                  return r;
                });

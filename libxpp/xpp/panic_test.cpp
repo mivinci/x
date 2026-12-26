@@ -9,7 +9,9 @@
  * "threadsafe" style (re-exec rather than fork, ASan-safe).
  */
 
+#include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -17,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <xpp/enum.h>
 #include <xpp/panic.h>
+#include <xpp/promise.h>
 
 extern "C" {
 #include <x/base/log.h>
@@ -83,6 +86,42 @@ TEST(PanicTest, DebugAssertCompiledOutInReleaseBuild) {
   SUCCEED();
 }
 #endif
+
+/* ── Throw handlers ── */
+
+TEST(PanicTest, EmptyPromiseThrowsLogicErrorByDefault) {
+  EXPECT_THROW(xpp::Promise<int>().await(), std::logic_error);
+}
+
+TEST(PanicDeathTest, RestoredThrowHandlerReceivesMessageAndLocation) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+    {
+      xpp::ThrowHandler handler = [](const char *message, const char *file, int line) {
+        if (message && *message && file && *file && line > 0) std::_Exit(42);
+        std::_Exit(1);
+      };
+      auto previous = xpp::set_throw_handler(handler);
+      auto saved    = xpp::set_throw_handler(previous);
+      auto restored = xpp::set_throw_handler(saved);
+      if (previous || saved != handler || restored != previous) std::_Exit(2);
+      xpp::Promise<int>().await();
+    },
+    ::testing::ExitedWithCode(42), "");
+}
+
+TEST(PanicDeathTest, ReturningThrowHandlerAborts) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto run = [] {
+    xpp::set_throw_handler([](const char *, const char *, int) {});
+    xpp::Promise<int>().await();
+  };
+#if defined(GTEST_OS_WINDOWS) || defined(GTEST_OS_FUCHSIA)
+  EXPECT_DEATH(run(), "");
+#else
+  EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGABRT), "");
+#endif
+}
 
 /* ── Integration with xLog callback ── */
 

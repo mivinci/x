@@ -11,12 +11,13 @@
 
 #include <atomic>
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/allocator.h>
+#include <xpp/compiler.h>
+#include <xpp/panic.h>
+#include <xpp/promise/error.h>
 #include <xpp/scheduler.h>
 #include <xpp/task/result.h>
 
@@ -92,7 +93,7 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
     auto *waiter = &state->slot;
     // Pair with reuse() before overwriting the previous wait's storage.
     if (state->occupied.exchange(true, std::memory_order_acquire)) {
-      waiter          = new WaitSlot;
+      waiter          = new_object<WaitSlot>();
       waiter->release = &WaitSlot::destroy;
     } else {
       waiter->release = &WaitSlot::reuse;
@@ -105,8 +106,7 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
 template <class T> struct JoinOutput {
   WeakJoinRef<T> destination;
 
-  void operator()(Option<typename TaskStorage<T>::Stored> &&result, std::exception_ptr error,
-                  bool secondary) {
+  void operator()(Option<typename TaskStorage<T>::Stored> &&result, Failure error, bool secondary) {
     auto  owner = destination.upgrade();
     auto *state = owner.as_deref();
     if (!state) {
@@ -114,12 +114,13 @@ template <class T> struct JoinOutput {
       return;
     }
     if (!state->claim()) return;
-    try {
+    XPP_TRY {
       state->value             = std::move(result);
       state->exception         = std::move(error);
       state->report_unobserved = secondary;
-    } catch (...) {
-      state->exception = std::current_exception();
+    }
+    XPP_CATCH(...) {
+      state->exception = current_failure();
     }
     state->publish();
   }
@@ -144,26 +145,31 @@ public:
       auto expected = State::Free;
       if (!m_state->access.compare_exchange_strong(expected, State::Busy,
                                                    std::memory_order_acquire))
-        throw std::logic_error(expected == State::Busy ? "another join is pending"
-                                                       : "task result already consumed");
+        XPP_THROW_AS(std::logic_error, expected == State::Busy ? "another join is pending"
+                                                               : "task result already consumed");
       m_active = true;
     }
     // A rejected consumer must not claim the value. A terminal failure
     // carries no local value and can be delivered after the loop has gone.
     if (LocalResult<T>::value && (!m_state->ready() || !m_state->exception))
       Storage::check(m_state->loop.as_deref());
-    try {
+    XPP_TRY {
       auto value = poll_state<typename Storage::Stored>(*m_state, cx);
+      if (cx.failed()) {
+        consume();
+        return none;
+      }
       if (!value) {
         auto *owner = m_state->loop.as_deref();
         if (owner && !owner->stopping()) cx.pending_on(*owner);
         return none;
       }
       consume();
-      return Storage::take(std::move(value));
-    } catch (...) {
+      return Storage::take(std::move(value), cx);
+    }
+    XPP_CATCH(...) {
       consume();
-      throw;
+      XPP_RETHROW();
     }
   }
 
@@ -191,9 +197,9 @@ public:
   JoinHandle &operator=(JoinHandle &&) noexcept = default;
 
   /// Only polling a wait reserves the result. Cancelling a pending wait
-  /// releases that reservation. A value or exception can be taken once.
+  /// releases that reservation. A value or failure can be taken once.
   Promise<T> join() const {
-    if (!m_result) throw std::logic_error("join on empty task handle");
+    if (!m_result) XPP_THROW_AS(std::logic_error, "join on empty task handle");
     return _::JoinState<T>::wait(m_result);
   }
 

@@ -24,11 +24,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <cstring>
 
 #include <xpp/io/error.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
+#include <xpp/result.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
@@ -136,12 +137,14 @@ public:
   Promise<io::Result<size_t>> write(Span<const uint8_t> buf, off_t offset) {
     return write(buf.data(), buf.size(), offset);
   }
-  Promise<io::Result<size_t>> write(const String &s, off_t offset) {
-    return write(s.as_bytes(), offset);
+  /// Positional writes borrow the text through completion or cancellation.
+  Promise<io::Result<size_t>> write(Str text, off_t offset) {
+    return write(text.as_bytes(), offset);
   }
-  Promise<io::Result<size_t>> write(const std::string &s, off_t offset) {
-    return write(s.data(), s.size(), offset);
+  Promise<io::Result<size_t>> write(const String &text, off_t offset) {
+    return write(text.as_str(), offset);
   }
+  Promise<io::Result<size_t>> write(const String &&, off_t) = delete;
 
   /// Transfer ownership immediately. Dropping the promise still closes the
   /// descriptor. Closing a closed handle succeeds.
@@ -160,11 +163,15 @@ public:
 
   /// Copy the input before returning and retry short writes at offset zero.
   Promise<io::Result<void>> write_all(const void *buf, size_t len);
-  Promise<io::Result<void>> write_all(const String &s) {
-    return write_all(s.as_bytes().data(), s.len());
+  Promise<io::Result<void>> write_all(Str text) {
+    return write_all(text.as_bytes().data(), text.len());
   }
-  Promise<io::Result<void>> write_all(const std::string &s) {
-    return write_all(s.data(), s.size());
+  Promise<io::Result<void>> write_all(const String &text) {
+    return write_all(text.as_str());
+  }
+  Promise<io::Result<void>> write_all(const char *text) {
+    if (!text) return xpp::resolve(io::Result<void>(err, io::Error(io::ErrorKind::InvalidInput)));
+    return write_all(text, std::strlen(text));
   }
 
   int raw_fd() const {

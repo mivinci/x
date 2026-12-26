@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include <xpp/span.h>
 #include <xpp/string.h>
 #include <xpp/tracing/event.h>
+#include <xpp/vec.h>
 
 namespace xpp {
 namespace tracing {
@@ -31,16 +33,16 @@ enum class EscapeStyle : uint8_t {
 };
 
 struct FormatBuffer {
-  explicit FormatBuffer(size_t capacity) : m_data(capacity) {}
+  explicit FormatBuffer(size_t capacity) : m_failed(m_data.try_reserve(capacity).is_err()) {}
 
   void append(char value) {
-    m_data.push(static_cast<uint8_t>(value));
+    if (!m_failed) m_failed = m_data.try_push(static_cast<uint8_t>(value)).is_err();
   }
 
   void append(const char *value, size_t size) {
-    if (!size) return;
-    m_data.extend_from_slice(
-      xpp::Span<const uint8_t>(reinterpret_cast<const uint8_t *>(value), size));
+    if (!size || m_failed) return;
+    const xpp::Span<const uint8_t> bytes(reinterpret_cast<const uint8_t *>(value), size);
+    m_failed = m_data.try_extend_from_slice(bytes).is_err();
   }
 
   void append_literal(const char *value) {
@@ -94,10 +96,13 @@ struct FormatBuffer {
   }
 
   String finish() {
+    // Complete records are nonempty. Never hand a truncated record to the writer.
+    if (m_failed) return String();
     return String::from_utf8_unchecked(std::move(m_data));
   }
 
   Vec<uint8_t> m_data;
+  bool         m_failed;
 };
 
 inline bool is_continuation(uint8_t byte) noexcept {

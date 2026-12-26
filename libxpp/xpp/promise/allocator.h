@@ -21,12 +21,14 @@
 #define XPP_PROMISE_ALLOC_H
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <utility>
 
 #include <xpp/allocator.h>
 #include <xpp/arena.h>
+#include <xpp/compiler.h>
 
 namespace xpp {
 namespace _ {
@@ -67,7 +69,7 @@ public:
     if (!ptr) return;
     auto *hdr = node_header(ptr);
     if (hdr->kind == PromiseNodeHeader::Heap)
-      ::operator delete(hdr->storage);
+      std::free(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
       delete static_cast<PromiseArena *>(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::Shared) {
@@ -102,18 +104,20 @@ template <class Node> struct Slot {
 // Used for standalone nodes: resolve(), yield(), adapt(), all(), race(),
 // coroutine start. These are not part of a .then() chain.
 template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&...args) {
-  // Plain operator new in C++11 only guarantees fundamental alignment.
+  // The header owns a raw block. malloc reports failure directly and
+  // guarantees fundamental alignment. Leave extra room for over-aligned nodes.
   const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
   size_t       space = sizeof(T) + extra;
-  void        *block = ::operator new(sizeof(PromiseNodeHeader) + space);
+  void        *block = require_allocation(std::malloc(sizeof(PromiseNodeHeader) + space));
   void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
   if (extra) std::align(alignof(T), sizeof(T), node, space);
   ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
-  try {
+  XPP_TRY {
     return ::new (node) T(std::forward<Args>(args)...);
-  } catch (...) {
-    ::operator delete(block);
-    throw;
+  }
+  XPP_CATCH(...) {
+    std::free(block);
+    XPP_RETHROW();
   }
 }
 
@@ -131,7 +135,7 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
 
   auto *pred   = node_header(pred_raw);
   bool  extend = pred->kind == PromiseNodeHeader::ArenaOwner;
-  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new PromiseArena();
+  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new_object<PromiseArena>();
   void *mem    = arena->allocate(size, alignof(PromiseNodeHeader));
   if (!mem) {
     if (!extend) delete arena;
@@ -142,12 +146,13 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
   // the callable. A throwing move unwinds that predecessor first.
   if (extend) pred->kind = PromiseNodeHeader::Embedded;
   ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
-  try {
+  XPP_TRY {
     return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))
       T(std::forward<Args>(args)...);
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     delete arena;
-    throw;
+    XPP_RETHROW();
   }
 }
 

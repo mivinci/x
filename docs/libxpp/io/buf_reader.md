@@ -11,10 +11,9 @@ or another `BufReader`.
 the count. A short read can succeed. For a nonempty request, `Ok(0)` means
 EOF. A zero-length request also gives `Ok(0)` and skips the inner read.
 
-Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`.
+Use [`.await()`](../promise/await.md) at a synchronous entry point or in an independent `xpp::fiber`.
 Return or chain the promise in an ordinary `spawn` task or `.then()` callback.
-Use `co_await` in a C++20 coroutine. Blocking in those tasks, callbacks or
-coroutines with `.await()` throws `xpp::BlockingAwaitError`.
+Use `co_await` in a C++20 coroutine.
 
 ## Example — `.await()`
 
@@ -99,8 +98,8 @@ of the wrapper. Keep the borrowed destination writable and alive until
 completion or until you drop the promise. Helpers such as `read_all(reader)`
 also borrow the wrapper, so keep it alive and unmoved for the whole transfer.
 
-Polling a second read while one is pending throws `std::logic_error`.
-The same exception signals a reader that reports more bytes than it was asked for.
+Polling a second read while one is pending or reporting more bytes than
+requested is a [contract violation](error.md#runtime-failures-and-contract-violations).
 Completion, cancellation or dropping the pending promise releases the slot.
 Cancelling a multi-read helper leaves earlier reads consumed.
 
@@ -108,7 +107,7 @@ Reading directly from `inner()` skips any bytes already prefetched. Closing
 the inner [TCP stream](../net/tcp.md) leaves those bytes available through
 `BufReader`. A pending TCP read or the next read requiring the closed stream
 returns `Err` with `raw_os_error() == EBADF`. Shutting down the owning loop
-can cancel a pending TCP operation with `xpp::TaskCancelled`.
+can cancel a pending TCP operation. `.into_result()` reports `xpp::AsyncError::Cancelled`.
 
 ## API Reference
 

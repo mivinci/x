@@ -187,7 +187,7 @@ Strict conversion rejects invalid UTF-8 and reports the first failing byte offse
 
 ## Usage Examples
 
-These snippets use `xpp::String`, `xpp::Str`, `xpp::Vec` and `xpp::Option` from `<xpp/string.h>`. Include `<cassert>` and `<cstdio>` for the checks and output.
+These snippets use `xpp::String`, `xpp::Str`, `xpp::Vec` and `xpp::Option` from `<xpp/string.h>`. Include `<xpp/panic.h>` for checks, `<utility>` for moves and `<cstdio>` for output.
 
 ### Construction and validation
 
@@ -196,14 +196,14 @@ These snippets use `xpp::String`, `xpp::Str`, `xpp::Vec` and `xpp::Option` from 
 auto r = xpp::String::from_utf8("hello世界");
 if (r.is_ok()) {
     const xpp::String &s = r.unwrap();
-    assert(s.len() == 13 && s.char_len() == 7);
+    XPP_ASSERT(s.len() == 11 && s.char_len() == 7, "expected 11 bytes and 7 code points");
 }
 
 // From raw bytes — validates, returns error on failure
 xpp::Vec<uint8_t> bytes;
 bytes.push(0xff);
 auto r2 = xpp::String::from_utf8(std::move(bytes));
-assert(r2.is_err() && r2.unwrap_err().error_pos() == 0);
+XPP_ASSERT(r2.is_err() && r2.unwrap_err().error_pos() == 0, "0xff is invalid at byte 0");
 
 // Unchecked — caller guarantees validity
 xpp::Vec<uint8_t> data;
@@ -212,7 +212,7 @@ xpp::String s = xpp::String::from_utf8_unchecked(std::move(data));
 
 // Borrowed UTF-8 view
 auto view = xpp::Str::from_utf8(s.as_bytes());
-assert(view && view.unwrap().len() == 1);
+XPP_ASSERT(view && view->len() == 1, "expected a one-byte view");
 ```
 
 ### Code point iteration
@@ -269,9 +269,9 @@ xpp::String s = xpp::String::from_utf8("hello xpp world").unwrap();
 auto pos = s.find(xpp::String::from_utf8("xpp").unwrap());
 // pos == Some(6)
 
-assert(s.contains("xpp"));
-assert(s.starts_with("hello"));
-assert(s.ends_with("world"));
+XPP_ASSERT(s.contains("xpp"), "missing search term");
+XPP_ASSERT(s.starts_with("hello"), "unexpected prefix");
+XPP_ASSERT(s.ends_with("world"), "unexpected suffix");
 ```
 
 ### Filter with retain
@@ -332,12 +332,18 @@ void   String::reserve(size_t n)         { m_bytes.reserve(n); }
 
 Comparisons use a private `bytes_eq()` loop instead of `memcmp()` to avoid macOS C++11 C library compatibility issues.
 
-### No `<string>` dependency
+### Borrow or copy UTF-8 text
 
-The header does not include `<string>`. `into_std_string()` is omitted — users who need `std::string` can construct one from `as_bytes()`:
+Use `as_str()` to borrow text while its owner is alive. Call `to_string()` on the view to make an independent copy. Both preserve embedded NUL bytes.
 
 ```cpp
-String s = String::from_utf8("hello").unwrap();
-std::string ss;
-if (s.len()) ss.assign(reinterpret_cast<const char*>(s.as_bytes().data()), s.len());
+#include <xpp/panic.h>
+#include <xpp/string.h>
+
+int main() {
+    auto text = xpp::String::from_utf8("a\0b", 3).unwrap();
+    xpp::Str view = text.as_str();
+    xpp::String copy = view.to_string();
+    XPP_ASSERT(copy == text && copy.len() == 3, "the copy must retain the embedded NUL");
+}
 ```

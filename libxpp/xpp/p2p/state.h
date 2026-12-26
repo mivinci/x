@@ -11,14 +11,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/option.h>
 #include <xpp/p2p/message.h>
+#include <xpp/panic.h>
+#include <xpp/promise/context.h>
 #include <xpp/scheduler.h>
-#include <xpp/stream.h>
+#include <xpp/stream/source.h>
 #include <xpp/sync/notify.h>
 #include <xpp/vec.h>
 
@@ -245,7 +246,10 @@ struct Peer final : xpp::_::LoopTask {
   }
 
   bool ready(const PromiseContext &cx) const {
-    if (cancelled) throw TaskCancelled();
+    if (cancelled) {
+      cx.cancel();
+      return false;
+    }
     return closed || cx.require_loop(loop);
   }
 
@@ -302,7 +306,7 @@ inline Channel::Channel(String label, const Peer &peer)
 template <class T> struct Read final : xpp::_::StreamSource<Result<T>> {
   Read(Arc<Peer> peer, Inbox<T> &inbox, Option<Arc<Channel>> channel = none)
       : peer(std::move(peer)), inbox(inbox), channel(std::move(channel)) {
-    if (inbox.reading) throw std::logic_error("P2P stream already has a reader");
+    if (inbox.reading) XPP_THROW_AS(std::logic_error, "P2P stream already has a reader");
     inbox.reading = true;
   }
   ~Read() {

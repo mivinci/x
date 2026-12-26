@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -29,6 +28,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime/executor.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -119,8 +119,8 @@ TEST(IoTransferTest, ExactTransfersStopAtFrameBoundary) {
   });
   auto      write    = io::write_all(pipe.second, "abcd", 4);
   auto      results  = all(std::move(read), std::move(write)).await();
-  EXPECT_TRUE(std::get<0>(results).is_ok());
-  EXPECT_TRUE(std::get<1>(results).is_ok());
+  EXPECT_TRUE(xpp::get<0>(results).is_ok());
+  EXPECT_TRUE(xpp::get<1>(results).is_ok());
   EXPECT_TRUE(same_bytes(bytes, 4, "abcd", 4));
 }
 

@@ -40,6 +40,7 @@
 #include <xpp/http/router.h>
 #include <xpp/http/server.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
@@ -88,7 +89,7 @@ template <class T> struct first_arg : first_arg<decltype(&T::operator())> {};
  */
 struct TestResponseSpec {
   StatusCode::Value              status = StatusCode::Ok;
-  Vec<std::pair<String, String>> headers;
+  Vec<Pair<String, String>>      headers;
   Bytes                          body;
   /** Pre-response delay in ms (client-timeout tests). 0 = immediate. */
   uint64_t delay_ms = 0;

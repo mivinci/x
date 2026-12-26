@@ -18,6 +18,14 @@
 namespace xpp {
 namespace _ {
 
+// A borrowed field must refer to an existing object. Even an lvalue
+// conversion can create a temporary that dies at the constructor call.
+template <class T, class U> struct element_constructible : std::is_constructible<T, U> {};
+template <class T, class U> struct element_constructible<T &&, U> : std::false_type {};
+template <class T, class U> struct element_constructible<T &, U> : std::false_type {};
+template <class T, class U>
+struct element_constructible<T &, U &> : std::is_convertible<U *, T *> {};
+
 /* ── is_final — portable std::is_final ────────────────────────────── */
 // std::is_final is C++14. On C++11 toolchains we fall back to the
 // __is_final compiler intrinsic (clang, gcc 4.7+, MSVC) which the

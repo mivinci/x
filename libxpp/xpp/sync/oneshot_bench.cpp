@@ -6,20 +6,21 @@
  * oneshot_bench.cpp — Microbenchmarks for xpp::sync::oneshot.
  */
 
+#include <utility>
+
 #include <benchmark/benchmark.h>
-
-#include <string>
-
+#include <xpp/event.h>
 #include <xpp/promise.h>
+#include <xpp/string.h>
 #include <xpp/sync/oneshot.h>
 
 // ── create + send (Sender throughput) ────────────────────────────────
 
 static void BM_Oneshot_CreateSend(benchmark::State &state) {
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::oneshot::channel<int>();
-    benchmark::DoNotOptimize(rx);
-    tx.send(42);
+    auto channel = xpp::sync::oneshot::channel<int>();
+    benchmark::DoNotOptimize(channel.second);
+    channel.first.send(42);
   }
 }
 BENCHMARK(BM_Oneshot_CreateSend);
@@ -31,9 +32,9 @@ static void BM_Oneshot_RoundTrip(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::oneshot::channel<int>();
-    tx.send(state.iterations());
-    int val = std::move(rx).recv().await();
+    auto channel = xpp::sync::oneshot::channel<int>();
+    channel.first.send(state.iterations());
+    int val = std::move(channel.second).recv().await();
     benchmark::DoNotOptimize(val);
   }
 }
@@ -46,9 +47,9 @@ static void BM_Oneshot_PreResolvedRecv(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::oneshot::channel<int>();
-    tx.send(42);
-    int val = std::move(rx).recv().await();
+    auto channel = xpp::sync::oneshot::channel<int>();
+    channel.first.send(42);
+    int val = std::move(channel.second).recv().await();
     benchmark::DoNotOptimize(val);
   }
 }
@@ -61,9 +62,9 @@ static void BM_Oneshot_String(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::oneshot::channel<std::string>();
-    tx.send(std::string("hello world!"));
-    auto val = std::move(rx).recv().await();
+    auto channel = xpp::sync::oneshot::channel<xpp::String>();
+    channel.first.send(xpp::String::from_utf8("hello world!").unwrap());
+    auto val = std::move(channel.second).recv().await();
     benchmark::DoNotOptimize(val);
   }
 }

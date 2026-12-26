@@ -13,11 +13,10 @@
 Each call to `cancelled()` creates an independent wait. A pending wait registers on its first poll and keeps the shared state alive. Dropping or timing out a wait removes that waiter. A cancellation concurrent with registration is visible either during the poll or through a wake.
 
 ```cpp
-#include <cassert>
-#include <thread>
-
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>
 
 int main() {
@@ -26,13 +25,14 @@ int main() {
     xpp::sync::CancellationToken token;
 
     auto expired = xpp::timeout(0, token.cancelled()).await();
-    assert(!expired && !token.is_cancelled());
+    XPP_ASSERT(!expired && !token.is_cancelled(), "timeout only drops the wait");
 
+    xpp::Runtime runtime(1);
     auto wait = token.cancelled().then([] { return 42; });
-    std::thread worker([token] { token.cancel(); });
+    auto worker = runtime.spawn([token] { token.cancel(); });
     int result = wait.await();
-    worker.join();
-    assert(result == 42 && token.is_cancelled());
+    worker.join().await();
+    XPP_ASSERT(result == 42 && token.is_cancelled(), "worker cancellation must reach the caller");
     token.cancelled().await();
 }
 ```
@@ -42,13 +42,13 @@ int main() {
 A signal is cooperative. To stop a pending operation, race a wait against it. Both branches of [`race`](../promise/combinators.md) return the same type. Here `true` means shutdown won and `false` means the timer completed. When both are ready on the same poll, the first branch wins.
 
 ```cpp
-#include <cassert>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/tuple.h>
 
 xpp::Promise<bool> wait_or_stop(xpp::sync::CancellationToken stop) {
     auto cancelled = stop.cancelled().then([] { return true; });
@@ -62,7 +62,7 @@ int main() {
     xpp::sync::CancellationToken stop;
     auto signal = xpp::after(1).then([stop] { stop.cancel(); });
     auto results = xpp::all(wait_or_stop(stop), std::move(signal)).await();
-    assert(std::get<0>(results));
+    XPP_ASSERT(xpp::get<0>(results), "expected cancellation before the timer");
 }
 ```
 

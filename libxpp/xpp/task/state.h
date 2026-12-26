@@ -12,23 +12,20 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <exception>
 #include <limits>
-#include <mutex>
-#include <stdexcept>
 #include <utility>
 
+#include <xpp/panic.h>
+#include <xpp/promise/error.h>
+#include <xpp/promise/waker.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/sys/internal.h>
 #include <xpp/task/local.h>
 
 #include <x/base/event.h>
 
 namespace xpp {
 namespace _ {
-
-// Distinguish a cancelled join from a user throwing TaskCancelled.
-struct CancelledJoin final : TaskCancelled {};
-struct ScopeExpired  final : TaskCancelled {};
 
 using TaskRef = Arc<TaskState>;
 
@@ -134,7 +131,7 @@ class TaskState : public xList {
     if (!options.parent) return Arc<TaskTree>::make(clock, options.start_timer);
     const auto &tree = options.parent->m_tree;
     if (tree->clock.handle != clock)
-      throw std::logic_error("scoped tasks must share their parent's timer clock");
+      XPP_THROW_AS(std::logic_error, "scoped tasks must share their parent's timer clock");
     return tree;
   }
 
@@ -164,7 +161,7 @@ public:
   }
 
   static TaskRef create(const PromiseWaker &waker, const TaskOptions &options, void *driver,
-                        void (*publish)(void *, std::exception_ptr)) {
+                        void (*publish)(void *, Failure)) {
     auto task       = TaskRef::make(waker, options);
     task->m_self    = ArcWeak<TaskState>(task);
     task->m_driver  = driver;
@@ -226,8 +223,8 @@ public:
   // The driver keeps the root alive until unlink. A request arriving
   // before promotion is picked up by link_local().
   static void request_local(const PromiseWaker &wake, bool abort) {
-    auto                                 *state = wake.state();
-    std::unique_lock<WakeState::RootGate> lock(state->root_gate);
+    auto               *state = wake.state();
+    WakeState::RootLock lock(state->root_gate);
     if (state->local_root) {
       auto task = state->local_root->ref();
       lock.unlock();
@@ -241,8 +238,8 @@ public:
   }
 
   void link_local() {
-    auto                                 *state = m_waker.state();
-    std::unique_lock<WakeState::RootGate> lock(state->root_gate);
+    auto               *state = m_waker.state();
+    WakeState::RootLock lock(state->root_gate);
     state->local_root = this;
     bool stop         = state->stop_requested.load(std::memory_order_relaxed);
     bool abort        = state->local_abort;
@@ -251,8 +248,8 @@ public:
   }
 
   void unlink_local() {
-    auto                                *state = m_waker.state();
-    std::lock_guard<WakeState::RootGate> lock(state->root_gate);
+    auto               *state = m_waker.state();
+    WakeState::RootLock lock(state->root_gate);
     state->local_root = nullptr;
   }
 
@@ -289,19 +286,13 @@ public:
 
   // Stop accepting children before destroying the body. A genuine fault
   // reaches the nearest boundary immediately, even for an unobserved join.
-  void closing(std::exception_ptr error, bool aborted) {
+  void closing(Failure error, bool aborted) {
     Notices         notices;
     Option<TaskRef> timer;
     uint64_t        due       = 0;
     bool            cancelled = aborted;
     bool            log_now   = false;
-    if (error) {
-      try {
-        std::rethrow_exception(error);
-      } catch (const CancelledJoin &) {
-        cancelled = true;
-      } catch (...) {}
-    }
+    if (error && is_cancelled_join(error)) cancelled = true;
     {
       sys::_::Lock lock(m_tree->gate);
       m_accepting = false;
@@ -315,16 +306,16 @@ public:
           group = group->m_parent.as_deref();
         if (!group->m_failure && !group->m_expired) {
           uint64_t now = m_tree->clock.now();
-          if (group->m_deadline_owner == group && now >= group->m_deadline)
+          if (group->m_deadline_owner == group && now >= group->m_deadline) {
             group->m_expired = true;
-          else
+          } else {
             group->m_failure = error;
+          }
           due = group->stop_group_locked(group->m_expired ? group->m_deadline : now, notices);
           if (due) timer = group->ref();
         }
-        // The boundary publishes the group's first failure (or timeout).
-        // A different exception in its own body has no separate recipient.
-        // A sibling's exception is still observable through that task's join.
+        // Joining a failed child forwards its original failure. Only a
+        // distinct sibling failure needs separate observation or logging.
         if (error != group->m_failure) {
           log_now             = group == this;
           m_secondary_failure = !log_now;
@@ -571,7 +562,7 @@ private:
 
   void alarm_failed() {
     Notices notices;
-    auto    failure = std::make_exception_ptr(std::bad_alloc());
+    auto    failure = async_failure(AsyncError::OutOfMemory);
     {
       sys::_::Lock lock(m_tree->gate);
       if (m_settled || m_request == Abort) return;
@@ -661,9 +652,9 @@ private:
       if (timer) xTimerStop(timer);
       if (services) xTimerStop(services);
       if (expired)
-        error = std::make_exception_ptr(ScopeExpired());
+        error = scope_expired();
       else if (!error && cancelled)
-        error = std::make_exception_ptr(CancelledJoin());
+        error = cancelled_join();
       task.m_publish(task.m_driver, std::move(error));
       // Only the thread that set m_settled can unlink this task.
       if (!task.m_parent) return;
@@ -688,7 +679,7 @@ private:
 #endif
   void (*m_drop_body)(void *)                   = nullptr;
   void *m_driver                                = nullptr;
-  void (*m_publish)(void *, std::exception_ptr) = nullptr;
+  void (*m_publish)(void *, Failure)            = nullptr;
   void (*m_discard_result)(void *)              = nullptr;
 
   bool m_boundary;
@@ -708,8 +699,8 @@ private:
   size_t             m_cleanup        = 0;
   TaskState         *m_next           = nullptr;
   Option<TaskRef>    m_notice;
-  std::exception_ptr m_error;
-  std::exception_ptr m_failure;
+  Failure            m_error;
+  Failure            m_failure;
 
   uint64_t m_grace;
   uint64_t m_deadline      = UINT64_MAX;
@@ -920,7 +911,7 @@ inline bool is_cancelled() {
 /// Wait for the current task's cooperative stop signal.
 inline Promise<void> cancelled() {
   auto *current = _::TaskContext::task();
-  if (!current) throw std::logic_error("task::cancelled requires a running task");
+  if (!current) XPP_THROW_AS(std::logic_error, "task::cancelled requires a running task");
   return current->cancelled();
 }
 

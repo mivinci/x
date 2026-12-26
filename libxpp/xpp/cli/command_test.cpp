@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/cli.h>
+#include <xpp/pair.h>
 
 namespace {
 
@@ -300,7 +301,7 @@ TEST(CliTest, WidePathArgumentsPreserveNativeUnits) {
 
 struct Groups {
   bool                                       quiet = false;
-  xpp::Vec<std::pair<xpp::String, uint16_t>> entries;
+  xpp::Vec<xpp::Pair<xpp::String, uint16_t>> entries;
 
   static void cli(xpp::cli::Command<Groups> &cmd) {
     cmd.arg("NAME PORT", &Groups::entries).positional();

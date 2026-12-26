@@ -76,7 +76,10 @@ template <class U> struct ReducePromise<Promise<U>> {
  *   `Some`, `poll()` must never be called again** — the node is
  *   considered consumed and may be destroyed.
  *
- * - `None` — the operation is still pending.  Before returning `None`,
+ * - `None` with `cx.failed()` — the operation failed. Propagate it to the
+ *   next checked boundary or task driver without polling another branch.
+ *
+ * - `None` otherwise — the operation is still pending. Before returning,
  *   the node **must** arrange to be woken up when progress is possible.
  *   It does this by extracting the waker from `cx.waker()` and storing
  *   it (cloning the `PromiseWaker` as needed).  When the underlying
@@ -148,8 +151,8 @@ public:
    * @param cx  The poll context.  Extract `cx.waker()` and clone it if
    *            you need to wake the awaiter later.  The context is only
    *            valid for the duration of this call — do not store it.
-   * @return `Some(value)` if complete (node is now consumed);
-   *         `None` if still pending (waker must have been registered).
+   * @return `Some(value)` on success. On `None`, check cx.failed() before
+   *         waiting for a wake. A pending operation must arrange a wake.
    */
   virtual Option<ValueType> poll(const PromiseContext &cx) = 0;
 };

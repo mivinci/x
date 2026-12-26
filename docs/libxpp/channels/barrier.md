@@ -9,13 +9,13 @@ Use `xpp::sync::Barrier` when each task must finish a round of work before any o
 The [zero-duration timeout](../promise/timers.md#apply-a-timeout) polls once and withdraws the first arrival. The same participant can retry. Here one task owns both handles, so it drives both waits together with `xpp::all`. Waiting for them one at a time would stall at the first arrival.
 
 ```cpp
-#include <cassert>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/barrier.h>
+#include <xpp/tuple.h>
 
 int main() {
   xpp::EventLoop loop;
@@ -23,20 +23,20 @@ int main() {
 
   auto members = xpp::sync::Barrier::participants(2);
   auto attempt = xpp::timeout(0, members[0].wait()).await();
-  assert(!attempt);
+  XPP_ASSERT(!attempt, "one arrival should time out");
 
   auto        round = xpp::all(members[0].wait(), members[1].wait()).await();
-  const auto &a     = std::get<0>(round);
-  const auto &b     = std::get<1>(round);
-  assert(a.is_ok() && b.is_ok());
-  assert(a.unwrap().is_leader() != b.unwrap().is_leader());
+  const auto &a     = xpp::get<0>(round);
+  const auto &b     = xpp::get<1>(round);
+  XPP_ASSERT(a.is_ok() && b.is_ok(), "both participants should pass");
+  XPP_ASSERT(a.unwrap().is_leader() != b.unwrap().is_leader(), "expected one leader");
 
   auto retired = std::move(members[1]).arrive_and_drop();
-  assert(retired.is_ok());
+  XPP_ASSERT(retired.is_ok(), "second participant could not retire");
   auto next = members[0].wait().await();
-  assert(next.is_ok() && next.unwrap().is_leader());
+  XPP_ASSERT(next.is_ok() && next.unwrap().is_leader(), "the remaining participant should lead");
   auto last = std::move(members[0]).arrive_and_drop();
-  assert(last.is_ok());
+  XPP_ASSERT(last.is_ok(), "last participant could not retire");
 }
 ```
 

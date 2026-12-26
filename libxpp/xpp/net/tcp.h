@@ -22,11 +22,10 @@
 
 #include <cerrno>
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
-#include <string>
+#include <new>
 #include <utility>
 
+#include <xpp/compiler.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
@@ -35,7 +34,10 @@
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/pair.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/promise/error.h>
 #include <xpp/result.h>
 #include <xpp/stream/core.h>
 
@@ -256,7 +258,7 @@ private:
  *
  * Moves preserve the pending accept. Dropping the accept pauses the listener
  * until the next call. Destroying the listener or closing its owner loop
- * cancels the request. A second pending accept rejects with std::logic_error.
+ * cancels the request. A second pending accept is a contract violation.
  */
 class TcpListener {
 public:
@@ -278,7 +280,10 @@ public:
     if (owner->stopping())
       return xpp::resolve(
         io::Result<TcpListener>(xpp::err, io::Error::from_kind(io::ErrorKind::Other)));
-    Own<Impl>   impl(new Impl(loop));
+    Own<Impl> impl(new (std::nothrow) Impl(loop));
+    if (!impl)
+      return xpp::resolve(
+        io::Result<TcpListener>(xpp::err, io::Error::from_xerrno(xErrno_NoMemory)));
     _::IpText   text;
     const char *ip = _::format_ip(text, addr.ip());
     impl->listener = xTcpListenerCreate(ip, addr.port(), nullptr, on_accept, impl.get());
@@ -327,7 +332,7 @@ public:
   ~TcpListener() = default;
 
   /** @brief Accept next connection. Resolves to {TcpStream, SocketAddr} when a peer connects. */
-  Promise<io::Result<std::pair<TcpStream, SocketAddr>>> accept() {
+  Promise<io::Result<Pair<TcpStream, SocketAddr>>> accept() {
     if (!is_open()) return xpp::resolve(io::Result<Accepted>(err, io::Error::from_errno(EBADF)));
     if (m_impl->loop != xEventLoopCurrent())
       return io::_::fd_logic_error<Accepted>("accept requires the listener's event loop");
@@ -364,7 +369,7 @@ public:
   }
 
 private:
-  using Accepted = std::pair<TcpStream, SocketAddr>;
+  using Accepted = Pair<TcpStream, SocketAddr>;
   friend Stream<io::Result<Accepted>> incoming(TcpListener &&listener);
 
   struct AcceptAdapter;
@@ -388,7 +393,7 @@ private:
       listener = nullptr;
       if (pending) {
         pending->owner = nullptr;
-        pending->resolver.reject(std::make_exception_ptr(TaskCancelled()));
+        pending->resolver.reject(AsyncError::Cancelled);
         pending = nullptr;
       }
     }
@@ -438,7 +443,7 @@ private:
     auto *accept = static_cast<Impl *>(arg)->pending;
     accept->disarm();
     auto &resolver = accept->resolver;
-    try {
+    XPP_TRY {
       auto stream = TcpStream::adopt(conn);
       if (stream.is_err()) {
         resolver.resolve(io::Result<Accepted>(err, stream.unwrap_err()));
@@ -450,9 +455,10 @@ private:
         return;
       }
       resolver.resolve(io::Result<Accepted>(
-        ok, std::make_pair(std::move(stream).unwrap(), std::move(addr).unwrap())));
-    } catch (...) {
-      resolver.reject(std::current_exception());
+        ok, xpp::make_pair(std::move(stream).unwrap(), std::move(addr).unwrap())));
+    }
+    XPP_CATCH(...) {
+      resolver.reject(xpp::_::current_failure());
     }
   }
 };
@@ -464,13 +470,13 @@ private:
  * is delivered once, followed by EOF. Dropping a pending next() pauses
  * acceptance or preserves the connection already delivered by the callback.
  */
-inline Stream<io::Result<std::pair<TcpStream, SocketAddr>>> incoming(TcpListener &&listener) {
+inline Stream<io::Result<Pair<TcpStream, SocketAddr>>> incoming(TcpListener &&listener) {
   using Item = io::Result<TcpListener::Accepted>;
   if (listener.is_open()) {
     if (listener.m_impl->loop != xEventLoopCurrent())
-      throw std::logic_error("incoming requires the listener's event loop");
+      XPP_THROW_AS(std::logic_error, "incoming requires the listener's event loop");
     if (listener.m_impl->pending)
-      throw std::logic_error("finish the pending accept before calling incoming");
+      XPP_THROW_AS(std::logic_error, "finish the pending accept before calling incoming");
   }
 
   struct Incoming final : xpp::_::StreamSource<Item> {
@@ -482,7 +488,7 @@ inline Stream<io::Result<std::pair<TcpStream, SocketAddr>>> incoming(TcpListener
                                        xpp::_::StreamBudget &budget) override {
       if (finished) return Option<Item>(none);
       if (auto *loop = owner.as_deref()) {
-        if (loop->stopping()) throw TaskCancelled();
+        if (loop->stopping()) return cx.cancel();
         if (!cx.require_loop(listener.m_impl->loop)) return none;
       }
       if (!budget.allow(cx)) return none;
@@ -539,21 +545,26 @@ inline Promise<io::Result<TcpStream>> TcpStream::connect_host(const char *host, 
       xTcpConnClose(conn);
       return;
     }
-    try {
+    XPP_TRY {
       if (conn)
         resolver->resolve(TcpStream::adopt(conn));
       else
         resolver->resolve(Result(xpp::err, os_error ? io::Error::from_errno(os_error)
                                                     : io::Error::from_xerrno(err)));
-    } catch (...) {
-      resolver->reject(std::current_exception());
+    }
+    XPP_CATCH(...) {
+      resolver->reject(xpp::_::current_failure());
     }
   };
   auto cancel = [](void *arg) {
     Own<Resolver> resolver(static_cast<Resolver *>(arg));
-    resolver->reject(std::make_exception_ptr(TaskCancelled()));
+    resolver->reject(AsyncError::Cancelled);
   };
-  Own<Resolver> resolver(new Resolver(std::move(pair.second)));
+  Own<Resolver> resolver(new (std::nothrow) Resolver(std::move(pair.second)));
+  if (!resolver) {
+    pair.second.resolve(Result(xpp::err, io::Error::from_xerrno(xErrno_NoMemory)));
+    return std::move(pair.first);
+  }
   auto          err = xTcpConnectManaged(host, port, &conf, complete, cancel, resolver.get());
   if (err == xErrno_Ok)
     resolver.release();

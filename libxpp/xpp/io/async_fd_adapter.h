@@ -13,13 +13,13 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
-#include <thread>
 #include <utility>
 
 #include <xpp/io/error.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/promise/error.h>
+#include <xpp/sys/internal.h>
 
 #include <x/base/event.h>
 
@@ -29,7 +29,7 @@ namespace _ {
 
 template <class T> Promise<Result<T>> fd_logic_error(const char *message) {
   auto pair = xpp::async<Result<T>>();
-  pair.second.reject(std::make_exception_ptr(std::logic_error(message)));
+  pair.second.reject(xpp::_::contract_failure(message));
   return std::move(pair.first);
 }
 
@@ -72,12 +72,12 @@ struct AsyncFdState final : xpp::_::LoopTask {
   }
 
   bool is_current_loop() const {
-    return thread == std::this_thread::get_id() && loop == xEventLoopCurrent();
+    return thread.is_current() && loop == xEventLoopCurrent();
   }
 
   bool can_retry(const PromiseContext &cx) const {
-    if (thread != std::this_thread::get_id())
-      throw std::logic_error("descriptor operation requires its owning thread");
+    if (!thread.is_current())
+      XPP_THROW_AS(std::logic_error, "descriptor operation requires its owning thread");
     return fd < 0 || cx.require_loop(loop);
   }
 
@@ -129,7 +129,7 @@ struct AsyncFdState final : xpp::_::LoopTask {
     loop = nullptr;
     fd   = -1;
     if (shutdown) {
-      auto error = std::make_exception_ptr(TaskCancelled());
+      auto error = xpp::_::async_failure(AsyncError::Cancelled);
       reader.ready.reject(error);
       writer.ready.reject(error);
     } else {
@@ -167,7 +167,7 @@ private:
   }
 
   bool                  owns_fd;
-  const std::thread::id thread    = std::this_thread::get_id();
+  const sys::_::ThreadId thread;
   xEventLoop            loop      = nullptr;
   xEventSource          source    = nullptr;
   xEventMask            interests = 0;
@@ -212,7 +212,7 @@ template <class T, class Func> struct FdOperation final : xpp::_::PromiseNode<Re
       // Shutdown can follow a delivered readiness event before this poll.
       // Closing invalidates fd before waking, so no retry touches a reused
       // borrowed descriptor number.
-      if (owner->cancelled) throw TaskCancelled();
+      if (owner->cancelled) return cx.cancel();
       if (owner->fd < 0) {
         release();
         return Result<T>(err, Error::from_errno(EBADF));

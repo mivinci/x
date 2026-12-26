@@ -22,7 +22,6 @@
 #include <cstring>
 #include <cwchar>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -30,6 +29,7 @@
 #ifdef _WIN32
 #include <xpp/io/utils.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/tuple.h>
 #endif
 #include <xpp/process.h>
 #include <xpp/runtime.h>
@@ -245,8 +245,8 @@ TEST(CommandTest, WindowsBinaryPipesPreserveBytesAcrossShortTransfers) {
     });
   });
   ASSERT_TRUE(result);
-  ASSERT_TRUE(std::get<0>(result.unwrap()));
-  auto &output = std::get<1>(result.unwrap());
+  ASSERT_TRUE(xpp::get<0>(result.unwrap()));
+  auto &output = xpp::get<1>(result.unwrap());
   ASSERT_TRUE(output);
   EXPECT_TRUE(output->status.success());
   ASSERT_EQ(output->out.size(), input.len());

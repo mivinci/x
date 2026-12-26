@@ -11,10 +11,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
-#if __cplusplus >= 201703L
-#include <string_view>
-#endif
 #include <utility>
 
 #include <xpp/http/body.h>
@@ -22,6 +18,8 @@
 #include <xpp/http/method.h>
 #include <xpp/http/version.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
+#include <xpp/panic.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
 #include <xpp/task/scope.h>
@@ -147,7 +145,7 @@ public:
   /// Join work to this server request, including a producer that must run
   /// while its response body is being sent. Call from the request handler.
   task::Scope scope() const {
-    if (!m_owner) throw std::logic_error("request has no server task");
+    if (!m_owner) XPP_THROW_AS(std::logic_error, "request has no server task");
     return xpp::_::root_scope(m_owner.unwrap());
   }
 
@@ -177,7 +175,7 @@ private:
   friend Result<Request> _::make_request(xHttpCtx *ctx);
 
   void add_path_param(String name, String value) {
-    m_path_params.push(std::make_pair(std::move(name), std::move(value)));
+    m_path_params.push(xpp::make_pair(std::move(name), std::move(value)));
   }
 
   Method::Value                  m_method = Method::Get;
@@ -186,7 +184,7 @@ private:
   Body                           m_body;
   Version::Value                 m_version    = Version::Unknown;
   xHttpVersion                   m_preference = xHttpVersion_Default;
-  Vec<std::pair<String, String>> m_path_params;
+  Vec<Pair<String, String>>      m_path_params;
   Option<PromiseWaker>           m_owner;
 };
 
@@ -220,19 +218,19 @@ public:
     return *this;
   }
 
-  RequestBuilder &url(const char *u) {
-    if (!u) {
-      m_invalid_url = true;
-      return *this;
-    }
-    return url_bytes(u, std::strlen(u));
+  /// Copy the complete UTF-8 slice while the caller's storage is valid.
+  RequestBuilder &url(Str u) {
+    return url(u.to_string());
   }
 
-#if __cpp_lib_string_view
-  RequestBuilder &url(std::string_view u) {
-    return url_bytes(u.data(), u.size());
+  RequestBuilder &url(const char *u) {
+    if (u) {
+      auto text = String::from_utf8(u);
+      if (text.is_ok()) return url(std::move(text).unwrap());
+    }
+    m_invalid_url = true;
+    return *this;
   }
-#endif
 
   RequestBuilder &header(String key, String value) {
     if (!_::valid_header(key, value)) m_invalid_header = true;
@@ -330,13 +328,6 @@ public:
   }
 
 private:
-  RequestBuilder &url_bytes(const char *data, size_t len) {
-    auto text = String::from_utf8(data, len);
-    if (text.is_ok()) return url(std::move(text).unwrap());
-    m_invalid_url = true;
-    return *this;
-  }
-
   Method::Value m_method = Method::Get;
   bool          m_invalid_url    = false;
   bool          m_invalid_header = false;

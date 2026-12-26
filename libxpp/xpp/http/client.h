@@ -23,7 +23,9 @@
 #include <cstring>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/c_string.h>
+#include <xpp/compiler.h>
 #include <xpp/http/body.h>
 #include <xpp/http/client_pool.h>
 #include <xpp/http/error.h>
@@ -37,6 +39,8 @@
 #include <xpp/own.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/error.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sys/internal.h>
@@ -123,8 +127,7 @@ public:
   }
 
   /* ── Convenience methods (delegate to send) ───────────────────────
-   * Each accepts a URL as String, const char*, or std::string_view
-   * (when available) — resolved via RequestBuilder::url overloads. */
+   * RequestBuilder::url accepts a String, a Str or a UTF-8 C string. */
 
   /** @brief GET @p url (no body). */
   template <class Url> Promise<http::Result<Response>> get(Url &&url) const {
@@ -564,9 +567,11 @@ struct UploadDriver final : xpp::_::PromiseNode<void> {
     if (state->producer->state.load(std::memory_order_acquire) != BodyProducer::Active)
       return Void{};
     state->waiter.register_by_ref(cx.waker());
-    try {
+    XPP_TRY {
       state->fill(cx);
-    } catch (...) {
+      if (cx.take_failure()) state->failed = true;
+    }
+    XPP_CATCH(...) {
       state->failed = true;
     }
     if (!state->client) return Void{};
@@ -754,16 +759,19 @@ inline Error transfer_error(int code, long status_code, const char *detail) {
 }
 
 // Start reading a channel only after the selected connection asks for DATA.
-inline size_t on_read_cb(char *buf, size_t bufsize, void *arg) try {
-  auto &upload = static_cast<SendAdapter *>(arg)->upload;
-  auto *state  = upload.as_deref();
-  if (!state->started) {
-    state->started = true;
-    xpp::_::spawn_detached(io::_::operation<void, UploadDriver>(upload));
+inline size_t on_read_cb(char *buf, size_t bufsize, void *arg) {
+  XPP_TRY {
+    auto &upload = static_cast<SendAdapter *>(arg)->upload;
+    auto *state  = upload.as_deref();
+    if (!state->started) {
+      state->started = true;
+      xpp::_::spawn_detached(io::_::operation<void, UploadDriver>(upload));
+    }
+    return state->read(buf, bufsize);
   }
-  return state->read(buf, bufsize);
-} catch (...) {
-  return X_HTTP_READ_ABORT;
+  XPP_CATCH(...) {
+    return X_HTTP_READ_ABORT;
+  }
 }
 
 inline Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status) {
@@ -802,37 +810,40 @@ inline int on_response_cb(xHttpCtx *ctx, void *arg) {
   return 0;
 }
 
-inline int on_data_cb(const char *data, size_t len, void *arg) try {
-  auto *adapter = static_cast<SendAdapter *>(arg);
-  if (adapter->discard_body) return 0;
-  if (adapter->paused) {
-    // libx replays the paused chunk on resume or final completion. The
-    // pending send below already owns that chunk.
-    adapter->paused = none;
-    return 0;
-  }
-  auto r = adapter->push(Bytes::copy(data, len));
-  if (r.is_ok()) return 0;
-  auto &failure = r.unwrap_err();
-  if (failure.kind == sync::mpsc::TrySendError<Bytes>::Closed) return -1;
+inline int on_data_cb(const char *data, size_t len, void *arg) {
+  XPP_TRY {
+    auto *adapter = static_cast<SendAdapter *>(arg);
+    if (adapter->discard_body) return 0;
+    if (adapter->paused) {
+      // libx replays the paused chunk on resume or final completion. The
+      // pending send below already owns that chunk.
+      adapter->paused = none;
+      return 0;
+    }
+    auto r = adapter->push(Bytes::copy(data, len));
+    if (r.is_ok()) return 0;
+    auto &failure = r.unwrap_err();
+    if (failure.kind == sync::mpsc::TrySendError<Bytes>::Closed) return -1;
 
-  // Wait for capacity on the client's loop. Dropping the reader also
-  // wakes send(), so an abandoned response cannot strand a paused request.
-  // Retain a sender for a final chunk even if on_done runs before this task.
-  auto &tx        = adapter->producer->input.tx.unwrap();
-  using Paused    = SendAdapter::PausedRequest;
-  auto pending    = Arc<Paused>::make(Paused{adapter->client, adapter});
-  auto token      = Arc<Paused>::downgrade(pending);
-  adapter->paused = std::move(pending);
-  xpp::_::spawn_detached(tx.send(std::move(failure.value)).then([token, tx] {
-    auto active = token.upgrade();
-    if (auto *request = active.as_deref()) xHttpClientResume(request->client, request->arg);
-  }));
-  return 1;
-} catch (...) {
-  // Channel creation or scheduling can throw. Ask libx to finish this
-  // request with a write error before unwinding through C.
-  return -1;
+    // Wait for capacity on the client's loop. Dropping the reader also
+    // wakes send(), so an abandoned response cannot strand a paused request.
+    // Retain a sender for a final chunk even if on_done runs before this task.
+    auto &tx        = adapter->producer->input.tx.unwrap();
+    using Paused    = SendAdapter::PausedRequest;
+    auto pending    = Arc<Paused>::make(Paused{adapter->client, adapter});
+    auto token      = Arc<Paused>::downgrade(pending);
+    adapter->paused = std::move(pending);
+    xpp::_::spawn_detached(tx.send(std::move(failure.value)).then([token, tx] {
+      auto active = token.upgrade();
+      if (auto *request = active.as_deref()) xHttpClientResume(request->client, request->arg);
+    }));
+    return 1;
+  }
+  XPP_CATCH(...) {
+    // Channel creation or scheduling can throw. Ask libx to finish this
+    // request with a write error before unwinding through C.
+    return -1;
+  }
 }
 
 inline void on_done_cb(xHttpCtx *ctx, void *arg) {
@@ -848,7 +859,7 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
 
   // The scheduler is unavailable while its owning loop tears down the client.
   if (adapter->resolver && !xEventLoopGetScheduler(xEventLoopCurrent())) {
-    adapter->resolver.unwrap().reject(std::make_exception_ptr(TaskCancelled()));
+    adapter->resolver.unwrap().reject(AsyncError::Cancelled);
   } else if (adapter->resolver.is_some()) {
     // on_response never ran — the request failed before headers arrived
     // (connect/DNS/timeout). Resolve the promise with the error.
@@ -901,7 +912,7 @@ struct Submission {
   // allocation. The request body and admission are still ours to retry.
   Option<SendPromise> start(ClientPool &pool, const ClientState &state, uint64_t generation = 0) {
     const auto      &defaults = state.headers;
-    Own<SendAdapter> adapter(new SendAdapter(pool.handle, pool.owner));
+    Own<SendAdapter> adapter(xpp::_::new_object<SendAdapter>(pool.handle, pool.owner));
     auto             promise  = adapter->response();
     adapter->error_for_status = state.error_for_status;
 
@@ -1123,7 +1134,7 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
     if (expected == Stopped ||
         !phase.compare_exchange_strong(expected, Dispatching, std::memory_order_acq_rel))
       return;
-    try {
+    XPP_TRY {
       auto &submission = request.unwrap();
       if (submission.expired()) {
         stop(true);
@@ -1134,7 +1145,7 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
         return;
       }
       if (closing || (!target && !source->handle)) {
-        result.reject(std::make_exception_ptr(TaskCancelled()));
+        result.reject(AsyncError::Cancelled);
         return;
       }
       auto state = source->state.upgrade();
@@ -1163,8 +1174,9 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
         submission.admission.dial = plan.dial;
       }
       result.resolve(submission.start(*source, *state.as_deref()).unwrap());
-    } catch (...) {
-      result.reject(std::current_exception());
+    }
+    XPP_CATCH(...) {
+      result.reject(xpp::_::current_failure());
     }
   }
 

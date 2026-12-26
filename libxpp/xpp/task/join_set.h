@@ -10,13 +10,14 @@
 #define XPP_TASK_JOIN_SET_H
 
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/own.h>
-#include <xpp/runtime.h>
+#include <xpp/panic.h>
+#include <xpp/promise/error.h>
+#include <xpp/runtime/core.h>
+#include <xpp/runtime/executor.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task/scope.h>
 
@@ -38,7 +39,7 @@ template <class T> class JoinSet {
     explicit Entry(const _::TaskRef &task) : task(task) {}
     _::TaskRef         task;
     Option<Stored>     result;
-    std::exception_ptr error;
+    _::Failure         error;
   };
 
   using OwnedEntry = Own<Entry, _::PromiseNodeAllocator>;
@@ -78,7 +79,7 @@ template <class T> class JoinSet {
     ArcWeak<State> state;
     Entry         *entry;
 
-    void operator()(Option<Stored> &&result, std::exception_ptr error, bool) {
+    void operator()(Option<Stored> &&result, _::Failure error, bool) {
       auto  owner = state.upgrade();
       auto *group = owner.as_deref();
       if (!group || !entry) return;
@@ -114,7 +115,7 @@ template <class T> class JoinSet {
       {
         auto entries = state->lock();
         if (entries->consumer && entries->consumer != this)
-          throw std::logic_error("another join_next() is pending");
+          XPP_THROW_AS(std::logic_error, "another join_next() is pending");
 
         if (xListEmpty(&entries->ready)) {
           if (!entries->count) return Option<Value>(none);
@@ -135,8 +136,10 @@ template <class T> class JoinSet {
         completed         = entries->ready.pop();
         --entries->count;
       }
-      if (completed->error) std::rethrow_exception(completed->error);
-      return Storage::take(std::move(completed->result));
+      if (completed->error) return cx.fail(std::move(completed->error));
+      auto value = Storage::take(std::move(completed->result), cx);
+      if (cx.failed()) return none;
+      return Option<Option<Value>>(std::move(value));
     }
 
     static bool can_progress(const Queue &tasks) {

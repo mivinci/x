@@ -10,10 +10,12 @@
 #define XPP_TASK_SCOPE_H
 
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/compiler.h>
+#include <xpp/panic.h>
+#include <xpp/promise/error.h>
 #include <xpp/task/spawn.h>
 
 namespace xpp {
@@ -88,8 +90,8 @@ private:
   _::TaskState *member() const {
     auto *current = _::TaskContext::current_task();
     if (current && current->in_scope(m_group)) return current;
-    if (m_group.is_expired()) throw ExecutorClosed();
-    throw std::logic_error("caller is not a member of this task scope");
+    if (m_group.is_expired()) XPP_THROW(ExecutorClosed(), "xpp executor closed");
+    XPP_THROW_AS(std::logic_error, "caller is not a member of this task scope");
   }
 
   _::TaskOptions child(bool service = false) const {
@@ -115,7 +117,7 @@ namespace _ {
 // does not need to allocate the task tree until the handler asks for it.
 inline task::Scope root_scope(const PromiseWaker &wake) {
   auto *root = TaskState::scope_owner(wake);
-  if (!root) throw std::logic_error("not in the owning task");
+  if (!root) XPP_THROW_AS(std::logic_error, "not in the owning task");
   return task::Scope(root->ref());
 }
 
@@ -136,7 +138,7 @@ template <class T, bool Timed> struct ScopeOutput {
     return value;
   }
   static Option<Value> expired() {
-    throw ScopeExpired();
+    XPP_THROW(ScopeExpired(), "xpp scope deadline expired");
   }
 };
 
@@ -171,7 +173,7 @@ public:
     if (!m_join) {
       if (Timed && !m_timeout) return Output::expired();
       auto loop = xEventLoopCurrent();
-      if (!loop) throw std::logic_error("task::scope requires an event loop");
+      if (!loop) XPP_THROW_AS(std::logic_error, "task::scope requires an event loop");
       TaskOptions options;
       options.parent     = TaskContext::task();
       options.scope      = true;
@@ -181,12 +183,21 @@ public:
       m_task             = submitted.m_task.take();
       m_join             = _extract_node(submitted.join());
     }
-    try {
+    XPP_TRY {
       auto result = m_join->poll(cx);
+#if !XPP_HAS_EXCEPTIONS
+      if (cx.failed()) {
+        m_task       = none;
+        auto failure = cx.take_failure();
+        if (Timed && failure.origin == Failure::Deadline) return Output::expired();
+        return cx.fail(failure);
+      }
+#endif
       if (!result) return none;
       m_task = none;
       return Output::ready(std::move(result));
-    } catch (const ScopeExpired &) {
+    }
+    XPP_CATCH(const ScopeExpired &) {
       m_task = none;
       return Output::expired();
     }

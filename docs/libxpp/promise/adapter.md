@@ -6,14 +6,16 @@ Use `xpp::adapt<T, Adapter>(args...)` to expose a callback-based operation as a 
 
 ## A one-shot callback with cleanup
 
-This C++11 adapter returns an integer after a delay. A successful registration transfers the callback argument to the C timer. Exactly one of the fire or cancellation callbacks releases it. On failure the constructor retains the argument and rejects the promise.
+This C++11 adapter returns an integer after a delay. A successful registration transfers the callback argument to the C timer. Exactly one of the fire or cancellation callbacks releases it. If allocation or registration fails, the constructor rejects the promise and releases any payload it still owns.
 
 ```cpp
-#include <cassert>
-#include <exception>
-#include <stdexcept>
+#include <cstdint>
+#include <new>
 #include <utility>
+
+#include <x/base/event.h>
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 class DelayedNumber {
@@ -21,7 +23,7 @@ class DelayedNumber {
         xpp::PromiseResolver<int> resolver;
         int value;
     };
-    xTimer timer;
+    xTimer timer = nullptr;
 
     static void fire(void *arg) {
         xpp::Own<Pending> pending(static_cast<Pending *>(arg));
@@ -31,18 +33,21 @@ class DelayedNumber {
     static void cancel(void *arg) {
         xpp::Own<Pending> pending(static_cast<Pending *>(arg));
         if (pending->resolver.is_pending())
-            pending->resolver.reject(std::make_exception_ptr(xpp::TaskCancelled()));
+            pending->resolver.reject(xpp::AsyncError::Cancelled);
     }
 
 public:
     DelayedNumber(xpp::PromiseResolver<int> resolver, int number, uint64_t ms) {
-        xpp::Own<Pending> pending(new Pending{std::move(resolver), number});
+        xpp::Own<Pending> pending(new (std::nothrow) Pending{std::move(resolver), number});
+        if (!pending) {
+            resolver.reject(xpp::AsyncError::OutOfMemory);
+            return;
+        }
         timer = xTimerStartManaged(&fire, pending.get(), &cancel, ms, 0);
         if (timer) {
             pending.release();
         } else {
-            pending->resolver.reject(
-                std::make_exception_ptr(std::runtime_error("timer registration failed")));
+            pending->resolver.reject(xpp::AsyncError::SubmissionFailed);
         }
     }
     DelayedNumber(const DelayedNumber &) = delete;
@@ -55,9 +60,9 @@ public:
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    auto result = xpp::adapt<int, DelayedNumber>(42, 1);
-    int value = result.await();
-    assert(value == 42);
+    auto result = xpp::adapt<int, DelayedNumber>(42, 1).into_result().await();
+    if (result.is_err()) return 1;
+    XPP_ASSERT(result.unwrap() == 42, "timer delivered the wrong number");
 }
 ```
 
@@ -65,15 +70,17 @@ The timer handle identifies one registration. A stop on the owner removes that r
 
 ## Resolver lifetime
 
-The node keeps the strong reference to the result state. Its destructor releases that reference before destroying the adapter. A synchronous cancellation callback then sees an expired resolver. A producer that already upgraded its weak reference can finish publishing safely. The first call to `resolve(value)`, `resolve()` for `void`, or `reject(exception)` claims completion.
+The node keeps the strong reference to the result state. Its destructor releases that reference before destroying the adapter. A synchronous cancellation callback then sees an expired resolver. A producer that already upgraded its weak reference can finish publishing safely. The first call to `resolve(value)`, `resolve()` for `void`, or `reject(AsyncError)` claims completion. Use `resolve` with a [`Result<T, E>`](error.md#handle-a-result-in-a-chain) for a domain error.
 
 The resolver protects the result state. Your adapter must also arrange for any callback argument, borrowed buffer and external resource to survive their last use. A captured `this` pointer requires a guarantee that callbacks have finished before destruction. For manual completion without an owned operation, use [`async<T>()`](deferred.md).
 
 ## Thread-pool work
 
-`xpp::work(fn)` submits immediately to the current loop's task group. It copies an lvalue callable or moves an rvalue into a worker context. The worker publishes the return value or the original exception. Submission failure produces a rejected promise. A continuation runs on the consumer's poll thread.
+`xpp::work(fn)` submits immediately to the current loop's task group. It copies an lvalue callable or moves an rvalue into a worker context. The worker publishes the return value. If `xWorkSubmit` fails, `xpp::work(fn).into_result()` reports `AsyncError::SubmissionFailed`. By default, handle any exceptions from user code inside `fn`. With [xpp exceptions enabled](error.md#choose-an-exception-mode), the promise can propagate the worker's original exception. A continuation runs on the consumer's poll thread.
 
-Use the worker for synchronous operations. Calling `.await()` inside `fn` throws `xpp::BlockingAwaitError` before polling, even on a ready promise. This prevents workers from waiting on other jobs queued behind them in the same bounded pool. Chain asynchronous operations on the promise returned by `work`.
+Use a dedicated [`xpp::WorkPool`](executor.md#isolate-synchronous-work) when a group of synchronous calls needs its own thread limit and queue capacity.
+
+Use the worker for synchronous operations. Calling `.await()` inside `fn` fails before polling, even on a ready promise. It is fatal by default and throws `xpp::BlockingAwaitError` with xpp exceptions enabled. This prevents workers from waiting on other jobs queued behind them in the same bounded pool. Chain asynchronous operations on the promise returned by `work`.
 
 The C `xWork` handle is borrowed until dispatch. The built-in adapter shares the handle under a mutex with the loop's completion and cancellation callbacks. Each callback clears it before releasing the context. This prevents a delayed destructor from cancelling a new job in a recycled slot.
 

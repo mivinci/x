@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/option.h>
+#include <xpp/pair.h>
 #include <xpp/result.h>
 
 namespace {
@@ -886,7 +887,7 @@ TEST_F(TrackerTest, IfSomeBindsOriginalReference) {
 }
 
 TEST(OptionTest, IfSomeAcceptsTemplateComma) {
-  XPP_IF_SOME(pair, xpp::Option<std::pair<int, int>>(std::make_pair(4, 2))) {
+  XPP_IF_SOME(pair, xpp::Option<xpp::Pair<int, int>>(xpp::make_pair(4, 2))) {
     EXPECT_EQ(pair->first, 4);
     EXPECT_EQ(pair->second, 2);
   }

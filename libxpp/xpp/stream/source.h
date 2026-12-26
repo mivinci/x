@@ -10,13 +10,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise/allocator.h>
 #include <xpp/promise/context.h>
@@ -100,7 +101,7 @@ public:
   StreamStep<T> poll(const PromiseContext &cx) override {
     if (m_cursor->active && m_cursor->active != this) {
       release();
-      throw std::logic_error("another next() is already pending");
+      XPP_THROW_AS(std::logic_error, "another next() is already pending");
     }
     if (!m_cursor->source) {
       release();
@@ -108,25 +109,32 @@ public:
     }
 
     m_cursor->active = this;
-    try {
+    XPP_TRY {
       auto step = m_cursor->source->poll_next(cx, m_cursor->budget);
+      if (cx.failed()) {
+        close();
+        return none;
+      }
       if (step) {
         if (!step.unwrap()) m_cursor->source.reset();
         release();
       }
       return step;
-    } catch (...) {
-      // A callback or source may have partially consumed an item.
-      // Terminate the pipeline before propagating the exception.
-      if (m_cursor) {
-        m_cursor->source.reset();
-        release();
-      }
-      throw;
+    }
+    XPP_CATCH(...) {
+      if (m_cursor) close();
+      XPP_RETHROW();
     }
   }
 
 private:
+  // A failing source may have partially consumed an item. End the stream
+  // before a checked continuation can call next() again.
+  void close() noexcept {
+    m_cursor->source.reset();
+    release();
+  }
+
   // all() and then() can retain a completed node. Let the next caller
   // acquire the cursor as soon as the value is delivered.
   void release() noexcept {
@@ -164,9 +172,10 @@ private:
 
 struct StreamAccess {
   template <class T> static void check(const Stream<T> &stream) {
-    if (!stream.m_cursor) throw std::logic_error("stream was moved");
+    if (!stream.m_cursor) XPP_THROW_AS(std::logic_error, "stream was moved");
     if (stream.m_cursor->requests)
-      throw std::logic_error("finish outstanding next() requests before consuming a stream");
+      XPP_THROW_AS(std::logic_error,
+                   "finish outstanding next() requests before consuming a stream");
   }
 
   template <class T> static StreamInput<T> take(Stream<T> &stream) {

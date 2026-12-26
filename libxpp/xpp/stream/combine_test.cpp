@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/box.h>
+#include <xpp/pair.h>
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/spawn.h>
@@ -80,7 +81,7 @@ TEST(StreamCombineTest, AReadyBranchCannotReplenishItsFilteredSibling) {
     return false;
   });
   auto      merged    = stream::merge(std::move(filtered), sequence(1, 512));
-  auto      snapshot  = spawn_local([&] { return std::make_pair(rejected, delivered); }).join();
+  auto      snapshot  = spawn_local([&] { return xpp::make_pair(rejected, delivered); }).join();
   std::move(merged)
     .for_each([&](int value) {
       ++delivered;
@@ -88,7 +89,7 @@ TEST(StreamCombineTest, AReadyBranchCannotReplenishItsFilteredSibling) {
       return resolve();
     })
     .await();
-  EXPECT_EQ(snapshot.await(), std::make_pair(64, 64));
+  EXPECT_EQ(snapshot.await(), xpp::make_pair(64, 64));
   EXPECT_EQ(rejected, 8192);
   EXPECT_EQ(delivered, 512);
 }
@@ -155,7 +156,7 @@ TEST(StreamCombineTest, OnlyPendingBranchesConstrainBlockingWaits) {
     EXPECT_THROW(pair.await(), BlockingAwaitError);
   }
   EXPECT_EQ(next.await().unwrap(), 17);
-  EXPECT_EQ(pair.await().unwrap(), std::make_pair(12, 17));
+  EXPECT_EQ(pair.await().unwrap(), xpp::make_pair(12, 17));
   EXPECT_FALSE(zipped.next().await());
   EXPECT_FALSE(merged.next().await());
 }

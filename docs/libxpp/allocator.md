@@ -8,7 +8,7 @@ The protocol is modeled after Rust's `std::alloc::Allocator` trait: `allocate` r
 
 ## Design Philosophy
 
-1. **Rust-style `&self`.** `allocate` and `deallocate` are `const`-qualified. Stateful allocators track state via `mutable` members or atomic pointers — `std::atomic<T>::fetch_add` is itself `const`, so counters held by pointer work without any `mutable` dance. This lets callers pass `const Allocator&` if they only have a const reference.
+1. **Rust-style `&self`.** `allocate` and `deallocate` are `const`-qualified, so callers can pass a `const Allocator&`. A stateful allocator can hold a pointer to shared statistics and protect updates with `xpp::sys::Mutex`.
 
 2. **Layout bundles size + align.** Passing them as a pair avoids bugs from mismatched `deallocate(ptr, size)` calls where the size doesn't match the original allocation's alignment. `Layout::of<T>()` derives both from the type, so callers rarely construct one by hand.
 
@@ -64,7 +64,7 @@ struct Layout {
 
 ### AllocError
 
-`AllocError` is an empty struct. `allocate` returns `Result<Span<uint8_t>, AllocError>` — callers must handle the error path. (Smart pointers panic on allocation failure, matching the existing `::operator new` behavior that throws `std::bad_alloc`.)
+`AllocError` is an empty struct. Check the `Result<Span<uint8_t>, AllocError>` from `allocate` before using the storage. Infallible smart pointer constructors treat allocation failure as fatal.
 
 ### Span<uint8_t>
 
@@ -133,8 +133,8 @@ Result<Span<uint8_t>, AllocError> default_shrink(const A &alloc, void *ptr,
 
 ## Usage Examples
 
-These snippets use `<xpp/arc.h>`, `<xpp/own.h>`, `<atomic>`, `<cassert>`,
-`<cstdio>`, `<new>` and `<xpp/string.h>`. Run the statements inside a function.
+These snippets use `<xpp/allocator.h>`, `<xpp/arc.h>`, `<xpp/own.h>`, `<xpp/panic.h>`,
+`<xpp/string.h>`, `<xpp/sys/mutex.h>` and `<cstdio>`. Run the statements inside a function.
 
 ### Arc with default allocator
 
@@ -146,34 +146,36 @@ auto a = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
 ### Arc with stateful allocator
 
 ```cpp
-struct CountingAllocator {
-  std::atomic<int> *allocs;
-  std::atomic<int> *deallocs;
+struct Counts {
+  int allocs = 0;
+  int deallocs = 0;
+};
 
-  CountingAllocator(std::atomic<int> *a, std::atomic<int> *d) : allocs(a), deallocs(d) {}
+struct CountingAllocator {
+  xpp::sys::Mutex<Counts> *counts;
 
   xpp::Result<xpp::Span<uint8_t>, xpp::AllocError> allocate(xpp::Layout layout) const {
     auto block = xpp::GlobalAllocator{}.allocate(layout);
-    if (block.is_ok()) allocs->fetch_add(1, std::memory_order_relaxed);
+    if (block.is_ok()) ++counts->lock()->allocs;
     return block;
   }
 
   void deallocate(void *ptr, xpp::Layout layout) const noexcept {
-    deallocs->fetch_add(1, std::memory_order_relaxed);
+    ++counts->lock()->deallocs;
     xpp::GlobalAllocator{}.deallocate(ptr, layout);
   }
 };
 
-std::atomic<int> allocs{0}, deallocs{0};
-CountingAllocator alloc(&allocs, &deallocs);
+xpp::sys::Mutex<Counts> counts;
+CountingAllocator alloc{&counts};
 
 {
   auto a = xpp::Arc<int, CountingAllocator>::make(alloc, 42);  // SFINAE: alloc detected
-  assert(allocs.load() == 1);
-  auto b = a.clone();                                       // no new alloc — shares inner
-  assert(allocs.load() == 1);
+  XPP_ASSERT(counts.lock()->allocs == 1, "expected a single allocation");
+  auto b = a.clone();
+  XPP_ASSERT(counts.lock()->allocs == 1, "cloning should share the control block");
 }
-assert(deallocs.load() == 1);
+XPP_ASSERT(counts.lock()->deallocs == 1, "the last owner should release the block");
 ```
 
 ### Own / Box with custom allocator
@@ -181,12 +183,12 @@ assert(deallocs.load() == 1);
 ```cpp
 struct FileAlloc {
   void deallocate(void *p, xpp::Layout) const noexcept {
-    if (p) fclose(static_cast<FILE *>(p));
+    std::fclose(static_cast<std::FILE *>(p));
   }
 };
 
-xpp::Own<FILE, FileAlloc> file(fopen("data.txt", "r"), FileAlloc{});
-// sizeof(file) == sizeof(FILE*)  (FileAlloc is empty → EBO)
+xpp::Own<void, FileAlloc> file(std::tmpfile(), FileAlloc{});
+static_assert(sizeof(file) == sizeof(void *), "empty allocator");
 ```
 
 ### make_in for the ambiguous case
@@ -212,7 +214,7 @@ if (block.is_ok()) {
     ptr[0] = 42;
     auto grown = xpp::default_grow(alloc, ptr, small, large);
     if (grown.is_ok()) {
-        assert(grown.unwrap().data()[0] == 42);
+        XPP_ASSERT(grown.unwrap().data()[0] == 42, "growing must preserve existing bytes");
         alloc.deallocate(grown.unwrap().data(), large);
     } else {
         alloc.deallocate(ptr, small);

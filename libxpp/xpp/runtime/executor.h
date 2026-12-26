@@ -11,6 +11,7 @@
 
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/task/spawn.h>
 #include <xpp/vec.h>
 
@@ -55,7 +56,7 @@ public:
     Vec<Executor> result(workers.len());
     for (const auto &worker : workers) {
       auto loop = worker.upgrade();
-      if (!loop) throw ExecutorClosed();
+      if (!loop) XPP_THROW(ExecutorClosed(), "xpp executor closed");
       result.push(Executor(loop.take()));
     }
     return result;

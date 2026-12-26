@@ -25,8 +25,10 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 #include <xpp/meta.h>
+#include <xpp/panic.h>
 #include <xpp/result.h>
 #include <xpp/span.h>
 
@@ -120,6 +122,17 @@ Result<Span<uint8_t>, AllocError> default_shrink(const Allocator &alloc, void *p
 }
 
 namespace _ {
+
+// For internal storage with no fallible return path. An allocation failure
+// must reach the configured handler even when the compiler supports throws.
+template <class T> inline T *require_allocation(T *ptr) {
+  if (!ptr) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+  return ptr;
+}
+
+template <class T, class... Args> T *new_object(Args &&...args) {
+  return require_allocation(new (std::nothrow) T(std::forward<Args>(args)...));
+}
 
 /* ── FirstIsAlloc — SFINAE helper for make() ──────────────────────── */
 // True iff the first arg in Args... is convertible to Allocator.

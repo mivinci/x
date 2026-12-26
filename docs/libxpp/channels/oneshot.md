@@ -13,67 +13,69 @@ more than once is safe — only the first call takes effect (atomic CAS).
 
 ## Example — `.await()`
 
-```cpp
-#include <thread>
+`Runtime(1)` starts a dedicated worker. Move the sender into its task and
+wait for the result on the calling thread.
 
-#include <xpp/event.h>
-#include <xpp/promise.h>
+```cpp
+#include <utility>
+
+#include <xpp/runtime.h>
 #include <xpp/sync/oneshot.h>
 
-xpp::EventLoop loop;
-xpp::WaitScope scope(loop);
-
+xpp::Runtime runtime(1);
 auto ch = xpp::sync::oneshot::channel<int>();
-auto tx = std::move(ch.first);
-auto rx = std::move(ch.second);
-
-std::thread worker([&tx]() {
+auto worker = runtime.spawn([](xpp::sync::oneshot::Sender<int> tx) {
   tx.send(42);
   tx.send(99);  // ignored — the channel resolves only once
-});
+}, std::move(ch.first));
 
-int result = std::move(rx).recv().await();  // resolves when worker sends
-// result == 42
-worker.join();
+int result = std::move(ch.second).recv().await();  // 42
+worker.join().await();
 ```
 
-With `xpp::fiber()` — non-blocking:
+With `xpp::fiber()`, the receiver can suspend while a local task sends on the same loop.
 
 ```cpp
 #include <cstdio>
-#include <thread>
+#include <utility>
 
 #include <xpp/event.h>
 #include <xpp/fiber.h>
 #include <xpp/promise.h>
 #include <xpp/sync/oneshot.h>
+#include <xpp/task/spawn.h>
+
+xpp::EventLoop loop;
+xpp::WaitScope scope(loop);
 
 xpp::fiber([]() {
   auto ch = xpp::sync::oneshot::channel<int>();
-  auto tx = std::move(ch.first);
-  auto rx = std::move(ch.second);
-  std::thread worker([&tx]() { tx.send(42); });
-  int result = std::move(rx).recv().await();  // fiber suspends
-  worker.join();
+  auto worker = xpp::spawn_local([](xpp::sync::oneshot::Sender<int> tx) {
+    tx.send(42);
+  }, std::move(ch.first));
+  int result = std::move(ch.second).recv().await();
+  worker.join().await();
   return result;
-}).then([](int v) { printf("got %d\n", v); }).await();
+}).then([](int v) { std::printf("got %d\n", v); }).await();
 ```
 
 ## Example — `co_await` (C++20)
 
+Run `await_result()` on a bound event loop. The local task owns the sender
+even if the coroutine is cancelled before the task runs.
+
 ```cpp
-#include <thread>
+#include <utility>
 
 #include <xpp/promise.h>
 #include <xpp/sync/oneshot.h>
+#include <xpp/task/spawn.h>
 
 xpp::Promise<int> await_result() {
-  auto ch = xpp::sync::oneshot::channel<int>();
-  auto tx = std::move(ch.first);
-  auto rx = std::move(ch.second);
-  std::thread worker([&tx]() { tx.send(42); });
+  auto [tx, rx] = xpp::sync::oneshot::channel<int>();
+  auto worker = xpp::spawn_local([tx = std::move(tx)]() mutable { tx.send(42); });
   int value = co_await std::move(rx).recv();
-  worker.join();
+  co_await worker.join();
   co_return value;
 }
 ```
@@ -85,7 +87,7 @@ xpp::Promise<int> await_result() {
 | `Sender<T>` | `send(T value)` | Send the value. Idempotent — only the first call resolves. |
 | `Sender<void>` | `send()` | Completion-only send with no payload. |
 | `Receiver<T>` | `recv() &&` | Returns `Promise<T>`. Resolves when `send()` is called. |
-| `channel<T>()` | `std::pair<Sender<T>, Receiver<T>>` | Create a channel. Both halves are move-only. |
+| `channel<T>()` | `xpp::Pair<Sender<T>, Receiver<T>>` | Create a channel. Both halves are move-only. |
 
 ## Lifetime and close
 
@@ -119,29 +121,22 @@ The header and its `.await()`/`.then()` API are C++11-compatible. Non-blocking
 ## Complete example
 
 ```cpp
-#include <cassert>
-#include <thread>
+#include <utility>
 
-#include <xpp/event.h>
-#include <xpp/fiber.h>
-#include <xpp/promise.h>
+#include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/oneshot.h>
 
 int main() {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-
+  xpp::Runtime runtime(1);
   auto ch = xpp::sync::oneshot::channel<int>();
-  auto tx = std::move(ch.first);
-  auto rx = std::move(ch.second);
-
-  std::thread worker([&tx] {
+  auto worker = runtime.spawn([](xpp::sync::oneshot::Sender<int> tx) {
     tx.send(42);
     tx.send(99);
-  });
-  int result = std::move(rx).recv().await();
-  assert(result == 42);
-  worker.join();
+  }, std::move(ch.first));
+  int result = std::move(ch.second).recv().await();
+  worker.join().await();
+  XPP_ASSERT(result == 42, "the first send wins");
 
   auto void_ch = xpp::sync::oneshot::channel<void>();
   void_ch.first.send();

@@ -11,7 +11,7 @@ Include `<xpp/io/utils.h>`. Readers provide `read(void*, size_t)` and writers pr
 
 Both return `xpp::Promise<xpp::io::Result<void>>`. I/O starts on the first poll. Keep the endpoint and the buffer alive and unmoved until the promise completes or is dropped. Each operation holds at most one pending read or write. After 64 consecutive ready transfers, it yields before starting another.
 
-A zero length succeeds immediately, even with a null buffer. A nonzero length with a null buffer produces `InvalidInput`. A failed read or write propagates its `io::Error`. A zero write produces `WriteZero`. EOF produces `EndOfStream` before the first byte or `UnexpectedEof` after a partial read. An endpoint that reports more bytes than requested violates the API and raises `std::logic_error`. See [I/O errors](error.md).
+A zero length succeeds immediately, even with a null buffer. A nonzero length with a null buffer produces `InvalidInput`. A failed read or write propagates its `io::Error`. A zero write produces `WriteZero`. EOF produces `EndOfStream` before the first byte or `UnexpectedEof` after a partial read. Reporting more bytes than requested is a [contract violation](error.md#runtime-failures-and-contract-violations).
 
 Cancellation drops the pending child. Bytes already read into the destination or delivered to the writer stay transferred. Retrying the whole operation can skip or duplicate data. A framed protocol can close the connection when a transfer times out.
 
@@ -20,27 +20,28 @@ Cancellation drops the pending child. Bytes already read into the destination or
 This complete example transfers four bytes through a pipe that can buffer only two. The reader and writer progress together, so neither side needs a blocking wait inside a callback.
 
 ```cpp
-#include <cstring>
-#include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
+#include <xpp/tuple.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     auto pipe = xpp::io::simplex(2);
+    const xpp::Span<const char> ping("ping", 4);
     char frame[4] = {};
     auto input = xpp::io::read_exact(pipe.first, frame, sizeof(frame))
         .then([&](xpp::io::Result<void> result) {
-            return result.is_ok() && std::memcmp(frame, "ping", sizeof(frame)) == 0;
+            return result.is_ok() && xpp::Span<const char>(frame) == ping;
         });
-    auto output = xpp::io::write_all(pipe.second, "ping", sizeof(frame));
+    auto output = xpp::io::write_all(pipe.second, ping.data(), ping.size());
     auto done = xpp::all(std::move(input), std::move(output)).await();
-    return std::get<0>(done) && std::get<1>(done).is_ok() ? 0 : 1;
+    return xpp::get<0>(done) && xpp::get<1>(done).is_ok() ? 0 : 1;
 }
 ```
 
@@ -72,17 +73,16 @@ These utilities start on the first poll and borrow their endpoints until complet
 `read_all` reads from the current position. Use [`Take`](take.md) to bound memory use on an open-ended stream. This C++11 example reads four bytes from an infinite reader.
 
 ```cpp
-#include <cstring>
-
+#include <xpp/c_string.h>
 #include <xpp/io/repeat.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
 
 int main() {
     xpp::io::Take<xpp::io::Repeat> input(xpp::io::repeat('x'), 4);
-    auto bytes = xpp::io::read_all(input).await();
+    const auto bytes = xpp::io::read_all(input).await();
     if (!bytes) return 1;
-    return bytes->len() == 4 && std::memcmp(bytes->data(), "xxxx", 4) == 0 ? 0 : 1;
+    return bytes->as_span() == xpp::CStr("xxxx").as_bytes() ? 0 : 1;
 }
 ```
 
@@ -140,4 +140,4 @@ The callback sees 4, 8 and 11. On a later error or cancellation the last count s
 
 ## Custom endpoints
 
-Legacy readers and writers returning `Promise<ssize_t>` also work with these utilities. A negative count becomes `ErrorKind::Other` because the original thread's `errno` is unavailable to the continuation. Return `io::Result<size_t>` from new endpoints to preserve error details. A custom reader or writer that returns an excessive byte count raises `std::logic_error`.
+Legacy readers and writers returning `Promise<ssize_t>` also work with these utilities. A negative count becomes `ErrorKind::Other` because the original thread's `errno` is unavailable to the continuation. Return `io::Result<size_t>` from new endpoints to preserve error details. An excessive byte count is fatal by default and throws `std::logic_error` with xpp exceptions enabled.

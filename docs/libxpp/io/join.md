@@ -14,24 +14,25 @@ The message fits in the pipe. For a larger message, poll the reader and
 writer together to give the writer room to finish.
 
 ```cpp
-#include <cstring>
 #include <utility>
 
 #include <xpp/io/join.h>
 #include <xpp/io/simplex.h>
+#include <xpp/span.h>
 
 int main() {
   auto pipe   = xpp::io::simplex(8);
   auto stream = xpp::io::join(std::move(pipe.first), std::move(pipe.second));
 
-  auto written = stream.write("hello", 5).await();
-  if (written.is_err() || *written != 5) return 1;
+  const xpp::Span<const char> message("hello", 5);
+  auto written = stream.write(message.data(), message.size()).await();
+  if (written.is_err() || *written != message.size()) return 1;
   if (stream.flush().await().is_err()) return 2;
   stream.close();
 
   char buf[8];
   auto read = stream.read(buf, sizeof(buf)).await();
-  if (read.is_err() || *read != 5 || std::memcmp(buf, "hello", 5) != 0) return 3;
+  if (read.is_err() || xpp::Span<const char>(buf, *read) != message) return 3;
 
   auto eof = stream.read(buf, sizeof(buf)).await();
   if (eof.is_err() || *eof != 0) return 4;
@@ -69,8 +70,7 @@ readable and unchanged for the duration of the operation.
 
 Use [`.await()`](../promise/await.md) at a synchronous entry point or in an
 independent `xpp::fiber`. Ordinary tasks and continuations can return the
-promise or chain another operation. A blocking wait there throws
-`xpp::BlockingAwaitError`.
+promise or chain another operation.
 
 ## Read from a pipe and write to a sink — `co_await` (C++20)
 
@@ -80,9 +80,9 @@ The coroutine propagates I/O errors and returns the collected bytes on success.
 
 ```cpp
 #include <cstdint>
-#include <cstring>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/io/join.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/sink.h>
@@ -105,10 +105,10 @@ int main() {
   pipe.second.close();
 
   auto stream = xpp::io::join(std::move(pipe.first), xpp::io::sink());
-  auto bytes  = receive(stream).await();
-  if (bytes.is_err() || bytes->len() != 7) return 2;
+  const auto bytes = receive(stream).await();
+  if (bytes.is_err()) return 2;
   if (stream.flush().await().is_err()) return 3;
-  return std::memcmp(bytes->data(), "payload", 7) == 0 ? 0 : 4;
+  return bytes->as_span() == xpp::CStr("payload").as_bytes() ? 0 : 4;
 }
 ```
 

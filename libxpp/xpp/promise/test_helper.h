@@ -8,9 +8,10 @@
 #ifndef XPP_PROMISE_TEST_HELPER_H_
 #define XPP_PROMISE_TEST_HELPER_H_
 
+#include <cstdint>
 #include <utility>
 
-#include <xpp/promise.h>
+#include <xpp/promise/adapter/core.h>
 #include <xpp/timer.h>
 
 namespace xpp {

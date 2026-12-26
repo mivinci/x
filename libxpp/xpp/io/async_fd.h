@@ -23,6 +23,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/async_fd_adapter.h>
 #include <xpp/io/error.h>
 #include <xpp/io/utils.h>
@@ -55,15 +56,15 @@ inline int set_nonblocking(int fd) noexcept {
  *
  * Construction registers the descriptor once on the current event loop.
  * Each direction (read and write) permits one pending waiter. A second wait
- * or direct operation in the same direction returns a Promise rejected with
- * std::logic_error and leaves the first pending. The two directions are
- * independent. Dropping a pending Promise releases its slot for a later
- * waiter.
+ * or direct operation in the same direction violates the contract and
+ * leaves the first pending. The two directions are independent. Dropping
+ * a pending Promise releases its slot for a later waiter.
  *
  * Registration and syscall failures resolve with an io::Error.
- * A new operation on another loop rejects with std::logic_error.
- * If a pending syscall still requires this loop, a synchronous caller on the
- * same thread can retry the named promise after restoring its WaitScope.
+ * Starting an operation on another loop also violates the contract.
+ * Polling a rejected promise is fatal by default and throws std::logic_error
+ * with XPP_HAS_EXCEPTIONS. In that mode a synchronous caller can catch
+ * BlockingAwaitError and retry a pending syscall after restoring its WaitScope.
  *
  * Construct, use and destroy this wrapper on its owner loop's thread. close()
  * resolves pending and future waits with Ok and transfers with EBADF.
@@ -71,7 +72,8 @@ inline int set_nonblocking(int fd) noexcept {
  * own == false (the default), the caller must keep the borrowed descriptor
  * open until the registration is closed. Moves preserve the registration.
  * A moved-from wrapper is closed (fd() == -1). Destroying the owning loop
- * rejects outstanding waits and transfers with xpp::TaskCancelled.
+ * cancels outstanding waits and transfers with AsyncError::Cancelled
+ * (xpp::TaskCancelled when exceptions are enabled).
  */
 class AsyncFd {
 public:
@@ -83,11 +85,7 @@ public:
    *             If false (default), the caller keeps ownership and must
    *             keep fd open until the registration is closed.
    */
-  explicit AsyncFd(int fd, bool own = false) try : m_state(Arc<_::AsyncFdState>::make(fd, own)) {
-  } catch (...) {
-    if (own && fd >= 0) ::close(fd);
-    throw;
-  }
+  explicit AsyncFd(int fd, bool own = false) : m_state(make_state(fd, own)) {}
 
   ~AsyncFd() {
     close();
@@ -108,8 +106,8 @@ public:
    * @brief Wait for readability.
    *
    * Resolves on the next readiness report, or immediately if already closed.
-   * A second pending read-direction wait or direct read rejects with
-   * std::logic_error without replacing the first; writable() is independent.
+   * A second read-direction wait or direct read is a contract violation.
+   * writable() remains independent.
    */
   Promise<Result<void>> readable() const {
     return m_state ? m_state->wait(xEvent_Read) : xpp::resolve(Result<void>(ok));
@@ -119,8 +117,8 @@ public:
    * @brief Wait for writability.
    *
    * Resolves on the next readiness report, or immediately if already closed.
-   * A second pending write-direction wait or direct write rejects with
-   * std::logic_error without replacing the first; readable() is independent.
+   * A second write-direction wait or direct write is a contract violation.
+   * readable() remains independent.
    */
   Promise<Result<void>> writable() const {
     return m_state ? m_state->wait(xEvent_Write) : xpp::resolve(Result<void>(ok));
@@ -148,6 +146,16 @@ public:
 private:
   friend Promise<Result<size_t>> read(AsyncFd &, void *, size_t);
   friend Promise<Result<size_t>> write(AsyncFd &, const void *, size_t);
+
+  static Arc<_::AsyncFdState> make_state(int fd, bool own) {
+    XPP_TRY {
+      return Arc<_::AsyncFdState>::make(fd, own);
+    }
+    XPP_CATCH(...) {
+      if (own && fd >= 0) ::close(fd);
+      XPP_RETHROW();
+    }
+  }
 
   // A closed wrapper resolves failure without calling fn. A busy slot rejects
   // without replacing the pending waiter or operation in that direction.

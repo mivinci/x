@@ -9,11 +9,15 @@
 
 #include <atomic>
 #include <cstdint>
+#include <new>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/io/error.h>
 #include <xpp/task/local.h>
+#include <xpp/tracing/event.h>
 #include <xpp/tracing/span_value.h>
+#include <xpp/tracing/subscriber.h>
 
 #include <x/base/event.h>
 #include <x/base/trace.h>
@@ -112,17 +116,22 @@ inline RuntimeDefault *&runtime_top() noexcept {
   return top;
 }
 
+inline io::Result<void> install_global_default(Subscriber subscriber) {
+  Subscriber *value = new (std::nothrow) Subscriber(std::move(subscriber));
+  if (!check_allocation(value != nullptr))
+    return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
+  Subscriber *expected = nullptr;
+  if (global_default_slot().compare_exchange_strong(expected, value, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire))
+    return io::Result<void>(xpp::ok);
+  delete value;
+  return io::Result<void>(xpp::err, io::Error(io::ErrorKind::AlreadyExists));
+}
+
 } // namespace _
 
 inline bool set_global_default(Subscriber subscriber) {
-  if (!subscriber) return false;
-  Subscriber *value    = new Subscriber(std::move(subscriber));
-  Subscriber *expected = nullptr;
-  if (_::global_default_slot().compare_exchange_strong(expected, value, std::memory_order_acq_rel,
-                                                       std::memory_order_acquire))
-    return true;
-  delete value;
-  return false;
+  return subscriber && _::install_global_default(std::move(subscriber)).is_ok();
 }
 
 inline Subscriber global_default() noexcept {

@@ -1,17 +1,17 @@
 # TLS
 
-`xpp::net::TlsConfig` owns the configuration strings and `TlsContext` owns a reference to the underlying TLS context. Pass the context to `TcpStream::connect()` to request a TLS handshake. A successful result contains a move-only stream. Its `read()` and `write()` methods use the negotiated transport. The certificate, key and CA setters accept `xpp::Path` or a C string. The setter converts and copies a native path for the linked TLS backend. The borrowed path need not outlive that call.
+`xpp::net::TlsConfig` owns the configuration strings and `TlsContext` owns a reference to the underlying TLS context. Pass the context to `TcpStream::connect()` to request a TLS handshake. A successful result contains a move-only stream. Its `read()` and `write()` methods use the negotiated transport.
+
+The certificate, key and CA setters accept a native `xpp::Path` or a narrow C string. Each setter copies the path during the call. See [native paths and validation](#native-paths-and-validation) for backend encodings and the default behavior on invalid input.
 
 ## Connect from a synchronous caller
 
-This C++11 program takes a `host:port` argument and an optional path to a trusted CA file. Use the hostname on the certificate so the connector can pass it to the TLS backend for name verification and SNI. `TcpStream::connect` takes a narrow C string. The example therefore keeps `main`. The CA argument is validated as UTF-8 by `xpp::String::from_utf8` and then converted with `xpp::PathBuf::from_string`. On Windows this accepts only CA paths supplied as UTF-8 bytes. For arbitrary Unicode paths, convert a wide `wmain` argument to UTF-8 or use a narrow encoded path before this conversion.
+This C++11 program takes a `host:port` argument and an optional path to a trusted CA file. Use the hostname on the certificate so the connector can pass it to the TLS backend for name verification and SNI. The narrow CA argument must already use the backend's encoding. The coroutine example below takes a native path, including a wide Windows argument.
 
 ```cpp
-#include <utility>
+#include <xpp/event.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
-#include <xpp/path.h>
-#include <xpp/string.h>
 
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
@@ -19,58 +19,63 @@ int main(int argc, char **argv) {
     if (!loop) return 2;
     xpp::WaitScope scope(loop);
     auto config = xpp::net::TlsConfig::client();
-    if (argc > 2) {
-        auto text = xpp::String::from_utf8(argv[2]);
-        if (!text) return 6;
-        xpp::PathBuf ca = xpp::PathBuf::from_string(text.unwrap());
-        config.with_ca(ca.as_path());
-    }
+    if (argc > 2) config.with_ca(argv[2]);
     xpp::net::TlsContext tls(config);
     if (!tls) return 3;
-    auto result = xpp::net::TcpStream::connect(argv[1], tls).await();
-    if (result.is_err()) return 4;
-    auto stream = std::move(result).unwrap();
-    return stream.is_open() ? 0 : 5;
+    auto outcome = xpp::net::TcpStream::connect(argv[1], tls).into_result().await();
+    if (!outcome) return 4;
+    auto &connection = *outcome;
+    if (!connection) return 5;
+    return connection->is_open() ? 0 : 6;
 }
 ```
 
+The outer result reports a runtime failure such as `xpp::AsyncError::Cancelled`. The inner `io::Result<TcpStream>` reports a connection or handshake error. Directly awaiting a rejected promise is fatal by default. [`.into_result()`](../promise/error.md#handle-a-runtime-failure) exposes runtime failures as values in both exception modes.
+
 ## Connect from a C++20 coroutine
 
-`co_await` yields `io::Result<TcpStream>`. Check the result before moving out the stream. The C++ wrapper below goes out of scope after submission. The connector retains the underlying context during resolution and the handshake. The established transport holds its own reference until close.
+The `TlsContext` wrapper below goes out of scope after submission. The connector retains the underlying context during resolution and the handshake. The established transport holds its own reference until close.
 
-This program also keeps `main` because `TcpStream::connect` takes a narrow `host:port` C string. It validates the CA argument as UTF-8 before converting it to a `PathBuf`, with the same Windows input rules as the synchronous example.
+This program converts the `host:port` argument to a UTF-8 C string and keeps its owner alive through the wait. The CA argument goes directly into a `PathBuf`, preserving native Unix bytes or Windows UTF-16 units.
 
 ```cpp
-#include <utility>
+#include <xpp/c_string.h>
+#include <xpp/event.h>
+#include <xpp/io/error.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
+#include <xpp/os_string.h>
 #include <xpp/path.h>
-#include <xpp/string.h>
+#include <xpp/promise.h>
 
 xpp::Promise<xpp::io::Result<xpp::net::TcpStream>>
-start_connection(const char *address, xpp::PathBuf ca) {
-    auto config = xpp::net::TlsConfig::client().with_ca(ca.as_path());
+start_connection(const char *address, xpp::Path ca) {
+    auto config = xpp::net::TlsConfig::client().with_ca(ca);
     xpp::net::TlsContext tls(config);
     return xpp::net::TcpStream::connect(address, tls);
 }
 
-// start_connection() copies the path before returning the pending connection.
 xpp::Promise<bool> connect_and_check(const char *address, xpp::PathBuf ca) {
-    auto result = co_await start_connection(address, std::move(ca));
-    if (result.is_err()) co_return false;
-    auto stream = std::move(result).unwrap();
-    co_return stream.is_open();
+    auto outcome = co_await start_connection(address, ca.as_path()).into_result();
+    if (!outcome) co_return false;
+    auto &connection = *outcome;
+    co_return connection && connection->is_open();
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     if (argc != 3) return 1;
     xpp::EventLoop loop;
     if (!loop) return 2;
     xpp::WaitScope scope(loop);
-    auto text = xpp::String::from_utf8(argv[2]);
-    if (!text) return 4;
-    xpp::PathBuf ca = xpp::PathBuf::from_string(text.unwrap());
-    return connect_and_check(argv[1], std::move(ca)).await() ? 0 : 3;
+    auto host = xpp::OsStr(argv[1]).to_string();
+    if (!host) return 4;
+    auto address = xpp::CString::from_string(host.unwrap());
+    if (!address) return 4;
+    return connect_and_check(address->c_str(), xpp::PathBuf(argv[2])).await() ? 0 : 3;
 }
 ```
 
@@ -87,25 +92,35 @@ int main(int argc, char **argv) {
 | `with_cert(path)` | `TlsConfig&` | Builder sets the cert path (`Path` or C string) |
 | `with_key(path)` | `TlsConfig&` | Builder sets the key path (`Path` or C string) |
 | `with_ca(path)` | `TlsConfig&` | Builder sets the CA path (`Path` or C string) |
-| `with_key_password(pw)` | `TlsConfig&` | Builder: set key password |
-| `with_alpn(protocols)` | `TlsConfig&` | Builder: set ALPN list |
-| `with_skip_verify(bool)` | `TlsConfig&` | Builder: toggle verification |
+| `with_key_password(pw)` | `TlsConfig&` | Copy a C string as the key password |
+| `with_alpn(protocols)` | `TlsConfig&` | Set the ALPN list from `Vec<CString>` or `Vec<String>` |
+| `with_skip_verify(bool)` | `TlsConfig&` | Toggle verification |
 | `raw()` | `const xTlsConf*` | Underlying libx config |
 
-Each builder updates a named configuration in place. On a temporary, it returns `TlsConfig&&` so the result can move into a variable. `with_alpn` copies its list of protocols from `xpp::Vec<xpp::String>` or `xpp::Vec<std::string>`. The configuration owns the copies and the C pointer table. Moves transfer the storage and reset the source. A null `const char *` clears a path. An empty `Path` is stored as an empty path and later fails context construction. A `Path` setter throws `std::invalid_argument` when `Path::to_c_string()` fails. This can happen with an interior NUL or an unrepresentable Windows path. `ClientBuilder::tls` records that failure for `build()`.
+Each setter updates a named configuration in place. On a temporary, it returns `TlsConfig&&` so the result can move into a variable. Moving a configuration transfers the owned strings and ALPN pointer table and resets the source.
 
-On Windows, OpenSSL consumes UTF-8 path strings. The Windows mbedTLS backend uses the process ANSI code page, so it accepts only paths that round-trip strictly through that code page. Other paths throw `std::invalid_argument` from `TlsConfig` and produce an `http::Error::Kind::Protocol` error from `ClientBuilder::build()`.
+#### Native paths and validation
+
+Pass `path.as_path()` from a named [`PathBuf`](../path.md) to use the native path overload. On Unix, the setter preserves the original bytes. On Windows, it converts the path to UTF-8 for OpenSSL. The Windows mbedTLS backend uses the process ANSI code page and requires an exact round trip through that encoding. A narrow `const char *` passes bytes up to the first NUL. A null pointer clears a path. An empty `Path` sets an empty name. Check `TlsContext::is_valid()` to detect a failure to load the configured files.
+
+An interior NUL in a native path, a path the backend cannot represent, or an embedded NUL in a `String` ALPN identifier is a fatal configuration error by default. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), the setter throws `std::invalid_argument` before replacing the previous value. The HTTP `ClientBuilder::tls(Path)` records a conversion failure and reports `http::Error::Kind::Protocol` from `build()`.
+
+#### ALPN identifiers
+
+`with_alpn` copies a named `xpp::Vec<xpp::CString>` or takes ownership of a moved one. A `CString` can hold non-UTF-8 bytes. For UTF-8 names, the setter accepts `xpp::Vec<xpp::String>` and checks the whole list for embedded NULs before replacing the current protocols. An empty list clears ALPN. To handle an embedded NUL as a recoverable error, check the result of `CString::from_bytes(data, len)` or `CString::from_string(text)` before adding an identifier to the list.
 
 ```cpp
+#include <utility>
+
+#include <xpp/c_string.h>
 #include <xpp/net/tls.h>
-#include <xpp/string.h>
 #include <xpp/vec.h>
 
 int main() {
-    xpp::Vec<xpp::String> protocols;
-    protocols.push(xpp::String::from_utf8("h2").unwrap());
-    protocols.push(xpp::String::from_utf8("http/1.1").unwrap());
-    auto config = xpp::net::TlsConfig::client().with_alpn(protocols);
+    xpp::Vec<xpp::CString> protocols;
+    protocols.push(xpp::CString("h2"));
+    protocols.push(xpp::CString("http/1.1"));
+    auto config = xpp::net::TlsConfig::client().with_alpn(std::move(protocols));
     xpp::net::TlsContext tls(config);
     return tls.is_valid() ? 0 : 1;
 }

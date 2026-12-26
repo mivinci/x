@@ -13,7 +13,6 @@
 #include <cstring>
 #include <future>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -22,6 +21,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
+#include <xpp/tuple.h>
 
 namespace xpp {
 namespace process {
@@ -57,7 +57,7 @@ TEST(ChildTest, TimedOutWaitAndWithdrawalOfOneObserverKeepTheExitStatus) {
       });
     });
   });
-  for (const auto *status : {&std::get<0>(statuses), &std::get<1>(statuses)}) {
+  for (const auto *status : {&xpp::get<0>(statuses), &xpp::get<1>(statuses)}) {
     ASSERT_TRUE(*status);
     EXPECT_TRUE((*status)->success());
   }
@@ -331,9 +331,9 @@ TEST(ChildTest, PipeRetryCrossesWorkersAndPreservesAllBytesUnderBackpressure) {
                   })
                   .join()
                   .await();
-  ASSERT_TRUE(std::get<0>(result));
-  EXPECT_TRUE(std::get<0>(result)->success());
-  EXPECT_EQ(std::get<1>(std::get<1>(result)).unwrap(), 0u);
+  ASSERT_TRUE(xpp::get<0>(result));
+  EXPECT_TRUE(xpp::get<0>(result)->success());
+  EXPECT_EQ(xpp::get<1>(xpp::get<1>(result)).unwrap(), 0u);
   EXPECT_EQ(std::memcmp(input.data(), output.data(), input.len()), 0);
 }
 

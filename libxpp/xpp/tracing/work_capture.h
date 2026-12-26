@@ -8,6 +8,12 @@
 #define XPP_TRACING_WORK_CAPTURE_H
 
 #if X_TRACING
+#include <cstdint>
+#include <new>
+#include <utility>
+
+#include <xpp/own.h>
+#include <xpp/tracing/event.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/work_context.h>
 
@@ -32,12 +38,13 @@ private:
   uint64_t m_task_id;
 };
 
-inline std::unique_ptr<WorkContext> capture_work_context() {
+inline Own<WorkContext> capture_work_context() {
   Snapshot trace = snapshot();
   if (!trace.subscriber && !trace.span) trace.subscriber = current();
   if (!trace.subscriber && !trace.span) return nullptr;
-  return std::unique_ptr<WorkContext>(
-    new WorkContextImpl(std::move(trace), xTraceCurrent().task_id));
+  auto *context = new (std::nothrow) WorkContextImpl(std::move(trace), xTraceCurrent().task_id);
+  if (!check_allocation(context != nullptr)) return nullptr;
+  return Own<WorkContext>(context);
 }
 
 } // namespace _

@@ -10,13 +10,14 @@
 #include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/p2p.h>
+#include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 
 namespace xpp {
 namespace p2p {
 namespace {
 
-Promise<std::pair<DataChannel, DataChannel>> connect_channels() {
+Promise<xpp::Pair<DataChannel, DataChannel>> connect_channels() {
   auto a     = PeerConnection::create().unwrap();
   auto b     = PeerConnection::create().unwrap();
   auto offer = a.create_offer();
@@ -30,7 +31,7 @@ Promise<std::pair<DataChannel, DataChannel>> connect_channels() {
   auto incoming = co_await b.incoming_channels().next_result();
   if (!opened || !incoming || !incoming.unwrap())
     throw std::runtime_error("Channel negotiation failed");
-  co_return std::make_pair(std::move(opened).unwrap(), std::move(incoming).unwrap().unwrap());
+  co_return xpp::make_pair(std::move(opened).unwrap(), std::move(incoming).unwrap().unwrap());
 }
 
 Promise<void> exchange() {

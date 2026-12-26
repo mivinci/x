@@ -16,8 +16,11 @@ public:
 ```
 
 - `Some(value)` = ready, value extracted in the same call
-- `None` = pending, waker stored for later notification
-- **One-shot**: once `Some` is returned, `poll()` must never be called again
+- `None` with `cx.failed()` = failed, propagate the failure without waiting for a wake
+- `None` otherwise = pending, waker stored for later notification
+- A value or failure ends polling. Each node is **one-shot**.
+
+By default, `cx.fail(failure)` records the first failure in `PromiseContext` and returns `None`. A task driver takes the failure and publishes it to the join. An unchecked synchronous `.await()` treats a rejection as fatal. With [xpp exceptions enabled](error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), `cx.fail(failure)` rethrows the stored exception.
 
 ### Node Types
 
@@ -30,6 +33,7 @@ public:
 | `CoroutinePromiseNode<T>` | A C++20 coroutine returning `Promise<T>` | Resumes the frame on the first poll, then polls the current child before resuming again |
 | `AdapterPromiseNode<T, Adapter>` | Generic adapter pattern | Polls `ResolveState`: check resolved → register waker → double-check |
 | `ManualResolveNode<T>` | `async<T>()` factory | Same poll logic, no Adapter |
+| `CheckedNode<T>` | [`.into_result()`](error.md#handle-a-runtime-failure) | Wraps a ready value in `Ok`, including a domain `Err`. Releases the failed chain before returning `Err(AsyncError)` for a runtime rejection |
 | `LoopBoundNode<Node>` | Task, fiber or loop-dispatched adapter result | Records when a pending poll needs another loop on this thread |
 | `AllTuplePromiseNode<Ts...>` | `all()` combinator | Polls all children, collects tuple when all done |
 | `AllVoidPromiseNode<N>` | `all()` all-void | Countdown, returns `Some(Void{})` when all done |
@@ -47,7 +51,7 @@ An ordinary promise owns a node through an allocator-aware pointer. A header bef
 
 ### CoroutinePromiseNode
 
-The node owns the suspended frame. Each `co_await` moves its input into a `PromiseAwaiter` in that frame. The node polls the awaiter with the same context that a chain would pass to its child. A ready child can resume the coroutine within the same poll. A pending child uses the caller's waker. A child exception is rethrown at the `co_await` expression, where the coroutine can catch it. Destroying the node releases the frame and its current awaiter.
+The node owns the suspended frame. Each `co_await` moves its input into a `PromiseAwaiter` in that frame. The node polls the awaiter with the same context that a chain would pass to its child. A ready child can resume the coroutine within the same poll. A pending child uses the caller's waker. By default, an unchecked child rejection reaches the poller through `PromiseContext` without resuming the frame. With xpp exceptions enabled, the awaiter stores the exception and rethrows it at `co_await`, where the coroutine can catch it. Destroying the node releases the frame and its current awaiter.
 
 `Promise<void>` can also hold an inline tag for `task::consume_budget()` or `task::yield_now()`. The coroutine borrows the current poll context only during `resume()`. With credit available, a budget check decrements the counter and continues in the same frame. An exhausted checkpoint or an explicit yield lets the scheduler resume the frame later. A consumer that extracts a standalone node, such as `.then()`, materializes the corresponding checkpoint node at that point.
 
@@ -58,7 +62,7 @@ The node owns the suspended frame. Each `co_await` moves its input into a `Promi
 | State | Writer | Reader |
 | --- | --- | --- |
 | `Waiting` | Claim with a compare-and-exchange | Register a waker and check again |
-| `Resolving` | Store the value or exception | Treat as pending |
+| `Resolving` | Store the value or failure | Treat as pending |
 | `Ready` | Publish with a release store, then wake | Acquire the state before reading the payload |
 
 Only one call to `resolve` or `reject` can claim the result. A `void` success stores `Void{}`. The poller checks readiness both before and after registration. If the second check sees `Ready`, it takes out the stale registration and consumes the result. This covers completion between the initial check and registration.
@@ -88,13 +92,13 @@ A shared task's waker points to its runnable. The runnable records a wake during
 
 A join stores its result and waker in the same publication state. A separate atomic flag grants one poller the wait, releases it when that pending wait is dropped, and records consumption on delivery. For thread-bound values only, the loop registers an owning slot. The completion carries a ticket that can request disposal from another thread. Loop teardown invalidates any outstanding tickets.
 
-On completion the driver disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, unwinds parked fibers, cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.
+On completion the driver disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, resumes parked fibers for [cancellation](await.md#suspend-a-fiber), cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.
 
 ## Synchronous wait checks
 
-`AwaitGuard` checks the thread's C dispatch depth, its task pool status and the active wait on the current stack before `.await()` takes the promise. Each fiber records its own depth at resume. This allows a fiber launched inside a task to suspend while rejecting a recursive wait from a callback on that stack. Rebinding `WaitScope` preserves both the dispatch depth and the worker flag.
+`AwaitGuard` checks the thread's C dispatch depth, its task pool status and the active wait on the current stack before `.await()` takes the promise. Each fiber records its own depth at resume. This allows a fiber launched inside a task to suspend while rejecting a recursive wait from a callback on that stack. Rebinding `WaitScope` preserves both the dispatch depth and the worker flag. An invalid wait is fatal by default and throws `BlockingAwaitError` with xpp exceptions enabled.
 
-A pending loop-bound node records a dependency on the poll context if its owner is this thread and a different loop is current. The synchronous driver checks this before parking and restores the pending chain for retry. A winning `race()` removes dependencies of discarded branches. Scheduled tasks return control to their driver on a pending poll, so the same thread can drive two loops in turn.
+A pending loop-bound node records a dependency on the poll context if its owner is this thread and a different loop is current. The synchronous driver checks this before parking. With xpp exceptions enabled, it restores the pending chain for retry before throwing `BlockingAwaitError`. A winning `race()` removes dependencies of discarded branches. Scheduled tasks return control to their driver on a pending poll, so the same thread can drive two loops in turn.
 
 ## Wait steps and fairness
 

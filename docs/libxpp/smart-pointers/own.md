@@ -127,15 +127,22 @@ value.reset(raw);             // value owns the allocation again
 
 ### Custom allocator
 
+Include `<xpp/own.h>` for the owner and `<xpp/panic.h>` for the check.
+
 ```cpp
-struct FileAlloc {
-  void deallocate(void *p, xpp::Layout) const noexcept {
-    if (p) fclose(static_cast<FILE*>(p));
-  }
+struct CountFree {
+    int *count;
+
+    void deallocate(void *ptr, xpp::Layout layout) const noexcept {
+        ++*count;
+        xpp::GlobalAllocator{}.deallocate(ptr, layout);
+    }
 };
-xpp::Own<FILE, FileAlloc> file(fopen("data.txt", "r"), FileAlloc{});
-// `FileAlloc::deallocate` called on destruction or reset.
-static_assert(sizeof(file) == sizeof(FILE*), "empty allocator");
+
+int frees = 0;
+xpp::Own<int, CountFree> value(new int(42), CountFree{&frees});
+value.reset();
+XPP_ASSERT(frees == 1, "reset should release the allocation once");
 ```
 
 ### Covariant adoption

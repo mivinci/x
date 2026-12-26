@@ -139,6 +139,8 @@ Used by dealloc paths to decide: arena-allocated → skip `::operator delete`; h
 
 ## Usage Examples
 
+Include `<xpp/arena.h>` for `Arena` and `<xpp/panic.h>` for `XPP_ASSERT`.
+
 ### Basic bump allocation
 
 ```cpp
@@ -165,9 +167,9 @@ using Text = xpp::String;  // <xpp/string.h>
 auto* str = arena.make<Text>(Text::from_utf8("hello").unwrap());
 auto* num = arena.make<int>(42);
 
-assert(str && *str == "hello");
-assert(num && *num == 42);
-assert(arena.owns(str));
+XPP_ASSERT(str && *str == "hello", "expected the string 'hello'");
+XPP_ASSERT(num && *num == 42, "expected the integer 42");
+XPP_ASSERT(arena.owns(str), "string should belong to the arena");
 
 // Caller must destruct manually (arena doesn't track):
 str->~Text();
@@ -186,7 +188,7 @@ arena.make<int>(2);
 
 // Reset — buffer stays, bump pointer goes back to start
 arena.reset();
-assert(arena.used() == 0);
+XPP_ASSERT(arena.used() == 0, "reset should reclaim all space");
 
 // Phase 2: reuse the same buffer
 arena.make<int>(3);  // overwrites the old memory
@@ -226,8 +228,8 @@ xpp::Arena<4096> arena;  // sizeof(arena) ≈ 24 bytes
                           // 1 heap allocation for 4KB buffer
 
 void* p = arena.allocate(2048);
-assert(arena.owns(p));
-assert(arena.total_capacity() == 4096);
+XPP_ASSERT(arena.owns(p), "allocation should belong to the arena");
+XPP_ASSERT(arena.total_capacity() == 4096, "expected a 4096-byte arena");
 ```
 
 ### Stack allocation (zero malloc)
@@ -236,7 +238,7 @@ assert(arena.total_capacity() == 4096);
 void process() {
     xpp::Arena<128> arena;  // on the stack, 0 malloc
     auto* tmp = arena.make<int>(42);
-    assert(tmp && *tmp == 42);
+    XPP_ASSERT(tmp && *tmp == 42, "expected the integer 42");
     // arena destructed on scope exit — buffer is stack memory, no free needed
 }
 ```

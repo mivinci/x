@@ -9,9 +9,11 @@
 
 #include <atomic>
 #include <cstddef>
+#include <new>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/promise/allocator.h>
 #include <xpp/promise/operation.h>
@@ -60,11 +62,12 @@ inline io::Result<void> barrier_failure(io::ErrorKind kind) noexcept {
 }
 
 inline void append_barrier(const Arc<Pending> &pending, Barrier barrier) noexcept {
-  try {
+  XPP_TRY {
     Pending::Node node = xpp::_::_extract_node(std::move(barrier), "empty layer barrier");
     if (pending->children.try_push(std::move(node)).is_err())
       pending->remember(barrier_failure(io::ErrorKind::OutOfMemory));
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     pending->remember(barrier_failure(io::ErrorKind::Other));
   }
 }
@@ -101,9 +104,10 @@ class BarrierBatch {
         if (!child) continue;
 
         Option<io::Result<void>> result;
-        try {
+        XPP_TRY {
           result = child->poll(cx);
-        } catch (...) {
+        }
+        XPP_CATCH(...) {
           m_pending->remember(barrier_failure(io::ErrorKind::Other));
           child.reset();
           continue;
@@ -142,18 +146,17 @@ public:
     }
 
 #if X_TRACING
-    Arc<Pending> *callback = nullptr;
-    try {
-      callback = new Arc<Pending>(pending);
-    } catch (...) {
+    Arc<Pending> *callback = new (std::nothrow) Arc<Pending>(pending);
+    if (!callback) {
       pending->remember(barrier_failure(io::ErrorKind::OutOfMemory));
       finish(pending);
       return;
     }
 
-    try {
+    XPP_TRY {
       xTracerFlush(tracer, &BarrierBatch::native_done, callback);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       delete callback;
       pending->remember(barrier_failure(io::ErrorKind::Other));
       finish(pending);
@@ -165,11 +168,12 @@ public:
   }
 
   static Barrier wait(const Arc<BarrierBatch> &self) {
-    try {
+    XPP_TRY {
       const Arc<Shared> shared = self->m_shared;
       return shared->once.get_or_init([shared]() { return shared->operation.wait(); })
         .then(CopyResult());
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       return ready_error(io::ErrorKind::Other);
     }
   }
