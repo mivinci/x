@@ -17,7 +17,7 @@ A wake records that the waiter should poll again. If it arrives between registra
 ## Drive a loop
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
@@ -25,8 +25,8 @@ int main() {
     xpp::WaitScope scope(loop);
     auto task = xpp::after(1).then([] { return 42; });
     int answer = task.await();
-    assert(answer == 42);
-    assert(!task);
+    XPP_ASSERT(answer == 42, "unexpected timer result");
+    XPP_ASSERT(!task, "await must consume the promise");
 }
 ```
 
@@ -37,8 +37,8 @@ The scope binds the loop to the calling thread. An idle `X_RUN_WAIT` parks in th
 Enable the CMake option `XPP_FIBER` and link the `xpp` target. The callable begins immediately on a separate stack. A pending `.await()` returns control to whoever resumed that fiber. The loop later resumes the exact stack that parked, including when a sibling fiber produced the result.
 
 ```cpp
-#include <cassert>
 #include <xpp/fiber.h>
+#include <xpp/panic.h>
 
 int main() {
     xpp::EventLoop loop;
@@ -51,7 +51,7 @@ int main() {
     });
     int value = reader.await();
     writer.await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "unexpected reader result");
 }
 ```
 
@@ -62,7 +62,7 @@ The returned promise receives a value or exception. Dropping that promise lets t
 A synchronous wait occupies its caller's stack. If a producer blocks there waiting for space in a channel, the consumer that would make space may be waiting to resume on that same stack. Ordinary tasks, thread pool callbacks (`xpp::work`, `xWorkSubmit` and `xTaskSubmit`), `.then()` continuations, event callbacks and C++20 coroutine bodies reject `.await()` with `xpp::BlockingAwaitError` before the first poll. This includes ready values. A named promise stays available to return or chain.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/task/spawn.h>
 
 int main() {
@@ -72,7 +72,7 @@ int main() {
         return xpp::after(1).then([] { return 42; });
     });
     int value = answer.join().await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "unexpected task result");
 }
 ```
 

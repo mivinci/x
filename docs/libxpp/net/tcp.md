@@ -146,16 +146,15 @@ For C interop, `std::move(listener).into_raw()` transfers an idle listener and l
 This program binds loopback port `0`, accepts a client from the same event loop and demonstrates `peek`, `try_read`, exact transfers and listener destruction.
 
 ```cpp
-#include <cassert>
-#include <cstddef>
-#include <cstring>
 #include <utility>
 
 #include <xpp/event.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/span.h>
 
 int main() {
   xpp::EventLoop loop;
@@ -166,7 +165,7 @@ int main() {
   if (bound.is_err()) return 2;
   xpp::net::TcpListener listener = std::move(bound).unwrap();
   const auto port = listener.local_addr().unwrap().port();
-  assert(port != 0);
+  XPP_ASSERT(port != 0, "listener has no assigned port");
 
   auto pending_accept = listener.accept();
   auto connecting = xpp::net::TcpStream::connect(listener.local_addr().unwrap());
@@ -177,7 +176,7 @@ int main() {
   if (accepted.is_err()) return 4;
   auto peer = std::move(accepted).unwrap();
   auto server = std::move(peer.first);
-  assert(peer.second == client.local_addr().unwrap());
+  XPP_ASSERT(peer.second == client.local_addr().unwrap(), "unexpected peer address");
 
   // peek leaves the byte queued for try_read.
   auto sent = client.write("q", 1).await();
@@ -188,16 +187,19 @@ int main() {
   if (server.try_read(&byte, 1) != 1 || byte != 'q') return 7;
 
   const char message[] = "tcp-loopback";
-  char received[sizeof(message) - 1];
-  if (xpp::io::write_all(client, message, sizeof(received)).await().is_err()) return 8;
-  if (xpp::io::read_exact(server, received, sizeof(received)).await().is_err()) return 9;
-  assert(std::memcmp(received, message, sizeof(received)) == 0);
-  assert(client.local_addr().unwrap().port() != 0);
-  assert(server.peer_addr().unwrap().port() == client.local_addr().unwrap().port());
+  constexpr auto len = sizeof(message) - 1;
+  char received[len];
+  if (xpp::io::write_all(client, message, len).await().is_err()) return 8;
+  if (xpp::io::read_exact(server, received, len).await().is_err()) return 9;
+  XPP_ASSERT(xpp::Span<const char>(received) == xpp::Span<const char>(message, len),
+             "TCP payload mismatch");
+  XPP_ASSERT(client.local_addr().unwrap().port() != 0, "client has no assigned port");
+  XPP_ASSERT(server.peer_addr().unwrap().port() == client.local_addr().unwrap().port(),
+             "unexpected peer port");
 
   // Release the listener while the streams are still open.
   listener = xpp::net::TcpListener();
-  assert(!listener.is_open());
+  XPP_ASSERT(!listener.is_open(), "listener still open");
   client.close();
   server.close();
   return 0;

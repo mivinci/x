@@ -20,7 +20,6 @@ count before using either buffer.
 
 ```cpp
 #include <cstddef>
-#include <cstring>
 #include <tuple>
 #include <utility>
 
@@ -28,6 +27,7 @@ count before using either buffer.
 #include <xpp/io/duplex.h>
 #include <xpp/io/split.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
 
 bool transferred(const xpp::io::Result<size_t> &result, size_t expected) {
   return result.is_ok() && *result == expected;
@@ -48,8 +48,9 @@ int main() {
                    .await();
   if (!transferred(std::get<0>(results), 2) || !transferred(std::get<1>(results), 2)) return 2;
   if (!transferred(std::get<2>(results), 2) || !transferred(std::get<3>(results), 2)) return 3;
-  if (std::memcmp(incoming, "in", 2) != 0) return 4;
-  return std::memcmp(outgoing, "hi", 2) == 0 ? 0 : 5;
+  using View = xpp::Span<const char>;
+  if (View(incoming) != View("in", 2)) return 4;
+  return View(outgoing) == View("hi", 2) ? 0 : 5;
 }
 ```
 

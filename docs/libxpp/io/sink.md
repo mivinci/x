@@ -36,11 +36,10 @@ writer so the copy can reach EOF. For a message on a persistent connection,
 wrap its body in [`Take`](take.md) to stop at the message boundary.
 
 ```cpp
-#include <cstring>
-
 #include <xpp/io/simplex.h>
 #include <xpp/io/sink.h>
 #include <xpp/io/utils.h>
+#include <xpp/span.h>
 
 int main() {
   auto pipe = xpp::io::simplex(16);
@@ -49,7 +48,7 @@ int main() {
 
   char header[4];
   auto read = xpp::io::read_exact(pipe.first, header, sizeof(header)).await();
-  if (read.is_err() || std::memcmp(header, "HEAD", 4) != 0) return 2;
+  if (read.is_err() || xpp::Span<const char>(header) != xpp::Span<const char>("HEAD", 4)) return 2;
 
   auto sink   = xpp::io::sink();
   auto copied = xpp::io::copy(pipe.first, sink).await();

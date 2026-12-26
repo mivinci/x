@@ -20,14 +20,15 @@ callbacks or coroutines throws `xpp::BlockingAwaitError`.
 
 Pass a TCP address such as `127.0.0.1:9090` as the first argument. The peer
 reads until EOF. These small writes fit in the buffer, so each successful
-write accepts the whole fragment. The later examples reuse these headers and
-aliases on the stream's owning event loop.
+write accepts the whole fragment. Each `xpp::CStr` borrows a literal and
+excludes its trailing NUL from `len()`. The later examples reuse these
+headers and aliases on the stream's owning event loop.
 
 ```cpp
 #include <cstddef>
-#include <cstring>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/io/buf_writer.h>
 #include <xpp/io/utils.h>
@@ -47,10 +48,10 @@ int main(int argc, char **argv) {
   Writer writer(std::move(conn).unwrap());
 
   const char *parts[] = {"HTTP/1.0 200 OK\r\n", "Content-Length: 5\r\n\r\n", "hello"};
-  for (const char *part : parts) {
-    size_t len = std::strlen(part);
-    auto   n   = writer.write(part, len).await();
-    if (n.is_err() || *n != len) return 4;
+  for (const char *text : parts) {
+    const xpp::CStr part(text);
+    auto n = writer.write(part.c_str(), part.len()).await();
+    if (n.is_err() || *n != part.len()) return 4;
   }
   auto flushed = writer.flush().await();
   if (flushed.is_err()) return 5;
@@ -72,8 +73,9 @@ xpp::Promise<Status> send_reply(const char *address) {
   Writer writer(std::move(conn).unwrap());
 
   const char *parts[] = {"HTTP/1.0 200 OK\r\n", "Content-Length: 5\r\n\r\n", "hello"};
-  for (const char *part : parts) {
-    auto written = co_await xpp::io::write_all(writer, part, std::strlen(part));
+  for (const char *text : parts) {
+    const xpp::CStr part(text);
+    auto written = co_await xpp::io::write_all(writer, part.c_str(), part.len());
     if (written.is_err()) co_return written;
   }
   co_return co_await writer.flush();
@@ -225,6 +227,7 @@ next flush writes just `cd`.
 ```cpp
 #include <xpp/io/simplex.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
 
 Status retry_flush() {
   using PipeWriter = xpp::io::BufWriter<xpp::io::SimplexWriter>;
@@ -244,7 +247,7 @@ Status retry_flush() {
   writer.inner().close();
   auto suffix = xpp::io::read_exact(pipe.first, bytes + 2, 2).await();
   if (suffix.is_err()) return suffix;
-  if (std::memcmp(bytes, "abcd", 4) != 0)
+  if (xpp::Span<const char>(bytes) != xpp::Span<const char>("abcd", 4))
     return xpp::err(xpp::io::Error(xpp::io::ErrorKind::InvalidData));
   return xpp::ok;
 }

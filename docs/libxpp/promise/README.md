@@ -13,8 +13,7 @@ Both versions of `compute` take ownership of a `Promise<int>`, wait for it and d
 ### C++11 with `.then()`
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 xpp::Promise<int> compute(xpp::Promise<int> input) {
@@ -23,16 +22,16 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 
 int main() {
     int answer = compute(xpp::resolve(21)).await();
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "expected double the input");
 }
 ```
 
 ### C++20 with `co_await`
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 xpp::Promise<int> compute(xpp::Promise<int> input) {
@@ -42,7 +41,7 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 
 int main() {
     int answer = compute(xpp::resolve(21)).await();
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "expected double the input");
 }
 ```
 

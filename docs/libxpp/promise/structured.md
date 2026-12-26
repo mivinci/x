@@ -9,22 +9,22 @@ Include `<xpp/task.h>`. A task has two independent properties. Its [submission A
 `xpp::spawn`, `xpp::spawn_local`, `executor.spawn` and `runtime.spawn` create independent roots. To join a subtree, call `xpp::task::scope(fn)`. Its first poll starts the body on the current loop and passes a copyable `xpp::task::Scope` by value. Return an owned value, `void` or a promise. The result becomes ready after the body, all admitted descendants and registered cleanup finish.
 
 ```cpp
-#include <atomic>
-#include <cassert>
 #include <xpp/arc.h>
+#include <xpp/panic.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/task.h>
 
 int main() {
     xpp::Runtime runtime(2);
-    auto completed = xpp::Arc<std::atomic<int>>::make(0);
+    auto completed = xpp::Arc<xpp::sys::Mutex<int>>::make(0);
     runtime.block_on([completed] {
         return xpp::task::scope([completed](xpp::task::Scope group) {
             for (int i = 0; i < 8; ++i) {
-                group.spawn([completed] { ++*completed; }).detach();
+                group.spawn([completed] { ++*completed->lock(); }).detach();
             }
         });
     });
-    assert(completed->load() == 8);
+    XPP_ASSERT(*completed->lock() == 8, "the scope must wait for all eight children");
 }
 ```
 
@@ -49,27 +49,27 @@ With a positive grace period, services first receive a cooperative stop. At the 
 Signal readiness explicitly when ordinary work depends on startup. Here the body waits for the service to start, then returns 42. The service observes cancellation and records its cleanup before `block_on` returns.
 
 ```cpp
-#include <atomic>
-#include <cassert>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/panic.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/task.h>
 
 int main() {
     xpp::Runtime runtime(2);
-    auto stopped = xpp::Arc<std::atomic<bool>>::make(false);
+    auto stopped = xpp::Arc<xpp::sys::Mutex<bool>>::make(false);
     int result = runtime.block_on([stopped] {
         return xpp::task::scope([stopped](xpp::task::Scope group) {
             auto ready = xpp::async<void>();
             group.spawn_service([stopped](xpp::PromiseResolver<void> notify) {
                 notify.resolve();
-                return xpp::task::cancelled().then([stopped] { *stopped = true; });
+                return xpp::task::cancelled().then([stopped] { *stopped->lock() = true; });
             }, std::move(ready.second)).detach();
             return ready.first.then([] { return 42; });
         }, 1000);
     });
-    assert(result == 42 && stopped->load());
+    XPP_ASSERT(result == 42 && *stopped->lock(), "the service must clean up before return");
 }
 ```
 
@@ -85,8 +85,7 @@ Joining a long-running service in the body keeps the body pending. Wait for a re
 A pending read, lock or receive keeps its own completion conditions. To respond to a stop while waiting, [select](combinators.md#select-a-branch) between the operation and `task::cancelled()`. Outside a running task, `is_cancelled()` returns false and `cancelled()` throws `std::logic_error`.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/task.h>
 
 int main() {
@@ -98,7 +97,7 @@ int main() {
     });
     job.cancel();
     int result = job.join().await();
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected the result from cancellation cleanup");
 }
 ```
 
@@ -107,8 +106,7 @@ int main() {
 `scope_for(timeout_ms, fn, grace_ms)` returns a promise of `Option<T>` (`Option<xpp::Void>` for a void body). The timeout begins on the first poll and covers queueing, execution and cleanup. Zero skips the factory. At the deadline the group receives a cooperative stop. After the grace period the scheduler aborts remaining work. Both `scope` and `scope_for` default to zero grace.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/task.h>
 
 int main() {
@@ -117,7 +115,7 @@ int main() {
     auto result = xpp::task::scope_for(5, [](xpp::task::Scope) {
         return xpp::task::cancelled().then([] { return xpp::after(1); });
     }, 100).await();
-    assert(result.is_none());
+    XPP_ASSERT(result.is_none(), "the scope deadline should expire");
 }
 ```
 
@@ -130,8 +128,7 @@ Use a [paused clock](timers.md#test-with-a-paused-clock) to test expiry before a
 `xpp::task::Local<T>` is a typed key. Copies refer to the same key. `with(value, fn)` binds a snapshot for the call and its returned promise, including cleanup. A scope inherits active bindings on entry. A scoped child or attached set entry inherits the submitting member's snapshot. Independent roots and default-constructed sets start with empty bindings. Workers restore the bindings on each poll, and independent branches can shadow a key. `get()` returns an owned `Option<T>`.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/task.h>
 
 int main() {
@@ -145,8 +142,8 @@ int main() {
         });
     });
     int id = job.join().await();
-    assert(id == 81);
-    assert(request.get().is_none());
+    XPP_ASSERT(id == 81, "the child must inherit the request ID");
+    XPP_ASSERT(request.get().is_none(), "the request ID must stay inside its binding");
 }
 ```
 
@@ -162,9 +159,9 @@ This C++20 loop checks the budget before scanning each chunk of up to 4096 bytes
 
 ```cpp
 #include <algorithm>
-#include <cassert>
 #include <cstddef>
 
+#include <xpp/panic.h>
 #include <xpp/string.h>
 #include <xpp/task.h>
 
@@ -184,7 +181,7 @@ int main() {
     xpp::Runtime runtime;
     auto line = xpp::String::from_utf8("example\n").unwrap();
     auto count = runtime.block_on(count_newlines, line.repeat(1000000));
-    assert(count == 1000000);
+    XPP_ASSERT(count == 1000000, "every input line should contribute one newline");
 }
 ```
 

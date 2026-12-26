@@ -30,14 +30,15 @@ This complete C++11 client uses the same server and certificate.
 
 ```cpp
 #include <cstdio>
-#include <cstring>
 
 #include <xpp/event.h>
 #include <xpp/io/utils.h>
 #include <xpp/quic.h>
+#include <xpp/span.h>
 
 int main() {
   xpp::EventLoop loop;
+  if (!loop) return 1;
   xpp::WaitScope scope(loop);
   xpp::Vec<xpp::String> protocols;
   protocols.push(xpp::String::from_utf8("xpp-echo").unwrap());
@@ -45,16 +46,17 @@ int main() {
   auto endpoint = xpp::quic::Endpoint::client("127.0.0.1", 0, tls);
   if (!endpoint) return 1;
   auto connection = endpoint->connect("127.0.0.1", 4433, "localhost").await();
-  if (!connection) return 1;
+  if (!connection || !connection->alpn()) return 1;
   auto stream = connection->open_bi().await();
   if (!stream) return 1;
 
   const char message[] = "hello";
-  char reply[sizeof(message) - 1];
-  if (!xpp::io::write_all(*stream, message, sizeof(reply)).await()) return 1;
+  constexpr auto len = sizeof(message) - 1;
+  char reply[len];
+  if (!xpp::io::write_all(*stream, message, len).await()) return 1;
   if (!stream->finish()) return 1;
-  if (!xpp::io::read_exact(*stream, reply, sizeof(reply)).await()) return 1;
-  if (std::memcmp(reply, message, sizeof(reply))) return 1;
+  if (!xpp::io::read_exact(*stream, reply, len).await()) return 1;
+  if (xpp::Span<const char>(reply) != xpp::Span<const char>(message, len)) return 1;
   char extra;
   auto eof = stream->read(&extra, 1).await();
   if (!eof || *eof != 0) return 1;

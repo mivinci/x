@@ -51,14 +51,15 @@ Explicit `close()` settles pending and future transfers with `Err` carrying `EBA
 This program binds two loopback sockets on OS-assigned ports. It reads a datagram, peeks at the next one and then exchanges data with a connected peer.
 
 ```cpp
-#include <cassert>
-#include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <utility>
 
 #include <xpp/bytes.h>
+#include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/net/udp.h>
+#include <xpp/panic.h>
+#include <xpp/span.h>
 
 int main() {
   xpp::EventLoop loop;
@@ -74,16 +75,17 @@ int main() {
 
   const xpp::net::SocketAddr server_addr = server.local_addr().unwrap();
   const xpp::net::SocketAddr client_addr = client.local_addr().unwrap();
-  assert(server_addr.port() != 0 && client_addr.port() != 0);
+  XPP_ASSERT(server_addr.port() != 0 && client_addr.port() != 0, "expected nonzero UDP ports");
 
   const auto first = xpp::Bytes::from("first");
   auto sent = client.send_to(first.data(), first.size(), server_addr).await();
   if (sent.is_err() || sent.unwrap() != first.size()) return 4;
-  char buffer[64];
+  uint8_t buffer[64];
+  const xpp::Span<const uint8_t> bytes(buffer);
   auto received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.is_err() || received.unwrap().first != first.size()) return 5;
-  assert(std::memcmp(buffer, first.data(), first.size()) == 0);
-  assert(received.unwrap().second == client_addr);
+  XPP_ASSERT(bytes.first(first.size()) == first.as_span(), "first datagram mismatch");
+  XPP_ASSERT(received.unwrap().second == client_addr, "unexpected sender");
 
   // peek_from leaves the datagram queued for recv_from.
   const auto second = xpp::Bytes::from("second");
@@ -91,34 +93,34 @@ int main() {
   if (sent.is_err() || sent.unwrap() != second.size()) return 6;
   auto peeked = server.peek_from(buffer, sizeof(buffer)).await();
   if (peeked.is_err() || peeked.unwrap().first != second.size()) return 7;
-  assert(peeked.unwrap().second == client_addr);
-  assert(std::memcmp(buffer, second.data(), second.size()) == 0);
+  XPP_ASSERT(peeked.unwrap().second == client_addr, "unexpected sender");
+  XPP_ASSERT(bytes.first(second.size()) == second.as_span(), "peeked datagram mismatch");
   received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.is_err() || received.unwrap() != peeked.unwrap()) return 8;
-  assert(std::memcmp(buffer, second.data(), second.size()) == 0);
+  XPP_ASSERT(bytes.first(second.size()) == second.as_span(), "second datagram mismatch");
 
   if (client.connect(server_addr) != xErrno_Ok) return 9;
-  assert(client.peer_addr().unwrap() == server_addr);
+  XPP_ASSERT(client.peer_addr().unwrap() == server_addr, "unexpected peer");
   sent = client.send("third", 5).await();
   if (sent.is_err() || sent.unwrap() != 5) return 10;
   received = server.recv_from(buffer, sizeof(buffer)).await();
   if (received.is_err() || received.unwrap().first != 5) return 11;
-  assert(std::memcmp(buffer, "third", 5) == 0);
+  XPP_ASSERT(bytes.first(5) == xpp::CStr("third").as_bytes(), "third datagram mismatch");
 
   // The synchronous methods use signed counts.
   if (client.try_send("try", 3) != 3) return 12;
   if (server.readable().await().is_err()) return 13;
   auto direct = server.try_recv_from(buffer, sizeof(buffer));
   if (direct.first != 3) return 14;
-  assert(std::memcmp(buffer, "try", 3) == 0);
+  XPP_ASSERT(bytes.first(3) == xpp::CStr("try").as_bytes(), "try_recv_from mismatch");
   if (server.try_send_to("loop", 4, client_addr) != 4) return 15;
   if (client.readable().await().is_err()) return 16;
   if (client.try_recv(buffer, sizeof(buffer)) != 4) return 17;
-  assert(std::memcmp(buffer, "loop", 4) == 0);
+  XPP_ASSERT(bytes.first(4) == xpp::CStr("loop").as_bytes(), "try_recv mismatch");
 
   client.close();
-  assert(!client.is_open());
-  assert(client.peer_addr().is_none());
+  XPP_ASSERT(!client.is_open(), "client still open");
+  XPP_ASSERT(client.peer_addr().is_none(), "closed client still has a peer");
   server.close();
   return 0;
 }

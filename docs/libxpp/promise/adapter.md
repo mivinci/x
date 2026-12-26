@@ -9,11 +9,12 @@ Use `xpp::adapt<T, Adapter>(args...)` to expose a callback-based operation as a 
 This C++11 adapter returns an integer after a delay. A successful registration transfers the callback argument to the C timer. Exactly one of the fire or cancellation callbacks releases it. On failure the constructor retains the argument and rejects the promise.
 
 ```cpp
-#include <cassert>
 #include <exception>
 #include <stdexcept>
 #include <utility>
+
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 class DelayedNumber {
@@ -57,7 +58,7 @@ int main() {
     xpp::WaitScope scope(loop);
     auto result = xpp::adapt<int, DelayedNumber>(42, 1);
     int value = result.await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "timer delivered the wrong number");
 }
 ```
 

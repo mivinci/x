@@ -11,9 +11,9 @@ The input needs `size()` and indexing. Calling the operation with an empty seque
 The first candidate returns an error after a timer fires. The second succeeds, so the third never starts.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
@@ -33,10 +33,10 @@ int main() {
         });
     });
     auto pending = next();
-    assert(attempts == 1);
+    XPP_ASSERT(attempts == 1, "only the first attempt should have started");
     auto result = pending.await();
-    assert(result.unwrap() == 200);
-    assert(attempts == 2);
+    XPP_ASSERT(result.is_ok() && result.unwrap() == 200, "expected the second candidate's value");
+    XPP_ASSERT(attempts == 2, "try_next should stop at the first success");
 }
 ```
 

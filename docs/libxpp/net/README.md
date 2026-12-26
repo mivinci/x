@@ -26,10 +26,10 @@ int main() {
 Register the accept before driving the connection. This example uses the port assigned by the OS and keeps both streams alive through the echo.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/net/tcp.h>
+#include <xpp/panic.h>
 
 int main() {
     using xpp::net::TcpListener;
@@ -61,7 +61,7 @@ int main() {
     char reply = 0;
     auto read = client.read(&reply, 1).await();
     if (read.is_err() || read.unwrap() != 1) return 9;
-    assert(reply == 'x');
+    XPP_ASSERT(reply == 'x', "unexpected echo");
 }
 ```
 

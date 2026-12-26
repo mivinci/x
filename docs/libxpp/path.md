@@ -67,8 +67,7 @@ int main() {
 For a path that must cross a C boundary, copy it into a `CString` and check the result. `PathBuf::to_c_string()` fails when it cannot represent the path. It never silently rounds through a Windows code page or truncates at a NUL.
 
 ```cpp
-#include <cstring>
-
+#include <xpp/c_string.h>
 #include <xpp/path.h>
 #include <xpp/string.h>
 
@@ -78,8 +77,8 @@ int main() {
   auto path = xpp::PathBuf::from_string(text.unwrap());
   auto narrow = path.to_c_string();
   if (!narrow) return 2;
-  auto &c = narrow.unwrap();
-  return std::strlen(c.c_str()) == c.len() ? 0 : 3;
+  auto view = xpp::CStr::from_bytes_with_nul(narrow.unwrap().as_bytes_with_nul());
+  return view && view->as_bytes() == text->as_bytes() ? 0 : 3;
 }
 ```
 

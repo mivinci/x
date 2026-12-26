@@ -5,9 +5,10 @@
 `xpp::net::Url` is an RAII wrapper around libx's `xUrl`. Parsing returns `Result<Url, UrlParseError>` — explicit error handling, no exceptions.
 
 ```cpp
-#include <cassert>
 #include <utility>
+
 #include <xpp/net/url.h>
+#include <xpp/panic.h>
 #include <xpp/string.h>
 
 int main() {
@@ -15,11 +16,11 @@ int main() {
     auto r = xpp::net::Url::parse(text);
     if (r.is_err()) return 1;
     auto u = std::move(r).unwrap();
-    assert(u.scheme() == "https");
-    assert(u.host() == "example.com");
-    assert(u.port_num() == 8080);
-    assert(u.path() == "/path");
-    assert(u.query() == "q=1");
+    XPP_ASSERT(u.scheme() == "https", "unexpected scheme");
+    XPP_ASSERT(u.host() == "example.com", "unexpected host");
+    XPP_ASSERT(u.port_num() == 8080, "unexpected port");
+    XPP_ASSERT(u.path() == "/path", "unexpected path");
+    XPP_ASSERT(u.query() == "q=1", "unexpected query");
 }
 ```
 
@@ -62,10 +63,10 @@ The wrapper maps parser failures to `UrlParseError::InvalidFormat`. An empty inp
 auto r = xpp::net::Url::parse("http://localhost:3000/api");
 if (r.is_ok()) {
     auto u = std::move(r).unwrap();
-    assert(u.scheme() == "http");
-    assert(u.host() == "localhost");
-    assert(u.port_num() == 3000);
-    assert(u.path() == "/api");
+    XPP_ASSERT(u.scheme() == "http", "unexpected scheme");
+    XPP_ASSERT(u.host() == "localhost", "unexpected host");
+    XPP_ASSERT(u.port_num() == 3000, "unexpected port");
+    XPP_ASSERT(u.path() == "/api", "unexpected path");
 }
 ```
 
@@ -74,8 +75,10 @@ if (r.is_ok()) {
 `port_num()` returns the explicit port if present, otherwise the scheme default:
 
 ```cpp
-assert(xpp::net::Url::parse("http://localhost/api").unwrap().port_num() == 80);
-assert(xpp::net::Url::parse("https://localhost/api").unwrap().port_num() == 443);
+XPP_ASSERT(xpp::net::Url::parse("http://localhost/api").unwrap().port_num() == 80,
+           "unexpected HTTP default port");
+XPP_ASSERT(xpp::net::Url::parse("https://localhost/api").unwrap().port_num() == 443,
+           "unexpected HTTPS default port");
 ```
 
 ### Error handling

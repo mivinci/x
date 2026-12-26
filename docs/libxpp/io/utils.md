@@ -20,7 +20,6 @@ Cancellation drops the pending child. Bytes already read into the destination or
 This complete example transfers four bytes through a pipe that can buffer only two. The reader and writer progress together, so neither side needs a blocking wait inside a callback.
 
 ```cpp
-#include <cstring>
 #include <tuple>
 #include <utility>
 
@@ -28,17 +27,19 @@ This complete example transfers four bytes through a pipe that can buffer only t
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     auto pipe = xpp::io::simplex(2);
+    const xpp::Span<const char> ping("ping", 4);
     char frame[4] = {};
     auto input = xpp::io::read_exact(pipe.first, frame, sizeof(frame))
         .then([&](xpp::io::Result<void> result) {
-            return result.is_ok() && std::memcmp(frame, "ping", sizeof(frame)) == 0;
+            return result.is_ok() && xpp::Span<const char>(frame) == ping;
         });
-    auto output = xpp::io::write_all(pipe.second, "ping", sizeof(frame));
+    auto output = xpp::io::write_all(pipe.second, ping.data(), ping.size());
     auto done = xpp::all(std::move(input), std::move(output)).await();
     return std::get<0>(done) && std::get<1>(done).is_ok() ? 0 : 1;
 }
@@ -72,17 +73,16 @@ These utilities start on the first poll and borrow their endpoints until complet
 `read_all` reads from the current position. Use [`Take`](take.md) to bound memory use on an open-ended stream. This C++11 example reads four bytes from an infinite reader.
 
 ```cpp
-#include <cstring>
-
+#include <xpp/c_string.h>
 #include <xpp/io/repeat.h>
 #include <xpp/io/take.h>
 #include <xpp/io/utils.h>
 
 int main() {
     xpp::io::Take<xpp::io::Repeat> input(xpp::io::repeat('x'), 4);
-    auto bytes = xpp::io::read_all(input).await();
+    const auto bytes = xpp::io::read_all(input).await();
     if (!bytes) return 1;
-    return bytes->len() == 4 && std::memcmp(bytes->data(), "xxxx", 4) == 0 ? 0 : 1;
+    return bytes->as_span() == xpp::CStr("xxxx").as_bytes() ? 0 : 1;
 }
 ```
 

@@ -169,16 +169,17 @@ Specialize `xpp::cli::Value<T>` before binding a field of type `T`. Read one bor
 
 ```cpp
 #include <cstdio>
-#include <cstring>
 
+#include <xpp/c_string.h>
 #include <xpp/cli.h>
 
 enum class Format { Text, Json };
 
 template <> struct xpp::cli::Value<Format> {
   static bool read(const char *text, Format &out) {
-    if (std::strcmp(text, "text") == 0) out = Format::Text;
-    else if (std::strcmp(text, "json") == 0) out = Format::Json;
+    xpp::CStr word(text);
+    if (word == xpp::CStr("text")) out = Format::Text;
+    else if (word == xpp::CStr("json")) out = Format::Json;
     else return false;
     return true;
   }

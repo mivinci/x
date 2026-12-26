@@ -22,11 +22,9 @@ that woke it remains in the queue until a poll takes it.
 ## Bounded channel — `.await()`
 
 ```cpp
-#include <cstdio>
-#include <thread>
+#include <utility>
 
 #include <xpp/event.h>
-#include <xpp/fiber.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mpsc.h>
 
@@ -49,36 +47,48 @@ auto tx2 = tx;
 tx2.send(10).await();
 
 // Receive
-auto v = rx.recv().await();   // Option<T> — none if closed
+auto v = rx.recv().await();     // Option<T> — none when closed and empty
 auto received = rx.try_recv();  // Result<T, TryRecvError>
 ```
 
-With fiber — non-blocking:
+Run both fibers on one loop. The producer suspends when the buffer fills.
+Moving the only sender into the task lets the receiver drain the queue
+and finish when the producer exits.
 
 ```cpp
-xpp::fiber([]() {
+#include <cstdio>
+#include <utility>
+
+#include <xpp/event.h>
+#include <xpp/fiber.h>
+#include <xpp/sync/mpsc.h>
+#include <xpp/task/spawn.h>
+
+xpp::EventLoop loop;
+xpp::WaitScope scope(loop);
+
+xpp::fiber([] {
   auto ch = xpp::sync::mpsc::channel<int>(4);
-  auto tx = std::move(ch.first);
-  auto rx = std::move(ch.second);
+  auto producer = xpp::spawn_local([](xpp::sync::mpsc::Sender<int> tx) {
+    return xpp::fiber([tx]() mutable {
+      for (int i = 0; i < 10; ++i) tx.send(i).await();
+    });
+  }, std::move(ch.first));
 
-  std::thread producer([&tx]() {
-    for (int i = 0; i < 10; i++) tx.send(i).await();  // blocks when full
-  });
-
-  for (int i = 0; i < 10; i++) {
-    auto v = rx.recv().await();  // fiber suspends when empty
-    printf("got %d\n", v.unwrap());
+  while (auto v = ch.second.recv().await()) {  // fiber suspends when empty
+    std::printf("got %d\n", v.unwrap());
   }
-  producer.join();
+  producer.join().await();
 }).await();
 ```
 
 ## Bounded channel — `co_await` (C++20)
 
 ```cpp
-auto ch = xpp::sync::mpsc::channel<int>(16);
-auto tx = std::move(ch.first);
-auto rx = std::move(ch.second);
+#include <xpp/promise.h>
+#include <xpp/sync/mpsc.h>
+
+auto [tx, rx] = xpp::sync::mpsc::channel<int>(16);
 co_await tx.send(42);
 auto tx2 = tx;
 co_await tx2.send(10);
@@ -92,6 +102,11 @@ claims one slot or joins the same FIFO as `send()`. Use `try_reserve()`
 to decide immediately whether to start the work.
 
 ```cpp
+#include <utility>
+
+#include <xpp/own.h>
+#include <xpp/sync/mpsc.h>
+
 auto ch = xpp::sync::mpsc::channel<xpp::Own<int>>(1);
 auto pending = ch.first.reserve();  // lazy
 auto result = pending.await();      // or co_await std::move(pending)
@@ -127,6 +142,10 @@ an unsent value. After `close()` returns, both reservation methods report
 ## Unbounded channel — `.await()`
 
 ```cpp
+#include <utility>
+
+#include <xpp/sync/mpsc.h>
+
 auto ch = xpp::sync::mpsc::channel<int>();  // no capacity argument
 auto tx = std::move(ch.first);
 auto rx = std::move(ch.second);
@@ -139,12 +158,13 @@ auto v = recv_p.await();      // Option<T>
 auto next = rx.try_recv();    // sync receive — Option<T>
 ```
 
-## Unbounded channel — `co_await`
+## Unbounded channel — `co_await` (C++20)
 
 ```cpp
-auto ch = xpp::sync::mpsc::channel<int>();
-auto tx = std::move(ch.first);
-auto rx = std::move(ch.second);
+#include <xpp/promise.h>
+#include <xpp/sync/mpsc.h>
+
+auto [tx, rx] = xpp::sync::mpsc::channel<int>();
 tx.send(42);
 auto v = co_await rx.recv();
 ```
@@ -248,12 +268,12 @@ The headers and their `.await()`/callback APIs are C++11-compatible.
 ## Complete example
 
 ```cpp
-#include <cassert>
-#include <thread>
+#include <utility>
 
 #include <xpp/event.h>
-#include <xpp/fiber.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/mpsc.h>
 
 int main() {
@@ -265,53 +285,59 @@ int main() {
   auto bounded_rx = std::move(bounded.second);
   bounded_tx.send(1).await();
   bounded_tx.send(2).await();
-  assert(bounded_tx.try_send(3).is_err());
+  using xpp::sync::mpsc::TrySendError;
+  auto rejected = bounded_tx.try_send(3);
+  XPP_ASSERT(rejected.is_err() && rejected.unwrap_err().kind == TrySendError<int>::Full,
+             "expected a full queue");
   auto first = bounded_rx.try_recv();
-  assert(first.is_ok() && first.unwrap() == 1);
+  XPP_ASSERT(first.is_ok() && first.unwrap() == 1, "expected the oldest value");
   bounded_tx.send(3).await();
-  assert(bounded_tx.try_send(4).is_err());
+  rejected = bounded_tx.try_send(4);
+  XPP_ASSERT(rejected.is_err() && rejected.unwrap_err().kind == TrySendError<int>::Full,
+             "expected the third send to refill the queue");
   auto second = bounded_rx.try_recv();
-  assert(second.is_ok() && second.unwrap() == 2);
-  assert(bounded_tx.try_send(4).is_ok());
+  XPP_ASSERT(second.is_ok() && second.unwrap() == 2, "expected FIFO order");
+  XPP_ASSERT(bounded_tx.try_send(4).is_ok(), "expected a free slot after receiving");
 
   auto pending = xpp::sync::mpsc::channel<int>(1);
   auto pending_tx = std::move(pending.first);
   auto pending_rx = std::move(pending.second);
   auto slot = pending_tx.reserve().await();
-  assert(slot.is_ok());
+  XPP_ASSERT(slot.is_ok(), "expected one available slot");
   auto full = pending_tx.try_reserve();
-  assert(full.is_err() && full.unwrap_err() == xpp::sync::mpsc::ReserveError::Full);
+  XPP_ASSERT(full.is_err() && full.unwrap_err() == xpp::sync::mpsc::ReserveError::Full,
+             "the permit holds the only slot");
   auto sent = slot.unwrap().send(10);
-  assert(sent.is_ok());
+  XPP_ASSERT(sent.is_ok(), "reserved send failed");
   auto got = pending_rx.recv().await();
-  assert(got.is_some() && got.unwrap() == 10);
+  XPP_ASSERT(got.is_some() && got.unwrap() == 10, "expected the reserved message");
 
-  auto fiber_chan = xpp::sync::mpsc::channel<int>(2);
-  auto fiber_tx = std::move(fiber_chan.first);
-  auto fiber_rx = std::move(fiber_chan.second);
-  std::thread producer([&fiber_tx] {
-    for (int i = 0; i < 3; ++i) fiber_tx.send(i).await();
-    fiber_tx.close();
-  });
+  xpp::Runtime runtime(1);
+  auto ch = xpp::sync::mpsc::channel<int>(2);
+  auto producer = runtime.spawn([](xpp::sync::mpsc::Sender<int> tx) {
+    auto sends = xpp::all(tx.send(0), tx.send(1), tx.send(2));
+    // Keep the sender alive until all three messages are queued.
+    return sends.then([tx]() mutable { tx.close(); });
+  }, std::move(ch.first));
   int total = 0;
   for (int i = 0; i < 3; ++i) {
-    auto value = fiber_rx.recv().await();
-    assert(value.is_some());
+    auto value = ch.second.recv().await();
+    XPP_ASSERT(value.is_some(), "producer closed early");
     total += value.unwrap();
   }
-  assert(fiber_rx.recv().await().is_none());
-  assert(total == 3);
-  producer.join();
+  producer.join().await();
+  XPP_ASSERT(ch.second.recv().await().is_none(), "expected a closed, drained channel");
+  XPP_ASSERT(total == 3, "expected the sum of 0, 1 and 2");
 
   auto unbounded = xpp::sync::mpsc::channel<int>();
   auto unbounded_tx = std::move(unbounded.first);
   auto unbounded_rx = std::move(unbounded.second);
-  assert(unbounded_tx.try_send(7));
-  assert(unbounded_rx.try_recv().unwrap() == 7);
+  XPP_ASSERT(unbounded_tx.try_send(7), "unbounded send failed");
+  XPP_ASSERT(unbounded_rx.try_recv().unwrap() == 7, "unexpected unbounded message");
   unbounded_tx.close();
-  assert(!unbounded_tx.try_send(8));
-  assert(unbounded_rx.try_recv().is_none());
-  assert(unbounded_rx.recv().await().is_none());
+  XPP_ASSERT(!unbounded_tx.try_send(8), "closed channel accepted a send");
+  XPP_ASSERT(unbounded_rx.try_recv().is_none(), "expected an empty channel");
+  XPP_ASSERT(unbounded_rx.recv().await().is_none(), "expected end of stream");
 
   return 0;
 }

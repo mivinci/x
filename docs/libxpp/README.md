@@ -9,12 +9,12 @@ Include a module header such as `<xpp/ws.h>` for its public API, or select just 
 A default [Runtime](promise/executor.md) drives the root task on the calling thread. Pass a function to `block_on` so the runtime starts the work on its own event loop. The optional fiber section runs when `XPP_FIBER` is enabled.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/fiber.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/runtime.h>
@@ -43,11 +43,11 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected twice the fetched value");
     auto count = checked_count(result);
     if (count.is_err()) return 2;
     xpp::Option<xpp::Arc<int>> cached(xpp::Arc<int>::make(count.unwrap()));
-    assert(cached && *cached.as_deref() == 42);
+    XPP_ASSERT(cached && *cached.as_deref() == 42, "expected a cached count of 42");
 
 #if XPP_FIBER
     int sum = runtime.block_on([] {
@@ -57,7 +57,7 @@ int main() {
             return a + b;
         });
     });
-    assert(sum == result);
+    XPP_ASSERT(sum == result, "fiber sum differs from the computed result");
 #endif
 }
 ```

@@ -7,7 +7,7 @@ A promise can deliver a value or propagate an exception. Use `Promise<Result<T, 
 ## Handle a result in a chain
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -22,10 +22,10 @@ xpp::Promise<Lookup> lookup(int key) {
 int main() {
     int value = lookup(8).then([](Lookup result) {
         if (result.is_ok()) return result.unwrap();
-        assert(result.unwrap_err() == LookupError::Missing);
+        XPP_ASSERT(result.unwrap_err() == LookupError::Missing, "expected a missing key");
         return 0;
     }).await();
-    assert(value == 0);
+    XPP_ASSERT(value == 0, "expected the fallback for a missing key");
 }
 ```
 
@@ -36,8 +36,9 @@ Use [`.and_then()`](then.md) when the next fallible step depends on a success. T
 ## Handle task exceptions
 
 ```cpp
-#include <cassert>
 #include <stdexcept>
+
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 
 int main() {
@@ -51,7 +52,7 @@ int main() {
     } catch (const std::logic_error &) {
         runtime.shutdown();
     }
-    assert(runtime.executor().is_closed());
+    XPP_ASSERT(runtime.executor().is_closed(), "shutdown should close the executor");
 }
 ```
 
@@ -72,8 +73,9 @@ A C++ [Timer](../timer.md) or a `PromiseWaker` callback can throw. The enclosing
 ## Recover inside a coroutine (C++20)
 
 ```cpp
-#include <cassert>
 #include <stdexcept>
+
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 xpp::Promise<int> run_job() {
@@ -91,7 +93,7 @@ int main() {
     if (!loop) return 1;
     xpp::WaitScope scope(loop);
     int value = run_job().await();
-    assert(value == 0);
+    XPP_ASSERT(value == 0, "expected the fallback after worker failure");
 }
 ```
 
@@ -102,9 +104,9 @@ The coroutine awaiter saves an exception from polling and rethrows it in `await_
 `xpp::try_next(items, fn)` creates a callable. Invoke it once with `()` to start the chain. Supply a nonempty indexed collection. The callback returns `Promise<Result<T, E>>`. The chain returns the first success or the last error.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/vec.h>
@@ -119,7 +121,7 @@ int main() {
         return xpp::resolve(Attempt(xpp::ok, key));
     });
     auto result = attempt().await();
-    assert(result.is_ok() && result.unwrap() == 2);
+    XPP_ASSERT(result.is_ok() && result.unwrap() == 2, "the second key should succeed");
 }
 ```
 

@@ -7,23 +7,23 @@
 C++11 引入了右值引用，随之而来的是**移动语义**——这个机制表面上看是一个性能优化（避免拷贝大对象），但它实际上要深刻得多。在移动语义出现之前，C++ 只有两种传递值的方式：拷贝，或者传指针。拷贝是安全的但昂贵；指针廉价但危险——类型系统里没有任何东西告诉你谁拥有这块内存、它什么时候会被释放、甚至它是否还有效。这就是为什么 C++ 代码库里总是萦绕着"这该谁 free？"和"这指针还活着吗？"之类的问题——这些问题在有 GC 的语言里根本不存在，C++ 开发者只能自己承担，靠 valgrind 跑内存泄漏、靠 ASan 查越界、靠一次次调试定位悬挂指针。
 
 ```cpp
-// 三种把 buffer 传给另一个函数的方式：
+#include <cstdint>
+#include <utility>
 
-// 1. 拷贝 — 安全，但会深拷贝上 GB 的视频帧数据。
-void process_copy(std::vector<uint8_t> buf);  // 调用方知道 buf 被拷贝了
+#include <xpp/span.h>
+#include <xpp/vec.h>
 
-// 2. 裸指针 — 廉价，但这块内存谁持有？谁来释放？
-void process_ptr(uint8_t* data, size_t len);  // 调用方："data 还有效吗？"
+void inspect(xpp::Span<const uint8_t> bytes);
+void process(xpp::Vec<uint8_t> bytes);
 
-// 3. 右值引用 — 廉价且语义清晰。"我用完了，归你了。"
-void process_move(std::vector<uint8_t>&& buf); // 调用方：std::move(buf)
-                                               // 被调方：独享所有权，RAII 自动清理
+void submit_frame(xpp::Vec<uint8_t> frame) {
+    process(frame);              // 拷贝一份帧数据。
+    inspect(frame.as_span());    // 在这次调用中借用原始数据。
+    process(std::move(frame));   // 把原缓冲区的所有权交给 process。
+}
 ```
 
-传统 C++ 要么靠拷贝（大对象太贵），要么靠指针（所有权模糊）。两者都无法
-在函数签名里编码"谁持有这个值"。
-
-移动语义填补了这个鸿沟。当你对某个值 `std::move` 时，你并不是在拷贝字节——你是在转移**所有权**。源对象被留在一个"有效但未指定"的状态，而目标对象承担全部责任。配合 RAII 析构，移动语义让你可以在类型系统里表达："我是唯一持有这个资源的人，当我离开作用域时，它就会被清理。"不需要引用计数，不需要垃圾回收，不需要手动 `free`。
+`inspect` 借用一个视图，调用方要保证视图使用期间缓冲区一直有效。`process` 按值接收 `Vec`。第一次调用会拷贝整帧数据。最后一次调用中，`std::move(frame)` 让编译器选用移动构造函数，把缓冲区的**所有权**交给参数对象，原来的 `frame` 变为空。新的所有者通过 RAII 自动释放缓冲区。
 
 Rust 接过了这个理念并把它做成了语言的基础——每个值有且仅有一个所有者，编译器在编译期强制检查借用规则，你不需要运行时就能获得内存安全。C++ 做不到 Rust 那种编译器级别的保证，但能用库来做相当接近的事情。这就是 **libxpp** 的由来：一个 C++11 封装库，利用移动语义实现了 `Own<T>`（单所有者堆分配）、`Box<T>`、`Rc<T>` / `Arc<T>`（共享所有权）、`NonNull<T>`（非空指针抽象），以及一整套 Rust 风格的类型：`Option<T>`、`Result<T, E>`、`Enum<Ts...>`。目标是让值语义——特别是移动语义——成为写 C++ 的默认方式，这样代码读起来就是"我有一个值，我把它移动给你"，而不是"给你指针，别忘了释放"。
 
@@ -50,8 +50,7 @@ Rust 的 `Future` trait 是蓝图：一个异步操作就是一个状态机，�
 ### C++11 用 `.then()` 组合操作
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 
@@ -66,7 +65,7 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "结果应为读取值的两倍");
 }
 ```
 
@@ -75,9 +74,9 @@ int main() {
 ### C++20 用 `co_await` 等待同一个接口
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 
@@ -93,7 +92,7 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "结果应为读取值的两倍");
 }
 ```
 
@@ -106,9 +105,8 @@ int main() {
 启用 `XPP_FIBER` 后，`xpp::fiber()` 会在独立的栈上立即开始执行。遇到挂起的 `.await()` 时，控制权交还给本次恢复它的调用方。生产者发出唤醒通知后，归属循环会从就绪队列中取出这个 fiber，继续执行原来的栈。
 
 ```cpp
-#include <cassert>
-
 #include <xpp/fiber.h>
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 
 int main() {
@@ -120,7 +118,7 @@ int main() {
             return a + b;
         });
     });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "fiber 返回的和有误");
 }
 ```
 

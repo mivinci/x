@@ -71,9 +71,9 @@ Choose `xpp::process::Stdio::Null`, `Inherit` or `Piped` with `stdin_mode`, `std
 This C++20 example sends a small message and collects the echo. Closing stdin tells `cat` to finish. The write and flush complete before the writer is closed.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/bytes.h>
 #include <xpp/io/utils.h>
+#include <xpp/panic.h>
 #include <xpp/process.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
@@ -97,8 +97,8 @@ xpp::Promise<xpp::io::Result<xpp::process::Output>> echo(xpp::task::Scope group)
 int main() {
     xpp::Runtime runtime(2);
     auto output = runtime.block_on([] { return xpp::task::scope(echo); });
-    assert(output && output->status.success());
-    assert(output->out == xpp::Bytes::from("hello"));
+    XPP_ASSERT(output && output->status.success(), "cat should exit successfully");
+    XPP_ASSERT(output->out == xpp::Bytes::from("hello"), "unexpected echo from cat");
 }
 ```
 

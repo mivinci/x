@@ -29,7 +29,7 @@ auto tx = std::move(ch.first);
 auto rx = std::move(ch.second);
 
 // Wait for changes
-tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap());
+tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap()).unwrap();
 for (int i = 0; i < 2; ++i) {
     auto r = rx.changed().await();
     if (r.is_err()) break;  // sender dropped or receiver deactivated
@@ -38,7 +38,7 @@ for (int i = 0; i < 2; ++i) {
         auto ref = rx.borrow_and_update();
         std::cout << *ref << "\n";
     }
-    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap());
+    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap()).unwrap();
 }
 ```
 
@@ -46,15 +46,13 @@ for (int i = 0; i < 2; ++i) {
 
 ```cpp
 #include <iostream>
-#include <utility>
-#include <xpp/event.h>
+
+#include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
-auto ch = xpp::sync::watch::channel<xpp::String>(xpp::String::from_utf8("localhost:8080").unwrap());
-auto tx = std::move(ch.first);
-auto rx = std::move(ch.second);
-tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap());
+auto [tx, rx] = xpp::sync::watch::channel(xpp::String::from_utf8("localhost:8080").unwrap());
+tx.send(xpp::String::from_utf8("0.0.0.0:9090").unwrap()).unwrap();
 for (int i = 0; i < 2; ++i) {
     auto r = co_await rx.changed();
     if (r.is_err()) break;
@@ -62,7 +60,7 @@ for (int i = 0; i < 2; ++i) {
         auto ref = rx.borrow_and_update();
         std::cout << *ref << "\n";
     }
-    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap());
+    if (i == 0) tx.send(xpp::String::from_utf8("localhost:9090").unwrap()).unwrap();
 }
 ```
 
@@ -163,10 +161,10 @@ outside a fiber parks on the event loop; stackful non-blocking waits require
 ## Complete example
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
@@ -178,36 +176,36 @@ int main() {
   auto tx = std::move(ch.first);
   auto rx = std::move(ch.second);
 
-  tx.send(xpp::String::from_utf8("new").unwrap());
+  tx.send(xpp::String::from_utf8("new").unwrap()).unwrap();
   auto result = rx.changed().await();
-  assert(result.is_ok());
+  XPP_ASSERT(result.is_ok(), "expected a new version");
   {
     auto value = rx.borrow_and_update();
-    assert(*value == "new");
+    XPP_ASSERT(*value == "new", "unexpected updated value");
   }
   {
     auto borrow = rx.borrow();
-    assert(*borrow == "new");
+    XPP_ASSERT(*borrow == "new", "borrow should read the same version");
   }
-  assert(!rx.has_changed().unwrap());
+  XPP_ASSERT(!rx.has_changed().unwrap(), "version should be marked seen");
 
+  auto pending = rx.changed();
   auto moved = std::move(rx);
-  auto pending = moved.changed();
-  tx.send(xpp::String::from_utf8("latest").unwrap());
-  assert(pending.await().is_ok());
+  tx.send(xpp::String::from_utf8("latest").unwrap()).unwrap();
+  XPP_ASSERT(pending.await().is_ok(), "pending wait should follow the moved receiver");
   {
     auto value = moved.borrow();
-    assert(*value == "latest");
+    XPP_ASSERT(*value == "latest", "moved receiver missed the update");
   }
-  assert(!moved.has_changed().unwrap());
+  XPP_ASSERT(!moved.has_changed().unwrap(), "wait should mark the latest version seen");
 
   auto late = tx.subscribe();
-  assert(!late.has_changed().unwrap());
-  tx.send(xpp::String::from_utf8("final").unwrap());
-  assert(late.changed().await().is_ok());
+  XPP_ASSERT(!late.has_changed().unwrap(), "new subscriber should start at the current version");
+  tx.send(xpp::String::from_utf8("final").unwrap()).unwrap();
+  XPP_ASSERT(late.changed().await().is_ok(), "new subscriber missed the next update");
   {
     auto value = late.borrow_and_update();
-    assert(*value == "final");
+    XPP_ASSERT(*value == "final", "unexpected final value");
   }
 
   return 0;

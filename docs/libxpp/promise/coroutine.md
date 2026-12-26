@@ -9,7 +9,7 @@ With a C++20 compiler and `XPP_HAS_COROUTINES` enabled by `<xpp/compiler.h>`, a 
 Use `co_await` on a temporary promise, or `co_await std::move(p)` to consume a named promise. A `Promise<void>` signals completion. A `Promise<T>` supplies a value of type `T`. Both work inside a task, where a synchronous `.await()` would throw `xpp::BlockingAwaitError`.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 xpp::Promise<void> delay() {
@@ -27,7 +27,7 @@ int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     int result = compute().then([](int x) { return x * 2; }).await();
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected twice the coroutine result");
 }
 ```
 
@@ -38,8 +38,8 @@ The outer `.await()` drives the loop from the synchronous entry point. Inside `c
 `xpp::all` collects both results in argument order. `xpp::race` selects the first result observed ready and releases the losing branch. A worker can run to completion after its consumer goes away, so give the worker ownership of any data it needs.
 
 ```cpp
-#include <cassert>
 #include <xpp/bytes.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 xpp::Promise<int> fetch_both() {
@@ -61,7 +61,7 @@ int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     int result = fetch_with_timeout().await();
-    assert(result == 202);
+    XPP_ASSERT(result == 202, "expected status plus body size before timeout");
 }
 ```
 
@@ -70,17 +70,18 @@ int main() {
 C++11 callers can [return a chain](then.md). Enabling `XPP_FIBER` also supports linear code on a separate stack. Start the fiber inside a `WaitScope`. Each pending wait yields to the fiber's current resumer.
 
 ```cpp
-#include <cassert>
 #include <xpp/fiber.h>
+#include <xpp/panic.h>
 
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    int result = xpp::fiber([]() -> int {
+    // Leave room for the first worker's startup under sanitizers.
+    int result = xpp::fiber(256 * 1024, []() -> int {
         int x = xpp::resolve(1).await() + 1;
         return xpp::work([x] { return x * 2; }).await() - 3;
     }).await();
-    assert(result == 1);
+    XPP_ASSERT(result == 1, "unexpected fiber result");
 }
 ```
 
@@ -91,7 +92,7 @@ The coroutine frame starts suspended. The first poll resumes it. At `co_await` t
 A ready child lets the parent resume in the same poll. A pending child registers the current waker and returns control to the caller. On the next wake the parent polls that child again. A child failure is rethrown at `await_resume()`, so a `try` block around `co_await` can handle it. Unhandled exceptions propagate to the consumer of the coroutine's result.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/runtime/executor.h>
 
 xpp::Promise<bool> observe_cancel() {
@@ -109,7 +110,7 @@ int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
     bool cancelled = observe_cancel().await();
-    assert(cancelled);
+    XPP_ASSERT(cancelled, "awaiting the aborted task should raise TaskCancelled");
 }
 ```
 

@@ -7,24 +7,23 @@
 C++11 introduced rvalue references, and with them came **move semantics** — a mechanism that at first glance seems like a performance optimization (avoid copying large objects) but is actually something far more profound. Before move semantics, C++ had two ways to pass a value: copy it, or pass a pointer. Copying is safe but expensive; pointers are cheap but dangerous — nothing in the type system tells you who owns the pointed-to memory, when it will be freed, or whether it's even still valid. This is why C++ codebases are haunted by "who frees this?" and "is this pointer still alive?" — questions that don't exist in garbage-collected languages, and that C++ developers pay for with valgrind sessions, ASan runs, and late-night debugging.
 
 ```cpp
-// Three ways to pass a buffer to another function:
+#include <cstdint>
+#include <utility>
 
-// 1. Copy — safe, but deep-copies gigabytes of video frame data.
-void process_copy(std::vector<uint8_t> buf);  // caller knows buf is copied
+#include <xpp/span.h>
+#include <xpp/vec.h>
 
-// 2. Raw pointer — cheap, but who owns this? Who frees it?
-void process_ptr(uint8_t* data, size_t len);  // caller: "is data still valid?"
+void inspect(xpp::Span<const uint8_t> bytes);
+void process(xpp::Vec<uint8_t> bytes);
 
-// 3. Rvalue reference — cheap AND clear. "I'm done with this, it's yours."
-void process_move(std::vector<uint8_t>&& buf); // caller: std::move(buf)
-                                               // callee: sole owner, RAII cleanup
+void submit_frame(xpp::Vec<uint8_t> frame) {
+    process(frame);              // Copy the bytes into a new buffer.
+    inspect(frame.as_span());    // Borrow the original bytes for this call.
+    process(std::move(frame));   // Transfer the original buffer to process.
+}
 ```
 
-Traditional C++ leans on copies (too expensive for large objects) or pointers
-(too ambiguous for ownership). Neither encodes *who holds the value* into the
-function signature.
-
-Move semantics bridges this gap. When you `std::move` a value, you're not copying bits — you're transferring **ownership**. The source object is left in a valid-but-unspecified state, and the destination assumes full responsibility. Combined with RAII destructors, move semantics lets you express in the type system: "I am the only one who holds this resource, and when I go out of scope, it gets cleaned up." No reference counting, no garbage collector, no manual `free`.
+`inspect` borrows a view, so the caller must keep the buffer alive while the view is in use. `process` takes a `Vec` by value. The first call copies the frame. In the last call, `std::move(frame)` selects the move constructor, which transfers **ownership** of the buffer and leaves `frame` empty. The new owner releases the buffer through RAII.
 
 Rust took this idea and made it the foundation of the language — every value has exactly one owner, the compiler enforces borrowing rules at compile time, and you get memory safety without a runtime. C++ can't match Rust's compiler-level guarantees, but we can get surprisingly close with a library. That's where **libxpp** comes in: a C++11 wrapper that uses move semantics to implement `Own<T>` (single-owner heap allocation), `Box<T>`, `Rc<T>` / `Arc<T>` (shared ownership), `NonNull<T>` (non-null pointer abstraction), and a family of Rust-inspired types like `Option<T>`, `Result<T, E>`, and `Enum<Ts...>`. The goal is to make value semantics, especially move semantics, the default way you write C++ — so your code reads like "I have a value, I move it to you" rather than "here's a pointer, please don't forget to free it."
 
@@ -51,8 +50,7 @@ An asynchronous library function returns a single `Promise<T>` type. Both progra
 ### C++11 with `.then()`
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 
@@ -67,7 +65,7 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected twice the fetched value");
 }
 ```
 
@@ -76,9 +74,9 @@ int main() {
 ### C++20 with `co_await`
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 
@@ -94,7 +92,7 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 int main() {
     xpp::Runtime runtime;
     int result = runtime.block_on([] { return compute(fetch_value()); });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "expected twice the fetched value");
 }
 ```
 
@@ -107,9 +105,8 @@ In both programs, `main()` passes a function to `runtime.block_on`. The runtime 
 With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack. A pending `.await()` suspends that fiber and returns control to its resumer. The owner loop resumes the stack when the producer wakes it.
 
 ```cpp
-#include <cassert>
-
 #include <xpp/fiber.h>
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 
 int main() {
@@ -121,7 +118,7 @@ int main() {
             return a + b;
         });
     });
-    assert(result == 42);
+    XPP_ASSERT(result == 42, "unexpected sum from the fiber");
 }
 ```
 

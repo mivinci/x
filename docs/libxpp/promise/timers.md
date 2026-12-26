@@ -11,9 +11,9 @@ Include `<xpp/promise.h>` for the promise types and timeout helpers in this guid
 Expiry yields `None`. Completion yields `Some(value)` or `Some(xpp::Void{})`. The option preserves move-only values, references and expected errors. For example, a lookup that reports a missing key returns `Some(Err(...))` when its [`Result`](error.md) is ready.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -27,12 +27,12 @@ int main() {
 
     auto pending = xpp::async<Lookup>();
     auto expired = xpp::timeout(5, std::move(pending.first)).await();
-    assert(!expired && !pending.second.is_pending());
+    XPP_ASSERT(!expired && !pending.second.is_pending(), "expiry should drop the pending lookup");
 
     auto missing = xpp::resolve(Lookup(xpp::err, LookupError::Missing));
     auto reply = xpp::timeout(0, std::move(missing)).await();
-    assert(reply && reply.unwrap().is_err());
-    assert(reply.unwrap().unwrap_err() == LookupError::Missing);
+    XPP_ASSERT(reply && reply.unwrap().is_err(), "a ready error should beat the timeout");
+    XPP_ASSERT(reply.unwrap().unwrap_err() == LookupError::Missing, "expected a missing key");
 }
 ```
 
@@ -67,8 +67,7 @@ The second timer starts when the first continuation runs. To start two timers to
 `rt.run_until_idle()` drains ready work and due timers at the current time. `rt.advance(ms)` moves forward by the given duration, running continuations at each intermediate deadline. Here the first timer fires at 2 ms, so the next delay ends at 5 ms.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/test/runtime.h>
 
@@ -80,15 +79,15 @@ int main() {
             .then([&] { return rt.now_ms(); });
     });
     rt.run_until_idle();
-    assert(rt.now_ns() == 0 && !job.is_finished());
+    XPP_ASSERT(rt.now_ns() == 0 && !job.is_finished(), "job should still be pending at time zero");
     rt.advance(8);
-    assert(job.is_finished());
+    XPP_ASSERT(job.is_finished(), "job should finish within 8 ms");
     auto finished_at = job.join().await();
-    assert(finished_at == 5 && rt.now_ms() == 8);
+    XPP_ASSERT(finished_at == 5 && rt.now_ms() == 8, "unexpected completion time or clock reading");
 
     xpp::after(1).await();
     rt.block_on([] { return xpp::after(2); });
-    assert(rt.now_ms() == 11);
+    XPP_ASSERT(rt.now_ms() == 11, "blocking waits should advance the clock by 3 ms");
 }
 ```
 
@@ -103,9 +102,9 @@ Use `rt.elapse(ms)` or `rt.elapse_ns(ns)` to simulate time spent inside a task o
 The first [scope](structured.md#deadlines-and-grace-periods) reaches its deadline while the child is queued. Even with 50 ms of grace, the child factory never runs, so `pending.first` is still available. In the second scope the child takes the promise and suspends. With zero grace, expiry drops the promise.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/task.h>
 #include <xpp/test/runtime.h>
 
@@ -118,7 +117,7 @@ int main() {
         group.spawn(child);
         rt.elapse(2);
     }, 50).await();
-    assert(!queued && pending.first);
+    XPP_ASSERT(!queued && pending.first, "the queued child should expire before it starts");
 
     auto job = rt.spawn([&] {
         return xpp::task::scope_for(2, [&](xpp::task::Scope group) {
@@ -126,11 +125,12 @@ int main() {
         });
     });
     rt.run_until_idle();
-    assert(!pending.first && pending.second.is_pending());
+    XPP_ASSERT(!pending.first && pending.second.is_pending(), "child should be waiting");
     rt.advance(2);
-    assert(job.is_finished() && !pending.second.is_pending());
+    XPP_ASSERT(job.is_finished() && !pending.second.is_pending(),
+               "expiry should drop the child's promise");
     auto result = job.join().await();
-    assert(!result);
+    XPP_ASSERT(!result, "expected the scope to time out");
 }
 ```
 
@@ -153,14 +153,14 @@ A remote stop can race with expiry. The owner checks the registration ID before 
 `xpp::yield()` returns an immediately ready unit promise. `xpp::lazy(fn)` runs `fn` on its first poll. Use `after(0)` when the continuation should wait for a timer dispatch.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
     auto ready = xpp::lazy([] { return xpp::yield(); });
     auto done = xpp::timeout(0, std::move(ready)).await();
-    assert(done.is_some());
+    XPP_ASSERT(done.is_some(), "yield should complete on the first poll");
 }
 ```

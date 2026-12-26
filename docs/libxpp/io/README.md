@@ -56,9 +56,9 @@ int main() {
 The producer waits for all bytes to enter the buffer and then flushes it. Its final `then` closes the pipe on either result so the reader can reach EOF even after a write error. Both tasks run on the same event loop.
 
 ```cpp
-#include <cstring>
 #include <utility>
 
+#include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/io/buf_reader.h>
 #include <xpp/io/buf_writer.h>
@@ -69,15 +69,14 @@ The producer waits for all bytes to enter the buffer and then flushes it. Its fi
 int main() {
     xpp::EventLoop loop;
     xpp::WaitScope scope(loop);
-    const char message[] = "hello, xpp!";
-    const auto length = sizeof(message) - 1;
+    const xpp::CStr message("hello, xpp!");
     auto pipe = xpp::io::simplex(4);
     xpp::io::BufReader<xpp::io::SimplexReader> reader(std::move(pipe.first));
     xpp::io::BufWriter<xpp::io::SimplexWriter> writer(std::move(pipe.second));
 
     auto consumer = xpp::spawn_local([&] { return xpp::io::read_all(reader); });
     auto producer = xpp::spawn_local([&] {
-        return xpp::io::write_all(writer, message, length)
+        return xpp::io::write_all(writer, message.c_str(), message.len())
             .and_then([&] { return writer.flush(); })
             .then([&](xpp::io::Result<void> result) {
                 writer.inner().close();
@@ -86,10 +85,12 @@ int main() {
     });
 
     auto sent = producer.join().await();
-    auto bytes = consumer.join().await();
-    if (!sent || !bytes || bytes->len() != length) return 1;
-    return std::memcmp(bytes->data(), message, length) == 0 ? 0 : 2;
+    const auto bytes = consumer.join().await();
+    if (!sent || !bytes) return 1;
+    return bytes->as_span() == message.as_bytes() ? 0 : 2;
 }
 ```
+
+`CStr::len()` and `as_bytes()` exclude the trailing NUL. The two spans compare both length and contents without copying the bytes.
 
 Both examples use `.await()` at a synchronous entry point. Inside an ordinary task or continuation, return the next promise. In C++20 use `co_await`. A blocking wait inside an event callback, task, continuation or coroutine throws [`BlockingAwaitError`](../promise/await.md).

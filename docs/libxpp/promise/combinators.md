@@ -11,9 +11,9 @@ Waits for every input and collects the results in argument order. References sta
 If every input has type `Promise<void>`, the result is a single `Promise<void>`. In a mixed tuple, each completion-only input contributes an `xpp::Void` element. Pass at least one promise.
 
 ```cpp
-#include <cassert>
 #include <tuple>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 
@@ -26,13 +26,14 @@ int main() {
     );
     auto parts = response.await();
     auto& body = std::get<1>(parts);
-    assert(std::get<0>(parts) == 200 && body.is_ok() && body.unwrap() == "ok");
+    XPP_ASSERT(std::get<0>(parts) == 200 && body.is_ok() && body.unwrap() == "ok",
+               "unexpected response status or body");
 
     xpp::Promise<void> done = xpp::all(xpp::after(1), xpp::after(2));
     done.await();
 
     auto mixed = xpp::all(xpp::yield(), xpp::resolve(42)).await();
-    assert(std::get<1>(mixed) == 42);
+    XPP_ASSERT(std::get<1>(mixed) == 42, "expected the value in the second slot");
 }
 ```
 
@@ -43,9 +44,9 @@ Each scan checks inputs in argument order and returns the first ready result. If
 All inputs must have the same value type, which can be `void`. Here the second producer publishes first, but both results are ready when the caller polls.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
@@ -55,7 +56,7 @@ int main() {
     b.second.resolve(20);
     a.second.resolve(10);
     int value = winner.await();
-    assert(value == 10);
+    XPP_ASSERT(value == 10, "the first input should win a tie");
 }
 ```
 
@@ -64,9 +65,7 @@ int main() {
 Include `<xpp/select.h>`. Use `XPP_SELECT` to handle different input types. Each pair contains a promise and a handler. A handler for a void input takes no argument. All handlers return the same result type, directly or wrapped in a promise. Only the winner's handler runs, after the losing promises have been released.
 
 ```cpp
-#include <cassert>
-#include <utility>
-
+#include <xpp/panic.h>
 #include <xpp/select.h>
 #include <xpp/sync/cancellation_token.h>
 
@@ -77,7 +76,7 @@ int main() {
         (xpp::resolve(7), [](int value) { return value; }),
         (xpp::priority(stop.cancelled()), [] { return xpp::resolve(-1); }));
     int result = choice.await();
-    assert(result == -1);
+    XPP_ASSERT(result == -1, "the priority cancellation branch should win");
 }
 ```
 
@@ -88,10 +87,9 @@ Priority inputs run first in declaration order. Each selection draws a fresh ran
 Use `std::move(promise).into_operation()` when losing a selection or reaching a timeout should release only the wait. Each `op.wait()` produces a new promise. The first poll claims exclusive access. A dropped pending wait releases that claim and keeps the operation's progress, including any held resource or buffer.
 
 ```cpp
-#include <cassert>
-
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
@@ -100,10 +98,10 @@ int main() {
     auto read = xpp::io::read_exact(pipe.first, data, sizeof(data)).into_operation();
     pipe.second.write("A", 1).await().unwrap();
     auto pending = xpp::timeout(0, read.wait()).await();
-    assert(!pending && data[0] == 'A');
+    XPP_ASSERT(!pending && data[0] == 'A', "timeout should preserve the first byte");
     pipe.second.write("B", 1).await().unwrap();
     auto complete = read.wait().await();
-    assert(complete && data[0] == 'A' && data[1] == 'B');
+    XPP_ASSERT(complete && data[0] == 'A' && data[1] == 'B', "expected AB after resuming");
 }
 ```
 
@@ -118,7 +116,7 @@ The operation gets the first poll on every turn and wins ties. The timer starts 
 Use `repeat_while` for a C++11 loop that could run for an arbitrary number of frames. It owns the callable and at most one child promise. The first poll calls `fn()`. A completed `Promise<bool>` with `true` starts another step, and `false` completes the outer `Promise<void>`. A suspended step resumes in place. The implementation yields after 64 immediately ready steps in one poll.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
@@ -128,9 +126,9 @@ int main() {
     auto reading = xpp::repeat_while([&] {
         return xpp::resolve(++frames < 1000);
     });
-    assert(frames == 0);
+    XPP_ASSERT(frames == 0, "loop started before the first poll");
     reading.await();
-    assert(frames == 1000);
+    XPP_ASSERT(frames == 1000, "expected 1000 frames");
 }
 ```
 
@@ -148,7 +146,7 @@ A move-only function object can own the connection and its buffers. Each step ca
 This C++11 example schedules two delays at a time. Each callback updates its own element and reports an expected failure through `Result`.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -166,10 +164,10 @@ int main() {
             return Outcome(xpp::ok);
         });
     });
-    assert(delays[0] == 5);
+    XPP_ASSERT(delays[0] == 5, "delay changed before the first poll");
     auto result = batch.await();
     if (!result) return 1;
-    for (int ms : delays) assert(ms == 0);
+    for (int ms : delays) XPP_ASSERT(ms == 0, "expected every delay to finish");
 }
 ```
 

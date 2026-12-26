@@ -39,14 +39,14 @@ Construction selects one alternative. If a replacement constructor throws after 
 
 ## Usage Examples
 
-Include `<xpp/enum.h>` and `<xpp/string.h>`.
+Include `<xpp/enum.h>`, `<xpp/panic.h>` and `<xpp/string.h>`.
 
 ### Basic usage
 
 ```cpp
 xpp::Enum<int, float, xpp::String> v(42);
-assert(v.is<int>());
-assert(v.index() == 0);
+XPP_ASSERT(v.is<int>(), "expected an int");
+XPP_ASSERT(v.index() == 0, "int should be the first alternative");
 
 int x = v.get<int>();  // 42
 // v.get<float>();     // panics: holding int, not float
@@ -58,8 +58,8 @@ int x = v.get<int>();  // 42
 xpp::Enum<int, int> a(xpp::InPlaceIndex<0>{}, 42);  // first int
 xpp::Enum<int, int> b(xpp::InPlaceIndex<1>{}, 99);  // second int
 
-assert(a.get<0>() == 42);
-assert(b.get<1>() == 99);
+XPP_ASSERT(a.get<0>() == 42, "expected 42 at index 0");
+XPP_ASSERT(b.get<1>() == 99, "expected 99 at index 1");
 ```
 
 ### In-place construction
@@ -67,7 +67,7 @@ assert(b.get<1>() == 99);
 ```cpp
 xpp::Enum<int, xpp::String> v(
     xpp::InPlaceIndex<1>{}, xpp::String::from_utf8("hello world").unwrap());
-assert(v.get<xpp::String>() == "hello world");
+XPP_ASSERT(v.get<xpp::String>() == "hello world", "unexpected string value");
 ```
 
 ### Matching alternatives
@@ -75,10 +75,10 @@ assert(v.get<xpp::String>() == "hello world");
 `xpp::match` calls one typed handler for the active alternative. Supply one unary lambda per distinct type, in any order. The compiler checks the declared argument types and requires identical return types across handlers, including references and `void`. An `int` handler covers only `int`, even when another alternative can convert to it.
 
 ```cpp
-#include <cassert>
 #include <cstddef>
 
 #include <xpp/enum.h>
+#include <xpp/panic.h>
 #include <xpp/string.h>
 
 int main() {
@@ -86,7 +86,7 @@ int main() {
   size_t count = xpp::match(value,
     [](const xpp::String &text) { return text.len(); },
     [](size_t n) { return n; });
-  assert(count == 5);
+  XPP_ASSERT(count == 5, "expected a five-byte string");
 }
 ```
 

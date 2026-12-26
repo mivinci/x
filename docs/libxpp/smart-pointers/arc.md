@@ -126,28 +126,32 @@ Same niche optimization as `Option<Rc<T>>`: `nullptr` = `None`, `sizeof == sizeo
 
 ## Usage Examples
 
-The examples use `<xpp/arc.h>`, `<xpp/string.h>`, `<xpp/sys/mutex.h>`, `<xpp/vec.h>`,
-`<cassert>`, `<functional>`, `<thread>` and `<utility>`. Types from `xpp` are
-qualified explicitly with `xpp::`.
+The examples use `<xpp/arc.h>`, `<xpp/panic.h>`, `<xpp/runtime.h>`, `<xpp/string.h>`,
+`<xpp/sys/mutex.h>`, `<xpp/vec.h>` and `<utility>`.
 
 ### Cross-thread ownership
 
 ```cpp
 auto shared = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
 
-std::thread t([shared]() {               // copy — strong += 1 (relaxed)
-    assert(*shared == "hello");
-});
-
-t.join();
-assert(shared.strong_count() == 1);
+{
+    xpp::Runtime worker(1);
+    worker.block_on([shared] {
+        XPP_ASSERT(*shared == "hello", "worker must see the shared text");
+    });
+}
+XPP_ASSERT(shared.strong_count() == 1, "worker must release its copy");
 ```
 
 ### Publisher-subscriber with ArcWeak (the canonical use)
 
 ```cpp
 struct Subscriber {
-    std::function<void(const xpp::String&)> on_event;
+    xpp::sys::Mutex<xpp::String> latest;
+
+    void on_event(const xpp::String& event) {
+        *latest.lock() = event;
+    }
 };
 
 class Publisher {
@@ -187,9 +191,9 @@ xpp::ArcWeak<int> weak;
 {
     auto owner = xpp::Arc<int>::make(42);
     weak = xpp::Arc<int>::downgrade(owner);
-    assert(weak.upgrade().is_some());
+    XPP_ASSERT(weak.upgrade().is_some(), "the owner is still alive");
 }
-assert(weak.upgrade().is_none());
+XPP_ASSERT(weak.upgrade().is_none(), "the last strong owner has gone");
 ```
 
 ### Niche-optimized Option
@@ -199,7 +203,7 @@ static_assert(sizeof(xpp::Option<xpp::Arc<int>>) == sizeof(int*), "one pointer")
 
 xpp::Option<xpp::Arc<int>> opt = xpp::Arc<int>::make(42);
 xpp::Arc<int> taken = std::move(opt).unwrap();     // move out, no double-count
-assert(opt.is_none());
+XPP_ASSERT(opt.is_none(), "moving out must clear the option");
 ```
 
 ## Comparison

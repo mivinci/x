@@ -15,26 +15,27 @@ pipe starts empty.
 ## Write, close and drain — `.await()`
 
 Here the message fits in one write. `close()` signals the end of the stream.
-The reader gets the five buffered bytes before it sees EOF.
+The reader gets the five buffered bytes before it sees EOF. Use the returned
+count to compare just the bytes read, even when the buffer is larger.
 
 ```cpp
-#include <cstring>
-
 #include <xpp/io/simplex.h>
+#include <xpp/span.h>
 
 int main() {
   auto  pipe   = xpp::io::simplex(5);
   auto &reader = pipe.first;
   auto &writer = pipe.second;
 
-  auto written = writer.write("hello", 5).await();
-  if (written.is_err() || *written != 5) return 1;
+  const xpp::Span<const char> message("hello", 5);
+  auto written = writer.write(message.data(), message.size()).await();
+  if (written.is_err() || *written != message.size()) return 1;
   if (writer.flush().await().is_err()) return 2;
   writer.close();
 
   char buf[8];
   auto read = reader.read(buf, sizeof(buf)).await();
-  if (read.is_err() || *read != 5 || std::memcmp(buf, "hello", 5) != 0) return 3;
+  if (read.is_err() || xpp::Span<const char>(buf, *read) != message) return 3;
 
   auto eof = reader.read(buf, sizeof(buf)).await();
   if (eof.is_err() || *eof != 0) return 4;
@@ -100,8 +101,7 @@ returns `Err` even after some bytes have arrived. A write failure can leave
 the reader with a shorter message, so check both results.
 
 ```cpp
-#include <cstring>
-
+#include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
@@ -119,9 +119,9 @@ int main() {
   xpp::WaitScope scope(loop);
 
   auto [reader, writer] = xpp::io::simplex(4);
-  auto [sent, bytes]    = xpp::all(send_message(writer), xpp::io::read_all(reader)).await();
+  const auto [sent, bytes] = xpp::all(send_message(writer), xpp::io::read_all(reader)).await();
   if (sent.is_err() || bytes.is_err()) return 2;
-  if (bytes->len() != 11 || std::memcmp(bytes->data(), "hello world", 11) != 0) return 3;
+  if (bytes->as_span() != xpp::CStr("hello world").as_bytes()) return 3;
 }
 ```
 

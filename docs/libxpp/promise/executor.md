@@ -11,7 +11,7 @@ For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only n
 `xpp::Runtime runtime;` creates a loop on the calling thread. `runtime.block_on(fn, args...)` runs a root task there and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. A thrown exception reaches the caller.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/task.h>
 
 int main() {
@@ -20,7 +20,7 @@ int main() {
         auto job = xpp::spawn([](int n) { return n * 2; }, n);
         return job.join();
     }, 21);
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "expected the child task's result");
 }
 ```
 
@@ -33,7 +33,7 @@ Call `block_on` at a synchronous boundary. A nested call inside a task, callback
 Create a `WaitScope` on the thread that owns the loop. `Executor::current()` captures that loop. Submission queues the first poll, so the callable runs when the owner drives the loop.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/runtime/executor.h>
 
 int main() {
@@ -41,11 +41,11 @@ int main() {
     xpp::WaitScope scope(loop);
     auto executor = xpp::Executor::current();
     auto task = executor.spawn([executor] {
-        assert(executor.is_current());
+        XPP_ASSERT(executor.is_current(), "task started on the wrong loop");
         return xpp::after(1).then([] { return 42; });
     });
     int answer = task.join().await();
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "timer continuation returned the wrong value");
 }
 ```
 
@@ -64,29 +64,26 @@ int main() {
 When a worker submits a new shared task, an idle worker can take its first poll. If all workers are busy, the task joins the local queue where peers can steal it. A pinned handler that submits a shared child can give another pinned handler a turn to submit work. With multiple workers the loop checks shared work after at most eight such pinned turns. A single worker alternates between ready pinned and shared tasks.
 
 ```cpp
-#include <cassert>
-#include <thread>
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 
 int main() {
     xpp::Runtime runtime(2);
     auto first = runtime.executor();
     auto second = runtime.executor();
-    auto a = first.spawn([] { return std::this_thread::get_id(); });
-    auto b = second.spawn([] { return std::this_thread::get_id(); });
-    auto owner = a.join().await();
-    auto other = b.join().await();
-    assert(owner != other);
-
-    auto task = first.spawn([owner] {
-        return xpp::after(1).then([owner] {
-            return owner == std::this_thread::get_id();
+    auto a = first.spawn([first, second] {
+        XPP_ASSERT(first.is_current() && !second.is_current(), "expected the first loop");
+        return xpp::after(1).then([first] {
+            XPP_ASSERT(first.is_current(), "the continuation left its owner loop");
         });
     });
-    bool stayed_on_owner = task.join().await();
-    assert(stayed_on_owner);
+    auto b = second.spawn([second] {
+        XPP_ASSERT(second.is_current(), "expected the second loop");
+    });
+    a.join().await();
+    b.join().await();
     runtime.shutdown();
-    assert(first.is_closed());
+    XPP_ASSERT(first.is_closed(), "shutdown must close retained executors");
 }
 ```
 
@@ -96,27 +93,32 @@ Create loop-bound operations on their target executor. A [TCP stream or UDP sock
 
 Enable `XPP_BUILD_CHECK` and use `xpp_check_target(app)` for an opt-in Clang check of supported submissions. It checks task arguments, results, captures and values held across suspension. Unsupported callbacks and types produce diagnostics. The check covers a conservative subset of C++ and cannot prove arbitrary code race-free. The `xpp_runtime` example uses this check when enabled.
 
-Use [`xpp::work(fn)`](adapter.md#thread-pool-work) to run a blocking operation on the loop's task pool. A blocking system call made directly in an executor task delays all tasks and I/O on that worker.
+Use [`xpp::work(fn)`](adapter.md#thread-pool-work) for occasional blocking calls or synchronous computations. This keeps the event loop free to serve other tasks and I/O. By default, these jobs share a pool with asynchronous file operations and system DNS lookups.
 
 ## Isolate CPU work
 
-If you control the compute loop, put [checkpoints](structured.md#cooperative-scheduling) between short chunks. For a long synchronous call such as `std::sort`, use `xpp::CpuPool(threads, queue_capacity)`. Both limits must be positive. The pool below starts up to two dedicated workers on demand and allows eight more jobs to wait. Its workers are independent of the runtime and `xpp::work`.
+If you control the compute loop, put [checkpoints](structured.md#cooperative-scheduling) between short chunks. For calls such as `std::sort`, consider how many can run at once. The default global pool adds workers on demand without a configured limit. In a shared pool with a thread limit, a burst of sorts can occupy every worker and delay a file read.
+
+Use `xpp::CpuPool(threads, queue_capacity)` to give those calls their own workers and a bounded queue. Both limits must be positive. The pool below starts up to two additional workers on demand and allows eight more jobs to wait.
 
 ```cpp
 #include <algorithm>
-#include <cassert>
-#include <vector>
+
 #include <xpp/cpu_pool.h>
+#include <xpp/panic.h>
+#include <xpp/vec.h>
 
 int main() {
     xpp::CpuPool pool(2, 8);
-    std::vector<int> samples{8, 3, 5};
-    auto job = pool.submit([samples]() mutable {
+    auto job = pool.submit([] {
+        const int input[] = {8, 3, 5};
+        xpp::Vec<int> samples;
+        samples.extend_from_slice(input);
         std::sort(samples.begin(), samples.end());
-        return samples[samples.size() / 2];
+        return samples[samples.len() / 2];
     });
     int median = job.await();
-    assert(median == 5);
+    XPP_ASSERT(median == 5, "unexpected median");
 }
 ```
 
@@ -160,10 +162,10 @@ The C++ headers recognize known local types nested in typed wrappers, including 
 In C++11 a functor can own its input with [`xpp::Own`](../smart-pointers/own.md). Here the task keeps the functor alive while its returned promise waits on the timer. The continuation can read the input through `this` after suspension.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/runtime/executor.h>
 
 struct ReadLater {
@@ -180,7 +182,7 @@ int main() {
     ReadLater read{xpp::Own<int>(new int(42))};
     auto task = xpp::Executor::current().spawn(std::move(read));
     int answer = task.join().await();
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "the task must retain its input until the timer fires");
 }
 ```
 
@@ -204,7 +206,7 @@ A fiber started within a task stays on its original loop. On abort the runtime u
 Here a zero-duration [timeout](timers.md#apply-a-timeout) polls the join once. The task is queued on the same loop, so the caller can retry the wait before the task runs.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/task/spawn.h>
 
@@ -213,9 +215,9 @@ int main() {
     xpp::WaitScope scope(loop);
     auto job = xpp::spawn_local([] { return 42; });
     auto first = xpp::timeout(0, job.join()).await();
-    assert(!first);
+    XPP_ASSERT(!first, "the queued task has not run yet");
     int answer = job.join().await();
-    assert(answer == 42);
+    XPP_ASSERT(answer == 42, "the second join must receive the result");
 }
 ```
 

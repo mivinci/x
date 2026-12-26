@@ -75,21 +75,22 @@ An `Error` stores one 32-bit code. `kind()` derives the category from it. `messa
 `from_errno` accepts positive codes below `0x40000000`. A zero, a negative return value such as `-1`, or a code outside that range produces `Other` with no raw error. `from_xerrno(xErrno_Ok)` also produces `Other`. Represent success with `Ok`. When adapting a system call, save `errno` immediately on failure.
 
 ```cpp
-#include <cassert>
 #include <cerrno>
 
 #include <xpp/io/error.h>
+#include <xpp/panic.h>
 
 int main() {
     using xpp::io::Error;
     using xpp::io::ErrorKind;
     auto system = Error::from_errno(ECONNREFUSED);
-    assert(system.kind() == ErrorKind::ConnectionRefused);
-    assert(system.raw_os_error() == ECONNREFUSED);
+    XPP_ASSERT(system.kind() == ErrorKind::ConnectionRefused &&
+               system.raw_os_error() == ECONNREFUSED, "expected the original OS error");
     auto dns = Error::from_xerrno(xErrno_DnsNotFound);
-    assert(dns.kind() == ErrorKind::HostNotFound);
-    assert(dns.raw_xerrno() == xErrno_DnsNotFound);
+    XPP_ASSERT(dns.kind() == ErrorKind::HostNotFound && dns.raw_xerrno() == xErrno_DnsNotFound,
+               "expected the original DNS error");
     auto data = Error::from_kind(ErrorKind::InvalidData);
-    assert(data.raw_os_error() == 0 && data.raw_xerrno() == xErrno_Ok);
+    XPP_ASSERT(data.raw_os_error() == 0 && data.raw_xerrno() == xErrno_Ok,
+               "a kind alone has no raw error code");
 }
 ```

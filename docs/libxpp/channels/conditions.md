@@ -9,11 +9,11 @@ Use `xpp::sync::Condvar<T>` to wait for a condition on the value protected by a 
 Include `<xpp/sync/mutex.h>`, which also includes `<xpp/sync/condvar.h>`. One item lets one consumer proceed. Closing the store lets every consumer check for remaining items. A consumer returns `false` when the store is closed and empty.
 
 ```cpp
-#include <cassert>
 #include <tuple>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mutex.h>
 
@@ -39,11 +39,11 @@ int main() {
 
   auto put   = stock.with_lock([](Stock &s) { ++s.items; });
   auto first = xpp::all(ready.wait().then(take), std::move(put)).await();
-  assert(std::get<0>(first));
+  XPP_ASSERT(std::get<0>(first), "the first consumer should get the item");
 
   auto close = stock.with_lock([](Stock &s) { s.closed = true; });
   auto rest  = xpp::all(ready.wait().then(take), ready.wait().then(take), std::move(close)).await();
-  assert(!std::get<0>(rest) && !std::get<1>(rest));
+  XPP_ASSERT(!std::get<0>(rest) && !std::get<1>(rest), "both consumers should see closure");
 }
 ```
 

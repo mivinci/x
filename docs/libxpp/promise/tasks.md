@@ -20,9 +20,9 @@ A move-only `xpp::task::JoinSet<T>` accepts callables returning an owned `T` or 
 In this C++11 example the first task waits for a signal, so the second result arrives first. A zero-duration [timeout](timers.md#apply-a-timeout) checks for a completion and releases the pending wait. Both tasks remain available to join.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/task/join_set.h>
 
@@ -35,12 +35,12 @@ int main() {
     jobs.spawn([] { return 2; });
 
     auto check = xpp::timeout(0, jobs.join_next()).await();
-    assert(!check && jobs.size() == 2);
+    XPP_ASSERT(!check && jobs.size() == 2, "timeout should leave both jobs in the set");
     auto first = jobs.join_next().await();
-    assert(first && first.unwrap() == 2);
+    XPP_ASSERT(first && first.unwrap() == 2, "the second job should finish first");
     signal.second.resolve(1);
     auto second = jobs.join_next().await();
-    assert(second && second.unwrap() == 1 && jobs.empty());
+    XPP_ASSERT(second && second.unwrap() == 1 && jobs.empty(), "expected job 1 to finish last");
 }
 ```
 
@@ -61,8 +61,7 @@ Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit c
 In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the operation inside `fn` so admission controls when it starts. Here four tasks share two permits, with each permit held until its timer and continuation finish.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
@@ -81,7 +80,8 @@ int main() {
 
     int sum = 0;
     while (auto next = jobs.join_next().await()) sum += next.unwrap();
-    assert(sum == 10 && slots.available_permits() == 2);
+    XPP_ASSERT(sum == 10 && slots.available_permits() == 2,
+               "expected all four results and both permits back");
 }
 ```
 
@@ -100,10 +100,10 @@ Place `timeout` around `slots.with_permit(fn)` to include time spent waiting for
 A move-only `Permit` returns its slot on destruction. Keep it in a coroutine local to cover several awaits. Leaving the block or destroying the suspended frame releases it. Here the task owns a coroutine lambda with a move-only capture. The input and permit both survive the timer wait.
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
 
@@ -116,11 +116,12 @@ int main() {
     jobs.spawn([slots, value = std::move(input)]() -> xpp::Promise<int> {
         auto permit = co_await slots.acquire();
         co_await xpp::after(1);
-        assert(!slots.try_acquire());
+        auto extra = slots.try_acquire();
+        XPP_ASSERT(!extra, "permit released during suspension");
         co_return *value;
     });
     auto result = jobs.join_next().await();
-    assert(result && result.unwrap() == 42);
-    assert(slots.available_permits() == 1);
+    XPP_ASSERT(result && result.unwrap() == 42, "expected the captured value");
+    XPP_ASSERT(slots.available_permits() == 1, "the task should return its permit");
 }
 ```

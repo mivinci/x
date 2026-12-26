@@ -24,10 +24,8 @@ A pending acquisition suspends the task so its event loop can run the current ho
 Here each task increments the same counter. The main thread drives both tasks with `await()`.
 
 ```cpp
-#include <cassert>
-#include <utility>
-
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/task/spawn.h>
@@ -43,7 +41,7 @@ int main() {
   auto b = xpp::spawn(increment);
   xpp::all(a.join(), b.join()).await();
   auto value = count.try_lock();
-  assert(value && *value.unwrap() == 2);
+  XPP_ASSERT(value && *value.unwrap() == 2, "expected both increments");
 }
 ```
 
@@ -56,9 +54,8 @@ For a concurrency limit, [`Semaphore::with_permit(fn)`](../promise/tasks.md#limi
 A guard stored in a coroutine frame survives suspension. End its scope as soon as the operation has finished with the value. Here the update releases the write guard before taking a read guard.
 
 ```cpp
-#include <cassert>
-
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/rwlock.h>
 
@@ -77,7 +74,7 @@ int main() {
 
   xpp::sync::RwLock<int> versions(41);
   auto                   current = update(versions).await();
-  assert(current == 42);
+  XPP_ASSERT(current == 42, "reader missed the update");
 }
 ```
 

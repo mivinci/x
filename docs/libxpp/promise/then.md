@@ -9,8 +9,9 @@
 The callback receives the input value. For a `Promise<void>` it takes no arguments. A `Promise<xpp::Void>` carries an explicit `xpp::Void` value, so its callback takes one argument. A callback that returns `void` produces a `Promise<void>` that signals completion.
 
 ```cpp
-#include <cassert>
 #include <utility>
+
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 
@@ -20,9 +21,9 @@ int main() {
         .then([](int x) { return x * 2; })
         .then([](int x) { return xpp::String::from_utf8(x >= 20 ? "ready" : "waiting").unwrap(); })
         .then([&message](xpp::String text) { message = std::move(text); });
-    assert(message.empty());
+    XPP_ASSERT(message.empty(), "message changed before the first poll");
     done.await();
-    assert(message == "ready");
+    XPP_ASSERT(message == "ready", "expected the ready message");
 }
 ```
 
@@ -33,7 +34,7 @@ Use `.discard()` when only completion and exceptions matter. It consumes the sou
 A callback returning `Promise<U>` produces a chain of type `Promise<U>`. The chain polls the inner promise until it completes. This lets the owner loop run other work while the inner operation is pending.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
@@ -43,7 +44,7 @@ int main() {
         return xpp::after(1).then([x] { return 2 * x; });
     });
     int value = answer.await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "expected the inner promise to double the input");
 }
 ```
 
@@ -54,16 +55,17 @@ A synchronous `.await()` inside the callback throws `xpp::BlockingAwaitError` be
 Each promise has a single consumer. After `root.then(...)`, `root` is empty. Compute both results in one callback if they share the same input.
 
 ```cpp
-#include <cassert>
 #include <utility>
+
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 
 int main() {
     auto root = xpp::resolve(7);
     auto both = root.then([](int x) { return std::make_pair(2 * x, 3 * x); });
-    assert(!root);
+    XPP_ASSERT(!root, "then must consume the source promise");
     auto values = both.await();
-    assert(values.first == 14 && values.second == 21);
+    XPP_ASSERT(values.first == 14 && values.second == 21, "expected double and triple the input");
 }
 ```
 
@@ -74,7 +76,7 @@ Calling `.then()` on an empty promise throws `std::logic_error` immediately. Ret
 A `Result<T, E>` reaches the next callback as a value. The last callback below handles both outcomes and returns an `int`.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -95,7 +97,7 @@ xpp::Promise<int> compute(int divisor) {
 int main() {
     int value = compute(4).await();
     int fallback = compute(0).await();
-    assert(value == 50 && fallback == 0);
+    XPP_ASSERT(value == 50 && fallback == 0, "unexpected doubled quotient or fallback");
 }
 ```
 
@@ -112,7 +114,7 @@ Use these methods on a `Promise<Result<T, E>>` when a step only needs one branch
 `and_then` polls a returned promise to completion. Both forms require the same error type `E`. Use `map_err` to convert errors before chaining an operation that expects a different type.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -132,15 +134,15 @@ xpp::Promise<xpp::Result<long long, int>> price_in_cents(int count) {
 int main() {
     auto price = price_in_cents(4).await();
     auto error = price_in_cents(0).await();
-    assert(price.unwrap() == 1000);
-    assert(error.unwrap_err() == 400);
+    XPP_ASSERT(price.is_ok() && price.unwrap() == 1000, "expected a price of 1000 cents");
+    XPP_ASSERT(error.is_err() && error.unwrap_err() == 400, "expected 400 for an empty order");
 }
 ```
 
 For `Result<void, E>`, both `and_then` and `map_ok` call `fn()` on success. A `map_ok` callback returning `void` produces `Result<void, E>`, keeping the error available to later steps.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 
@@ -154,9 +156,9 @@ int main() {
             return xpp::after(1).then([] { return xpp::Result<int, int>(xpp::ok, 42); });
         })
         .map_ok([&](int value) { observed = value; });
-    assert(observed == 0);
+    XPP_ASSERT(observed == 0, "map_ok ran before the first poll");
     Done result = chain.await();
-    assert(result.is_ok() && observed == 42);
+    XPP_ASSERT(result.is_ok() && observed == 42, "map_ok should observe the timer result");
 }
 ```
 

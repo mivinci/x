@@ -139,14 +139,14 @@ graph TD
 
 ## Usage Examples
 
-The examples use `<cassert>`, `<xpp/result.h>` and `<xpp/string.h>` for assertions and UTF-8 messages.
+Include `<xpp/panic.h>`, `<xpp/result.h>` and `<xpp/string.h>`.
 
 ### Basic Ok / Err
 
 ```cpp
 xpp::Result<int, xpp::String> r(xpp::ok, 42);
 if (r.is_ok()) {
-    assert(r.unwrap() == 42);
+    XPP_ASSERT(r.unwrap() == 42, "expected Ok(42)");
 }
 
 xpp::Result<int, xpp::String> fail(xpp::err, xpp::String::from_utf8("not found").unwrap());

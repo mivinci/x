@@ -33,8 +33,8 @@ auto tx = std::move(ch.first);
 auto rx1 = std::move(ch.second);
 auto rx2 = tx.subscribe();
 
-tx.send(xpp::String::from_utf8("hello").unwrap());
-tx.send(xpp::String::from_utf8("world").unwrap());
+tx.send(xpp::String::from_utf8("hello").unwrap()).await().unwrap();
+tx.send(xpp::String::from_utf8("world").unwrap()).await().unwrap();
 
 // Both receivers see both values
 auto v1 = rx1.recv().await();  // Ok("hello")
@@ -44,23 +44,21 @@ auto v4 = rx2.recv().await();  // Ok("world")
 
 // Late subscriber only sees future values
 auto rx3 = tx.subscribe();
-tx.send(xpp::String::from_utf8("!").unwrap());
+tx.send(xpp::String::from_utf8("!").unwrap()).await().unwrap();
 auto v5 = rx3.recv().await();  // Ok("!") — didn't see hello/world
 ```
 
 ## Example — `co_await` (C++20)
 
 ```cpp
-#include <utility>
+#include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/broadcast.h>
 
-auto ch = xpp::sync::broadcast::channel<xpp::String>(16);
-auto tx = std::move(ch.first);
-auto rx1 = std::move(ch.second);
+auto [tx, rx1] = xpp::sync::broadcast::channel<xpp::String>(16);
 auto rx2 = tx.subscribe();
-tx.send(xpp::String::from_utf8("hello").unwrap());
-tx.send(xpp::String::from_utf8("world").unwrap());
+(co_await tx.send(xpp::String::from_utf8("hello").unwrap())).unwrap();
+(co_await tx.send(xpp::String::from_utf8("world").unwrap())).unwrap();
 auto v1 = co_await rx1.recv();  // Ok("hello")
 auto v2 = co_await rx2.recv();  // Ok("hello")
 ```
@@ -68,23 +66,22 @@ auto v2 = co_await rx2.recv();  // Ok("hello")
 ## Handling lag
 
 ```cpp
-#include <xpp/event.h>
+#include <utility>
+
 #include <xpp/sync/broadcast.h>
 
 auto ch = xpp::sync::broadcast::channel<int>(2);
 auto tx = std::move(ch.first);
 auto rx = std::move(ch.second);
 
-tx.send(1);
-tx.send(2);
-tx.send(3);  // buffer full → 1 is evicted
+tx.try_send(1).unwrap();
+tx.try_send(2).unwrap();
+tx.try_send(3).unwrap();  // buffer full → 1 is evicted
 
-auto r = rx.recv().await();
-if (r.is_err()) {
-  // RecvError::Lagged — values were lost
-  // Recv position is reset to the current head; can continue
+auto next = rx.recv().await();
+if (next.is_err() && next.unwrap_err() == xpp::sync::broadcast::RecvError::Lagged) {
+  next = rx.recv().await();  // Ok(2) — resume at the oldest retained value
 }
-auto v = rx.recv().await();  // Ok(2)
 ```
 
 ## API
@@ -156,10 +153,10 @@ outside a fiber parks on the event loop; stackful non-blocking waits require
 ## Complete example
 
 ```cpp
-#include <cassert>
 #include <utility>
 
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/string.h>
 #include <xpp/sync/broadcast.h>
 
@@ -172,28 +169,28 @@ int main() {
   auto rx1 = std::move(ch.second);
   auto rx2 = tx.subscribe();
 
-  tx.send(xpp::String::from_utf8("hello").unwrap());
-  tx.send(xpp::String::from_utf8("world").unwrap());
-  assert(rx1.recv().await().unwrap() == "hello");
-  assert(rx2.recv().await().unwrap() == "hello");
-  assert(rx1.recv().await().unwrap() == "world");
-  assert(rx2.recv().await().unwrap() == "world");
+  tx.send(xpp::String::from_utf8("hello").unwrap()).await().unwrap();
+  tx.send(xpp::String::from_utf8("world").unwrap()).await().unwrap();
+  XPP_ASSERT(rx1.recv().await().unwrap() == "hello", "rx1 missed the first message");
+  XPP_ASSERT(rx2.recv().await().unwrap() == "hello", "rx2 missed the first message");
+  XPP_ASSERT(rx1.recv().await().unwrap() == "world", "rx1 missed the second message");
+  XPP_ASSERT(rx2.recv().await().unwrap() == "world", "rx2 missed the second message");
 
   auto late = tx.subscribe();
-  tx.send(xpp::String::from_utf8("!").unwrap());
-  assert(late.recv().await().unwrap() == "!");
+  tx.send(xpp::String::from_utf8("!").unwrap()).await().unwrap();
+  XPP_ASSERT(late.recv().await().unwrap() == "!", "late subscriber saw an earlier message");
 
   auto lag = xpp::sync::broadcast::channel<int>(2);
   auto lag_tx = std::move(lag.first);
   auto lag_rx = std::move(lag.second);
-  lag_tx.send(1);
-  lag_tx.send(2);
-  lag_tx.send(3);
+  lag_tx.try_send(1).unwrap();
+  lag_tx.try_send(2).unwrap();
+  lag_tx.try_send(3).unwrap();
   auto missed = lag_rx.recv().await();
-  assert(missed.is_err());
-  assert(missed.unwrap_err() == xpp::sync::broadcast::RecvError::Lagged);
-  assert(lag_rx.recv().await().unwrap() == 2);
-  assert(lag_rx.recv().await().unwrap() == 3);
+  XPP_ASSERT(missed.is_err(), "expected eviction");
+  XPP_ASSERT(missed.unwrap_err() == xpp::sync::broadcast::RecvError::Lagged, "expected lag");
+  XPP_ASSERT(lag_rx.recv().await().unwrap() == 2, "expected the oldest retained message");
+  XPP_ASSERT(lag_rx.recv().await().unwrap() == 3, "expected the latest message");
 
   return 0;
 }

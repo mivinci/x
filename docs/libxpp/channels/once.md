@@ -14,9 +14,8 @@ Include `<xpp/sync/once.h>`. Use `xpp::sync::Once<>` (also spelled `Once<void>`)
 The first call polled starts its initializer and drives the returned promise. Other calls wait in registration order, each with its own initializer. Create the operation inside `fn` so it starts only when that caller gets a turn. Here two calls share one timer.
 
 ```cpp
-#include <cassert>
-
 #include <xpp/event.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/once.h>
 
@@ -31,7 +30,7 @@ int main() {
     return xpp::after(1);
   };
   xpp::all(setup.call_once(start), setup.call_once(start)).await();
-  assert(starts == 1);
+  XPP_ASSERT(starts == 1, "expected one shared initialization");
 }
 ```
 
@@ -42,8 +41,7 @@ Release any lock the initializer may need before waiting. An initializer that wa
 `get()` reads synchronously. It returns `None` before publication, including while an attempt is running. If `get_or_try_init` returns an error, another caller can try again. Here a missing configuration file leads to a default configuration.
 
 ```cpp
-#include <cassert>
-
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/once.h>
@@ -63,13 +61,13 @@ xpp::Promise<xpp::Result<Config, LoadError>> load_config() {
 int main() {
   xpp::sync::Once<Config> config;
   auto                    result = config.get_or_try_init(load_config).await();
-  assert(result.is_err() && result.unwrap_err() == LoadError::Missing);
-  assert(!config.get());
+  XPP_ASSERT(result.is_err() && result.unwrap_err() == LoadError::Missing, "expected missing file");
+  XPP_ASSERT(!config.get(), "failed initialization should leave the cache empty");
 
   auto fallback = config.get_or_init([] { return xpp::resolve(Config{8080}); }).await();
   auto cached   = config.get();
-  assert(cached.as_deref() == fallback.get());
-  assert(fallback->port == 8080);
+  XPP_ASSERT(cached.as_deref() == fallback.get(), "expected the same cached configuration");
+  XPP_ASSERT(fallback->port == 8080, "unexpected fallback port");
 }
 ```
 

@@ -30,33 +30,36 @@ p1.await();
 p2.await();
 ```
 
-With fiber — non-blocking:
+A local task can signal the fiber after a timer fires. Both share the
+`Notify` through `xpp::Rc` on the same loop.
 
 ```cpp
-#include <chrono>
 #include <cstdio>
-#include <thread>
 
 #include <xpp/event.h>
 #include <xpp/fiber.h>
 #include <xpp/promise.h>
+#include <xpp/rc.h>
 #include <xpp/sync/notify.h>
+#include <xpp/task/spawn.h>
 
-xpp::fiber([]() {
-  xpp::sync::Notify n;
+xpp::EventLoop loop;
+xpp::WaitScope scope(loop);
 
-  std::thread worker([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    n.notify_one();
+xpp::fiber([] {
+  auto n = xpp::Rc<xpp::sync::Notify>::make();
+  auto worker = xpp::spawn_local([n] {
+    return xpp::after(10).then([n] { n->notify_one(); });
   });
 
-  n.notified().await();  // fiber suspends, event loop continues
-  worker.join();
-  printf("woken up\n");
+  xpp::all(n->notified(), worker.join()).await();  // only the fiber suspends
+  std::puts("woken up");
 }).await();
 ```
 
 ## Example — `co_await` (C++20)
+
+Keep `n` alive until `wait_for_signal` finishes.
 
 ```cpp
 #include <xpp/promise.h>
@@ -86,6 +89,8 @@ registered, `notify_one()` resolves one waiter and `notify_waiters()` resolves
 all waiters registered at that moment; neither adds a pending notification.
 
 ```cpp
+#include <xpp/sync/notify.h>
+
 xpp::sync::Notify n;
 
 // No waiters registered yet:
@@ -148,44 +153,44 @@ be awaited from the thread that owns its poll context.
 
 ## Complete example
 
-```cpp
-#include <cassert>
-#include <chrono>
-#include <thread>
+The last notification comes from a dedicated runtime worker. Each thread
+holds an `xpp::Arc` to keep the same `Notify` alive.
 
+```cpp
+#include <utility>
+
+#include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/fiber.h>
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
 
 int main() {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  xpp::sync::Notify n;
-  n.notify_one();
-  n.notified().await();
+  auto n = xpp::Arc<xpp::sync::Notify>::make();
+  n->notify_one();
+  n->notified().await();
 
-  auto one = n.notified();
-  n.notify_one();
+  auto one = n->notified();
+  n->notify_one();
   one.await();
 
-  auto p1 = n.notified();
-  auto p2 = n.notified();
-  n.notify_one();
-  n.notify_waiters();
+  auto p1 = n->notified();
+  auto p2 = n->notified();
+  n->notify_one();
+  n->notify_waiters();
   p1.await();
   p2.await();
 
-  std::thread worker([&n] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    n.notify_one();
+  xpp::Runtime runtime(1);
+  auto waiter = xpp::fiber([n] { n->notified().await(); });
+  auto worker = runtime.spawn([n] {
+    return xpp::after(10).then([n] { n->notify_one(); });
   });
-  xpp::fiber([&n] {
-    n.notified().await();
-    return true;
-  }).await();
-  worker.join();
+  xpp::all(std::move(waiter), worker.join()).await();
 
   return 0;
 }

@@ -55,7 +55,7 @@ The free function `xpp::after(ms)` returns a `Promise<void>`.
 ### Repeating timer
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/timer.h>
 
 int main() {
@@ -68,7 +68,7 @@ int main() {
     });
     if (!timer) return 2;
     loop.run();
-    assert(ticks == 5 && !timer.is_active());
+    XPP_ASSERT(ticks == 5 && !timer.is_active(), "timer should stop after five ticks");
 }
 ```
 

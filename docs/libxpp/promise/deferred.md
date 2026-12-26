@@ -7,23 +7,28 @@
 `xpp::async<T>()` returns a move-only promise and resolver. Pass the resolver to the producer and keep the promise for one consumer. A producer can call `resolve` or `reject` on another thread. Keep the resolver object alive for the whole call, including the wake after publication.
 
 ```cpp
-#include <cassert>
-#include <thread>
+#include <utility>
+
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/runtime.h>
 
 int main() {
+    xpp::Runtime worker(1);
     auto pending = xpp::async<int>();
-    std::thread worker([&] { pending.second.resolve(42); });
+    auto producer = worker.spawn([](xpp::PromiseResolver<int> resolver) {
+        resolver.resolve(42);
+    }, std::move(pending.second));
     int result = pending.first.await();
-    worker.join();
-    assert(result == 42);
+    producer.join().await();
+    XPP_ASSERT(result == 42, "expected the value published by the worker");
 }
 ```
 
 A loop-free caller sleeps on a condition variable if the result is pending. For a timer on this thread, bind a loop so the wait can drive it. Keep the callback timer alive until completion.
 
 ```cpp
-#include <cassert>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/timer.h>
 
@@ -33,7 +38,7 @@ int main() {
     auto pending = xpp::async<int>();
     xpp::Timer timer(1, 0, [&] { pending.second.resolve(42); });
     int value = pending.first.await();
-    assert(value == 42);
+    XPP_ASSERT(value == 42, "expected the value published by the timer");
 }
 ```
 
