@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,10 +23,15 @@
 #include <unistd.h>
 
 #include <x/base/atomic.h>
+#include <x/base/event_private.h>
 #include <x/base/log.h>
 #include <x/base/mpsc.h>
+#include <x/base/thread.h>
 #include <x/base/time.h>
 #include <x/log/logger.h>
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
 
 /* ── Level name table ── */
 
@@ -33,55 +39,84 @@ static const char *level_names[] = {"DEBUG", "INFO ", "WARN ", "ERROR", "FATAL"}
 
 /* ── Forward declarations ── */
 
-static void logger_flush_entries(struct xLogger_ *lg);
+static void logger_drain(struct xLogger_ *lg, xMpsc *stop);
 static void logger_rotate(struct xLogger_ *lg);
 static void logger_timer_cb(void *arg);
 static void logger_pipe_cb(int fd, xEventMask mask, void *arg);
 static void logger_flush_req_cb(int fd, xEventMask mask, void *arg);
+static void logger_notify(struct xLogger_ *lg);
+static void logger_request_wake(struct xLogger_ *lg);
+static void logger_format_entry(struct xLogEntry_ *entry, xLogLevel level, const char *fmt,
+                                va_list ap);
+static void logger_format_bridge(struct xLogEntry_ *entry, const char *msg);
+static void logger_finish_entry(struct xLogEntry_ *entry);
 static int  logger_make_pipe(int fds[2]);
 static void logger_write_entry(struct xLogger_ *lg, const char *buf, int len);
 static void logger_format_timestamp(char *buf, size_t cap);
 
-/* ── Global lock-free entry freelist ── */
-
-/* A CAS-based lock-free stack shared between all producer threads and
- * the consumer (event loop) thread.  This avoids the producer-consumer
- * mismatch that a thread-local freelist would have: entries freed on
- * the event loop thread are visible to any producer thread. */
+/* ── Global short-locked entry freelist ── */
 
 struct xLogFreeList_ g_entry_freelist = {
   .head  = NULL,
   .count = 0,
+  .lock  = 0,
 };
 
-/* Allocate an entry: pop from global freelist, fallback to malloc. */
-static struct xLogEntry_ *entry_alloc(void) {
-  struct xLogEntry_ *e = xAtomicLoad(&g_entry_freelist.head, xAtomicAcquire);
-  while (e) {
-    if (xAtomicCasWeak(&g_entry_freelist.head, &e, e->free_next, xAtomicAcqRel)) {
-      xAtomicFetchSub(&g_entry_freelist.count, 1, xAtomicRelaxed);
-      return e;
-    }
-    /* CAS failed, e is reloaded by CAS */
+static void entry_pool_lock(void) {
+  for (;;) {
+    int expected = 0;
+    if (xAtomicCasWeak(&g_entry_freelist.lock, &expected, 1, xAtomicAcquire)) return;
+    while (xAtomicLoad(&g_entry_freelist.lock, xAtomicRelaxed)) {}
   }
-  return (struct xLogEntry_ *)malloc(sizeof(struct xLogEntry_));
 }
 
-/* Return entry to global freelist, or free it if the list is full.
- * Note: the count check is intentionally racy (TOCTOU).  This is a
- * soft cap — a few extra entries beyond XLOG_FREELIST_SIZE are harmless
- * and avoiding a CAS loop on the count keeps the fast path lean. */
+static void entry_pool_unlock(void) {
+  xAtomicStore(&g_entry_freelist.lock, 0, xAtomicRelease);
+}
+
+static uintptr_t logger_owner(struct xLogger_ *lg) {
+  struct xEventLoop_ *loop  = (struct xEventLoop_ *)lg->loop;
+  uintptr_t           owner = xAtomicLoad(&loop->timer_owner, xAtomicAcquire);
+  return owner ? owner : lg->creator;
+}
+
+static int logger_destroying(struct xLogger_ *lg) {
+  return xAtomicLoad(&lg->destroying, xAtomicAcquire);
+}
+
+static void logger_publish(struct xLogger_ *lg, struct xLogNode_ *node) {
+  xAtomicFetchAdd(&lg->pending, 1, xAtomicRelaxed);
+  xMpscPush(&lg->head, &lg->tail, &node->link);
+}
+
+/* Allocate an entry: pop one from the short-locked freelist, fallback to
+ * malloc.  The lock closes the ABA race unavoidable with a raw Treiber
+ * stack when a released entry's first word is overwritten by the caller. */
+static struct xLogEntry_ *entry_alloc(void) {
+  entry_pool_lock();
+  struct xLogEntry_ *e = g_entry_freelist.head;
+  if (e) {
+    g_entry_freelist.head = e->free_next;
+    g_entry_freelist.count--;
+  }
+  entry_pool_unlock();
+  if (!e) e = (struct xLogEntry_ *)malloc(sizeof(struct xLogEntry_));
+  if (e) e->node.kind = xLogNodeKind_Entry;
+  return e;
+}
+
+/* Return an entry to the shared freelist, or free it when the pool is full. */
 static void entry_free(struct xLogEntry_ *e) {
-  int cnt = xAtomicLoad(&g_entry_freelist.count, xAtomicRelaxed);
-  if (cnt >= XLOG_FREELIST_SIZE) {
+  entry_pool_lock();
+  if (g_entry_freelist.count >= XLOG_FREELIST_SIZE) {
+    entry_pool_unlock();
     free(e);
     return;
   }
-  e->free_next = xAtomicLoad(&g_entry_freelist.head, xAtomicRelaxed);
-  while (!xAtomicCasWeak(&g_entry_freelist.head, &e->free_next, e, xAtomicAcqRel)) {
-    /* CAS failed, e->free_next is reloaded */
-  }
-  xAtomicFetchAdd(&g_entry_freelist.count, 1, xAtomicRelaxed);
+  e->free_next          = g_entry_freelist.head;
+  g_entry_freelist.head = e;
+  g_entry_freelist.count++;
+  entry_pool_unlock();
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -91,8 +126,14 @@ static void entry_free(struct xLogEntry_ *e) {
 xLogger xLoggerCreate(xLoggerConf conf) {
   if (!conf.loop) return NULL;
 
+  int entered = xEventLoopCurrent() != conf.loop;
+  if (entered) xEventLoopEnter(conf.loop);
+
   struct xLogger_ *lg = calloc(1, sizeof(*lg));
-  if (!lg) return NULL;
+  if (!lg) {
+    if (entered) xEventLoopLeave();
+    return NULL;
+  }
 
   lg->loop              = conf.loop;
   lg->mode              = conf.mode;
@@ -109,6 +150,13 @@ xLogger xLoggerCreate(xLoggerConf conf) {
   lg->flush_req_rfd     = -1;
   lg->flush_req_wfd     = -1;
   lg->flush_req_src     = NULL;
+  lg->pending           = 0;
+  lg->destroying        = 0;
+  lg->waiters           = 0;
+  lg->creator           = loop_thread_id();
+  xMutexInit(&lg->drain_mu);
+  xMutexInit(&lg->flush_mu);
+  xCondInit(&lg->flush_cv);
 
   /* Copy path */
   if (conf.path) {
@@ -154,39 +202,49 @@ xLogger xLoggerCreate(xLoggerConf conf) {
     if (!lg->flush_req_src) goto fail;
   }
 
+  if (entered) xEventLoopLeave();
   return (xLogger)lg;
 
 fail:
-  if (lg->flush_req_src) xEventDel(lg->flush_req_src);
+  if (lg->flush_req_src) (void)xEventDel(lg->flush_req_src);
   if (lg->flush_req_rfd >= 0) close(lg->flush_req_rfd);
   if (lg->flush_req_wfd >= 0) close(lg->flush_req_wfd);
-  if (lg->pipe_src) xEventDel(lg->pipe_src);
+  if (lg->pipe_src) (void)xEventDel(lg->pipe_src);
   if (lg->pipe_rfd >= 0) close(lg->pipe_rfd);
   if (lg->pipe_wfd >= 0) close(lg->pipe_wfd);
-  if (lg->timer) xTimerStop(lg->timer);
+  if (lg->timer) (void)xTimerStop(lg->timer);
   if (lg->fp && lg->fp != stderr) fclose(lg->fp);
   free(lg->path);
+  xCondDestroy(&lg->flush_cv);
+  xMutexDestroy(&lg->flush_mu);
+  xMutexDestroy(&lg->drain_mu);
   free(lg);
+  if (entered) xEventLoopLeave();
   return NULL;
 }
 
 void xLoggerDestroy(xLogger logger) {
   if (!logger) return;
-  struct xLogger_ *lg = lgr(logger);
+  struct xLogger_ *lg      = lgr(logger);
+  int              entered = xEventLoopCurrent() != lg->loop;
+  if (entered) xEventLoopEnter(lg->loop);
 
-  /* Synchronously drain remaining entries */
-  logger_flush_entries(lg);
-  if (lg->fp && lg->fp != stderr) fflush(lg->fp);
+  /* Prevent new flush registrations, but do not wait for already-registered
+   * waiters yet: their markers still sit in the queue and need this thread
+   * to drain and complete them before they can unlink and return. */
+  xMutexLock(&lg->flush_mu);
+  xAtomicStore(&lg->destroying, 1, xAtomicRelease);
+  /* Wake the owner loop so registered waiters can be serviced first. */
+  logger_request_wake(lg);
+  xMutexUnlock(&lg->flush_mu);
 
-  /* Cancel timer */
+  /* Cancel timer and retract event sources before the owner stops running. */
   if (lg->timer) {
-    xTimerStop(lg->timer);
+    (void)xTimerStop(lg->timer);
     lg->timer = NULL;
   }
-
-  /* Remove pipe event source and close pipe */
   if (lg->pipe_src) {
-    xEventDel(lg->pipe_src);
+    (void)xEventDel(lg->pipe_src);
     lg->pipe_src = NULL;
   }
   if (lg->pipe_rfd >= 0) {
@@ -197,10 +255,8 @@ void xLoggerDestroy(xLogger logger) {
     close(lg->pipe_wfd);
     lg->pipe_wfd = -1;
   }
-
-  /* Remove flush request pipe */
   if (lg->flush_req_src) {
-    xEventDel(lg->flush_req_src);
+    (void)xEventDel(lg->flush_req_src);
     lg->flush_req_src = NULL;
   }
   if (lg->flush_req_rfd >= 0) {
@@ -212,11 +268,27 @@ void xLoggerDestroy(xLogger logger) {
     lg->flush_req_wfd = -1;
   }
 
+  /* Drain all queued entries and flush markers through a tail snapshot,
+   * calling fflush at the end before we allow stack markers to unlink. */
+  logger_drain(lg, NULL);
+  if (lg->fp) fflush(lg->fp);
+
+  /* Waiters unlink their stack-resident marker and notify this destroyer
+   * before touching any logger state again. */
+  xMutexLock(&lg->flush_mu);
+  while (lg->waiters)
+    xCondWait(&lg->flush_cv, &lg->flush_mu);
+  xMutexUnlock(&lg->flush_mu);
+
   /* Close file */
   if (lg->fp && lg->fp != stderr) fclose(lg->fp);
 
+  xCondDestroy(&lg->flush_cv);
+  xMutexDestroy(&lg->flush_mu);
+  xMutexDestroy(&lg->drain_mu);
   free(lg->path);
   free(lg);
+  if (entered) xEventLoopLeave();
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -225,10 +297,7 @@ void xLoggerDestroy(xLogger logger) {
 
 static void logger_timer_cb(void *arg) {
   struct xLogger_ *lg = (struct xLogger_ *)arg;
-
-  if (!xMpscEmpty(&lg->head)) {
-    logger_flush_entries(lg);
-  }
+  if (!logger_destroying(lg)) logger_drain(lg, NULL);
 
   /* Re-arm timer */
   lg->timer = xTimerStart(logger_timer_cb, lg, NULL, lg->flush_interval_ms, 0);
@@ -241,12 +310,13 @@ static void logger_timer_cb(void *arg) {
 static void logger_pipe_cb(int fd, xEventMask mask, void *arg) {
   (void)mask;
   struct xLogger_ *lg = (struct xLogger_ *)arg;
+  if (logger_destroying(lg)) return;
 
   /* Drain pipe */
   char drain[64];
   while (read(fd, drain, sizeof(drain)) > 0) {}
 
-  logger_flush_entries(lg);
+  logger_drain(lg, NULL);
 }
 
 static void logger_notify(struct xLogger_ *lg) {
@@ -266,35 +336,24 @@ void xLoggerLog(xLogger logger, xLogLevel level, const char *fmt, ...) {
 
   /* Level filter */
   if (level < lg->level) return;
+  if (logger_destroying(lg)) return;
 
   /* Fatal path: synchronous write + abort */
   if (level == xLogLevel_Fatal) {
-    char buf[XLOG_ENTRY_BUF_SIZE];
-    char ts[32];
-    logger_format_timestamp(ts, sizeof(ts));
-
+    struct xLogEntry_ *entry = entry_alloc();
+    if (!entry) abort();
     va_list ap;
     va_start(ap, fmt);
-    int hdr = snprintf(buf, sizeof(buf), "%s %s ", ts, level_names[level]);
-    if (hdr < 0) hdr = 0;
-    if ((size_t)hdr < sizeof(buf)) {
-      vsnprintf(buf + hdr, sizeof(buf) - (size_t)hdr, fmt, ap);
-    }
+    logger_format_entry(entry, level, fmt, ap);
     va_end(ap);
-
-    int total = (int)strlen(buf);
-    /* Append newline if room */
-    if ((size_t)total + 1 < sizeof(buf)) {
-      buf[total]     = '\n';
-      buf[total + 1] = '\0';
-      total++;
-    }
 
     /* Write directly */
     if (lg->fp) {
-      fwrite(buf, 1, (size_t)total, lg->fp);
+      fwrite(entry->buf, 1, (size_t)entry->len, lg->fp);
+      lg->written += (size_t)entry->len;
       fflush(lg->fp);
     }
+    entry_free(entry);
     abort();
     return; /* unreachable */
   }
@@ -303,31 +362,12 @@ void xLoggerLog(xLogger logger, xLogLevel level, const char *fmt, ...) {
   struct xLogEntry_ *entry = entry_alloc();
   if (!entry) return; /* drop on OOM */
 
-  entry->level     = level;
-  entry->node.next = NULL;
-
-  char ts[32];
-  logger_format_timestamp(ts, sizeof(ts));
-
   va_list ap;
   va_start(ap, fmt);
-  int hdr = snprintf(entry->buf, sizeof(entry->buf), "%s %s ", ts, level_names[level]);
-  if (hdr < 0) hdr = 0;
-  if ((size_t)hdr < sizeof(entry->buf)) {
-    vsnprintf(entry->buf + hdr, sizeof(entry->buf) - (size_t)hdr, fmt, ap);
-  }
+  logger_format_entry(entry, level, fmt, ap);
   va_end(ap);
 
-  entry->len = (int)strlen(entry->buf);
-  /* Append newline if room */
-  if ((size_t)entry->len + 1 < sizeof(entry->buf)) {
-    entry->buf[entry->len] = '\n';
-    entry->len++;
-    entry->buf[entry->len] = '\0';
-  }
-
-  /* Enqueue */
-  xMpscPush(&lg->head, &lg->tail, &entry->node);
+  logger_publish(lg, &entry->node);
 
   /* Notify based on mode */
   switch (lg->mode) {
@@ -343,17 +383,57 @@ void xLoggerLog(xLogger logger, xLogLevel level, const char *fmt, ...) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  Flush entries (runs on event loop thread)
+ *  Queue drain: stop at a flush marker or the queue tail snapshot
  * ═══════════════════════════════════════════════════════════════════ */
 
-static void logger_flush_entries(struct xLogger_ *lg) {
-  xMpsc *node;
-  while ((node = xMpscPop(&lg->head, &lg->tail)) != NULL) {
-    struct xLogEntry_ *entry = xContainerOf(node, struct xLogEntry_, node);
+/* Drain through all entries published before @stop (or through the tail
+ * snapshot when NULL). Regular callbacks bound a large burst by taking a
+ * tail snapshot once, then continue down to that closed boundary without
+ * chasing later writes. */
+static void logger_drain_locked(struct xLogger_ *lg, xMpsc *stop) {
+  int count = 0;
+  if (stop == NULL) return;
+
+  for (;;) {
+    xMpsc *node = xMpscPop(&lg->head, &lg->tail);
+    if (node == NULL) {
+      /* A producer may have exchanged tail but not published the link.
+       * Wait for xMpscPop rather than returning with a marker in limbo. */
+      continue;
+    }
+    int last = node == stop;
+    count++;
+    struct xLogNode_ *common = xContainerOf(node, struct xLogNode_, link);
+    if (common->kind == xLogNodeKind_Flush) {
+      struct xLogFlush_ *marker = (struct xLogFlush_ *)common;
+      if (lg->fp) fflush(lg->fp);
+      xAtomicFetchSub(&lg->pending, count, xAtomicRelease);
+      xMutexLock(&lg->flush_mu);
+      marker->done = 1;
+      xCondBroadcast(&lg->flush_cv);
+      xMutexUnlock(&lg->flush_mu);
+      /* marker is stack-owned: once broadcast, never access it again. */
+      if (last) return;
+      count = 0;
+      continue;
+    }
+    struct xLogEntry_ *entry = (struct xLogEntry_ *)common;
     logger_write_entry(lg, entry->buf, entry->len);
     entry_free(entry);
+    if (last) break;
   }
   if (lg->fp) fflush(lg->fp);
+  xAtomicFetchSub(&lg->pending, count, xAtomicRelease);
+}
+
+/* The owner, timer and pipes can briefly reside on different threads while a
+ * loop is handed off. Serialize their tail snapshots and MPSC pops before
+ * doing stdio work; producers continue without this mutex. */
+static void logger_drain(struct xLogger_ *lg, xMpsc *stop) {
+  xMutexLock(&lg->drain_mu);
+  if (stop == NULL) stop = xAtomicLoad(&lg->tail, xAtomicAcquire);
+  logger_drain_locked(lg, stop);
+  xMutexUnlock(&lg->drain_mu);
 }
 
 static void logger_write_entry(struct xLogger_ *lg, const char *buf, int len) {
@@ -417,30 +497,104 @@ static void logger_flush_req_cb(int fd, xEventMask mask, void *arg) {
   char drain[64];
   while (read(fd, drain, sizeof(drain)) > 0) {}
 
-  /* Flush all entries.  The caller (xLoggerFlush) polls xMpscEmpty()
-   * to detect completion, so no explicit signal-back is needed. */
-  logger_flush_entries(lg);
+  logger_drain(lg, NULL);
 }
 
 void xLoggerFlush(xLogger logger) {
   if (!logger) return;
   struct xLogger_ *lg = lgr(logger);
 
-  /* Write a byte to the flush request pipe to trigger flush on loop thread */
-  if (lg->flush_req_wfd >= 0) {
-    char c = 1;
-    (void)write(lg->flush_req_wfd, &c, 1);
+  if (logger_destroying(lg)) return;
+  if (logger_owner(lg) == loop_thread_id()) {
+    /* No self-marker: a tail snapshot is already an unconditional boundary
+     * for the owner, and cannot wait behind its own stack frame. */
+    logger_drain(lg, NULL);
+    return;
   }
 
-  /* Busy-wait until the queue is drained.
-   * This is acceptable because flush is rare and the loop thread
-   * processes entries quickly. */
-  for (int i = 0; i < 1000; i++) {
-    if (xMpscEmpty(&lg->head)) {
-      /* Also ensure fflush has been called */
-      return;
-    }
-    usleep(1000); /* 1ms */
+  struct xLogFlush_ marker = {
+    .node = {.kind = xLogNodeKind_Flush},
+  };
+  xMutexLock(&lg->flush_mu);
+  if (logger_destroying(lg)) {
+    xMutexUnlock(&lg->flush_mu);
+    return;
+  }
+  if (xAtomicLoad(&lg->pending, xAtomicAcquire) == 0) {
+    xMutexUnlock(&lg->flush_mu);
+    return;
+  }
+  lg->waiters++;
+  logger_publish(lg, &marker.node);
+  logger_request_wake(lg);
+  while (!marker.done)
+    xCondWait(&lg->flush_cv, &lg->flush_mu);
+  lg->waiters--;
+  if (lg->waiters == 0) xCondBroadcast(&lg->flush_cv);
+  xMutexUnlock(&lg->flush_mu);
+}
+
+static void logger_format_header(char *buf, size_t cap, xLogLevel level) {
+  char ts[32];
+  logger_format_timestamp(ts, sizeof(ts));
+
+  int n = snprintf(buf, cap, "%s %s ", ts, level_names[level]);
+  if (n < 0) n = 0;
+  if ((size_t)n >= cap) return;
+#if X_TRACING
+  xTraceContext trace = xTraceCurrent();
+  if (trace.trace_id != 0) {
+    if ((size_t)n < cap)
+      n += snprintf(buf + n, cap - (size_t)n, "trace_id=0x%" PRIx64 " ", trace.trace_id);
+  }
+  if (trace.span_id != 0 && (size_t)n < cap) {
+    n += snprintf(buf + n, cap - (size_t)n, "span_id=0x%" PRIx64 " ", trace.span_id);
+  }
+#endif
+}
+
+static void logger_format_entry(struct xLogEntry_ *entry, xLogLevel level, const char *fmt,
+                                va_list ap) {
+  entry->level          = level;
+  entry->node.link.next = NULL;
+
+  char header[XLOG_ENTRY_BUF_SIZE];
+  logger_format_header(header, sizeof(header), level);
+  if (header[0] == '\0') {
+    entry->len = 0;
+    return;
+  }
+
+  int n = snprintf(entry->buf, sizeof(entry->buf), "%s", header);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(entry->buf)) n = (int)sizeof(entry->buf) - 1;
+  if ((size_t)n < sizeof(entry->buf)) {
+    vsnprintf(entry->buf + n, sizeof(entry->buf) - (size_t)n, fmt, ap);
+  }
+  logger_finish_entry(entry);
+}
+
+static void logger_format_bridge(struct xLogEntry_ *entry, const char *msg) {
+  entry->level          = xLogLevel_Info;
+  entry->node.link.next = NULL;
+
+  char header[XLOG_ENTRY_BUF_SIZE];
+  logger_format_header(header, sizeof(header), xLogLevel_Info);
+  int n = snprintf(entry->buf, sizeof(entry->buf), "%s", header);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(entry->buf)) n = (int)sizeof(entry->buf) - 1;
+  if ((size_t)n < sizeof(entry->buf)) {
+    snprintf(entry->buf + n, sizeof(entry->buf) - (size_t)n, "%s", msg ? msg : "(null)");
+  }
+  logger_finish_entry(entry);
+}
+
+static void logger_finish_entry(struct xLogEntry_ *entry) {
+  entry->len = (int)strlen(entry->buf);
+  if ((size_t)entry->len + 1 < sizeof(entry->buf)) {
+    entry->buf[entry->len] = '\n';
+    entry->len++;
+    entry->buf[entry->len] = '\0';
   }
 }
 
@@ -459,6 +613,7 @@ static void bridge_callback(const char *msg, const char *backtrace, void *userda
    * level unless it came from a fatal xLog() call (but fatal calls
    * abort() inside xLog itself, so we just log as Error here). */
   struct xLogger_ *lg = lgr(logger);
+  if (logger_destroying(lg)) return;
 
   /* Respect the logger's level filter */
   if (xLogLevel_Info < lg->level) return;
@@ -466,19 +621,8 @@ static void bridge_callback(const char *msg, const char *backtrace, void *userda
   struct xLogEntry_ *entry = entry_alloc();
   if (!entry) return;
 
-  entry->node.next = NULL;
-  entry->level     = xLogLevel_Info;
-
-  char ts[32];
-  logger_format_timestamp(ts, sizeof(ts));
-
-  int n =
-    snprintf(entry->buf, sizeof(entry->buf), "%s %s %s\n", ts, level_names[xLogLevel_Info], msg);
-  if (n < 0) n = 0;
-  if ((size_t)n >= sizeof(entry->buf)) n = (int)sizeof(entry->buf) - 1;
-  entry->len = n;
-
-  xMpscPush(&lg->head, &lg->tail, &entry->node);
+  logger_format_bridge(entry, msg);
+  logger_publish(lg, &entry->node);
 
   /* Notify based on mode */
   switch (lg->mode) {
@@ -526,6 +670,13 @@ fail:
   close(fds[0]);
   close(fds[1]);
   return -1;
+}
+
+static void logger_request_wake(struct xLogger_ *lg) {
+  if (lg->flush_req_wfd >= 0) {
+    char c = 1;
+    (void)write(lg->flush_req_wfd, &c, 1);
+  }
 }
 
 static void logger_format_timestamp(char *buf, size_t cap) {

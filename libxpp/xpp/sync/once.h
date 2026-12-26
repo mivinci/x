@@ -36,7 +36,7 @@ template <class Value> struct OnceState {
     Option<PromiseWaker> old;
     sys::_::Lock         lock(gate);
     if (published.load(std::memory_order_relaxed)) {
-      old = waiters.take(waiter);
+      old = waiters.wake(waiter);
       return true;
     }
     if (!owner) owner = &waiter;
@@ -49,11 +49,11 @@ template <class Value> struct OnceState {
     Option<PromiseWaker> next;
     sys::_::Lock         lock(gate);
     if (owner != &waiter) {
-      next = waiters.take(waiter);
+      next = waiters.cancel(waiter);
       return;
     }
     owner = waiters.front();
-    if (owner) next = waiters.take(*owner);
+    if (owner) next = waiters.wake(*owner);
     lock.unlock();
     if (next) next.unwrap().wake();
   }
@@ -67,7 +67,7 @@ template <class Value> struct OnceState {
     // the node is protected, then let cancellation and reentry proceed.
     while (auto *waiter = waiters.front()) {
       {
-        auto wake = waiters.take(*waiter);
+        auto wake = waiters.wake(*waiter);
         lock.unlock();
         wake.unwrap().wake();
       }

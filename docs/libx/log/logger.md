@@ -13,7 +13,7 @@
    - **Notify** — Pipe-based immediate notification. Lowest latency, highest overhead.
    - **Mixed** — Timer for normal messages, pipe for Error/Fatal. Best balance.
 
-3. **Lock-Free Entry Pool** — A global Treiber stack freelist recycles log entry structs across all threads, avoiding `malloc`/`free` on the hot path.
+3. **Bounded Entry Pool** — A short spinlock protects a global freelist that recycles log entry structs across all threads. The lock avoids the ABA problem caused by reusing an entry's MPSC linkage and bounds the number of retained entries.
 
 4. **Fatal = Synchronous + Abort** — Fatal-level messages bypass the async queue entirely: they are written directly to the file and followed by `abort()`. This ensures the fatal message is never lost.
 
@@ -28,7 +28,8 @@ graph TD
         TIMER["xEventLoopTimer<br/>(periodic flush)"]
         PIPE["Pipe<br/>(notify flush)"]
         FLUSH_PIPE["Flush Request Pipe<br/>(sync flush)"]
-        FREELIST["Entry Freelist<br/>(Treiber stack)"]
+        FREELIST["Entry Freelist<br/>(short spinlock)"]
+        MARKER["Flush Markers<br/>(caller stack)"]
         FP["FILE *fp<br/>(log file or stderr)"]
     end
 
@@ -44,6 +45,7 @@ graph TD
     FLUSH_PIPE --> EVENT
     MPSC --> MPSC_LIB
     FREELIST --> ATOMIC_LIB
+    MPSC --> MARKER
 
     style MPSC fill:#f5a623,color:#fff
     style FREELIST fill:#4a90d9,color:#fff
@@ -76,10 +78,10 @@ graph TD
 
 | Function | Signature | Description | Thread Safety |
 | --- | --- | --- | --- |
-| `xLoggerCreate` | `xLogger xLoggerCreate(xLoggerConf conf)` | Create a logger. | Not thread-safe |
-| `xLoggerDestroy` | `void xLoggerDestroy(xLogger logger)` | Flush remaining entries and destroy. | Not thread-safe |
+| `xLoggerCreate` | `xLogger xLoggerCreate(xLoggerConf conf)` | Create a logger with `conf.loop`; zero-initialise the configuration first. | Owner thread |
+| `xLoggerDestroy` | `void xLoggerDestroy(xLogger logger)` | Flush remaining entries and destroy. See lifecycle rules below. | Quiescent shutdown |
 | `xLoggerLog` | `void xLoggerLog(xLogger logger, xLogLevel level, const char *fmt, ...)` | Write a log entry. Fatal is synchronous + abort. | **Thread-safe** |
-| `xLoggerFlush` | `void xLoggerFlush(xLogger logger)` | Synchronously flush all pending entries. | **Thread-safe** |
+| `xLoggerFlush` | `void xLoggerFlush(xLogger logger)` | Flush entries through the caller's marker and call `fflush` before returning. | **Thread-safe** |
 | `xLoggerEnter` | `void xLoggerEnter(xLogger logger)` | Set as thread-local logger + bridge xbase log. | Thread-local |
 | `xLoggerLeave` | `void xLoggerLeave(void)` | Clear thread-local logger. | Thread-local |
 | `xLoggerCurrent` | `xLogger xLoggerCurrent(void)` | Get current thread's logger. | Thread-local |
@@ -180,6 +182,14 @@ void graceful_shutdown(xLogger logger) {
 }
 ```
 
+### Flush and Shutdown Contract
+
+- `xLoggerFlush` funnels both log entries and per-caller flush markers through the same MPSC queue. An external caller waits on a condition variable, not on an empty-queue check: once the loop reaches its marker, all entries accepted before that marker have been written and `fflush`'d. Entries accepted later cannot delay that boundary indefinitely.
+- While external callers wait for a marker, the owner thread must continue dispatching `conf.loop`. A call from the owner drains through its own marker directly and does not wait for another loop iteration.
+- Multiple external threads may flush concurrently and may repeat flushes. Logger operations on a handle must finish before destroying it; destruction waits for flush callers already registered with the logger before closing the file and releasing their synchronization state.
+- `xLoggerDestroy` must be called after producers have stopped. It drains the tail, stops event sources, flushes stdio, and closes the file. Owner-thread destruction works at shutdown even if the loop has been running; non-owner destruction is supported only after the loop has stopped and no logging or flush operations are in flight.
+- As with other libx loop registrations, create and destroy the logger around the lifetime of its associated loop; do not destroy the loop first. Keep probes that hold the stdio stream lock (for example, POSIX `flockfile`) on a thread that always releases it, because flushing is a blocking operation.
+
 ## Use Cases
 
 1. **Application Logging** — Primary use case: structured, async logging for server applications with file rotation and level filtering.
@@ -193,7 +203,7 @@ void graceful_shutdown(xLogger logger) {
 - **Call `xLoggerEnter()` on every thread** that uses `XLOG_*()` macros. Each thread needs its own thread-local context.
 - **Use Mixed mode for production.** It provides the best balance: batched writes for normal messages, immediate notification for errors.
 - **Set appropriate rotation limits.** Without rotation (`max_size = 0`), log files grow unbounded.
-- **Call `xLoggerFlush()` before shutdown** to ensure all pending messages are written.
+- **Stop producers before shutdown and keep dispatching while flushers wait.** A final explicit flush is optional because destruction also drains pending entries.
 - **Don't log in tight loops at Debug level** without checking the level first. While the level filter is cheap, formatting still costs CPU.
 - **Fatal messages are synchronous.** `XLOG_FATAL()` writes directly and calls `abort()`. Don't rely on async delivery for fatal messages.
 
@@ -204,7 +214,7 @@ void graceful_shutdown(xLogger logger) {
 | **Language** | C99 | C++11 | C | C |
 | **Async Model** | MPSC queue + event loop | Dedicated thread + queue | Dedicated thread | Synchronous |
 | **Modes** | Timer / Notify / Mixed | Async (thread pool) | Async (thread) | Sync only |
-| **Lock-Free** | Yes (MPSC + Treiber stack) | Yes (MPMC queue) | No (mutex) | No (mutex) |
+| **Lock-Free** | MPSC queue; short-locked entry pool | Yes (MPMC queue) | No (mutex) | No (mutex) |
 | **Event Loop** | Integrated (xEventLoop) | None (own thread) | None (own thread) | None |
 | **File Rotation** | Size-based (cascade rename) | Size-based | Size/time-based | Size-based |
 | **Format** | printf-style | fmt-style / printf | printf-style | printf-style |
@@ -276,7 +286,7 @@ sequenceDiagram
 
 ```c
 struct xLogEntry_ {
-    xMpsc           node;       // MPSC queue node
+    xLogNode_       node;       // MPSC linkage and entry/flush tag
     xLogLevel       level;      // Severity level
     int             len;        // Formatted message length
     char            buf[XLOG_ENTRY_BUF_SIZE]; // Formatted message (512 bytes)
@@ -284,14 +294,14 @@ struct xLogEntry_ {
 };
 ```
 
-### Lock-Free Entry Freelist
+### Bounded Entry Freelist
 
-The freelist uses a Treiber stack with atomic CAS:
+The freelist uses a short spinlock to protect its head and count:
 
-- **Alloc:** Pop from freelist head (CAS loop). Fallback to `malloc()` if empty.
-- **Free:** Push to freelist head (CAS loop). If count exceeds `XLOG_FREELIST_SIZE`, call `free()` instead.
+- **Alloc:** Pop from the freelist under the spinlock. Fallback to `malloc()` if empty.
+- **Free:** Push under the spinlock. If count exceeds `XLOG_FREELIST_SIZE`, call `free()` instead.
 
-The count check is intentionally racy (soft cap) to keep the fast path lean.
+The spinlock is not held while formatting an entry or writing to the file.
 
 ### File Rotation
 
@@ -311,7 +321,7 @@ app.log.3    → (deleted if max_files=4)
 
 ### Synchronous Flush
 
-`xLoggerFlush()` writes a byte to a dedicated flush-request pipe, triggering `logger_flush_req_cb` on the event loop thread. The caller then busy-waits (polling `xMpscEmpty()` every 1ms, up to 1 second) until the queue is drained.
+`xLoggerFlush()` enqueues a stack-resident marker behind the caller's log-entry boundary. Owner-thread calls drain directly to that marker. External threads enqueue their marker, notify the loop's flush-request source, and wait on a condition variable. The event loop writes each preceding entry, calls `fflush`, marks the request done, and broadcasts the condition variable. The consumer never accesses the marker after broadcasting; the waiter unlinks it when returning and the last waiter wakes a concurrent shutdown. A flush-request pipe alone is only the wake mechanism—the queue marker, rather than queue emptiness, defines completion.
 
 ### Log Format
 

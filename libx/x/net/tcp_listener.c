@@ -43,6 +43,9 @@ XDEF_STRUCT(xTcpListener_) {
   xTcpListenerFunc   callback;
   xTcpListenerFdFunc fd_callback;
   void              *user_arg;
+#if X_TRACING
+  xTraceContext trace;
+#endif
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -57,6 +60,9 @@ XDEF_STRUCT(xTcpPendingConn_) {
   xTransport              transport;
   struct sockaddr_storage addr;
   socklen_t               addrlen;
+#if X_TRACING
+  xTcpTrace_ trace;
+#endif
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -84,11 +90,19 @@ static void pending_conn_destroy(xTcpPendingConn_ *pc) {
   xListDel(&pc->link);
   if (pc->transport.destroy) pc->transport.destroy(pc->transport.ctx);
   xSocketDestroy(pc->sock);
+#if X_TRACING
+  xTcpTraceRelease_(&pc->trace);
+#endif
   free(pc);
 }
 
 static void listener_release(xTcpListener_ *l) {
-  if (--l->refs == 0) free(l);
+  if (--l->refs == 0) {
+#if X_TRACING
+    xTcpTraceReleaseContext_(&l->trace);
+#endif
+    free(l);
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -112,6 +126,9 @@ static void pending_conn_handshake(xTcpPendingConn_ *pc) {
       return;
     }
 
+#if X_TRACING
+    xTcpConnAdoptTrace_(conn, &pc->trace);
+#endif
     /* The callback owns conn and may destroy the listener and all other
      * pending handshakes. Only pc's address storage is still needed here. */
     xListDel(&pc->link);
@@ -165,16 +182,44 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       }
       break;
     }
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+    /* Trace snapshots retain the listener's context. Install that context
+     * while an fd callback runs so direct transport owners (such as xHttpServer)
+     * capture the connection's exact context and subject without a global
+     * secondary slot. */
+    xTcpTrace_    accepted_trace   = {0};
+    xTraceContext previous_context = xTraceCurrent();
+    xTraceContext parent           = l->trace.sink ? l->trace : previous_context;
+    xTcpTraceInitFromContext_(&accepted_trace, parent);
+    xTcpTraceRecord_(&accepted_trace, xTraceKind_TcpAccept, 0);
+#elif X_TRACING
+    xTcpTrace_    accepted_trace = {0};
+    xTraceContext parent         = l->trace.sink ? l->trace : xTraceCurrent();
+    xTcpTraceInitFromContext_(&accepted_trace, parent);
+    xTcpTraceRecord_(&accepted_trace, xTraceKind_TcpAccept, 0);
+#endif
 
     if (l->fd_callback) {
       /* The destination loop sets O_NONBLOCK when it adopts the fd. */
       int flags = fcntl(client_fd, F_GETFD, 0);
       if (flags < 0 || fcntl(client_fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         continue;
       }
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+      xTraceSwap(parent);
+#endif
       l->fd_callback((xTcpListener)l, client_fd, (struct sockaddr *)&client_addr, addr_len,
                      l->user_arg);
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+      xTraceSwap(previous_context);
+#endif
+#if X_TRACING
+      xTcpTraceRelease_(&accepted_trace);
+#endif
       continue;
     }
 
@@ -183,6 +228,9 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       xTcpPendingConn_ *pc = (xTcpPendingConn_ *)calloc(1, sizeof(xTcpPendingConn_));
       if (!pc) {
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         continue;
       }
 
@@ -195,9 +243,18 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       if (!pc->transport.read) {
         /* Init failed */
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         free(pc);
         continue;
       }
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+      xTransportTlsTraceAttach(&pc->transport, accepted_trace.context, accepted_trace.subject);
+      xTcpTraceAdopt_(&pc->trace, &accepted_trace);
+#elif X_TRACING
+      xTcpTraceAdopt_(&pc->trace, &accepted_trace);
+#endif
 
       /* Create xSocket for the accepted fd */
       pc->sock =
@@ -205,6 +262,10 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       if (!pc->sock) {
         if (pc->transport.destroy) pc->transport.destroy(pc->transport.ctx);
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+        xTcpTraceRelease_(&pc->trace);
+#endif
         free(pc);
         continue;
       }
@@ -223,6 +284,9 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       xTransportPlainInit(&transport, client_fd);
       if (!transport.read) {
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         continue;
       }
 
@@ -231,6 +295,9 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       if (!client_sock) {
         if (transport.destroy) transport.destroy(transport.ctx);
         close(client_fd);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         continue;
       }
 
@@ -238,10 +305,19 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       if (!conn) {
         if (transport.destroy) transport.destroy(transport.ctx);
         xSocketDestroy(client_sock);
+#if X_TRACING
+        xTcpTraceRelease_(&accepted_trace);
+#endif
         continue;
       }
 
+#if X_TRACING
+      xTcpConnAdoptTrace_(conn, &accepted_trace);
+#endif
       l->callback((xTcpListener)l, conn, (struct sockaddr *)&client_addr, addr_len, l->user_arg);
+#if X_TRACING
+      xTcpTraceRelease_(&accepted_trace);
+#endif
     }
   }
   listener_release(l);
@@ -346,6 +422,9 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
   }
 
   if (conf) l->tls_ctx = xTlsCtxRetain(conf->tls_ctx);
+#if X_TRACING
+  xTcpTraceInitContext_(&l->trace);
+#endif
   return (xTcpListener)l;
 }
 

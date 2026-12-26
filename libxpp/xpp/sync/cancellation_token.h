@@ -40,7 +40,7 @@ struct CancellationNode final : xpp::_::PromiseNode<void>, Waiter {
   ~CancellationNode() override {
     Option<PromiseWaker> old;
     sys::_::Lock         lock(state->mutex);
-    old = state->waiting.take(*this);
+    old = state->waiting.cancel(*this);
   }
 
   Option<Void> poll(const PromiseContext &cx) override {
@@ -84,7 +84,7 @@ public:
     state->cancelled.store(true, std::memory_order_release);
     while (auto *node = state->waiting.front()) {
       {
-        auto wake = state->waiting.take(*node);
+        auto wake = state->waiting.wake(*node);
         lock.unlock();
         wake.unwrap().wake();
       }

@@ -42,6 +42,9 @@ XDEF_STRUCT(xTlsOpenSSL_) {
   int     fd;
   int     wait_direction; /**< Last TLS wait direction (Done when not waiting). */
   char    alpn_result[16];
+#if X_TRACING
+  xTransportTlsTrace_ trace;
+#endif
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -114,6 +117,9 @@ int xTransportWant(const xTransport *transport) {
 
 static int openssl_handshake(void *ctx) {
   xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)ctx;
+#if X_TRACING
+  xTransportTlsTraceBegin_(&t->trace);
+#endif
   ERR_clear_error();
   int ret = SSL_do_handshake(t->ssl);
   if (ret == 1) {
@@ -127,6 +133,9 @@ static int openssl_handshake(void *ctx) {
     } else {
       t->alpn_result[0] = '\0';
     }
+#if X_TRACING
+    xTransportTlsTraceEnd_(&t->trace, 0);
+#endif
     return xTransportResult_Done;
   }
 
@@ -137,6 +146,9 @@ static int openssl_handshake(void *ctx) {
   case SSL_ERROR_WANT_WRITE:
     return xTransportResult_WantWrite;
   default:
+#if X_TRACING
+    xTransportTlsTraceEnd_(&t->trace, (uint64_t)xErrno_SysError);
+#endif
     return xTransportResult_Error;
   }
 }
@@ -149,6 +161,10 @@ static const char *openssl_alpn(void *ctx) {
 
 static void openssl_destroy(void *ctx) {
   xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)ctx;
+#if X_TRACING
+  if (!t->trace.ended && t->trace.context.sink)
+    xTransportTlsTraceEnd_(&t->trace, (uint64_t)xErrno_Cancelled);
+#endif
   if (t->ssl) {
     /* Prevent SSL_free from closing the fd. The fd is owned by
      * xSocket and will be closed by xSocketDestroy(). */
@@ -206,6 +222,9 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   t->fd             = fd;
   t->wait_direction = xTransportResult_Done;
   t->alpn_result[0] = '\0';
+#if X_TRACING
+  xTransportTlsTraceCapture_(&t->trace);
+#endif
 
   transport->read      = openssl_read;
   transport->writev    = openssl_writev;
@@ -264,6 +283,9 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   t->fd             = fd;
   t->wait_direction = xTransportResult_Done;
   t->alpn_result[0] = '\0';
+#if X_TRACING
+  xTransportTlsTraceCapture_(&t->trace);
+#endif
 
   transport->read      = openssl_read;
   transport->writev    = openssl_writev;
@@ -274,5 +296,13 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
 
   return 0;
 }
+
+#if X_TRACING
+void xTransportTlsTraceAttach(xTransport *transport, xTraceContext context, uint64_t subject) {
+  if (!transport || transport->read != openssl_read || !transport->ctx) return;
+  xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)transport->ctx;
+  xTransportTlsTraceAdopt_(&t->trace, context, subject);
+}
+#endif
 
 #endif /* X_HAS_OPENSSL */

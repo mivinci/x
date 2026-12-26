@@ -1,0 +1,311 @@
+/*
+ * Copyright 2025 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ */
+
+#ifndef XPP_TRACING_EVENT_H
+#define XPP_TRACING_EVENT_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <utility>
+
+#include <xpp/arc.h>
+#include <xpp/own.h>
+#include <xpp/tracing/field.h>
+
+namespace xpp {
+namespace tracing {
+
+using SpanId  = uint64_t;
+using TraceId = uint64_t;
+
+struct Metadata {
+  Metadata(Level level_, Text target_ = Text(), const char *file_ = nullptr,
+           uint32_t line_ = 0) noexcept
+      : level(level_), target(target_), file(file_), line(line_) {}
+
+  Level       level;
+  Text        target;
+  const char *file;
+  uint32_t    line;
+};
+
+struct Context {
+  Context(TraceId trace_id_ = 0, SpanId span_id_ = 0, SpanId parent_id_ = 0) noexcept
+      : trace_id(trace_id_), span_id(span_id_), parent_id(parent_id_) {}
+
+  TraceId trace_id;
+  SpanId  span_id;
+  SpanId  parent_id;
+};
+
+class Event {
+public:
+  Event(Metadata metadata, Text message, Fields fields, uint64_t timestamp_ns) noexcept
+      : m_metadata(metadata), m_message(message), m_fields(fields), m_timestamp_ns(timestamp_ns) {}
+
+  Level level() const noexcept {
+    return m_metadata.level;
+  }
+  const Metadata &metadata() const noexcept {
+    return m_metadata;
+  }
+  Text message() const noexcept {
+    return m_message;
+  }
+  Fields fields() const noexcept {
+    return m_fields;
+  }
+  uint64_t timestamp_ns() const noexcept {
+    return m_timestamp_ns;
+  }
+
+  const Value *find(Text key) const noexcept {
+    for (size_t i = m_fields.size(); i != 0; --i) {
+      if (m_fields[i - 1].key == key) return &m_fields[i - 1].value;
+    }
+    return nullptr;
+  }
+
+private:
+  Metadata m_metadata;
+  Text     m_message;
+  Fields   m_fields;
+  uint64_t m_timestamp_ns;
+};
+
+struct SpanData {
+  SpanData(Context context_, Text name_, Fields fields_, uint64_t started_ns_) noexcept
+      : context(context_), name(name_), fields(fields_), started_ns(started_ns_) {}
+
+  Context  context;
+  Text     name;
+  Fields   fields;
+  uint64_t started_ns;
+};
+
+namespace _ {
+
+inline void validate(Fields fields) {
+  XPP_ASSERT(fields.data() || fields.empty(), "tracing fields: null data with nonzero length");
+}
+
+inline size_t text_size(Text text) {
+  XPP_ASSERT(text.data() || text.empty(), "tracing text: null data with nonzero length");
+  return text.size();
+}
+
+inline size_t value_size(Value value) {
+  if (value.kind() == Kind::String) return text_size(value.as_string());
+  if (value.kind() == Kind::Bytes) {
+    const xpp::Span<const uint8_t> bytes = value.as_bytes();
+    XPP_ASSERT(bytes.data() || bytes.empty(), "tracing bytes: null data with nonzero length");
+    return bytes.size();
+  }
+  return 0;
+}
+
+inline size_t add_size(size_t left, size_t right) {
+  XPP_ASSERT(left <= SIZE_MAX - right, "tracing snapshot: length overflow");
+  return left + right;
+}
+
+inline Text copy_text(unsigned char *buffer, size_t &offset, Text text) noexcept {
+  if (text.empty()) return Text();
+  std::memcpy(buffer + offset, text.data(), text.size());
+  const Text result(reinterpret_cast<const char *>(buffer + offset), text.size());
+  offset += text.size();
+  return result;
+}
+
+inline const char *copy_file(unsigned char *buffer, size_t &offset, const char *file) noexcept {
+  if (!file) return nullptr;
+  const size_t size = std::strlen(file);
+  std::memcpy(buffer + offset, file, size + 1);
+  const char *result = reinterpret_cast<const char *>(buffer + offset);
+  offset += size + 1;
+  return result;
+}
+
+inline Value copy_value(unsigned char *buffer, size_t &offset, Value value) noexcept {
+  if (value.kind() == Kind::String) return Value(copy_text(buffer, offset, value.as_string()));
+  if (value.kind() == Kind::Bytes) {
+    const xpp::Span<const uint8_t> bytes = value.as_bytes();
+    if (bytes.empty()) return Value(xpp::Span<const uint8_t>());
+    std::memcpy(buffer + offset, bytes.data(), bytes.size());
+    const Value result(xpp::Span<const uint8_t>(buffer + offset, bytes.size()));
+    offset += bytes.size();
+    return result;
+  }
+  return value;
+}
+
+/// All snapshot data is trivially destructible and contiguous with Field.
+/// Moves preserve the original allocation and cached size without rebinding.
+class Store {
+public:
+  explicit Store(Fields fields) : Store(empty_event(), fields, false) {}
+
+  Store(const Event &event) : Store(event, event.fields(), true) {}
+
+  Store(Store &&other) noexcept
+      : m_data(std::move(other.m_data)), m_event(other.m_event), m_count(other.m_count),
+        m_bytes(other.m_bytes) {
+    other.reset_moved_from();
+  }
+
+  Store &operator=(Store &&other) noexcept {
+    m_data  = std::move(other.m_data);
+    m_event = other.m_event;
+    m_count = other.m_count;
+    m_bytes = other.m_bytes;
+    other.reset_moved_from();
+    return *this;
+  }
+
+  Store(const Store &)            = delete;
+  Store &operator=(const Store &) = delete;
+
+  Fields fields() const noexcept {
+    return Fields(reinterpret_cast<const Field *>(m_data.get()), m_count);
+  }
+  const Event &event() const noexcept {
+    return m_event;
+  }
+  size_t size_bytes() const noexcept {
+    return m_bytes;
+  }
+
+private:
+  Store(const Event &event, Fields input, bool owns_event) : m_event(event), m_count(input.size()) {
+    validate(input);
+    const Text original_file(event.metadata().file);
+    m_bytes = payload_size(input);
+    if (owns_event) {
+      m_bytes = add_size(m_bytes, text_size(event.message()));
+      m_bytes = add_size(m_bytes, text_size(event.metadata().target));
+      if (event.metadata().file) m_bytes = add_size(m_bytes, original_file.size() + 1);
+    }
+    allocate();
+    size_t offset = m_count * sizeof(Field);
+    Field *array  = fields_mut();
+    for (size_t i = 0; i < m_count; ++i)
+      new (array + i) Field();
+    copy_fields(array, offset, input);
+    if (owns_event) {
+      const Text  message = copy_text(m_data.get(), offset, event.message());
+      const Text  target  = copy_text(m_data.get(), offset, event.metadata().target);
+      const char *file    = copy_file(m_data.get(), offset, event.metadata().file);
+      m_event = Event(Metadata(event.level(), target, file, event.metadata().line), message,
+                      m_count ? Fields(array, m_count) : Fields(), event.timestamp_ns());
+    }
+    XPP_ASSERT(offset == m_bytes, "tracing snapshot: unexpected size");
+  }
+
+  static Event empty_event() noexcept {
+    return Event(Metadata(Level::Trace), Text(), Fields(), 0);
+  }
+
+  static size_t payload_size(Fields fields) {
+    XPP_ASSERT(fields.size() <= SIZE_MAX / sizeof(Field), "tracing snapshot: length overflow");
+    return add_size(fields.size() * sizeof(Field), referenced_size(fields));
+  }
+
+  static size_t referenced_size(Fields fields) {
+    size_t result = 0;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      result = add_size(result, text_size(fields[i].key));
+      result = add_size(result, value_size(fields[i].value));
+    }
+    return result;
+  }
+
+  void allocate() {
+    if (!m_bytes) return;
+    const GlobalAllocator allocator;
+    auto                  allocation = allocator.allocate(Layout::array(m_bytes, alignof(Field)));
+    if (allocation.is_err()) throw std::bad_alloc();
+    m_data =
+      Own<unsigned char>(static_cast<unsigned char *>(allocation.unwrap().data()), allocator);
+  }
+
+  Field *fields_mut() {
+    return reinterpret_cast<Field *>(m_data.get());
+  }
+
+  void copy_fields(Field *destination, size_t &offset, Fields input) {
+    for (size_t i = 0; i < m_count; ++i) {
+      destination[i].key   = copy_text(m_data.get(), offset, input[i].key);
+      destination[i].value = copy_value(m_data.get(), offset, input[i].value);
+    }
+  }
+
+  void reset_moved_from() noexcept {
+    m_event = empty_event();
+    m_count = 0;
+    m_bytes = 0;
+  }
+
+  Own<unsigned char> m_data;
+  Event              m_event;
+  size_t             m_count = 0;
+  size_t             m_bytes = 0;
+};
+
+} // namespace _
+
+class OwnedFields {
+public:
+  explicit OwnedFields(Fields fields) : m_store(fields) {}
+
+  OwnedFields(OwnedFields &&) noexcept            = default;
+  OwnedFields &operator=(OwnedFields &&) noexcept = default;
+  OwnedFields(const OwnedFields &)                = delete;
+  OwnedFields &operator=(const OwnedFields &)     = delete;
+
+  Fields view() const noexcept {
+    return m_store.fields();
+  }
+  size_t size_bytes() const noexcept {
+    // Dynamic retained bytes only; excludes OwnedEvent, Event, and Context.
+    return m_store.size_bytes();
+  }
+
+private:
+  _::Store m_store;
+};
+
+/// Deep-copies metadata, fields, and all borrowed data.
+class OwnedEvent {
+public:
+  OwnedEvent(const Event &event, const Context &context) : m_store(event), m_context(context) {}
+
+  OwnedEvent(OwnedEvent &&) noexcept            = default;
+  OwnedEvent &operator=(OwnedEvent &&) noexcept = default;
+  OwnedEvent(const OwnedEvent &)                = delete;
+  OwnedEvent &operator=(const OwnedEvent &)     = delete;
+
+  const Event &event() const noexcept {
+    return m_store.event();
+  }
+  const Context &context() const noexcept {
+    return m_context;
+  }
+  size_t size_bytes() const noexcept {
+    return m_store.size_bytes();
+  }
+
+private:
+  _::Store m_store;
+  Context  m_context;
+};
+
+} // namespace tracing
+} // namespace xpp
+
+#endif // XPP_TRACING_EVENT_H

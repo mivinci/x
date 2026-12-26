@@ -23,6 +23,14 @@
 #include <x/base/task.h>
 #include <x/base/thread.h>
 
+#ifndef X_TRACING
+#define X_TRACING 0
+#endif
+
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -189,6 +197,10 @@ struct xWork_ {
     WORK_DISPATCHING
   } state;
   struct xWork_ *next_free; /* freelist link (when on the pool) */
+#if X_TRACING
+  xTraceContext trace;
+  uint64_t      trace_subject;
+#endif
 };
 
 /* ───────────────────── Loop base ───────────────────── */
@@ -457,7 +469,24 @@ static inline struct xWork_ *event_work_alloc(struct xEventLoop_ *loop) {
   return (struct xWork_ *)calloc(1, sizeof(struct xWork_));
 }
 
+#if X_TRACING
+static inline void event_work_trace_drop(struct xWork_ *w) {
+  if (w->trace.sink) {
+    xTraceContext trace = w->trace;
+    w->trace.sink       = NULL;
+    w->trace.trace_id   = 0;
+    w->trace.span_id    = 0;
+    w->trace.task_id    = 0;
+    w->trace_subject    = 0;
+    xTraceRelease(trace);
+  }
+}
+#endif
+
 static inline void event_work_free(struct xEventLoop_ *loop, struct xWork_ *w) {
+#if X_TRACING
+  event_work_trace_drop(w);
+#endif
   event_work_lock(loop);
   w->next_free        = loop->work_freelist;
   loop->work_freelist = w;

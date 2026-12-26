@@ -150,6 +150,7 @@ int main() {
 - **[线程模型](libxpp/promise/executor.md)** — 通过 `Executor` 和 `Runtime` 提交任务，使用 `JoinHandle` 获取结果或请求取消。
 - **[Network](libxpp/net/)** — 异步 TCP、UDP、DNS、TLS，全部建立在同一个 `Promise<T>` 基础上
 - **[Filesystem](libxpp/fs.md)** — 异步文件 I/O，带游标追踪，支持 stat、目录操作等
+- **[追踪与结构化日志](libxpp/tracing.md)** — 带类型的事件、作用域 Span、有界异步输出、指标、采样与 Perfetto 轨迹
 - **[定时器与超时](libxpp/promise/timers.md)** — 用 `after()` 延时，用 `race()` 为操作设置时限。
 
 贯穿始终的设计哲学是同一个：善用 C++ 已经给我们的东西（移动语义、RAII、协程代码生成），构建一个用起来像 Rust + Tokio 的异步体验，底层跑在 C 的基础上，能融入现有 C++ 项目而无需语言分支或自定义编译器。

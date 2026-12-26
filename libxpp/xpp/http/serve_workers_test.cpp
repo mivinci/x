@@ -4,12 +4,15 @@
  * found in the LICENSE file.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <xpp/http/client.h>
@@ -20,6 +23,10 @@
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
 #include <x/quic/test_cert.h>
+#endif
+
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+#include <x/base/trace.h>
 #endif
 
 namespace xpp {
@@ -328,6 +335,95 @@ TEST_F(ServeWorkersTest, HttpsNegotiatesOnEachWorkerAndKeepsConnectionsOnTheirLo
   }
   stop.cancel();
   EXPECT_TRUE(wait_for(std::move(done)));
+  check_rebind();
+}
+#endif
+
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+TEST_F(ServeWorkersTest, HttpsWorkerTlsRecordsUseConnectionSubjects) {
+  quic_test::Certificate cert;
+  ASSERT_TRUE(cert.create());
+
+  std::mutex                trace_mutex;
+  std::vector<xTraceRecord> records;
+  std::vector<uint64_t>     begins;
+  std::vector<uint64_t>     ends;
+  struct Layer {
+    void on_runtime(const xTraceRecord &record) {
+      if (record.kind == xTraceKind_TlsHandshakeBegin ||
+          record.kind == xTraceKind_TlsHandshakeEnd) {
+        std::lock_guard<std::mutex> lock(trace_mutex);
+        records.push_back(record);
+      }
+    }
+    std::mutex                &trace_mutex;
+    std::vector<xTraceRecord> &records;
+  };
+  auto built =
+    tracing::registry().emplace<Layer>(Layer{trace_mutex, records}).runtime_buffer(1, 2048).build();
+  ASSERT_TRUE(built.is_ok());
+  tracing::Subscriber subscriber = std::move(built).unwrap();
+  Runtime             traced_runtime{1, subscriber};
+  Vec<Executor>       traced_workers = traced_runtime.executors();
+
+  auto         ready = Arc<sync::Notify>::make();
+  ServeOptions options;
+  options.tls      = net::TlsConfig::server(cert.cert, cert.key).with_skip_verify(true);
+  options.on_ready = [ready] { ready->notify_one(); };
+  options.shutdown = stop.cancelled();
+  auto factory = [] { return Router().route("/", [](Request) { return Response::ok("secure"); }); };
+  auto done    = xpp::spawn_local([&] {
+                return serve(std::move(listener), traced_workers, factory, std::move(options));
+              }).join();
+  wait_for(ready->notified());
+
+  char url[64];
+  std::snprintf(url, sizeof(url), "https://127.0.0.1:%u/", static_cast<unsigned>(address.port()));
+  for (int i = 0; i < 2; ++i) {
+    auto builder = Client::builder();
+    builder.tls(String::from_utf8(cert.cert).unwrap()).timeout(4000).no_proxy("*");
+    builder.http1_only();
+    auto client = builder.build().unwrap();
+    auto request =
+      Request::builder().method(Method::Get).url(url).header("Connection", "close").body().unwrap();
+    auto response = wait_for(client.send(std::move(request)));
+    ASSERT_TRUE(response) << response.unwrap_err().message();
+    auto body = wait_for(response.unwrap().text());
+    ASSERT_TRUE(body.is_ok()) << body.unwrap_err().message();
+    EXPECT_EQ(body.unwrap(), String::from_utf8("secure").unwrap());
+  }
+
+  auto flushed = wait_for(subscriber.flush());
+  ASSERT_TRUE(flushed.is_ok());
+  {
+    std::lock_guard<std::mutex> lock(trace_mutex);
+    for (const auto &record : records) {
+      if (record.kind == xTraceKind_TlsHandshakeBegin) {
+        EXPECT_EQ(record.trace_id, 0u);
+        EXPECT_EQ(record.task_id, 0u);
+        EXPECT_NE(record.subject, 0u);
+        begins.push_back(record.subject);
+      } else if (record.kind == xTraceKind_TlsHandshakeEnd) {
+        EXPECT_EQ(record.trace_id, 0u);
+        EXPECT_EQ(record.task_id, 0u);
+        EXPECT_NE(record.subject, 0u);
+        EXPECT_EQ(record.value, 0u);
+        ends.push_back(record.subject);
+      }
+    }
+  }
+  ASSERT_EQ(begins.size(), 2u);
+  ASSERT_EQ(ends.size(), 2u);
+  std::sort(begins.begin(), begins.end());
+  std::sort(ends.begin(), ends.end());
+  EXPECT_NE(begins[0], begins[1]);
+  EXPECT_EQ(begins, ends);
+
+  stop.cancel();
+  EXPECT_TRUE(wait_for(std::move(done)));
+  traced_runtime.shutdown();
+  auto closed = wait_for(subscriber.close());
+  ASSERT_TRUE(closed.is_ok());
   check_rebind();
 }
 #endif

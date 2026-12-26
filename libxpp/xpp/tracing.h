@@ -1,0 +1,23 @@
+/*
+ * Copyright 2026 The libx++ Authors. All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ *
+ * tracing.h - Structured logging, tracing spans, and tracing outputs.
+ */
+
+#ifndef XPP_TRACING_H
+#define XPP_TRACING_H
+
+#include <xpp/tracing/context.h>
+#include <xpp/tracing/dispatch.h>
+#include <xpp/tracing/event.h>
+#include <xpp/tracing/format.h>
+#include <xpp/tracing/instrument.h>
+#include <xpp/tracing/metrics.h>
+#include <xpp/tracing/output.h>
+#include <xpp/tracing/perfetto.h>
+#include <xpp/tracing/span.h>
+#include <xpp/tracing/subscriber.h>
+
+#endif // XPP_TRACING_H

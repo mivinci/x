@@ -36,6 +36,10 @@
 
 namespace xpp {
 
+namespace tracing {
+class Span;
+} // namespace tracing
+
 template <class T> class Operation;
 
 /* ── Forward declarations ────────────────────────────────────────── */
@@ -101,6 +105,14 @@ public:
   }
   Promise(const Promise &)            = delete;
   Promise &operator=(const Promise &) = delete;
+
+  /// Activate a tracing Span for every poll and for this chain's destruction.
+  Promise<T> instrument(const tracing::Span &span) &&;
+
+  /// Lvalue shorthand for `std::move(promise).instrument(span)`.
+  Promise<T> instrument(const tracing::Span &span) & {
+    return std::move(*this).instrument(span);
+  }
 
   /// Keep this operation's progress across cancelled waits, including a
   /// losing race or timeout. The operation still has a single consumer.

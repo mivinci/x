@@ -94,7 +94,7 @@ struct BarrierState {
     while (auto *next = arrivals.front()) {
       if (!broken && slots[next->id].phase == phase) break;
       {
-        auto waker = arrivals.take(*next);
+        auto waker = arrivals.wake(*next);
         lock.unlock();
         waker.unwrap().wake();
       }
@@ -113,7 +113,7 @@ struct BarrierWait : xpp::_::PromiseNode<BarrierOutcome>, BarrierEntry {
     Option<PromiseWaker> dropped;
     sys::_::Lock         lock(state->mutex);
     BarrierSlot         &slot = state->slots[id];
-    dropped                   = state->arrivals.take(*this);
+    dropped                   = state->arrivals.cancel(*this);
     slot.occupied             = false;
     // Preserve a published reply, including the original leader.
     if (!state->broken && slot.phase == state->phase) --state->registered;
@@ -130,7 +130,9 @@ struct BarrierWait : xpp::_::PromiseNode<BarrierOutcome>, BarrierEntry {
                             slot.active ? BarrierError::AlreadyWaiting : BarrierError::Inactive);
     }
     if (slot.phase != state->phase || state->broken) {
-      dropped       = state->arrivals.take(*this);
+      // Normally the releaser already removed this entry. Broken barriers
+      // can leave a published reply queued for another participant.
+      dropped       = state->arrivals.wake(*this);
       slot.occupied = registered = false;
       cx.consume_budget();
       if (slot.phase == state->phase) return BarrierOutcome(xpp::err, BarrierError::Broken);

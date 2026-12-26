@@ -16,6 +16,10 @@
 #include <x/buf/buf.h>
 #include <x/net/dns.h>
 
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
+
 #define X_CLIENT_H1 (1u << xHttpVersion_H1)
 #define X_CLIENT_H2 (1u << xHttpVersion_H2)
 #define X_CLIENT_H3 (1u << xHttpVersion_H3)
@@ -77,6 +81,10 @@ struct xClientRequest {
   int              has_connection;
   char             content_length[32];
   char             error[160];
+#if X_TRACING
+  xTraceContext trace;
+  uint64_t      trace_id;
+#endif
 };
 
 struct xClientRoute {

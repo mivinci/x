@@ -109,7 +109,7 @@ class Semaphore {
         }
         // Reserve the slot before waking. A new arrival cannot take it
         // between notification and the selected task's next poll.
-        waker = queue->take(*next);
+        waker = queue->wake(*next);
         if (queue->empty()) available.store(0, std::memory_order_relaxed);
         // The waiter may consume the grant and destroy its node from here on.
         next->granted.store(true, std::memory_order_release);
@@ -123,7 +123,7 @@ class Semaphore {
       Option<PromiseWaker> removed;
       {
         auto queue = waiting.lock();
-        removed    = queue->take(entry);
+        removed    = queue->cancel(entry);
         if (removed && queue->empty()) available.store(0, std::memory_order_relaxed);
       }
       if (!removed && entry.granted.load(std::memory_order_relaxed)) release();

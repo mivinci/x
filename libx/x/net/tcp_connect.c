@@ -71,6 +71,11 @@ XDEF_STRUCT(xTcpConnector_) {
 
   /* Current phase */
   xTcpConnectPhase_ phase;
+
+#if X_TRACING
+  xTcpTrace_ trace;
+  int        connect_recorded;
+#endif
 };
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -123,6 +128,9 @@ static void connector_destroy(xTcpConnector_ *c) {
   }
   xTlsCtxDestroy(c->conf.tls_ctx);
   free(c->host);
+#if X_TRACING
+  xTcpTraceRelease_(&c->trace);
+#endif
   free(c);
 }
 
@@ -130,7 +138,20 @@ static void connector_fail(xTcpConnector_ *c, xErrno err) {
   xTcpConnectFunc cb    = c->callback;
   void           *arg   = c->user_arg;
   int             saved = c->connect_error;
+#if X_TRACING
+  xTcpTrace_ trace    = xTcpTraceTake_(&c->trace);
+  int        recorded = c->connect_recorded;
+  c->connect_recorded = 1;
+#endif
   connector_destroy(c);
+#if X_TRACING
+  if (!recorded && trace.context.sink) {
+    uint64_t value = (uint64_t)err;
+    if (err == xErrno_SysError && saved != 0) value = (uint64_t)saved;
+    xTcpTraceRecord_(&trace, xTraceKind_TcpConnect, value);
+  }
+  xTcpTraceRelease_(&trace);
+#endif
   /* Socket teardown can change errno. Only a failed connect or SO_ERROR
    * query supplies a specific code to the completion callback. */
   if (err == xErrno_SysError) errno = saved;
@@ -179,6 +200,9 @@ static void connector_succeed(xTcpConnector_ *c) {
     return;
   }
 
+#if X_TRACING
+  xTcpConnAdoptTrace_(conn, &c->trace);
+#endif
   xTcpConnectFunc cb  = c->callback;
   void           *arg = c->user_arg;
   connector_destroy(c);
@@ -203,7 +227,17 @@ void xTcpConnectCancel(xTcpConnectOp op) {
   if (!c || c->loop != xEventLoopCurrent()) return;
   xTcpConnectCancelFunc cancel   = c->on_cancel;
   void                 *user_arg = c->user_arg;
+#if X_TRACING
+  xTcpTrace_ trace    = xTcpTraceTake_(&c->trace);
+  int        recorded = c->connect_recorded;
+  c->connect_recorded = 1;
+#endif
   connector_destroy(c);
+#if X_TRACING
+  if (!recorded && trace.context.sink)
+    xTcpTraceRecord_(&trace, xTraceKind_TcpConnect, (uint64_t)xErrno_Cancelled);
+  xTcpTraceRelease_(&trace);
+#endif
   if (cancel) cancel(user_arg);
 }
 
@@ -268,12 +302,21 @@ static void connector_drive_handshake(xTcpConnector_ *c) {
 
 static void connector_connected(xTcpConnector_ *c) {
   c->connect_error = 0;
+#if X_TRACING
+  if (!c->connect_recorded && c->trace.context.sink) {
+    c->connect_recorded = 1;
+    xTcpTraceRecord_(&c->trace, xTraceKind_TcpConnect, 0);
+  }
+#endif
   if (c->conf.tls_ctx) {
     c->phase = xTcpConnectPhase_TlsHandshake;
     if (xTransportTlsClientInit(&c->transport, c->conf.tls_ctx, c->host, c->fd) < 0) {
       connector_fail(c, xErrno_SysError);
       return;
     }
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+    xTransportTlsTraceAttach(&c->transport, c->trace.context, c->trace.subject);
+#endif
     connector_drive_handshake(c);
     return;
   }
@@ -408,6 +451,9 @@ xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *
     return xErrno_SysError;
   }
 
+#if X_TRACING
+  xTcpTraceInitCurrent_(&c->trace);
+#endif
   if (out) *out = c;
   return xErrno_Ok;
 }

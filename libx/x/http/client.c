@@ -9,6 +9,7 @@
 #include "client_private.h"
 #include "field.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -544,6 +545,36 @@ static xErrno next_attempt(xClientRequest *r) {
   return xClientRouteRequest(r, 0);
 }
 
+#if X_TRACING
+static void trace_request_begin(xClientRequest *r) {
+  int           saved_errno = errno;
+  xTraceContext context     = xTraceCurrent();
+  if (context.sink) {
+    r->trace    = context;
+    r->trace_id = xTraceNextId();
+    xTraceRetain(context);
+    X_TRACE_AT(context, xTraceKind_HttpRequestBegin, r->trace_id, 0);
+  }
+  errno = saved_errno;
+}
+
+static void trace_request_end(xClientRequest *r) {
+  int           saved_errno = errno;
+  xTraceContext context     = r->trace;
+  if (!context.sink) {
+    errno = saved_errno;
+    return;
+  }
+  uint64_t trace_id = r->trace_id;
+  uint64_t value    = r->ctx.curl_code ? 0 : (uint64_t)(unsigned)r->ctx.status_code;
+  memset(&r->trace, 0, sizeof(r->trace));
+  r->trace_id = 0;
+  X_TRACE_AT(context, xTraceKind_HttpRequestEnd, trace_id, value);
+  xTraceRelease(context);
+  errno = saved_errno;
+}
+#endif
+
 /* Detach before invoking callbacks. The callback can cancel another request,
  * submit a new one with the same identity or release the client. */
 void xClientFinish(xClientRequest *r) {
@@ -569,6 +600,9 @@ void xClientFinish(xClientRequest *r) {
   if (r->read_timer) xTimerStop(r->read_timer);
   r->read_timer = r->deadline = NULL;
   publish(r);
+#if X_TRACING
+  trace_request_end(r);
+#endif
   if (r->conf.on_done) r->conf.on_done(&r->ctx, r->arg);
   release_request(r);
 }
@@ -628,6 +662,9 @@ static xErrno submit(xClient *c, const xHttpRequestConf *conf, const void *data,
   if (rc != xErrno_Ok) goto fail;
   xListAddTail(&c->requests, &r->all);
   ++c->count;
+#if X_TRACING
+  trace_request_begin(r);
+#endif
   return xErrno_Ok;
 fail:
   release_request(r);

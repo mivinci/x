@@ -10,6 +10,7 @@
 #define XPP_TASK_SPAWN_H
 
 #include <atomic>
+#include <cstdint>
 #include <exception>
 #include <tuple>
 #include <type_traits>
@@ -21,6 +22,12 @@
 #include <xpp/promise/context.h>
 #include <xpp/promise/waker.h>
 #include <xpp/task/join.h>
+
+#if X_TRACING
+#include <xpp/tracing/span.h>
+
+#include <x/base/trace.h>
+#endif
 
 namespace xpp {
 
@@ -72,6 +79,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
                ? Option<TaskRef>()
                : Option<TaskRef>(TaskState::create(waker, options, this, &publish))),
         bindings(options.parent || options.scope ? TaskContext::snapshot() : Bindings()),
+#if X_TRACING
+        trace(options.parent || options.scope ? tracing::_::snapshot() : tracing::_::Snapshot()),
+#endif
         output(std::move(out)) {
     lazy_root = options.lazy_root;
     if (lazy_root) {
@@ -93,6 +103,24 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
       promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out), options));
   }
 
+#if X_TRACING
+  void emit(xTraceKind kind, uint64_t value = 0) const {
+    X_TRACE_AT(native, kind, native.task_id, value);
+  }
+
+  void bind(const Option<RuntimeRef> &runtime) {
+    if (!trace.subscriber) trace.subscriber = trace.span.subscriber();
+    if (!trace.subscriber && runtime && runtime.as_deref()->trace)
+      trace.subscriber = runtime.as_deref()->trace->subscriber();
+    if (!trace.subscriber) trace.subscriber = tracing::global_default();
+    const xTraceContext context = trace.subscriber.native_context();
+    if (!context.sink) return;
+    const uint64_t task_id = xTraceNextId();
+    native = tracing::_::native_context(trace.subscriber, trace.span.context().trace_id,
+                                        trace.span.id(), task_id);
+  }
+#endif
+
   // Child submission, fiber creation and waiting for cancellation require
   // a task identity. Reading local values and registering cleanup do not.
   TaskState *track_root() {
@@ -110,15 +138,32 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   bool admit(Option<RuntimeRef> runtime) {
+#if X_TRACING
+    bind(runtime);
+#endif
     if (registration.admit(std::move(runtime), task.as_deref(), waker)) return true;
+#if X_TRACING
+    {
+      tracing::_::TaskActivation activation(trace, native.task_id);
+      node.reset();
+    }
+#else
     node.reset();
+#endif
     publish(this, std::make_exception_ptr(ExecutorClosed()));
     return false;
   }
 
   void schedule(const LoopRef &loop) {
     if (!admit(loop->runtime())) return;
-    if (!loop->enqueue(this)) finish(std::make_exception_ptr(ExecutorClosed()), false);
+#if X_TRACING
+    emit(xTraceKind_TaskSubmit);
+    emit(xTraceKind_TaskEnqueue);
+#endif
+    if (!loop->enqueue(this)) {
+      finish(std::make_exception_ptr(ExecutorClosed()), false);
+      return;
+    }
   }
 
   void schedule_shared(const RuntimeRef &runtime) {
@@ -127,7 +172,14 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // returns. Hold a separate wake reference through the handoff.
     auto      wake   = waker;
     xRunnable handle = nullptr;
-    auto rc = xSchedulerSubmit(runtime->scheduler, &shared_poll, &shared_finish, this, &handle);
+#if X_TRACING
+    const auto previous = xTraceSwap(native);
+#endif
+    const auto rc =
+      xSchedulerSubmit(runtime->scheduler, &shared_poll, &shared_finish, this, &handle);
+#if X_TRACING
+    xTraceSwap(previous);
+#endif
     if (rc != xErrno_Ok) {
       if (rc == xErrno_NoMemory)
         finish(std::make_exception_ptr(std::bad_alloc()), false);
@@ -161,11 +213,18 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // Nested event-loop runs may consume our ready entry during a poll.
     if (self->polling)
       self->repoll = true;
-    else
+    else {
+#if X_TRACING
+      self->emit(xTraceKind_TaskWake);
+#endif
       self->poll_local();
+    }
   }
 
   xPoll poll_body(PromiseContext &cx) {
+#if X_TRACING
+    tracing::_::TaskActivation activation(trace, native.task_id);
+#endif
     TaskContext context(task.as_deref(), this, bindings);
     try {
       if (task ? !task.as_deref()->may_poll()
@@ -183,10 +242,16 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   void poll_local() {
+#if X_TRACING
+    emit(xTraceKind_TaskPollBegin);
+#endif
     polling = true;
     PromiseContext cx(waker);
     auto           status = poll_body(cx);
     polling               = false;
+#if X_TRACING
+    emit(xTraceKind_TaskPollEnd, static_cast<uint64_t>(status));
+#endif
     if (status == xPoll_Ready) {
       finish(error, cancelled);
     } else if (repoll) {
@@ -215,6 +280,11 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   void finish(std::exception_ptr failure, bool aborted) {
+#if X_TRACING
+    const bool pinned = waker.state()->loop.is_some();
+    if (pinned && aborted) emit(xTraceKind_TaskCancel);
+    if (pinned) emit(xTraceKind_TaskFinish, aborted ? 1 : 0);
+#endif
     if (waker.state()->target) {
       waker.state()->detach();
       xListDel(this);
@@ -238,6 +308,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     closing_body = true;
     {
       TaskContext context(task.as_deref(), this, bindings);
+#if X_TRACING
+      tracing::_::TaskActivation activation(trace, native.task_id);
+#endif
       node.reset();
     }
     bindings = none;
@@ -250,7 +323,10 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   static void discard_result(void *arg) {
-    auto       *self = static_cast<SpawnState *>(arg);
+    auto *self = static_cast<SpawnState *>(arg);
+#if X_TRACING
+    tracing::_::TaskActivation activation(self->trace, self->native.task_id);
+#endif
     TaskContext context(self->task.as_deref(), self, self->bindings);
     Storage::discard(self->result);
   }
@@ -292,6 +368,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   static void publish(void *arg, std::exception_ptr failure) {
     Owner self(static_cast<SpawnState *>(arg));
+#if X_TRACING
+    tracing::_::TaskActivation activation(self->trace, self->native.task_id);
+#endif
     self->registration.retire();
     if (self->lazy_root && self->task) self->task.as_deref()->unlink_local();
     // A move into a JoinSet entry can itself fail. In that case the
@@ -302,13 +381,20 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     } catch (...) {
       self->output(none, std::current_exception(), false);
     }
+#if X_TRACING
+    self->emit(xTraceKind_TaskPublish);
+#endif
   }
 
-  OwnPromiseNode<T>  node;
-  PromiseWaker       waker;
-  Option<TaskRef>    task;
-  RuntimeEntry       registration;
-  Bindings           bindings;
+  OwnPromiseNode<T> node;
+  PromiseWaker      waker;
+  Option<TaskRef>   task;
+  RuntimeEntry      registration;
+  Bindings          bindings;
+#if X_TRACING
+  tracing::_::Snapshot trace;
+  xTraceContext        native = xTraceContext();
+#endif
   Output             output;
   Option<Value>      result;
   std::exception_ptr error;

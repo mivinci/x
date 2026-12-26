@@ -9,44 +9,67 @@
 #ifndef XLOG_LOGGER_PRIVATE_H
 #define XLOG_LOGGER_PRIVATE_H
 
+#include <stdint.h>
 #include <stdio.h>
 
+#include <x/base/atomic.h>
 #include <x/base/mpsc.h>
+#include <x/base/thread.h>
 #include <x/log/logger.h>
 
 /* ── Default flush interval (ms) ── */
 
 #define XLOG_DEFAULT_FLUSH_MS 100
 
-/* ── Thread-local freelist size for log entries ── */
+/* ── Bounded global freelist size for log entries ── */
 
 #ifndef XLOG_FREELIST_SIZE
 #define XLOG_FREELIST_SIZE 64
 #endif
 
-/* ── Log entry (queued per message) ── */
+enum xLogNodeKind_ {
+  xLogNodeKind_Entry = 0,
+  xLogNodeKind_Flush = 1,
+};
+
+/* Common prefix shared by queued entries and stack-resident flush markers.
+ * The consumer reads @kind first and never dereferences a marker past the
+ * point where it wakes the waiting thread. */
+struct xLogNode_ {
+  xMpsc link; /**< MPSC queue linkage */
+  int   kind; /**< xLogNodeKind_ values */
+};
 
 struct xLogEntry_ {
-  xMpsc              node;                     /**< MPSC queue linkage              */
+  struct xLogNode_   node;                     /**< Queue header                    */
   xLogLevel          level;                    /**< Severity of this entry          */
-  int                len;                      /**< Bytes written into buf (excl NUL) */
-  char               buf[XLOG_ENTRY_BUF_SIZE]; /**< Pre-formatted message         */
+  int                len;                      /**< Bytes written (excl NUL)        */
+  char               buf[XLOG_ENTRY_BUF_SIZE]; /**< Pre-formatted message          */
   struct xLogEntry_ *free_next;                /**< Freelist linkage                */
 };
 
-/* ── Global lock-free freelist ──
- * Uses a CAS-based lock-free stack shared between producer and consumer
- * threads, so entries freed by the event loop thread can be reused by
- * any producer thread. */
+/* ── Global freelist ──
+ * The shared head is protected by a short spinlock. A lock-free Treiber
+ * stack is unsafe here because a producer that pops a slot and rewrites the
+ * MPSC link in its first word can invalidate a concurrently captured next
+ * pointer. xSlabMt uses the same lock for the same reason. */
 
 struct xLogFreeList_ {
-  struct xLogEntry_ *volatile head;
-  volatile int count;
+  struct xLogEntry_ *head;
+  int                count;
+  int                lock;
 };
 
 /* Global freelist instance (defined in logger.c). XCAPI_LOCAL drops the
  * explicit `extern` because the macro itself expands to `extern ...`. */
 XCAPI(struct xLogFreeList_) g_entry_freelist;
+
+/* ── Stack-resident cross-thread flush marker ── */
+
+struct xLogFlush_ {
+  struct xLogNode_ node; /**< MPSC control node behind prior entries */
+  int              done; /**< Set under flush_mu after fflush          */
+};
 
 /* ── Logger instance ── */
 
@@ -80,10 +103,23 @@ struct xLogger_ {
   int    max_files;
   size_t written; /**< Bytes written to current file   */
 
-  /* Synchronous flush support */
-  int          flush_req_rfd; /**< Flush request pipe read end     */
-  int          flush_req_wfd; /**< Flush request pipe write end    */
-  xEventSource flush_req_src; /**< Event source for flush request  */
+  /* Synchronous flush request wakeup */
+  int          flush_req_rfd;
+  int          flush_req_wfd;
+  xEventSource flush_req_src;
+
+  /* Queue completion barrier. Producers publish entries normally through
+   * xMpscPush; publication counts track records not yet fflush'd. A flush
+   * marker is queued on the same MPSC queue after the caller's boundary, so
+   * the consumer observes it only after all earlier entries are written.
+   * Cross-thread callers wait for their marker under flush_mu. */
+  int       pending;
+  xMutex    drain_mu;
+  xMutex    flush_mu;
+  xCond     flush_cv;
+  int       waiters;
+  int       destroying;
+  uintptr_t creator;
 };
 
 /* ── Internal helpers (defined in logger.c) ── */

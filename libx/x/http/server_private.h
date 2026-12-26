@@ -23,6 +23,8 @@
 #include <x/quic/quic.h>
 #endif
 
+#include "trace_private.h"
+
 /* ───────────────────── Default configuration ───────────────────── */
 
 #define XHTTP_DEFAULT_IDLE_TIMEOUT_MS 60000
@@ -161,6 +163,9 @@ XDEF_STRUCT(xHttpStream_) {
 
   void *user; /**< Per-request user data (set via xHttpCtxSetUser).    */
               /**< Delivered as the arg to on_data / on_done when set. */
+#if X_TRACING
+  xHttpTraceState trace;
+#endif
 };
 
 /* ───────────────────── Connection ───────────────────── */
@@ -275,6 +280,9 @@ static inline int xHttpStreamNotifyWritable(struct xHttpStream_ *stream) {
 
 static inline void xHttpStreamNotifyClose(struct xHttpStream_ *stream) {
   if (!stream || !stream->route_info) return;
+#if X_TRACING
+  xHttpTraceEnd(&stream->trace, 0);
+#endif
   xHttpStreamCancelWait(stream);
   const xHttpRouteInfo *route = stream->route_info;
   stream->route_info          = NULL;

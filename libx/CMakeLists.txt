@@ -1,5 +1,8 @@
 # ── Modules ───────────────────────────────────────────────────────────
 add_subdirectory(x/base)
+if(X_TRACING)
+  add_subdirectory(x/trace)
+endif()
 add_subdirectory(x/log)
 add_subdirectory(x/buf)
 add_subdirectory(x/net)
@@ -31,6 +34,9 @@ if(TARGET xp2p)
 endif()
 if(TARGET xquic)
   target_link_libraries(x INTERFACE xquic)
+endif()
+if(TARGET xtrace)
+  target_link_libraries(x INTERFACE xtrace)
 endif()
 target_include_directories(x INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 

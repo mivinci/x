@@ -24,6 +24,94 @@
 
 #include "transport.h"
 
+#ifndef X_TRACING
+#define X_TRACING 0
+#endif
+
+#if X_TRACING
+
+#include <errno.h>
+#include <string.h>
+
+#include <x/base/error.h>
+#include <x/base/trace.h>
+
+/**
+ * @brief Per-connection TLS handshake trace lifecycle.
+ *
+ * context holds one retained sink reference while non-NULL. The handshake
+ * emits Begin on its first attempt and End exactly once on completion,
+ * failure, or cancellation.
+ */
+typedef struct xTransportTlsTrace_ {
+  xTraceContext context;
+  uint64_t      subject;
+  int           begun;
+  int           ended;
+} xTransportTlsTrace_;
+
+static inline void xTransportTlsTraceCapture_(xTransportTlsTrace_ *trace) {
+  if (!trace) return;
+  int saved_errno = errno;
+  memset(trace, 0, sizeof(*trace));
+  xTraceContext context = xTraceCurrent();
+  if (context.sink) {
+    trace->context = context;
+    trace->subject = xTraceNextId();
+    xTraceRetain(context);
+  }
+  errno = saved_errno;
+}
+
+static inline void xTransportTlsTraceRelease_(xTransportTlsTrace_ *trace) {
+  if (!trace) return;
+  int saved_errno = errno;
+  if (trace->context.sink) xTraceRelease(trace->context);
+  memset(trace, 0, sizeof(*trace));
+  errno = saved_errno;
+}
+
+static inline void xTransportTlsTraceAdopt_(xTransportTlsTrace_ *trace, xTraceContext context,
+                                            uint64_t subject) {
+  if (!trace) return;
+  int saved_errno = errno;
+  if (!context.sink || subject == 0 || trace->begun || trace->ended) {
+    errno = saved_errno;
+    return;
+  }
+  if (trace->context.sink) xTraceRelease(trace->context);
+  memset(trace, 0, sizeof(*trace));
+  trace->context = context;
+  trace->subject = subject;
+  xTraceRetain(context);
+  errno = saved_errno;
+}
+
+static inline void xTransportTlsTraceBegin_(xTransportTlsTrace_ *trace) {
+  if (!trace || trace->begun || trace->ended || !trace->context.sink) return;
+  int saved_errno = errno;
+  trace->begun    = 1;
+  X_TRACE_AT(trace->context, xTraceKind_TlsHandshakeBegin, trace->subject, 0);
+  errno = saved_errno;
+}
+
+static inline void xTransportTlsTraceEnd_(xTransportTlsTrace_ *trace, uint64_t value) {
+  if (!trace || trace->ended) return;
+  int saved_errno = errno;
+  if (trace->context.sink) {
+    if (!trace->begun) {
+      trace->begun = 1;
+      X_TRACE_AT(trace->context, xTraceKind_TlsHandshakeBegin, trace->subject, 0);
+    }
+    X_TRACE_AT(trace->context, xTraceKind_TlsHandshakeEnd, trace->subject, value);
+    xTransportTlsTraceRelease_(trace);
+  }
+  trace->ended = 1;
+  errno        = saved_errno;
+}
+
+#endif /* X_TRACING */
+
 /* ───────────────────── Transport initialization ───────────────────── */
 
 /**
@@ -59,5 +147,19 @@ XCAPI(void) xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int 
  */
 XCAPI(int) xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *hostname,
                                    int fd);
+
+#if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+
+/**
+ * @brief Adopt a retained connection trace after successful TLS init.
+ *
+ * The direct server transport path captures the ambient context in
+ * xTransportTlsServerInit(). TCP client and accepted connections replace
+ * that capture with their own retained context and connection subject.
+ */
+XCAPI_LOCAL(void)
+xTransportTlsTraceAttach(xTransport *transport, xTraceContext context, uint64_t subject);
+
+#endif /* X_TRACING && TLS backend */
 
 #endif /* XNET_TRANSPORT_PRIVATE_H */

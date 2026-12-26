@@ -139,6 +139,7 @@ jobs:
         env:
           CTEST_ARGS: ${{ steps.scope-cxx.outputs.filter }}
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
+          X_TRACING: ${{ matrix.cxx_std == '11' && 'ON' || 'OFF' }}
 
         run: |
           rm -f build/CMakeCache.txt
@@ -151,6 +152,7 @@ jobs:
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
           X_QUIC: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
           X_HTTP3: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
+          X_TRACING: ${{ matrix.cxx_std == '11' && 'ON' || 'OFF' }}
 
         run: |
           rm -f build/CMakeCache.txt
@@ -182,6 +184,8 @@ jobs:
           build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
           ./scripts/check-exports.sh build/libx/x/quic/libxquic.so scripts/export-allowlist.txt
           ./scripts/check-exports.sh build/libx/x/http/libxhttp.so scripts/export-allowlist.txt
+          ./scripts/check-exports.sh build/libx/x/base/libxbase.so scripts/export-allowlist.txt
+          ./scripts/check-exports.sh build/libx/x/log/libxlog.so scripts/export-allowlist.txt
 
   # ── ThreadSanitizer ───────────────────────────────────────────────────
   # TSan sees data races ASan cannot (order/protocol races in the sync
@@ -229,6 +233,8 @@ jobs:
 
       - name: Build & Test (Linux, TSan)
         if: runner.os == 'Linux'
+        env:
+          X_TRACING: 'ON'
         run: |
           rm -f build-tsan/CMakeCache.txt
           bash scripts/test-linux.sh -t openssl -j $(nproc) -B build-tsan --tsan
@@ -238,6 +244,7 @@ jobs:
         env:
           X_QUIC: 'ON'
           X_HTTP3: 'ON'
+          X_TRACING: 'ON'
         run: |
           rm -f build-tsan/CMakeCache.txt
           zsh scripts/test-mac.sh -t openssl -j $(sysctl -n hw.ncpu) -B build-tsan --tsan
@@ -265,7 +272,7 @@ jobs:
 
       - name: Build with X_BUILD_SHARED=ON
         run: |
-          cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TLS_BACKEND=openssl
+          cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TRACING=ON -DX_TLS_BACKEND=openssl
           cmake --build build-shared -j $(nproc)
 
       - name: Run tests
@@ -282,7 +289,9 @@ jobs:
             libx/x/http/libxhttp \
             libx/x/crypto/libxcrypto \
             libx/x/dns/libxdns \
-            libx/x/fs/libxfs; do
+            libx/x/fs/libxfs \
+            libx/x/log/libxlog \
+            libx/x/trace/libxtrace; do
             ./scripts/check-exports.sh "build-shared/${lib}.so" scripts/export-allowlist.txt || FAIL=1
           done
           exit $FAIL
