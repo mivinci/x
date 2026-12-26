@@ -222,6 +222,10 @@ struct xWork_ {
 
 /* ───────────────────── Loop base ───────────────────── */
 
+struct xTestClock_ {
+  uint64_t now_ns; /* Single writer. Cleanup can read it from another thread. */
+};
+
 struct xEventLoop_ {
   const struct xEventBackend_ *backend;
   int                          closing;        /* reject submissions during teardown */
@@ -248,11 +252,12 @@ struct xEventLoop_ {
   int    work_wakers; /* publishers that may still be waking the loop */
 
   /* Builtin timer heap */
-  xHeap     timer_heap;
-  uintptr_t timer_owner;  /* thread driving the heap, read by cross-thread stops */
-  unsigned  timer_bucket; /* owner-local cursor into the handle registry */
-  xList     ready_timers;
-  int       stopped;
+  struct xTestClock_ *test_clock;
+  xHeap               timer_heap;
+  uintptr_t           timer_owner;  /* thread driving the heap, read by cross-thread stops */
+  unsigned            timer_bucket; /* owner-local cursor into the handle registry */
+  xList               ready_timers;
+  int                 stopped;
 
   /* Timer struct freelist (single-threaded) */
   struct xTimer_ *timer_free;  /* singly-linked freelist head */
@@ -297,6 +302,10 @@ XCAPI_LOCAL(bool) scheduler_prepare_wait(xSchedulerWorker worker, bool may_spin)
 XCAPI_LOCAL(void) scheduler_end_wait(xSchedulerWorker worker);
 XCAPI_LOCAL(void) scheduler_external_poll(xSchedulerWorker worker);
 XCAPI_LOCAL(void) scheduler_destroy_worker(xSchedulerWorker worker);
+
+static inline uint64_t loop_now_ns(const struct xEventLoop_ *loop) {
+  return loop->test_clock ? xAtomicLoad(&loop->test_clock->now_ns, xAtomicRelaxed) : xMonoNs();
+}
 
 static inline bool loop_closing(struct xEventLoop_ *loop) {
   return xAtomicLoad(&loop->closing, xAtomicAcquire) != 0;

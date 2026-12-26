@@ -21,7 +21,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/local.h>
 
-#include <x/base/time.h>
+#include <x/base/event.h>
 
 namespace xpp {
 namespace _ {
@@ -35,26 +35,24 @@ using TaskRef = Arc<TaskState>;
 // All branches in one tree must compare time in the same clock domain.
 // Timer callbacks are hints. Every decision also reads the clock under
 // the tree lock, including the last cleanup and failure publication.
-struct TaskClock {
-  decltype(&xMonoNs)            now   = &xMonoNs;
-  decltype(&xTimerStartManaged) start = &xTimerStartManaged;
-};
-
 struct TaskTree {
-  explicit TaskTree(TaskClock clock) : clock(clock) {}
-  sys::_::Mutex   gate;
-  const TaskClock clock;
+  using StartTimer = decltype(&xTimerStartManagedAt);
+
+  TaskTree(xTestClock handle, StartTimer start) : clock(handle), start_timer(start) {}
+  sys::_::Mutex    gate;
+  const TimerClock clock;
+  const StartTimer start_timer;
 };
 
 struct TaskOptions {
-  TaskClock  clock;
-  TaskState *parent     = nullptr;
-  bool       lazy_root  = false;
-  bool       isolated   = false;
-  bool       scope      = false;
-  bool       service    = false;
-  uint64_t   timeout_ms = UINT64_MAX;
-  uint64_t   grace_ms   = 0;
+  TaskTree::StartTimer start_timer = &xTimerStartManagedAt;
+  TaskState           *parent      = nullptr;
+  bool                 lazy_root   = false;
+  bool                 isolated    = false;
+  bool                 scope       = false;
+  bool                 service     = false;
+  uint64_t             timeout_ms  = UINT64_MAX;
+  uint64_t             grace_ms    = 0;
 };
 
 inline uint64_t deadline_after(uint64_t now, uint64_t ms) {
@@ -130,10 +128,19 @@ class TaskState : public xList {
     }
   };
 
+  static Arc<TaskTree> tree_for(const PromiseWaker &waker, const TaskOptions &options) {
+    auto *loop  = waker.state()->loop.as_deref();
+    auto  clock = loop ? loop->clock.handle : nullptr;
+    if (!options.parent) return Arc<TaskTree>::make(clock, options.start_timer);
+    const auto &tree = options.parent->m_tree;
+    if (tree->clock.handle != clock)
+      throw std::logic_error("scoped tasks must share their parent's timer clock");
+    return tree;
+  }
+
 public:
   TaskState(const PromiseWaker &waker, const TaskOptions &options)
-      : m_waker(waker),
-        m_tree(options.parent ? options.parent->m_tree : Arc<TaskTree>::make(options.clock)),
+      : m_waker(waker), m_tree(tree_for(waker, options)),
         m_boundary(!options.parent || options.scope || options.isolated),
         m_service(options.service), m_grace(options.grace_ms) {
     xListInit(&m_children);
@@ -149,7 +156,7 @@ public:
     if (options.scope || !options.parent) m_scope = this;
     if (options.scope && options.timeout_ms != UINT64_MAX) {
       uint64_t deadline = deadline_after(m_tree->clock.now(), options.timeout_ms);
-      if (deadline < m_deadline) {
+      if (!m_deadline_owner || deadline < m_deadline) {
         m_deadline       = deadline;
         m_deadline_owner = this;
       }
@@ -496,17 +503,17 @@ private:
       if (fired) m_timer = nullptr;
       if (m_settled || m_request == Abort) return;
       uint64_t now = m_tree->clock.now();
-      if (now >= m_abort_at) {
-        mark_locked(Abort, notices);
-      } else if (m_deadline_owner == this && !m_expired && !m_failure && now >= m_deadline) {
+      if (m_deadline_owner == this && !m_expired && !m_failure && now >= m_deadline) {
         m_expired = true;
         due       = stop_group_locked(m_deadline, notices);
+      } else if (now >= m_abort_at) {
+        mark_locked(Abort, notices);
       } else if (fired) {
         due = (m_failure || m_expired) ? m_abort_at : std::min(m_abort_at, m_deadline);
       }
     }
     notices.send();
-    if (due && due != UINT64_MAX) arm(due);
+    if (due) arm(due);
   }
 
   // A scope owns its timer on the loop it was started on. A child may
@@ -531,10 +538,7 @@ private:
       // Posted timer updates can arrive out of order. A late update
       // cannot extend a shorter grace period already selected by a peer.
       uint64_t due   = std::min(alarm->deadline, task.m_abort_at);
-      uint64_t now   = task.m_tree->clock.now();
-      uint64_t delta = due > now ? due - now : 0;
-      xTimer   timer = task.m_tree->clock.start(&fire, alarm.get(), &cancel,
-                                                delta / 1000000 + (delta % 1000000 != 0), 0);
+      xTimer   timer = task.m_tree->start_timer(&fire, alarm.get(), &cancel, due);
       if (!timer) {
         lock.unlock();
         if (alarm->services)
@@ -627,7 +631,7 @@ private:
         task.mark_services_locked(grace ? Cancel : Abort, notices);
         lock.unlock();
         notices.send();
-        if (due && due != UINT64_MAX) task.arm(due, true);
+        if (due) task.arm(due, true);
         return;
       }
       if (task.m_cleanup) return;
@@ -784,11 +788,7 @@ struct ShutdownAlarm : ReadyTask {
     if (pool->aborting) return;
     auto due = pool->abort_at;
     lock.unlock();
-    auto now = xMonoNs();
-    if (now < due) {
-      auto delta = due - now;
-      if (xTimerStart(&check, pool, nullptr, delta / 1000000 + (delta % 1000000 != 0), 0)) return;
-    }
+    if (pool->clock.now() < due && xTimerStartManagedAt(&check, pool, nullptr, due)) return;
     pool->request_stop();
   }
 
@@ -797,7 +797,7 @@ struct ShutdownAlarm : ReadyTask {
 
 inline void RuntimeState::request_stop(uint64_t grace_ms) {
   const bool   force = grace_ms == 0;
-  const auto   due   = force ? 0 : deadline_after(xMonoNs(), grace_ms);
+  const auto   due   = force ? 0 : deadline_after(clock.now(), grace_ms);
   sys::_::Lock lock(gate);
   if (aborting) return;
   const bool first = !closed.exchange(true, std::memory_order_acq_rel);

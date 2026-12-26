@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <new>
@@ -22,8 +23,10 @@
 #include <xpp/vec.h>
 
 #include <x/base/list.h>
+#include <x/base/memory.h>
 #include <x/base/mpsc.h>
 #include <x/base/scheduler.h>
+#include <x/base/time.h>
 
 namespace xpp {
 
@@ -93,10 +96,31 @@ struct LoopTask : xList {
 class LoopState;
 using LoopRef = Arc<LoopState>;
 
+// A cleanup acknowledgement may arrive on another thread after the
+// backing event loop has gone away. Only paused clocks need ownership.
+class TimerClock {
+public:
+  explicit TimerClock(xTestClock clock) : handle(clock) {
+    if (handle) xRetain(handle);
+  }
+  ~TimerClock() {
+    if (handle) xRelease(handle);
+  }
+  TimerClock(const TimerClock &)            = delete;
+  TimerClock &operator=(const TimerClock &) = delete;
+
+  uint64_t now() const noexcept {
+    return handle ? xTestClockNowNs(handle) : xMonoNs();
+  }
+
+  const xTestClock handle;
+};
+
 // Admission and final teardown are separate. Tasks that were already
 // accepted can still enqueue wakes and owner-thread cleanup while closing.
 struct RuntimeState {
-  explicit RuntimeState(bool pooled = true) : scheduler(pooled ? xSchedulerCreate() : nullptr) {
+  explicit RuntimeState(bool pooled = true, xTestClock test_clock = nullptr)
+      : scheduler(pooled ? xSchedulerCreate() : nullptr), clock(test_clock) {
     if (pooled && !scheduler) throw std::bad_alloc();
     for (auto &shard : shards) {
       xListInit(&shard.tasks);
@@ -148,6 +172,7 @@ struct RuntimeState {
   };
 
   const xScheduler              scheduler;
+  const TimerClock              clock;
   std::unique_ptr<RuntimeTrace> trace;
   sys::_::Mutex                 gate;
   std::atomic<bool>             closed{false};
@@ -230,9 +255,12 @@ private:
 
 class LoopState {
 public:
-  explicit LoopState(xEventLoop loop) : m_loop(loop), m_owner(std::this_thread::get_id()) {
+  explicit LoopState(xEventLoop loop)
+      : clock(xEventLoopTestClock(loop)), m_loop(loop), m_owner(std::this_thread::get_id()) {
     xListInit(&m_tasks);
   }
+
+  const TimerClock clock;
 
   // Created lazily on first use, including for loops entered via the C API.
   // The loop owns one reference. Wakers can outlive the loop itself.

@@ -123,6 +123,8 @@ int main() {
 
 An inner scope inherits the earlier deadline. Only the scope that owns the expired deadline returns `None`. Descendants receive the stop request. A failure recorded before expiry wins even when cleanup crosses the deadline. Joining still waits for any running poll to return and for mandatory cleanup. Dropping a started scope requests cancellation and leaves its parent responsible for joining. For a timeout that ends one wait while retaining the work, use an [`Operation`](combinators.md#resume-an-operation).
 
+Use a [paused clock](timers.md#test-with-a-paused-clock) to test expiry before a child starts or after it suspends.
+
 ## Task-local values
 
 `xpp::task::Local<T>` is a typed key. Copies refer to the same key. `with(value, fn)` binds a snapshot for the call and its returned promise, including cleanup. A scope inherits active bindings on entry. A scoped child or attached set entry inherits the submitting member's snapshot. Independent roots and default-constructed sets start with empty bindings. Workers restore the bindings on each poll, and independent branches can shadow a key. `get()` returns an owned `Option<T>`.

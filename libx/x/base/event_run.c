@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <x/base/memory.h>
+
 /* ───────────────── Backend selection ───────────────── */
 
 #ifdef X_HAS_KQUEUE
@@ -200,6 +202,36 @@ xEventLoop xEventLoopCreate(void) {
   return xEventLoopCreateWithConf(NULL);
 }
 
+xEventLoop xEventLoopCreatePaused(void) {
+  static xVTable      clock_vtable = {0};
+  struct xEventLoop_ *loop         = xEventLoopCreate();
+  if (!loop) return NULL;
+  loop->test_clock = xAlloc("xTestClock", sizeof(*loop->test_clock), 1, &clock_vtable);
+  if (!loop->test_clock) {
+    xEventLoopDestroy(loop);
+    return NULL;
+  }
+  loop->test_clock->now_ns = 0;
+  return loop;
+}
+
+xTestClock xEventLoopTestClock(xEventLoop loop_) {
+  struct xEventLoop_ *loop = loop_;
+  return loop ? loop->test_clock : NULL;
+}
+
+uint64_t xTestClockNowNs(xTestClock clock_) {
+  struct xTestClock_ *clock = clock_;
+  return clock ? xAtomicLoad(&clock->now_ns, xAtomicRelaxed) : xMonoNs();
+}
+
+void xTestClockAdvanceNs(xTestClock clock_, uint64_t delta_ns) {
+  struct xTestClock_ *clock = clock_;
+  if (!clock) return;
+  uint64_t now = xAtomicLoad(&clock->now_ns, xAtomicRelaxed);
+  xAtomicStore(&clock->now_ns, timer_add_ns(now, delta_ns), xAtomicRelaxed);
+}
+
 xEventLoop xEventLoopCreateWithGroup(xTaskGroup group) {
   xEventLoopConf conf = {.group = group};
   return xEventLoopCreateWithConf(&conf);
@@ -235,6 +267,7 @@ void xEventLoopDestroy(xEventLoop loop_) {
     if (b->loop == loop_) b->loop = NULL;
   }
   loop_pop_binding();
+  if (loop->test_clock) xRelease(loop->test_clock);
   free(loop);
 }
 
@@ -245,9 +278,20 @@ xEventLoopScheduler *xEventLoopGetScheduler(xEventLoop loop_) {
   return loop && !loop_closing(loop) ? &loop->scheduler : NULL;
 }
 
-static void loop_check_timers(struct xEventLoop_ *loop) {
+static int loop_check_timers(struct xEventLoop_ *loop) {
   if (xHeapSize(loop->timer_heap) || !xListEmpty(&loop->ready_timers))
-    loop_run_timers(loop, xMonoNs());
+    return loop_run_timers(loop, loop_now_ns(loop));
+  return 0;
+}
+
+/* Only move after an idle turn. A continuation at an intermediate
+ * deadline gets to register its next timer before we skip any farther. */
+static bool loop_advance_to(struct xEventLoop_ *loop, uint64_t target_ns) {
+  struct xTimer_ *top = xHeapPeek(loop->timer_heap);
+  if (top && top->deadline_ns < target_ns) target_ns = top->deadline_ns;
+  if (target_ns <= loop_now_ns(loop)) return false;
+  xAtomicStore(&loop->test_clock->now_ns, target_ns, xAtomicRelaxed);
+  return true;
 }
 
 static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched) {
@@ -263,12 +307,13 @@ static int loop_next_timeout(struct xEventLoop_ *loop, int mode, int dispatched)
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
   if (!top) return (mode == X_RUN_ONCE) ? 0 : -1;
 
-  return timer_timeout_ms(top->deadline_ns, xMonoNs());
+  return timer_timeout_ms(top->deadline_ns, loop_now_ns(loop));
 }
 
-static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int mode,
+static bool loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int mode,
                                    int ready_steps) {
   struct xPollEvent_ events[X_EVENT_IO_BATCH_MAX];
+  bool               activity = loop->events_left != 0;
   if (!loop->events_left) {
     /* A compute-only loop can observe the wake flag in user space.
      * Keep the poll boundary when a shared worker ran out of work early,
@@ -276,7 +321,7 @@ static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int
     if (!timeout_ms && (!loop->worker || ready_steps == EVENT_READY_BATCH_MAX) &&
         !loop_has_io(loop) && !loop->scheduler.external_poll &&
         !xAtomicLoad(&loop->wake_pending, xAtomicAcquire))
-      return;
+      return false;
     bool waiting = false;
     if (loop->worker && timeout_ms != 0) {
       bool may_spin = mode == X_RUN_WAIT && timeout_ms < 0 && loop->run_depth == 1 &&
@@ -287,7 +332,8 @@ static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int
     }
     int count = loop->backend->poll(loop, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
     if (waiting) scheduler_end_wait(loop->worker);
-    if (count < 0) return;
+    if (count < 0) return true;
+    activity          = count || loop->wake_received;
     loop->next_event  = events;
     loop->events_left = count;
     /* Keep wake callbacks ahead of I/O, independent of kernel event order.
@@ -330,6 +376,7 @@ static void loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int
     }
   }
   loop->next_event = NULL;
+  return activity;
 }
 
 /* ───────────────── Backend fd / timeout ───────────────── */
@@ -353,7 +400,7 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
     return 0;
 
   struct xTimer_ *top = (struct xTimer_ *)xHeapPeek(loop->timer_heap);
-  return top ? timer_timeout_ms(top->deadline_ns, xMonoNs()) : -1;
+  return top ? timer_timeout_ms(top->deadline_ns, loop_now_ns(loop)) : -1;
 }
 
 /* ───────────────── xEventLoopRun ───────────────── */
@@ -367,7 +414,7 @@ static int loop_ready_budget(struct xEventLoop_ *loop) {
   /* Limit the batch when a timer is due or within one millisecond. */
   struct xTimer_ *top = xHeapPeek(loop->timer_heap);
   if (!xListEmpty(&loop->ready_timers) ||
-      (top && top->deadline_ns <= timer_add_ns(xMonoNs(), TIMER_NS_PER_MS))) {
+      (top && top->deadline_ns <= timer_add_ns(loop_now_ns(loop), TIMER_NS_PER_MS))) {
     /* A peer can run shared tasks while this loop checks its timers.
      * Keep longer batches when this loop must do all the work itself. */
     if (scheduler_has_peers(loop->worker) && xSchedulerReady(loop->worker))
@@ -380,7 +427,9 @@ static int loop_ready_budget(struct xEventLoop_ *loop) {
 static int loop_run_ready(struct xEventLoop_ *loop) {
   /* A nested run can park on an entirely different loop on this thread.
    * Exclude it, readiness checks and unrelated callbacks from the sample. */
-  int      budget   = loop_ready_budget(loop);
+  int budget = loop_ready_budget(loop);
+  /* Fixed batches keep a paused loop independent of host scheduling. */
+  if (loop->test_clock) return loop->scheduler.run(loop->scheduler.context, budget);
   unsigned nested   = tl_nested_runs;
   uint64_t start_ns = xMonoNs();
   int      steps    = loop->scheduler.run(loop->scheduler.context, budget);
@@ -393,7 +442,7 @@ unsigned xEventLoopRunDepth(void) {
   return tl_run_depth;
 }
 
-int xEventLoopRun(xEventLoop loop_, int mode) {
+static int loop_run(xEventLoop loop_, int mode, bool *progress) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop || loop_closing(loop)) return 0;
   if (++tl_run_depth > 1) ++tl_nested_runs;
@@ -411,11 +460,11 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   int wait_steps = 0;
   if (mode == X_RUN_WAIT && loop->ready_steps < EVENT_READY_BATCH_MAX &&
       loop_has_ready_tasks(loop)) {
-    if (!loop->ready_steps) loop->wait_start_ns = xMonoNs();
+    if (!loop->ready_steps && !loop->test_clock) loop->wait_start_ns = xMonoNs();
     loop->ready_steps++;
     wait_steps = loop->scheduler.run(loop->scheduler.context, 1);
     if (loop->ready_steps < EVENT_READY_BATCH_MAX &&
-        xMonoNs() - loop->wait_start_ns < loop_ready_interval(loop)) {
+        (loop->test_clock || xMonoNs() - loop->wait_start_ns < loop_ready_interval(loop))) {
       int alive = loop_alive(loop);
       --loop->run_depth;
 #if X_TRACING
@@ -441,12 +490,18 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
     int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
     int steps      = wait_steps;
     if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) steps = loop_run_ready(loop);
-    int timeout_ms = loop_next_timeout(loop, mode, dispatched || steps);
-    loop_poll_and_dispatch(loop, timeout_ms, mode, steps);
+    int  timeout_ms   = loop_next_timeout(loop, mode, dispatched || steps);
+    bool skip_wait    = loop->test_clock && timeout_ms > 0;
+    bool polled       = loop_poll_and_dispatch(loop, skip_wait ? 0 : timeout_ms, mode, steps);
     loop->ready_steps = 0;
-    loop_run_done(loop, EVENT_DONE_BATCH_MAX);
+    dispatched += loop_run_done(loop, EVENT_DONE_BATCH_MAX);
 
-    loop_check_timers(loop);
+    /* A real wake can have satisfied a blocking waiter without leaving
+     * any work on the queue. Let it observe the result before jumping. */
+    if (skip_wait && !polled && !dispatched && xEventLoopNextTimeout(loop) > 0)
+      loop_advance_to(loop, UINT64_MAX);
+    int timers = loop_check_timers(loop);
+    if (progress) *progress = dispatched || steps || polled || timers;
     if (loop->run_depth == 1) loop_sweep(loop);
 
     alive = loop_alive(loop);
@@ -456,7 +511,9 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   /* Consume a stop only in the outermost run: a nested run that reset
    * it would swallow a stop aimed at the run that is driving the loop. */
   if (loop->run_depth == 1 && mode != X_RUN_WAIT) {
-    xAtomicXchg(&loop->stopped, 0, xAtomicAcqRel);
+    int stopped = xAtomicXchg(&loop->stopped, 0, xAtomicAcqRel);
+    /* A pending stop can skip the poll. A step must retry before jumping. */
+    if (progress && stopped) *progress = true;
   }
   --loop->run_depth;
 #if X_TRACING
@@ -465,6 +522,19 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   --tl_run_depth;
 
   return alive;
+}
+
+int xEventLoopRun(xEventLoop loop, int mode) {
+  return loop_run(loop, mode, NULL);
+}
+
+bool xEventLoopStepUntil(xEventLoop loop_, uint64_t target_ns) {
+  struct xEventLoop_ *loop = loop_;
+  if (!loop || !loop->test_clock || loop->run_depth || loop_closing(loop)) return false;
+  bool progress = false;
+  loop_run(loop, X_RUN_NOWAIT, &progress);
+  if (progress || xEventLoopNextTimeout(loop) == 0) return true;
+  return loop_advance_to(loop, target_ns);
 }
 
 /* ───────────────── Stop / Wake ───────────────── */

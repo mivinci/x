@@ -52,6 +52,9 @@ typedef void (*xEventFunc)(int fd, xEventMask mask, void *arg);
  */
 XDEF_HANDLE(xEventLoop);
 
+/** A paused loop's monotonic clock, shared with its deadline owners. */
+XDEF_HANDLE(xTestClock);
+
 /**
  * @brief Opaque handle to a registered event source.
  *
@@ -114,6 +117,39 @@ XCAPI(xEventLoop) xEventLoopCreateWithConf(const xEventLoopConf *conf);
  * @return A new event loop, or NULL on failure.
  */
 XCAPI(xEventLoop) xEventLoopCreate(void);
+
+/**
+ * Create an independent test loop with its timer clock paused at zero.
+ * NOWAIT never advances time. A blocking run polls for immediate I/O
+ * before skipping an idle wait to the next timer. With no timers the
+ * usual rules for waiting on I/O or a remote wake still apply.
+ */
+XCAPI(xEventLoop) xEventLoopCreatePaused(void);
+
+/**
+ * Borrow the paused clock, or NULL for a normal loop. Use xRetain and
+ * xRelease to keep a clock readable beyond the lifetime of its loop.
+ */
+XCAPI(xTestClock) xEventLoopTestClock(xEventLoop loop);
+
+/** Read a test clock from any thread. NULL reads the system monotonic clock. */
+XCAPI(uint64_t) xTestClockNowNs(xTestClock clock);
+
+/**
+ * Advance a paused clock without dispatching callbacks. Owner thread
+ * only, including inside a callback. The result saturates at UINT64_MAX.
+ * At that instant a repeating timer fires once more and stops.
+ */
+XCAPI(void) xTestClockAdvanceNs(xTestClock clock, uint64_t delta_ns);
+
+/**
+ * Drive one non-blocking turn of a paused loop. Once idle, move up to
+ * the next timer or the absolute target, whichever comes first. Repeat
+ * while true to dispatch all work through the target. A false return
+ * also indicates an invalid, already running or non-paused loop.
+ * Call from the owner thread outside dispatch.
+ */
+XCAPI(bool) xEventLoopStepUntil(xEventLoop loop, uint64_t target_ns);
 
 /**
  * @brief Create an event loop with a default task group (convenience wrapper).
@@ -241,6 +277,14 @@ XCAPI(xTimer) xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64
  */
 XCAPI(xTimer) xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel,
                                  uint64_t timeout_ms, uint64_t repeat_ms);
+
+/**
+ * Start a managed one-shot at an absolute nanosecond deadline on the
+ * current loop's clock. A past deadline fires on the next timer pass.
+ * Ownership and cancellation follow xTimerStartManaged().
+ */
+XCAPI(xTimer) xTimerStartManagedAt(xTimerFunc fn, void *arg, xTimerFunc on_cancel,
+                                   uint64_t deadline_ns);
 
 /**
  * @brief Stop a pending timer.

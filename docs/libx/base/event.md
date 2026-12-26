@@ -162,6 +162,7 @@ sequenceDiagram
 | `xEventLoopPostFunc` | `void (*)(void *arg)` — Posted callback (via `xEventLoopPost`) |
 | `xEventLoopScheduler` | Optional per-loop task scheduler hook (`context`, `ready`, `run`, `destroy`, `external_poll`) |
 | `xEventLoop` | Opaque handle to an event loop |
+| `xTestClock` | Monotonic timer clock of a [paused loop](#pumping-the-loop-in-tests) |
 | `xEventSource` | Opaque handle to a registered event source |
 | `xTimer` | Opaque handle to a builtin timer |
 | `xWork` | Borrowed handle to an offload item; valid until the loop dispatches it |
@@ -173,10 +174,12 @@ sequenceDiagram
 | Function | Signature | Thread Safety |
 | --- | --- | --- |
 | `xEventLoopCreate` | `xEventLoop xEventLoopCreate(void)` | Not thread-safe |
+| `xEventLoopCreatePaused` | `xEventLoop xEventLoopCreatePaused(void)` | Creates an independent loop on the calling thread |
 | `xEventLoopCreateWithConf` | `xEventLoop xEventLoopCreateWithConf(const xEventLoopConf *conf)` | Not thread-safe |
 | `xEventLoopCreateWithGroup` | `xEventLoop xEventLoopCreateWithGroup(xTaskGroup group)` | Not thread-safe |
 | `xEventLoopDestroy` | `void xEventLoopDestroy(xEventLoop loop)` | Not thread-safe |
 | `xEventLoopRun` | `int xEventLoopRun(xEventLoop loop, int mode)` | Not thread-safe (call on one thread at a time) |
+| `xEventLoopStepUntil` | `bool xEventLoopStepUntil(xEventLoop loop, uint64_t target_ns)` | Owner thread only |
 | `xEventLoopRunDepth` | `unsigned xEventLoopRunDepth(void)` | Per-thread dispatch depth during runs and cleanup |
 | `xEventLoopStop` | `void xEventLoopStop(xEventLoop loop)` | **Thread-safe** |
 | `xEventLoopEnter` | `void xEventLoopEnter(xEventLoop loop)` | Per-thread TLS; bindings nest |
@@ -205,9 +208,15 @@ sequenceDiagram
 | --- | --- | --- |
 | `xTimerStart` | `xTimer xTimerStart(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
 | `xTimerStartManaged` | `xTimer xTimerStartManaged(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t timeout_ms, uint64_t repeat_ms)` | Not thread-safe |
+| `xTimerStartManagedAt` | `xTimer xTimerStartManagedAt(xTimerFunc fn, void *arg, xTimerFunc on_cancel, uint64_t deadline_ns)` | Owner thread only |
 | `xTimerStop` | `xErrno xTimerStop(xTimer timer)` | **Thread-safe** (deferred off the owner thread) |
+| `xEventLoopTestClock` | `xTestClock xEventLoopTestClock(xEventLoop loop)` | Borrowed from the live loop |
+| `xTestClockNowNs` | `uint64_t xTestClockNowNs(xTestClock clock)` | **Thread-safe** |
+| `xTestClockAdvanceNs` | `void xTestClockAdvanceNs(xTestClock clock, uint64_t delta_ns)` | Owner thread only, including callbacks |
 
-`xTimerStart()` and `xTimerStartManaged()` require the owning loop to be current. They return a process-unique registration ID or `NULL` on failure. Keep `arg` alive until the final callback finishes or the owner removes the registration and any running callback returns.
+All three timer registration functions require the owning loop to be current. They return a process-unique registration ID or `NULL` on failure. Keep `arg` alive until the final callback finishes or the owner removes the registration and any running callback returns.
+
+`xTimerStartManagedAt()` takes an absolute deadline in nanoseconds on the loop's clock. It uses the same cleanup rules as a managed one-shot. A deadline that has already passed fires on the next timer pass. Use this form when several operations share one deadline or a grace period has a fraction of a millisecond left.
 
 On the thread driving the loop, `xTimerStop()` removes an active timer immediately and returns `xErrno_Ok`. Before the first run, the thread preparing the timers is the owner. A serialized handoff to another driver updates the owner when the outermost run begins. An inactive ID gives `xErrno_InvalidState`. From another thread, `xErrno_Ok` confirms that the stop was posted. The owner checks the ID again before removing the timer. Expiry or another stop can win this race. A successful post alone gives the caller no ownership of `arg`.
 
@@ -848,35 +857,46 @@ int main(void) {
 
 ### Pumping the Loop in Tests
 
+`xEventLoopCreatePaused()` starts the timer clock at zero. `xEventLoopTestClock(loop)` borrows that clock and returns `NULL` for a normal loop. `xTestClockNowNs(NULL)` reads the system monotonic clock. To read a test clock after loop destruction, retain it with `xRetain()` and release it with `xRelease()` when done.
+
+`xTestClockAdvanceNs(clock, delta_ns)` moves the clock without dispatching callbacks and saturates at `UINT64_MAX`. At that limit, each due repeating timer fires once more and stops. Here the 2 ms timer fires at 3 ms when dispatch resumes.
+
+`xEventLoopStepUntil(loop, target_ns)` runs one non-blocking turn. When idle, it advances to the next timer or the **absolute** target in nanoseconds, whichever comes first. Repeat while it returns `true` to drain work through the target. Call it on the owner thread outside dispatch. It returns `false` immediately for a null, running or real-time loop.
+
 ```c
 #include <assert.h>
+#include <stdint.h>
+
 #include <x/base/event.h>
 
-static int callback_count = 0;
+static uint64_t fired_at;
 
 static void on_timer(void *arg) {
-    callback_count++;
-    xEventLoopStop((xEventLoop)arg);
+    fired_at = xTestClockNowNs((xTestClock)arg);
 }
 
 int main(void) {
-    xEventLoop loop = xEventLoopCreate();
+    xEventLoop loop = xEventLoopCreatePaused();
     if (!loop) return 1;
     xEventLoopEnter(loop);
 
-    xTimerStart(on_timer, loop, NULL, 100, 0);
+    xTestClock clock = xEventLoopTestClock(loop);
+    xTimerStart(on_timer, clock, NULL, 2, 0);
+    xTestClockAdvanceNs(clock, 3000000);
+    assert(fired_at == 0);
 
-    // Pump one iteration at a time; X_RUN_ONCE blocks only up to the timer
-    for (int i = 0; i < 50 && callback_count == 0; ++i) {
-        xEventLoopRun(loop, X_RUN_ONCE);
-    }
-
-    assert(callback_count == 1);
+    const uint64_t target_ns = 5000000;
+    int budget = 50;
+    while (budget > 0 && xEventLoopStepUntil(loop, target_ns)) --budget;
+    assert(budget > 0 && fired_at == 3000000);
+    assert(xTestClockNowNs(clock) == target_ns);
     xEventLoopLeave();
     xEventLoopDestroy(loop);
     return 0;
 }
 ```
+
+On a paused loop, `X_RUN_NOWAIT` keeps time fixed. A blocking run checks for immediate I/O before skipping an idle wait to the next timer. With no timers, the usual I/O and wake rules apply.
 
 ### Embedding in an External Run Loop
 

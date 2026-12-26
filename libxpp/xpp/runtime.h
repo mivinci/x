@@ -48,10 +48,7 @@ public:
   Runtime() : Runtime(tracing::Subscriber()) {}
 
   /// A caller-driven runtime with an explicit default tracing subscriber.
-  explicit Runtime(const tracing::Subscriber &subscriber) : m_state(_::RuntimeRef::make(false)) {
-    initialize_local();
-    install_trace(subscriber);
-  }
+  explicit Runtime(const tracing::Subscriber &subscriber) : Runtime(EventLoop(), subscriber) {}
 
   /// Start a pool, including a separate worker for Runtime(1).
   explicit Runtime(size_t threads) : Runtime(threads, tracing::Subscriber()) {}
@@ -155,6 +152,15 @@ public:
   }
 
 private:
+  friend class test::Runtime;
+
+  Runtime(EventLoop loop, const tracing::Subscriber &subscriber)
+      : m_state(_::RuntimeRef::make(false, xEventLoopTestClock(loop.handle()))),
+        m_loop(std::move(loop)) {
+    initialize_local();
+    install_trace(subscriber);
+  }
+
   struct ActiveWorker {
     explicit ActiveWorker(_::RuntimeTrace *value) noexcept : trace(value) {
       if (trace) trace->enter_worker();
@@ -184,7 +190,6 @@ private:
   };
 
   void initialize_local() {
-    m_loop = Option<EventLoop>(EventLoop{});
     if (!m_loop.unwrap()) throw std::runtime_error("event loop setup failed");
     WaitScope scope(m_loop.unwrap());
     auto      executor = Executor::current();

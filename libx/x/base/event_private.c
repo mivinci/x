@@ -75,9 +75,20 @@ int loop_run_timers(struct xEventLoop_ *loop, uint64_t now_ns) {
   while (!xListEmpty(&loop->ready_timers)) {
     struct xTimer_ *timer = xContainerOf(loop->ready_timers.next, struct xTimer_, ready_node);
     xListDel(&timer->ready_node);
-    timer->ready   = 0;
     xTimerFunc fn  = timer->fn;
     void      *arg = timer->arg;
+    if (timer->repeat_ns && now_ns == UINT64_MAX) {
+      /* No later tick is representable. Keep this final tick stoppable
+       * but off the shared list, so nested runs cannot dispatch it again.
+       * The callback may already have stopped or replaced the registration. */
+      xTimer id = (xTimer)timer->handle_id;
+      xListInit(&timer->ready_node);
+      fn(arg);
+      xTimerStop(id);
+      dispatched++;
+      continue;
+    }
+    timer->ready = 0;
     /* Save fn and arg before recycling: a full pool frees the timer.
      * Repeating timers are back on the heap in time for self-cancellation. */
     if (timer->repeat_ns > 0) {
