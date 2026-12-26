@@ -11,8 +11,6 @@
 
 #include <atomic>
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -199,7 +197,7 @@ public:
   JoinHandle &operator=(JoinHandle &&) noexcept = default;
 
   /// Only polling a wait reserves the result. Cancelling a pending wait
-  /// releases that reservation. A value or exception can be taken once.
+  /// releases that reservation. A value or failure can be taken once.
   Promise<T> join() const {
     if (!m_result) XPP_THROW_AS(std::logic_error, "join on empty task handle");
     return _::JoinState<T>::wait(m_result);

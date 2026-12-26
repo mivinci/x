@@ -25,15 +25,15 @@
 #define XPP_HAS_EXCEPTIONS 0
 #endif
 
-// Keep exceptional cleanup next to the operation it protects. In a build
-// without unwinding the handler is type-checked but never executed.
+// Pair one operation with one cleanup block. A complete if/else keeps
+// return paths visible to the compiler even without unwinding.
 #if XPP_HAS_EXCEPTIONS
 #define XPP_TRY        try
 #define XPP_CATCH(...) catch (__VA_ARGS__)
 #define XPP_RETHROW()  throw
 #else
 #define XPP_TRY        if (true)
-#define XPP_CATCH(...) else if (false)
+#define XPP_CATCH(...) else
 #define XPP_RETHROW()  XPP_UNREACHABLE()
 #endif
 

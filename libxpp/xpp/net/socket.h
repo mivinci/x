@@ -14,7 +14,6 @@
 
 #include <cerrno>
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/allocator.h>

@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/http/body.h>

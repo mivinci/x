@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>

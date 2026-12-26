@@ -12,12 +12,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <limits>
-#include <memory>
 #include <new>
-#include <stdexcept>
-#include <system_error>
 #include <utility>
 
 #include <xpp/allocator.h>
@@ -38,6 +34,10 @@
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/subscriber.h>
 #include <xpp/vec.h>
+
+#if XPP_HAS_EXCEPTIONS
+#include <system_error>
+#endif
 
 #include <x/base/event.h>
 #include <x/base/thread.h>

@@ -151,8 +151,8 @@ public:
    * @param cx  The poll context.  Extract `cx.waker()` and clone it if
    *            you need to wake the awaiter later.  The context is only
    *            valid for the duration of this call — do not store it.
-   * @return `Some(value)` if complete (node is now consumed);
-   *         `None` if still pending (waker must have been registered).
+   * @return `Some(value)` on success. On `None`, check cx.failed() before
+   *         waiting for a wake. A pending operation must arrange a wake.
    */
   virtual Option<ValueType> poll(const PromiseContext &cx) = 0;
 };

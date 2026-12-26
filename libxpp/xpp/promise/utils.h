@@ -12,7 +12,6 @@
 #define XPP_PROMISE_UTILS_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -32,7 +31,8 @@ namespace xpp {
  *
  * Calling the returned object starts the first attempt immediately. The
  * promise owns the items and function for the duration of every attempt.
- * An empty sequence has no error to return and throws std::invalid_argument.
+ * Supply at least one candidate. An empty sequence is fatal by default
+ * and throws std::invalid_argument with XPP_HAS_EXCEPTIONS.
  */
 template <class Items, class Func> struct TryNext {
   using Item  = decltype(std::declval<Items &>()[0]);

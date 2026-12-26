@@ -24,7 +24,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 #include <xpp/event.h>
 #include <xpp/option.h>
@@ -44,15 +43,20 @@ namespace task {
 template <class T> class JoinSet;
 }
 
+namespace _ {
+inline const char *blocking_await_message() noexcept {
+  return "await() requires a synchronous caller or an xpp fiber. "
+         "Return the promise, chain then(), or use co_await inside async code.";
+}
+} // namespace _
+
+#if XPP_HAS_EXCEPTIONS
 /// A synchronous wait would reenter a callback or block its own event loop.
 struct BlockingAwaitError : std::logic_error {
-  static const char *message() noexcept {
-    return "await() requires a synchronous caller or an xpp fiber. "
-           "Return the promise, chain then(), or use co_await inside async code.";
-  }
-  BlockingAwaitError() : std::logic_error(message()) {}
+  BlockingAwaitError() : std::logic_error(_::blocking_await_message()) {}
   explicit BlockingAwaitError(const char *message) : std::logic_error(message) {}
 };
+#endif
 
 namespace _ {
 
@@ -69,11 +73,11 @@ class AwaitGuard {
 public:
   static void check_block_on() {
     if (xEventLoopRunDepth() || active_wait())
-      XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+      XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
   }
 
   AwaitGuard() : m_active(active_wait()) {
-    if (m_active) XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+    if (m_active) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     m_active = true;
   }
 
@@ -92,16 +96,16 @@ private:
       auto *owner = (*current)->loop.as_deref();
       if (!owner->is_current_loop()) {
         if (owner->stopping()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
-        XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+        XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
       }
       if (depth != (*current)->run_depth)
-        XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+        XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
       return (*current)->awaiting;
     }
 #endif
     // A worker waiting for another job on the same bounded pool can
     // starve it. Cover the C submission paths as well as xpp::work.
-    if (depth || xTaskIsWorker()) XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+    if (depth || xTaskIsWorker()) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     static thread_local bool active = false;
     return active;
   }
@@ -214,20 +218,19 @@ public:
     const auto   &state = *waker().state();
     if (auto *owner = state.loop.as_deref()) {
       if (owner->stopping()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
-      if (!owner->is_current_loop())
-        XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+      if (!owner->is_current_loop()) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     }
 #if XPP_FIBER
     auto *current = _::fiber::current_waker();
     if (current) {
-      if (current->get() != &state) XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+      if (current->get() != &state) XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
       if (!park_waiter()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
       return;
     }
 #endif
     // A task waker schedules its driver and cannot wake a blocking caller.
     if (state.resume || (!state.loop && !state.waiter))
-      XPP_THROW_AS(BlockingAwaitError, BlockingAwaitError::message());
+      XPP_THROW_AS(BlockingAwaitError, _::blocking_await_message());
     park_waiter();
   }
 

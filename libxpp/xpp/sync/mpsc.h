@@ -36,7 +36,6 @@
 #define XPP_SYNC_MPSC_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -558,7 +557,7 @@ private:
  * @brief Receiver for the bounded MPSC channel. Move-only.
  *
  * One receive at a time. Polling a second recv() or calling try_recv()
- * during a pending receive throws std::logic_error.
+ * during a pending receive is a contract violation.
  *
  * @tparam T Value type.
  *
@@ -795,7 +794,7 @@ private:
  * @brief Receiver for the unbounded MPSC channel. Move-only.
  *
  * One receive at a time. Polling a second recv() or calling try_recv()
- * during a pending receive throws std::logic_error.
+ * during a pending receive is a contract violation.
  *
  * @tparam T Value type.
  *

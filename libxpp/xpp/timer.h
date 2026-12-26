@@ -78,8 +78,9 @@ Result<xTimer, Own<T>> start_managed_timer(xTimerFunc fire, Own<T> arg, xTimerFu
  * away, matching libuv's `uv_timer_stop` / `uv_timer_start` semantics.
  *
  * @par Callback exceptions
- * An uncaught exception stops this registration. A C++ run or blocking
- * wait rethrows it after dispatch. A runtime worker or raw C run logs it.
+ * Callbacks must handle their own exceptions by default. With XPP_HAS_EXCEPTIONS,
+ * an escaping exception stops this registration. A C++ run or blocking wait
+ * rethrows it after dispatch. A runtime worker or raw C run logs it.
  *
  * @par Self-stop from callback
  * Calling `stop()` from inside the callback is safe and supported.

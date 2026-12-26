@@ -14,7 +14,6 @@
 #if __cplusplus >= 201402L
 #include <shared_mutex>
 #endif
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 

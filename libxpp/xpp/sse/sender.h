@@ -8,7 +8,6 @@
 #define XPP_SSE_SENDER_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/http/response.h>

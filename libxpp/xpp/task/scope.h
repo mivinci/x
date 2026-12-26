@@ -10,7 +10,6 @@
 #define XPP_TASK_SCOPE_H
 
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 

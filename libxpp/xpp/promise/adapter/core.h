@@ -17,7 +17,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <exception>
 #include <type_traits>
 #include <utility>
 

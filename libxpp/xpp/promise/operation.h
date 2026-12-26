@@ -10,7 +10,6 @@
 #define XPP_PROMISE_OPERATION_H
 
 #include <atomic>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>

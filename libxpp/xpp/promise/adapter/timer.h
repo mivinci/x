@@ -16,9 +16,7 @@
 #define XPP_PROMISE_ADAPTER_TIMER_H
 
 #include <cstdint>
-#include <exception>
 #include <new>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/own.h>

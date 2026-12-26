@@ -14,7 +14,6 @@
 
 #include <cstddef>
 #include <limits>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 

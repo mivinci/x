@@ -13,7 +13,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/io/error.h>

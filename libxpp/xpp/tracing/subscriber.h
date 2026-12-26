@@ -728,9 +728,11 @@ public:
         Arc<_::SubscriberState>::make(std::move(state), id, m_sample, m_level);
       return io::Result<Subscriber>(xpp::ok, Subscriber(std::move(subscriber_state)));
     }
-    XPP_CATCH(const std::bad_alloc &) {
+#if XPP_HAS_EXCEPTIONS
+    catch (const std::bad_alloc &) {
       return fail(io::ErrorKind::OutOfMemory);
     }
+#endif
     XPP_CATCH(...) {
       return fail(io::ErrorKind::Other);
     }

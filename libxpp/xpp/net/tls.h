@@ -20,7 +20,6 @@
 
 #include <climits>
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #if defined(_WIN32) && defined(X_HAS_MBEDTLS)

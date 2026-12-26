@@ -11,7 +11,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <exception>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -252,6 +251,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // A fast worker may publish and destroy this driver before Submit
     // returns. Hold a separate wake reference through the handoff.
     auto      wake   = waker;
+    auto     *state  = wake.state();
     xRunnable handle = nullptr;
 #if X_TRACING
     const auto previous = xTraceSwap(native);
@@ -268,7 +268,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
         finish(async_failure(AsyncError::ExecutorClosed), false);
       return;
     }
-    wake.state()->bind(handle);
+    state->bind(handle);
   }
 
   static void start(ReadyTask *entry, bool closing) {

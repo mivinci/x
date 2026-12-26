@@ -23,7 +23,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <new>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/compiler.h>
@@ -259,7 +258,7 @@ private:
  *
  * Moves preserve the pending accept. Dropping the accept pauses the listener
  * until the next call. Destroying the listener or closing its owner loop
- * cancels the request. A second pending accept rejects with std::logic_error.
+ * cancels the request. A second pending accept is a contract violation.
  */
 class TcpListener {
 public:

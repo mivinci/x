@@ -56,15 +56,15 @@ inline int set_nonblocking(int fd) noexcept {
  *
  * Construction registers the descriptor once on the current event loop.
  * Each direction (read and write) permits one pending waiter. A second wait
- * or direct operation in the same direction returns a Promise rejected with
- * std::logic_error and leaves the first pending. The two directions are
- * independent. Dropping a pending Promise releases its slot for a later
- * waiter.
+ * or direct operation in the same direction violates the contract and
+ * leaves the first pending. The two directions are independent. Dropping
+ * a pending Promise releases its slot for a later waiter.
  *
  * Registration and syscall failures resolve with an io::Error.
- * A new operation on another loop rejects with std::logic_error.
- * If a pending syscall still requires this loop, a synchronous caller on the
- * same thread can retry the named promise after restoring its WaitScope.
+ * Starting an operation on another loop also violates the contract.
+ * Polling a rejected promise is fatal by default and throws std::logic_error
+ * with XPP_HAS_EXCEPTIONS. In that mode a synchronous caller can catch
+ * BlockingAwaitError and retry a pending syscall after restoring its WaitScope.
  *
  * Construct, use and destroy this wrapper on its owner loop's thread. close()
  * resolves pending and future waits with Ok and transfers with EBADF.
@@ -106,8 +106,8 @@ public:
    * @brief Wait for readability.
    *
    * Resolves on the next readiness report, or immediately if already closed.
-   * A second pending read-direction wait or direct read rejects with
-   * std::logic_error without replacing the first; writable() is independent.
+   * A second read-direction wait or direct read is a contract violation.
+   * writable() remains independent.
    */
   Promise<Result<void>> readable() const {
     return m_state ? m_state->wait(xEvent_Read) : xpp::resolve(Result<void>(ok));
@@ -117,8 +117,8 @@ public:
    * @brief Wait for writability.
    *
    * Resolves on the next readiness report, or immediately if already closed.
-   * A second pending write-direction wait or direct write rejects with
-   * std::logic_error without replacing the first; readable() is independent.
+   * A second write-direction wait or direct write is a contract violation.
+   * readable() remains independent.
    */
   Promise<Result<void>> writable() const {
     return m_state ? m_state->wait(xEvent_Write) : xpp::resolve(Result<void>(ok));

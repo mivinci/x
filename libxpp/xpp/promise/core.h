@@ -19,7 +19,6 @@
 #ifndef XPP_PROMISE_CORE_H
 #define XPP_PROMISE_CORE_H
 
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -140,8 +139,9 @@ public:
    *
    * A callable returning `U` or `Promise<U>` produces a `Promise<U>`.
    * The chain flattens a returned promise and keeps the callable alive.
-   * @throws std::logic_error if this promise is empty. An empty promise
-   *         returned by func raises the same error when the chain is polled.
+   * An empty source violates the contract immediately. An empty promise
+   * returned by func fails when polled. Both are fatal by default and
+   * throw std::logic_error when XPP_HAS_EXCEPTIONS is enabled.
    */
   template <class Func, class V = T, class = typename std::enable_if<!std::is_void<V>::value>::type>
   auto then(Func &&func) -> Promise<typename _::ReducePromise<_::StoredResult<Func, V>>::Type>;
@@ -192,14 +192,16 @@ public:
    * A single consumer calls await(). Other threads can complete
    * the promise through its resolver.
    *
-   * @throws BlockingAwaitError inside a task, worker, event callback or promise
-   *         continuation, before consuming or polling the promise. Return
-   *         the promise or use co_await there. An xpp fiber has its own
-   *         stack and can await from the fiber function.
-   * @throws BlockingAwaitError if a pending result needs a different loop
-   *         on this thread. Re-enter that loop and retry the named promise.
-   * @throws std::logic_error if this promise is empty, before the blocking
-   *         context guard runs.
+   * @par Failure
+   * Use std::move(promise).into_result().await() to handle a runtime rejection.
+   * Unchecked failures and invalid waits are fatal by default. Return the
+   * promise or use co_await inside a task, worker, callback or continuation.
+   * An xpp fiber has its own stack and can await from the fiber function.
+   *
+   * With XPP_HAS_EXCEPTIONS, an empty promise throws std::logic_error.
+   * A forbidden wait throws BlockingAwaitError before consuming the promise.
+   * If a pending result needs a different loop on this thread, catch
+   * BlockingAwaitError, enter the owning loop and retry the named promise.
    */
   ValueType await() {
     if (!m_node) XPP_THROW_AS(std::logic_error, "await() on empty promise");
@@ -375,7 +377,7 @@ auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>
 }
 
 /** Run synchronous work on the thread pool. Chain async steps on the returned
- *  Promise. Calling await() inside fn throws BlockingAwaitError. */
+ *  Promise. Calling await() inside fn violates the blocking wait contract. */
 template <class Func>
 auto work(Func &&fn) -> Promise<typename std::decay<_::StoredResult<Func>>::type> {
   using T        = typename std::decay<_::StoredResult<Func>>::type;

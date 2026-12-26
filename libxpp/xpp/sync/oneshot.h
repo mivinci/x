@@ -7,9 +7,8 @@
  *
  * Thin wrapper over xpp::async<T>(), matching tokio's API naming.
  *
- * Unlike mpsc, oneshot is inherently thread-safe because
- * PromiseResolver internally uses Arc<ArcWeak> + atomic CAS.
- * No mutex is needed.
+ * PromiseResolver publishes the value atomically and holds a weak
+ * reference to the shared state.
  */
 
 #ifndef XPP_SYNC_ONESHOT_H
@@ -96,12 +95,13 @@ public:
    * @brief Await the value sent by the Sender.
    *
    * @return A Promise<T> that resolves when `Sender::send()` is called.
-   *         Must be `co_await`-ed on an event loop thread.
+   *         Use .await() at a synchronous entry point or co_await in a coroutine.
    *
    * @code
-   * auto [tx, rx] = xpp::sync::oneshot::channel<int>();
-   * std::thread([tx = std::move(tx)]() mutable { tx.send(42); }).detach();
-   * int val = co_await std::move(rx).recv();
+   * auto channel = xpp::sync::oneshot::channel<int>();
+   * auto pending = std::move(channel.second).recv();
+   * channel.first.send(42);
+   * int val = pending.await();
    * @endcode
    */
   Promise<T> recv() && {
@@ -113,11 +113,9 @@ public:
  * @brief Create a new oneshot channel.
  *
  * @tparam T The value type.
- * @return A pair of Sender<T> (move-only) and Receiver<T> (move-only).
+ * @return Pair<Sender<T>, Receiver<T>>. Both halves are move-only.
  *
- * Because PromiseResolver is internally thread-safe via Arc<ArcWeak>
- * + atomic CAS, the Sender can be moved to another thread and `send()`
- * can be called from there without additional synchronization.
+ * The sender can publish from another thread when T can cross threads.
  *
  * @code
  * auto [tx, rx] = xpp::sync::oneshot::channel<xpp::String>();

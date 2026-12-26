@@ -10,10 +10,8 @@
 #define XPP_TASK_WORK_POOL_H
 
 #include <cstddef>
-#include <exception>
 #include <limits>
 #include <new>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -126,13 +124,13 @@ public:
     xTaskGroupDestroy(m_group);
   }
 
-  /// Cancel queued jobs with TaskCancelled. Running jobs finish normally.
+  /// Cancel queued jobs with AsyncError::Cancelled. Running jobs finish normally.
   void request_stop() const {
     xTaskGroupStop(m_group);
   }
 
-  /// Submit immediately. A full or stopped pool rejects the promise with
-  /// WorkPoolFull or ExecutorClosed. Dropping a queued promise frees its slot.
+  /// Submit immediately. Use into_result() to handle AsyncError::WorkPoolFull
+  /// or AsyncError::ExecutorClosed. Dropping a queued promise frees its slot.
   template <class Func>
 #if defined(__clang__)
   __attribute__((annotate("xpp::migratable_entry")))

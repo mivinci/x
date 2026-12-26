@@ -8,7 +8,6 @@
 #define XPP_STREAM_COMBINE_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/pair.h>

@@ -8,7 +8,7 @@ When an API returns a [`Result<T, E>`](../result.md) or [`Option<T>`](../option.
 
 The xpp headers default to `XPP_HAS_EXCEPTIONS=0`, even when the compiler enables exceptions. Your application can still use exceptions in its own code. In this mode, catch any exceptions inside callbacks before they reach xpp. On GCC and Clang, the bundled examples use `-fno-exceptions` by default.
 
-To propagate exceptions through xpp, configure CMake with `-DXPP_ENABLE_EXCEPTIONS=ON` or compile directly with `-DXPP_ENABLE_EXCEPTIONS=1`. This requires compiler exception support and sets `XPP_HAS_EXCEPTIONS` to `1` in `<xpp/compiler.h>`. Use the same xpp mode in every translation unit.
+To propagate exceptions through xpp, configure CMake with `-DXPP_ENABLE_EXCEPTIONS=ON` or compile directly with `-DXPP_ENABLE_EXCEPTIONS=1`. This requires compiler exception support and sets `XPP_HAS_EXCEPTIONS` to `1` in `<xpp/compiler.h>`. This mode also declares the exception types `TaskCancelled`, `ExecutorClosed`, `WorkPoolFull` and `BlockingAwaitError`. Use the same xpp mode in every translation unit.
 
 Calling `.await()` directly on a rejected promise is fatal by default. Use [`xpp::set_throw_handler`](../panic.md#fatal-error-handler) to customize fatal error reporting. With xpp exceptions enabled, `.await()` and `co_await` rethrow the stored exception.
 

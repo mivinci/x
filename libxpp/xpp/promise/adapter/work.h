@@ -16,8 +16,6 @@
 #ifndef XPP_PROMISE_ADAPTER_WORK_H
 #define XPP_PROMISE_ADAPTER_WORK_H
 
-#include <exception>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/arc.h>

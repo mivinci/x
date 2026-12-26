@@ -22,7 +22,6 @@
 #define XPP_EVENT_H
 
 #include <cstdint>
-#include <exception>
 
 #include <xpp/handle.h>
 #include <xpp/promise/error.h>

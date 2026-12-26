@@ -34,7 +34,6 @@
 #ifndef XPP_FIBER_H
 #define XPP_FIBER_H
 
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/compiler.h>

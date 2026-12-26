@@ -8,7 +8,6 @@
 #define XPP_STREAM_CORE_H
 
 #include <cstddef>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 

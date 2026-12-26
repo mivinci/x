@@ -10,8 +10,6 @@
 #define XPP_TASK_JOIN_SET_H
 
 #include <cstddef>
-#include <exception>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
