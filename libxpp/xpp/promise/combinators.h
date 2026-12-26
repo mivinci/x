@@ -22,11 +22,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <new>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -480,6 +478,8 @@ public:
       }
       auto result = progress.poll(m_active[i]);
       if (!result) {
+        // The next comparison can block on a single-pass input iterator.
+        if (cx.failed()) return none;
         ++i;
         continue;
       }

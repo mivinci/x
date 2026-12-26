@@ -12,9 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <exception>
 #include <limits>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/panic.h>
@@ -306,25 +304,19 @@ public:
         TaskState *group = this;
         while (!group->m_boundary)
           group = group->m_parent.as_deref();
-        bool first = false;
         if (!group->m_failure && !group->m_expired) {
           uint64_t now = m_tree->clock.now();
           if (group->m_deadline_owner == group && now >= group->m_deadline) {
             group->m_expired = true;
           } else {
             group->m_failure = error;
-            first            = true;
           }
           due = group->stop_group_locked(group->m_expired ? group->m_deadline : now, notices);
           if (due) timer = group->ref();
         }
-        // Independent tasks may report the same error code. Only the first
-        // failure reaches the boundary. A sibling still has its own join.
-#if XPP_HAS_EXCEPTIONS
-        // Rethrowing the original exception through a join is one failure.
-        if (error == group->m_failure) first = true;
-#endif
-        if (!first) {
+        // Joining a failed child forwards its original failure. Only a
+        // distinct sibling failure needs separate observation or logging.
+        if (error != group->m_failure) {
           log_now             = group == this;
           m_secondary_failure = !log_now;
         }

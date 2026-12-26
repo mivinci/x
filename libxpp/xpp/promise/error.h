@@ -9,11 +9,10 @@
 #ifndef XPP_PROMISE_ERROR_H
 #define XPP_PROMISE_ERROR_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <new>
-#include <stdexcept>
 #include <utility>
 
 #include <xpp/compiler.h>
@@ -31,6 +30,7 @@ enum class AsyncError : uint8_t {
   SubmissionFailed
 };
 
+#if XPP_HAS_EXCEPTIONS
 /// A task was aborted or its owning loop shut down before completion.
 struct TaskCancelled : std::exception {
   const char *what() const noexcept override {
@@ -51,15 +51,16 @@ struct WorkPoolFull : std::exception {
     return "xpp work pool full";
   }
 };
+#endif
 
 namespace _ {
+
+#if XPP_HAS_EXCEPTIONS
 
 // Task groups distinguish their own deadline and an aborted join from
 // a user reporting TaskCancelled.
 struct CancelledJoin final : TaskCancelled {};
 struct ScopeExpired  final : TaskCancelled {};
-
-#if XPP_HAS_EXCEPTIONS
 
 using Failure = std::exception_ptr;
 
@@ -125,17 +126,31 @@ struct Failure {
     Contract
   };
 
-  Failure(std::nullptr_t = nullptr) noexcept {}
+  Failure(std::nullptr_t = nullptr) noexcept : identity(0) {}
   Failure(AsyncError code, const char *message, Origin origin = Async) noexcept
-      : message(message), code(code), origin(origin) {}
+      : message(message), code(code), origin(origin),
+        identity(origin == Join ? 0 : next_identity()) {}
 
   explicit operator bool() const noexcept {
     return message != nullptr;
   }
 
+  bool operator!=(const Failure &other) const noexcept {
+    return identity != other.identity || message != other.message;
+  }
+
+  // Copies through successive joins represent one failure. A separate
+  // rejection with the same diagnostic still needs its own report. Aborted
+  // joins bypass failure selection and need no identifier.
+  static uint64_t next_identity() noexcept {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+
   const char *message = nullptr;
   AsyncError  code    = AsyncError::Cancelled;
   Origin      origin  = Async;
+  uint64_t    identity : 48; // Keep the failure in two words on 64-bit targets.
 };
 
 inline Failure current_failure() noexcept {

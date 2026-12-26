@@ -64,6 +64,12 @@ void check_rejection() {
 }
 
 void check_combinators() {
+  int  left   = 1;
+  int  right  = 2;
+  auto values = xpp::all(xpp::resolve<int &>(left)).await();
+  values      = xpp::all(xpp::resolve<int &>(right)).await();
+  XPP_ASSERT(left == 2 && &xpp::get<0>(values) == &left, "all() rebound a borrowed value");
+
   auto first = xpp::async<int>();
   auto other = xpp::async<int>();
   first.second.reject(xpp::AsyncError::OutOfMemory);
@@ -88,6 +94,33 @@ void check_combinators() {
   expect_error(std::move(attempt), xpp::AsyncError::Cancelled);
   auto retry = once.get_or_init([] { return xpp::resolve(19); });
   XPP_ASSERT(*retry.await() == 19, "failed initializer blocked the next one");
+
+  // Comparing a single-pass iterator to its end can fetch the next item.
+  struct Input {
+    int   index;
+    bool &failed;
+    bool  operator!=(const Input &end) const {
+      XPP_ASSERT(!failed, "input inspected after a child failed");
+      return index != end.index;
+    }
+    int operator*() const {
+      return index;
+    }
+    Input &operator++() {
+      ++index;
+      return *this;
+    }
+  };
+  bool failed = false;
+  auto batch  = xpp::for_each_concurrent(Input{0, failed}, Input{1, failed}, 2, [&failed](int) {
+    return xpp::lazy([&failed] {
+      auto step = xpp::async<void>();
+      step.second.reject(xpp::AsyncError::SubmissionFailed);
+      failed = true;
+      return std::move(step.first);
+    });
+  });
+  expect_error(std::move(batch), xpp::AsyncError::SubmissionFailed);
 }
 
 void check_stream() {
@@ -111,20 +144,25 @@ void check_scope_failures() {
                "a closed scope must decline the process before launch");
   }).await();
 
-  // Equal errors from independent siblings must still be reported separately.
   int reports = 0;
   xLogSetCallback(
     [](const char *message, const char *, void *data) {
       if (std::strstr(message, "xpp submission failed")) ++*static_cast<int *>(data);
     },
     &reports);
+  auto fail = [] {
+    auto pair = xpp::async<void>();
+    pair.second.reject(xpp::AsyncError::SubmissionFailed);
+    return std::move(pair.first);
+  };
+  auto joined =
+    xpp::task::scope([fail](xpp::task::Scope group) { return group.spawn(fail).join(); }, 60000);
+  expect_error(std::move(joined), xpp::AsyncError::SubmissionFailed);
+  XPP_ASSERT(reports == 0, "a joined child failure was reported twice");
+
+  // Equal errors from independent siblings must still be reported separately.
   auto job = xpp::task::scope(
-    [](xpp::task::Scope group) {
-      auto fail = [] {
-        auto pair = xpp::async<void>();
-        pair.second.reject(xpp::AsyncError::SubmissionFailed);
-        return std::move(pair.first);
-      };
+    [fail](xpp::task::Scope group) {
       group.spawn([fail] { return xpp::task::cancelled().then(fail); });
       group.spawn(fail);
     },

@@ -26,6 +26,12 @@
 
 #include <xpp/compiler.h>
 
+#if XPP_HAS_EXCEPTIONS
+// XPP_THROW_AS instantiates the standard error types only in this mode.
+#include <exception>
+#include <stdexcept>
+#endif
+
 #include <x/base/log.h>
 
 namespace xpp {
