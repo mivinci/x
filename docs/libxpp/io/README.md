@@ -93,4 +93,4 @@ int main() {
 
 `CStr::len()` and `as_bytes()` exclude the trailing NUL. The two spans compare both length and contents without copying the bytes.
 
-Both examples use `.await()` at a synchronous entry point. Inside an ordinary task or continuation, return the next promise. In C++20 use `co_await`. A blocking wait inside an event callback, task, continuation or coroutine throws [`BlockingAwaitError`](../promise/await.md).
+Both examples use [`.await()`](../promise/await.md) at a synchronous entry point. Inside an ordinary task or continuation, return the next promise. In C++20 use `co_await`. Blocking inside an event callback, ordinary task, continuation or coroutine is a [contract violation](error.md#runtime-failures-and-contract-violations). To handle cancellation, call `.into_result()` before waiting.

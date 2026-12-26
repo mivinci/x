@@ -19,10 +19,12 @@ Check `is_err()` after awaiting. On failure, `unwrap_err()` gives the
 syscall error and `raw_xerrno()` for a libx error. Other work on the same
 thread can change `errno` while a promise is pending.
 
-Read and write are independent directions. Each direction permits one pending
-waiter. A second wait or direct operation in the same direction returns a
-Promise rejected with `std::logic_error` without replacing or disturbing the
-first.
+Read and write are independent directions. Each permits one pending waiter.
+A duplicate operation in that direction or a new operation on the wrong
+loop returns a promise rejected for a
+[contract violation](error.md#runtime-failures-and-contract-violations).
+Awaiting it is fatal by default, even through `.into_result()`. With xpp
+exceptions enabled, the wait throws `std::logic_error`.
 
 ## Complete C++11 example
 
@@ -109,9 +111,8 @@ xpp::Promise<xpp::io::Result<size_t>> read_byte(xpp::io::AsyncFd &io, char &byte
    its direction from arming readiness through each notification and syscall
    retry until it completes or its Promise is dropped, including across
    repeated `EAGAIN` re-arms. An immediately successful fast-path syscall does
-   not hold a direction slot. A second wait or direct operation in the same
-   direction is rejected with `std::logic_error`. Read and write do not
-   conflict.
+   not hold a direction slot. A duplicate wait or direct operation leaves
+   the first one pending. Read and write do not conflict.
 
 4. **Drop and rebuild** — dropping a pending readiness Promise expires its
    weak resolver and releases the direction slot. Dropping a pending
@@ -121,8 +122,8 @@ xpp::Promise<xpp::io::Result<size_t>> read_byte(xpp::io::AsyncFd &io, char &byte
 5. **Explicit descriptor ownership** — With the default `own == false`,
    `close()` and the destructor deregister and settle waits, leaving the
    descriptor open for the caller. With `own == true`, `close()` and the destructor call
-   `::close(fd)`. If construction throws with `own == true`, the constructor
-   closes `fd` before propagating the exception. An adopted `xSocket` is
+   `::close(fd)`. With xpp exceptions enabled, the constructor closes an
+   owned `fd` before propagating a construction exception. An adopted `xSocket` is
    released by its socket owner.
 
 6. **Owner-loop operation** — construction, waits, retries, and `close()` run
@@ -136,7 +137,7 @@ xpp::Promise<xpp::io::Result<size_t>> read_byte(xpp::io::AsyncFd &io, char &byte
 read(io, buf, len)
     ├── io closed ───────────────→ Err(EBADF)
     ├── registration failed ─────→ Err(io::Error)
-    ├── busy or wrong loop ──────→ reject(std::logic_error)
+    ├── busy or wrong loop ──────→ rejected promise (contract violation)
     ├── null buffer, len > 0 ────→ Err(InvalidInput)
     ├── ::read(fd, buf, len)
     │     ├── n >= 0 ────────────→ Ok(size_t(n))
@@ -148,7 +149,7 @@ read(io, buf, len)
     │                                  ├── event → retry ::read
     │                                  ├── EAGAIN → arm again
     │                                  ├── close() → Err(EBADF)
-    │                                  └── loop shutdown → TaskCancelled
+    │                                  └── loop shutdown → cancellation
 ```
 
 ```text
@@ -168,7 +169,7 @@ AsyncFd ──→ Arc<AsyncFdState> ──→ owner event loop
 | `AsyncFd(fd, own = false)` | | Register a nonblocking descriptor on the current loop. A negative descriptor creates a closed wrapper. |
 | `readable()` | `Promise<io::Result<void>>` | Wait for the next read notification or explicit close. |
 | `writable()` | `Promise<io::Result<void>>` | Wait for the next write notification or explicit close. |
-| `close()` | `void` | Deregister once and settle outstanding work. Closes the raw descriptor if `own` is true. |
+| `close()` | `void` | Deregister once. Readiness waits resolve with `Ok` and pending transfers return `Err(EBADF)`. Closes the raw descriptor if `own` is true. |
 | `fd()` | `int` | Raw descriptor, or `-1` after close, shutdown or move. |
 | `is_closed()` | `bool` | True after close, shutdown or move. |
 
@@ -214,7 +215,7 @@ auto write_wait = io.writable(); // independent slots; both armed
 
 ```cpp
 auto first  = io.readable();
-auto second = io.readable(); // awaiting second throws std::logic_error
+auto second = io.readable(); // rejected as a contract violation
 // first remains armed and still resolves when the fd becomes readable
 ```
 
@@ -248,10 +249,9 @@ waiter resolves or the returned Promise is destroyed. A direct `read()` or
 including between a readiness notification and the syscall retry and across
 repeated `EAGAIN` re-arms.
 
-A second wait or operation in the same direction receives a Promise rejected
-with `std::logic_error`; it does not replace the existing resolver or
-operation. A readability wait and a writability wait (or read and write
-operations) can be pending together.
+A duplicate wait or operation in the same direction leaves the existing
+resolver or operation in place. A readability wait and a writability wait
+(or read and write operations) can be pending together.
 
 ### Syscall results and re-arming
 
@@ -290,10 +290,10 @@ descriptor must stay open until `close()` or wrapper destruction runs.
 Each registered `AsyncFdState` is tracked by the owning loop. When that loop is
 destroyed, its cancel hook calls `close(true)`:
 
-- Outstanding readiness waits and direct I/O operations reject with
-  `xpp::TaskCancelled`.
-- A direct operation that already received a readiness notification but has not
-  polled again also throws `xpp::TaskCancelled`.
+- Loop shutdown cancels pending readiness waits and transfers, including a
+  transfer awaiting its next poll after a readiness notification. Use
+  [`std::move(pending).into_result().await()`](../promise/error.md#handle-a-runtime-failure)
+  to observe `xpp::AsyncError::Cancelled` in the outer result.
 - An owned descriptor is closed; a borrowed descriptor remains open for the
   caller. Wrapper state is closed, so `fd()` becomes `-1` and
   `is_closed()` becomes true.
@@ -308,15 +308,15 @@ reports `xErrno_Cancelled`. A failed `xEventAdd` reports `xErrno_SysError`.
 Rearming and updating the interest mask propagate the libx error code.
 TCP connect and accept also report errors from adopting an existing socket.
 
-A new wait or direct operation on an open registration performed on an event
-loop other than the owning loop returns a Promise rejected with
-`std::logic_error`. If a pending direct operation still needs a retry (its
-registration is open), a blocking `.await()` issued on another loop throws
-`xpp::BlockingAwaitError` before running the syscall or changing the wrapped
-state; a scheduled task rejects with `std::logic_error`. The original pending
-Promise remains intact. On the same thread, a synchronous caller can restore
-the owning `WaitScope` and retry the named Promise; a scheduled task stays on
-its current executor and cannot drive it.
+Submit waits and transfers on the owning loop. A new operation on another
+loop rejects with the same contract violation as a duplicate wait.
+
+A pending transfer that still needs a syscall retry also requires its owner
+loop. Polling it on another loop is fatal by default. With xpp exceptions
+enabled, a scheduled task gets `std::logic_error` and a blocking `.await()`
+on the owning thread throws `xpp::BlockingAwaitError` before the retry.
+The synchronous caller can restore the owning `WaitScope` and retry the
+named promise.
 
 ### Move and destruction
 
@@ -351,4 +351,4 @@ any queued continuation.
 | Thread safety | owner-loop single-thread; off-thread promise drop safe | multi-thread |
 | Fast path | immediate syscall | try syscall, zero overhead |
 | fd ownership | optional (`own`, default caller owns) | owned by `AsyncFd<T>` |
-| Duplicate wait | per direction, rejects `std::logic_error` | single waiter per direction |
+| Duplicate wait | per direction, rejected as a contract violation | single waiter per direction |

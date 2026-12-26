@@ -59,7 +59,7 @@ int main() {
 
 On the main stack, a pending `.await()` drives the bound loop with `X_RUN_WAIT`. Inside `xpp::fiber`, it switches back to the current resumer and a later wake schedules the fiber on its owner. A thread without a bound loop can wait for a producer on another thread through a condition variable. See [Waiting for a promise](promise/await.md).
 
-Inside a callback, resolve a promise or schedule work and return. A synchronous `.await()` there throws `BlockingAwaitError`, even after rebinding the loop. Callbacks registered directly with libx must catch their exceptions. The C++ `Timer` and `PromiseWaker` wrappers report callback failures to the enclosing C++ run after batch cleanup. See [Error handling](promise/error.md).
+Inside a callback, resolve a promise or schedule work and return. A synchronous `.await()` there is fatal by default, even after rebinding the loop. Callbacks must handle errors before returning to libx. With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode), an invalid wait throws `BlockingAwaitError`, and the C++ `Timer` and `PromiseWaker` wrappers report callback exceptions to the enclosing C++ run after batch cleanup.
 
 ## Wake an idle loop from another thread
 

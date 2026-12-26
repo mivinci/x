@@ -73,6 +73,7 @@ cd build && ctest
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
 | `XPP_BUILD_CHECK` | `OFF` | Build [xpp-check](tools/xpp-check/README.md) to check supported task submissions with Clang |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |
+| `XPP_ENABLE_EXCEPTIONS` | `OFF` | Enable C++ exception propagation through xpp. The default policy supports `-fno-exceptions` and [checked async errors](docs/libxpp/promise/error.md). |
 | `CMAKE_CXX_STANDARD` | not set | Optional C++ standard override; `xpp` requires C++11, and `co_await` examples/tests need C++20 (test scripts pass `20`) |
 
 ## Documentation

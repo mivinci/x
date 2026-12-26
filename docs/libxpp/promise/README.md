@@ -53,11 +53,11 @@ An immediately ready input needs no event loop. For a local timer or I/O operati
 
 ## Execution and ownership
 
-A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and exceptions while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()` or `co_await`, or return it from a task factory.
+A `Promise<T>` is a move-only, single-consumer chain. `.then()` consumes its source, creates a lazy transformation and flattens a returned `Promise<U>`. `.discard()` preserves completion and failures while discarding any value, including on an existing `Promise<void>`. Drive a chain with `.await()` or `co_await`, or return it from a task factory.
 
 Dropping a chain releases the nodes and coroutine frames it owns. Independent tasks and fibers can outlive their result promises. Dropping a pending `handle.join()` lets you retry it. Dropping the handle releases your control of the task. A [scope](structured.md) still waits for every child it admitted. Keep the `JoinHandle` to request cooperative cancellation with `cancel()` or termination with `abort()`. Pass [move-only callbacks](executor.md#move-only-callbacks) to transfer ownership of data that independent work needs.
 
-With `Promise<Result<T, E>>`, use [`and_then`, `map_ok` and `map_err`](then.md) to propagate expected errors through a chain. In a coroutine, `co_await` gives you the same `Result<T, E>` to inspect.
+With `Promise<Result<T, E>>`, use [`and_then`, `map_ok` and `map_err`](then.md) to propagate expected errors through a chain. In a coroutine, `co_await` gives you the same `Result<T, E>` to inspect. Use [`.into_result()`](error.md#handle-a-runtime-failure) to handle runtime failures such as cancellation in either exception mode.
 
 A [`JoinSet<T>`](tasks.md) collects tasks in completion order and requests cancellation of unfinished tasks on destruction. Share a [`sync::Semaphore`](tasks.md#limit-concurrency-with-a-semaphore) across tasks to bound the number of operations in progress.
 
@@ -65,7 +65,7 @@ For a large input range, [`for_each_concurrent`](combinators.md#bounded-traversa
 
 `Runtime::block_on` drives a root task on the caller's loop or on one pool worker. `xpp::spawn` and `Runtime::spawn` allow later polls on another worker. `Executor::spawn`, `xpp::spawn_local` and fibers keep their original loop. See [Executors and tasks](executor.md).
 
-Use `.await()` at the synchronous entry point or in a fiber function. It drives the bound loop, suspends the fiber or waits for a remote producer on a condition variable. Inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, `.await()` throws `xpp::BlockingAwaitError` before polling. Return a promise from a task or use `co_await` in a coroutine. See [Waiting for a promise](await.md).
+Use `.await()` at the synchronous entry point or in a fiber function. It drives the bound loop, suspends the fiber or waits for a remote producer on a condition variable. Inside ordinary tasks, `xpp::work` callbacks, continuations, event callbacks and coroutines, `.await()` fails before polling. This is fatal by default and raises `xpp::BlockingAwaitError` with [xpp exceptions enabled](error.md#choose-an-exception-mode). Return a promise from a task or use `co_await` in a coroutine. See [Waiting for a promise](await.md).
 
 ## Architecture
 
@@ -83,7 +83,7 @@ flowchart TD
     sync --> poll
     fiber --> poll
     poll -->|Some| done["Return a value to the caller"]
-    poll -->|throws| failed["Propagate the exception"]
+    poll -->|failure| failed["Propagate the failure"]
     poll -->|None| pending["Suspend with the waker registered"]
     pending --> ready["Producer publishes a result and wakes the waiter"]
     ready -->|task or fiber| queue["Shared scheduler or owner loop"]
@@ -119,8 +119,9 @@ flowchart TD
 | `and_then(fn)` | On `Ok`, chain a `Result<U, E>` or `Promise<Result<U, E>>` with the same error type |
 | `map_ok(fn)` | Transform the success value synchronously, preserving errors |
 | `map_err(fn)` | Transform the error synchronously, preserving successes |
+| `into_result() &&` | Consume the promise and return `Promise<Result<T, AsyncError>>`. A borrowed `T &` becomes `T *`. |
 | `Promise<void> discard()` | Drop value, return `Promise<void>` |
-| `ValueType await()` | Consume the promise and return its value (`xpp::Void` for `void`) or rethrow the failure |
+| `ValueType await()` | Consume the promise and return its value (`xpp::Void` for `void`). A rejection is fatal by default and rethrown with xpp exceptions enabled |
 | `operator bool()` | True if non-empty (holds a node) |
 
 ### PromiseResolver\<T\>
@@ -129,7 +130,8 @@ flowchart TD
 | -------- | ------------- |
 | `void resolve(T v)` | Fulfill with value. Thread-safe. Silently drops if Promise destroyed |
 | `void resolve()` | (void specialization) Fulfill with no value |
-| `void reject(std::exception_ptr)` | Publish an exception to the consumer |
+| `void reject(AsyncError)` | Publish a runtime failure to the consumer |
+| `void reject(std::exception_ptr)` | Publish an exception with xpp exceptions enabled |
 | `bool is_pending()` | Snapshot of whether the promise is alive and waiting for publication |
 
 ### Free Functions

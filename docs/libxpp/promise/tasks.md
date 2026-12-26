@@ -44,7 +44,7 @@ int main() {
 }
 ```
 
-Use one consumer. Polling another `join_next()` while one wait is pending raises `std::logic_error`. Dropping a pending wait removes just that waiter. If publication races with the drop, the set retains the completion for the next call. With `timeout(ms, jobs.join_next())`, the outer `None` means expiry and `Some(None)` means an empty set.
+Use one consumer. Polling another `join_next()` while one wait is pending is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](error.md#choose-an-exception-mode). Dropping a pending wait removes just that waiter. If publication races with the drop, the set retains the completion for the next call. With `timeout(ms, jobs.join_next())`, the outer `None` means expiry and `Some(None)` means an empty set.
 
 ## Cancellation and errors
 
@@ -52,11 +52,13 @@ Use one consumer. Polling another `join_next()` while one wait is pending raises
 
 Destroying the set or replacing it by move assignment requests cancellation of its unfinished tasks without waiting for them to exit. Give tasks ownership of data they may still need. Each job isolates failures within its own subtree. For a set attached to a scope, cancellation reaches the jobs and the [parent join](structured.md#joining-a-subtree) waits for cleanup. To let children run to completion after the body returns, use `group.spawn` directly.
 
-For expected errors, use [`xpp::task::JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A task exception propagates through `join_next()` and consumes only its own entry. Cancellation raises `xpp::TaskCancelled`. Submission to an already closed executor reports `xpp::ExecutorClosed` through the same queue.
+For expected errors, use [`xpp::task::JoinSet<xpp::Result<T, E>>`](error.md) and check each returned result with `is_ok()` or `is_err()`. A domain error reaches `join_next()` as `Some(Err(e))`.
+
+Use `jobs.join_next().into_result()` to [handle runtime rejections](error.md#handle-a-runtime-failure) while draining. `Ok(None)` means the set is empty. An aborted task yields `Err(AsyncError::Cancelled)` and a submission to a closed executor yields `Err(AsyncError::ExecutorClosed)`. Each consumes one entry, so you can keep joining. A direct `.await()` on a rejected entry is fatal by default. With xpp exceptions enabled, it rethrows the stored exception, including an exception from user code, and consumes only that entry.
 
 ## Limit concurrency with a semaphore
 
-Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit count. Zero raises `std::invalid_argument`. Copies share the same pool, including across worker loops.
+Include `<xpp/sync/semaphore.h>`. Construct a semaphore with a positive permit count. Zero is fatal by default and throws `std::invalid_argument` with xpp exceptions enabled. Copies share the same pool, including across worker loops.
 
 In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the operation inside `fn` so admission controls when it starts. Here four tasks share two permits, with each permit held until its timer and continuation finish.
 
@@ -79,7 +81,13 @@ int main() {
     }
 
     int sum = 0;
-    while (auto next = jobs.join_next().await()) sum += next.unwrap();
+    for (;;) {
+        auto next = jobs.join_next().into_result().await();
+        if (next.is_err()) return 1;
+        auto &entry = next.unwrap();
+        if (!entry) break;
+        sum += entry.unwrap();
+    }
     XPP_ASSERT(sum == 10 && slots.available_permits() == 2,
                "expected all four results and both permits back");
 }

@@ -8,7 +8,9 @@ For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only n
 
 ## Start a runtime
 
-`xpp::Runtime runtime;` creates a loop on the calling thread. `runtime.block_on(fn, args...)` runs a root task there and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. A thrown exception reaches the caller.
+`xpp::Runtime runtime;` creates a loop on the calling thread. `runtime.block_on(fn, args...)` runs a root task there and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. An unhandled root rejection is fatal by default. With [xpp exceptions enabled](error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), `block_on` rethrows the stored exception, including an exception from user code.
+
+To handle a runtime failure from a spawned job, return `job.join().into_result()` from the factory. `block_on` then returns `Result<T, AsyncError>`.
 
 ```cpp
 #include <xpp/panic.h>
@@ -16,17 +18,18 @@ For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only n
 
 int main() {
     xpp::Runtime runtime;
-    int answer = runtime.block_on([](int n) {
+    auto answer = runtime.block_on([](int n) {
         auto job = xpp::spawn([](int n) { return n * 2; }, n);
-        return job.join();
+        return job.join().into_result();
     }, 21);
-    XPP_ASSERT(answer == 42, "expected the child task's result");
+    if (answer.is_err()) return 1;
+    XPP_ASSERT(answer.unwrap() == 42, "expected the child task's result");
 }
 ```
 
-Change the declaration to `xpp::Runtime runtime(2);` to start a pool. The calling thread waits while one worker runs the root on its own loop. Independent tasks keep running after the root exits. With the caller-driven runtime, they pause between calls to `block_on` and resume on the next call or during shutdown. `Runtime(1)` starts a dedicated worker. `Runtime(0)` throws `std::invalid_argument`.
+Change the declaration to `xpp::Runtime runtime(2);` to start a pool. The calling thread waits while one worker runs the root on its own loop. Independent tasks keep running after the root exits. With the caller-driven runtime, they pause between calls to `block_on` and resume on the next call or during shutdown. `Runtime(1)` starts a dedicated worker. `Runtime(0)` is fatal by default and throws `std::invalid_argument` with xpp exceptions enabled.
 
-Call `block_on` at a synchronous boundary. A nested call inside a task, callback or active wait raises `BlockingAwaitError` before moving the arguments or submitting work. Only the thread that created a caller-driven runtime can drive and destroy its loop.
+Call `block_on` at a synchronous boundary. A nested call inside a task, callback or active wait fails before moving the arguments or submitting work. This is fatal by default and throws `BlockingAwaitError` with xpp exceptions enabled. Only the thread that created a caller-driven runtime can drive and destroy its loop.
 
 ## Run tasks on the current thread
 
@@ -49,7 +52,7 @@ int main() {
 }
 ```
 
-`join()` creates a wait for the task's result. At a synchronous entry point, `.await()` drives the bound loop. A pending task on this thread requires its owning `WaitScope`. If that scope has ended or another loop is bound, `.await()` throws `xpp::BlockingAwaitError`. A named result promise can be retried with the owner bound. A transferable result can also be taken without a local loop once ready or when another worker drives the task.
+`join()` creates a wait for the task's result. At a synchronous entry point, `.await()` drives the bound loop. A pending task on this thread requires its owning `WaitScope`. Waiting without that scope or with another loop bound is [fatal by default](await.md#wait-on-the-owning-loop). With xpp exceptions enabled, catch `xpp::BlockingAwaitError` and retry the named result promise with the owner bound. A transferable result can also be taken without a local loop once ready or when another worker drives the task.
 
 `loop.run()` in default mode returns when stopped or when there are no ready tasks, posts, timers, active handles or in-flight work. A task suspended on a channel alone can outlive that call. To wait for a particular result, await its join. For a service that must accept future submissions while idle, use `Runtime` or drive `RunMode::Wait` with an explicit exit condition.
 
@@ -110,25 +113,25 @@ Use `xpp::WorkPool(threads, queue_capacity)` to give a group of synchronous call
 
 int main() {
     xpp::WorkPool pool(2, 8);
-    auto job = pool.submit([] {
+    auto median = pool.submit([] {
         const int input[] = {8, 3, 5};
         xpp::Vec<int> samples;
         samples.extend_from_slice(input);
         std::sort(samples.begin(), samples.end());
         return samples[samples.len() / 2];
-    });
-    int median = job.await();
-    XPP_ASSERT(median == 5, "unexpected median");
+    }).into_result().await();
+    if (median.is_err()) return 1;
+    XPP_ASSERT(median.unwrap() == 5, "unexpected median");
 }
 ```
 
-`pool.submit(fn)` is thread-safe and needs no current loop. It submits immediately and returns a `Promise<T>` for the result of `fn()`, including `void`. Exceptions propagate through the promise. When all worker slots and queue entries are occupied, submission returns a promise already rejected with `xpp::WorkPoolFull`.
+`pool.submit(fn)` is thread-safe and needs no current loop. It submits immediately and returns a `Promise<T>` for the result of `fn()`, including `void`. When all worker slots and queue entries are occupied, the promise is already rejected. Use [`.into_result()`](error.md#handle-a-runtime-failure) to handle `AsyncError::WorkPoolFull` in either mode. A direct `.await()` on a rejection is fatal by default. With xpp exceptions enabled, it throws `xpp::WorkPoolFull` for a full queue and rethrows exceptions from user code.
 
-Capture owned inputs that are safe to use and destroy across threads. The compiler rejects known [thread-bound results](#thread-bound-results). Calling `.await()` or `Runtime::block_on` inside `fn` throws `xpp::BlockingAwaitError`. In a task, use `.then()` or `co_await` on the returned promise. The continuation runs on the thread that polls it.
+Capture owned inputs that are safe to use and destroy across threads. The compiler rejects known [thread-bound results](#thread-bound-results). Calling `.await()` or `Runtime::block_on` inside `fn` is fatal by default and throws `xpp::BlockingAwaitError` with xpp exceptions enabled. In a task, use `.then()` or `co_await` on the returned promise. The continuation runs on the thread that polls it.
 
 Dropping the promise while the job is queued releases its captures and queue slot immediately. Once `fn` starts, it can run to completion after the promise is dropped.
 
-`pool.request_stop()` rejects queued jobs with `xpp::TaskCancelled` and new submissions with `xpp::ExecutorClosed`. Running jobs finish normally. Destruction requests stop and joins the workers. If a worker or a stop callback destroys its own pool, cleanup finishes when both the workers and the callbacks have returned.
+After `pool.request_stop()`, `.into_result()` reports `AsyncError::Cancelled` for queued jobs and `AsyncError::ExecutorClosed` for new submissions. Running jobs finish normally. Destruction requests stop and joins the workers. If a worker or a stop callback destroys its own pool, cleanup finishes when both the workers and the callbacks have returned.
 
 ## Choose a submission API
 
@@ -149,9 +152,9 @@ For an existing promise, move it into a local factory argument on the owning loo
 
 ## Thread-bound results
 
-Use `spawn_local` for a result such as `Rc<T>`, `Weak<T>`, `io::AsyncFd` or a thread mutex guard. The runtime stores the value on its owning loop. A pinned consumer on that loop can take it. A consumer on another loop, or a migratable task currently running on that same worker, gets `std::logic_error` and leaves the result available to its owner. The pool form of `block_on` rejects a known thread-bound result before starting the factory.
+Use `spawn_local` for a result such as `Rc<T>`, `Weak<T>`, `io::AsyncFd` or a thread mutex guard. The runtime stores the value on its owning loop. A pinned consumer on that loop can take it. Access from another loop or a migratable task on the same worker is fatal by default. With xpp exceptions enabled, it throws `std::logic_error` and leaves the result available to its owner. The pool form of `block_on` applies the same check to a known thread-bound result before starting the factory.
 
-Dropping an unread handle elsewhere requests disposal on the owner. Loop teardown destroys unread values there. A later join waits for outstanding cleanup and reports `TaskCancelled`. A task that uses local state internally can return a transferable value such as a count.
+Dropping an unread handle elsewhere requests disposal on the owner. Loop teardown destroys unread values there. After teardown, `handle.join().into_result()` waits for outstanding cleanup and reports `AsyncError::Cancelled`. A task that uses local state internally can return a transferable value such as a count.
 
 The C++ headers recognize known local types nested in typed wrappers, including `Option`, `Result` and `xpp::task::JoinSet`. Checking the fields of application-defined records, lambda captures and coroutine locals requires the optional `xpp-check` tool.
 
@@ -194,14 +197,15 @@ For C++20 coroutine lambdas, pass the callable itself to `spawn`. The task then 
 
 An executor root initially registers its wake handle with the runtime. It creates the task tree on demand when it spawns a child, starts a fiber or waits for cancellation. A cancellation requested before that transition also reaches the new tree. The join waits for registered cleanup even when the last acknowledgement comes from another thread.
 
-- `handle.join()` creates a promise. Its first poll acquires the exclusive wait. In C++20, `co_await handle` uses the same wait. A second pending waiter or a wait after consumption raises `std::logic_error`.
-- Dropping a pending wait, including on a timeout or a lost selection, releases the wait. Retain the handle to try again. The value or exception can be consumed once.
+- `handle.join()` creates a promise. Its first poll acquires the exclusive wait. In C++20, `co_await handle` uses the same wait. Polling a second waiter while the first is pending or after the result has been consumed is fatal by default and throws `std::logic_error` with xpp exceptions enabled.
+- Dropping a pending wait, including on a timeout or a lost selection, releases the wait. Retain the handle to try again. The value or rejection can be consumed once.
 - `handle.detach()` releases the handle immediately. Destruction has the same effect. A previously issued wait stays usable. A scoped child still belongs to its group, which waits for it and observes its failures.
-- `is_finished()` reports whether completion has been published. A moved-from or detached handle reports finished and rejects `join()`.
+- `is_finished()` reports whether completion has been published. A moved-from or detached handle reports finished. Calling `join()` on it fails immediately under the same rules as a second wait.
 - `cancel()` signals [cooperative cancellation](structured.md#cancellation). `abort()` requests termination at a poll boundary. Both propagate to descendants. An active poll can finish first. The join waits for the subtree and its registered cleanup.
-- Cancellation before completion gives `xpp::TaskCancelled`. A closed executor reports `xpp::ExecutorClosed` through the join. A factory returning an empty promise reports `std::logic_error` there.
+- `handle.join().into_result()` reports `AsyncError::Cancelled` if the scheduler stops the task before completion and `AsyncError::ExecutorClosed` if the executor refuses admission. With xpp exceptions enabled, a direct `.await()` on the join throws `xpp::TaskCancelled` or `xpp::ExecutorClosed` respectively.
+- Returning an empty promise from a factory is fatal by default when the task polls it. With xpp exceptions enabled, the join propagates `std::logic_error`.
 
-A fiber started within a task stays on its original loop. On abort the runtime unwinds that fiber before releasing the task factory. Locals in the factory can still go out of scope when it returns. Move any data needed later into the fiber. A running `xpp::work` function can outlive its result promise and needs independent ownership.
+A fiber started within a task stays on its original loop. On abort the runtime resumes a parked fiber for [cancellation and cleanup](await.md#suspend-a-fiber) before releasing the task factory. Locals in the factory can still go out of scope when it returns. Move any data needed later into the fiber. A running `xpp::work` function can outlive its result promise and needs independent ownership.
 
 Here a zero-duration [timeout](timers.md#apply-a-timeout) polls the join once. The task is queued on the same loop, so the caller can retry the wait before the task runs.
 
@@ -223,7 +227,7 @@ int main() {
 
 ## Stop and destroy
 
-`EventLoop::stop()` asks a run to return. You can run that loop again. Destruction closes the executor, cancels unfinished work and unwinds parked fiber stacks on their owner thread. Retained executors and wakers can outlive the loop. During teardown, trying to acquire the current executor or start new loop-bound work with `spawn()` or `after()` throws `ExecutorClosed` at the call site. A previously retained executor reports that error through its join. Check `is_closed()` for a snapshot and handle the result of submission if shutdown can race with it.
+`EventLoop::stop()` asks a run to return. You can run that loop again. Destruction closes the executor, cancels unfinished work and resumes parked fibers on their owner thread. Retained executors and wakers can outlive the loop. During teardown, trying to acquire the current executor or start new loop-bound work with `spawn()` or `after()` on the closing loop fails at the call site. This is fatal by default and throws `ExecutorClosed` with xpp exceptions enabled. A retained executor can still receive a submission. `is_closed()` gives a snapshot. Use `executor.spawn(fn).join().into_result()` to handle `AsyncError::ExecutorClosed` if shutdown wins the race.
 
 `request_stop()` closes admission through every executor and requests immediate termination of accepted tasks. `shutdown()` also joins the pool when called externally. A worker requests stop and returns so it can complete its current poll. With a caller-driven runtime the owner drives shutdown. The destructor requests immediate shutdown.
 
@@ -233,4 +237,4 @@ A task can close a socket registered on a separate event loop. The task's join a
 
 ## Waiting inside tasks
 
-Return a promise or a `.then()` chain from an ordinary task. In a C++20 coroutine, suspend with `co_await`. For sequential waits on a separate stack, return `xpp::fiber(fn)`. Calling `.await()` directly inside a task raises `xpp::BlockingAwaitError` before polling, including for a ready result. The task's join propagates an uncaught error. See [Waiting for a promise](await.md) and [Scheduler internals](internals.md).
+Return a promise or a `.then()` chain from an ordinary task. In a C++20 coroutine, suspend with `co_await`. For sequential waits on a separate stack, return `xpp::fiber(fn)`. Calling `.await()` directly inside a task fails before polling, even for a ready result. This is fatal by default. With xpp exceptions enabled, the task's join propagates an uncaught `xpp::BlockingAwaitError`. See [Waiting for a promise](await.md) and [Scheduler internals](internals.md).

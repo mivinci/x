@@ -6,8 +6,9 @@
 writes into a ring buffer and the `SimplexReader` reads the bytes in order.
 Use [duplex](duplex.md) when both ends need to send data.
 
-`size` is the maximum number of buffered bytes. `simplex(0)` throws
-`std::invalid_argument`. A successful read or write returns `Ok(n)`, where
+`size` is the maximum number of buffered bytes. `simplex(0)` is fatal by
+default and throws `std::invalid_argument` with xpp exceptions enabled.
+A successful read or write returns `Ok(n)`, where
 `n` is the number of bytes transferred. Check the [I/O result](error.md)
 before using the count. A write can succeed with a short count even when the
 pipe starts empty.
@@ -61,7 +62,8 @@ on an empty open pipe. A nonempty write waits on a full open pipe.
 The ring has one slot for a pending read and one for a pending write. A wake
 schedules another poll. The operation keeps its slot until it completes or is
 dropped, including the time between the wake and the next poll. Polling a
-second transfer that needs the same slot throws `std::logic_error`.
+second transfer that needs the same slot is a
+[contract violation](error.md#runtime-failures-and-contract-violations).
 
 Call `writer.close()` explicitly. Dropping the writer alone can leave the
 reader waiting indefinitely. Closing the pipe wakes both slots and is safe

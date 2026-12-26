@@ -116,17 +116,18 @@ a valid timer in the heap and removes it.
 
 ## Notes
 
-### Callback exceptions
+### Callback errors
 
-A throwing callback stops its current repeating registration. A new
+Handle errors in the callback. A timer callback runs on the dispatch stack.
+Calling `.await()` there is fatal by default, even for a ready value. Schedule
+a task or resolve a waiting promise from the callback.
+
+With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode),
+an invalid wait throws `BlockingAwaitError`. A throwing callback stops its current repeating registration. A new
 registration started inside the callback keeps its own lifetime. The C++
 wrapper saves the first exception for `EventLoop::run()` or the synchronous
 `.await()` driving the loop to rethrow after batch cleanup. A runtime
 worker or a top-level raw C run logs the exception and can continue.
-
-A timer callback runs on the dispatch stack. Calling `.await()` there
-throws `BlockingAwaitError` even for a ready value. Schedule a task or
-resolve a waiting promise from the callback.
 
 ### No deadline preservation on resume
 

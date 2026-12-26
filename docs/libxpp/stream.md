@@ -109,11 +109,11 @@ Dropping the final handle and request releases the source.
 
 Drive the cursor and its requests serially on the consumer thread. Use a
 channel for cross-thread producers. Drive and release TCP sources on their
-owner thread. If blocking [`.await()`](promise/await.md) raises
-`BlockingAwaitError`, retry the same promise on the required loop. Loop
-shutdown cancels pending TCP work with `TaskCancelled`. An exception from
-the source or a transformation propagates through the promise and ends the
-pipeline.
+owner thread. To handle loop shutdown, use `s.next().into_result()` and
+check for `AsyncError::Cancelled`. A failed source ends the pipeline.
+Blocking [`.await()`](promise/await.md) on the wrong loop is fatal by default.
+With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode),
+you can catch `BlockingAwaitError` and retry the named promise on the required loop.
 
 ## Transform and combine
 

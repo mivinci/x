@@ -11,7 +11,7 @@ Include `<xpp/io/utils.h>`. Readers provide `read(void*, size_t)` and writers pr
 
 Both return `xpp::Promise<xpp::io::Result<void>>`. I/O starts on the first poll. Keep the endpoint and the buffer alive and unmoved until the promise completes or is dropped. Each operation holds at most one pending read or write. After 64 consecutive ready transfers, it yields before starting another.
 
-A zero length succeeds immediately, even with a null buffer. A nonzero length with a null buffer produces `InvalidInput`. A failed read or write propagates its `io::Error`. A zero write produces `WriteZero`. EOF produces `EndOfStream` before the first byte or `UnexpectedEof` after a partial read. An endpoint that reports more bytes than requested violates the API and raises `std::logic_error`. See [I/O errors](error.md).
+A zero length succeeds immediately, even with a null buffer. A nonzero length with a null buffer produces `InvalidInput`. A failed read or write propagates its `io::Error`. A zero write produces `WriteZero`. EOF produces `EndOfStream` before the first byte or `UnexpectedEof` after a partial read. Reporting more bytes than requested is a [contract violation](error.md#runtime-failures-and-contract-violations).
 
 Cancellation drops the pending child. Bytes already read into the destination or delivered to the writer stay transferred. Retrying the whole operation can skip or duplicate data. A framed protocol can close the connection when a transfer times out.
 
@@ -140,4 +140,4 @@ The callback sees 4, 8 and 11. On a later error or cancellation the last count s
 
 ## Custom endpoints
 
-Legacy readers and writers returning `Promise<ssize_t>` also work with these utilities. A negative count becomes `ErrorKind::Other` because the original thread's `errno` is unavailable to the continuation. Return `io::Result<size_t>` from new endpoints to preserve error details. A custom reader or writer that returns an excessive byte count raises `std::logic_error`.
+Legacy readers and writers returning `Promise<ssize_t>` also work with these utilities. A negative count becomes `ErrorKind::Other` because the original thread's `errno` is unavailable to the continuation. Return `io::Result<size_t>` from new endpoints to preserve error details. An excessive byte count is fatal by default and throws `std::logic_error` with xpp exceptions enabled.

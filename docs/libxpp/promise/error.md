@@ -2,7 +2,15 @@
 
 [← Promise](./)
 
-A promise can deliver a value or propagate an exception. Use `Promise<Result<T, E>>` when the caller should handle an expected domain error as part of the return type. A rejected promise raises its exception at `.await()` or at the `co_await` expression. A continuation that throws skips later success callbacks.
+When an API returns a [`Result<T, E>`](../result.md) or [`Option<T>`](../option.md), check it for a domain error or an absent value. A promise delivers either type as an ordinary value. Use [`.into_result()`](#handle-a-runtime-failure) to handle runtime failures such as cancellation.
+
+## Choose an exception mode
+
+The xpp headers default to `XPP_HAS_EXCEPTIONS=0`, even when the compiler enables exceptions. Your application can still use exceptions in its own code. In this mode, catch any exceptions inside callbacks before they reach xpp. On GCC and Clang, the bundled examples use `-fno-exceptions` by default.
+
+To propagate exceptions through xpp, configure CMake with `-DXPP_ENABLE_EXCEPTIONS=ON` or compile directly with `-DXPP_ENABLE_EXCEPTIONS=1`. This requires compiler exception support and sets `XPP_HAS_EXCEPTIONS` to `1` in `<xpp/compiler.h>`. Use the same xpp mode in every translation unit.
+
+Calling `.await()` directly on a rejected promise is fatal by default. Use [`xpp::set_throw_handler`](../panic.md#fatal-error-handler) to customize fatal error reporting. With xpp exceptions enabled, `.await()` and `co_await` rethrow the stored exception.
 
 ## Handle a result in a chain
 
@@ -33,7 +41,34 @@ int main() {
 
 Use [`.and_then()`](then.md) when the next fallible step depends on a success. The callback may return a result or a promise of a result with the same error type. Use `.map_ok()` to transform a success or `.map_err()` to convert an error into a different domain. All three propagate a rejected promise without invoking the callback.
 
+## Handle a runtime failure
+
+`Promise<T>::into_result() &&` consumes the promise and returns `Promise<Result<T, AsyncError>>` in either mode. Call it on a temporary or move a named promise. For `Promise<void>`, the result is `Result<void, AsyncError>`. A borrowed `Promise<T &>` yields `Result<T *, AsyncError>`. The original owner must keep the referenced value alive.
+
+A producer can call `PromiseResolver<T>::reject(AsyncError)`. This caller treats cancellation as normal completion.
+
+```cpp
+#include <utility>
+
+#include <xpp/promise.h>
+
+int main() {
+    auto pending = xpp::async<void>();
+    pending.second.reject(xpp::AsyncError::Cancelled);
+
+    auto result = std::move(pending.first).into_result().await();
+    if (result.is_ok()) return 0;
+    return result.unwrap_err() == xpp::AsyncError::Cancelled ? 0 : 1;
+}
+```
+
+`.into_result()` converts only the runtime failures represented by `xpp::AsyncError` — `Cancelled`, `ExecutorClosed`, `WorkPoolFull`, `OutOfMemory` and `SubmissionFailed`. Some allocation failures are fatal. With xpp exceptions enabled, ordinary exceptions from user code still propagate.
+
+For `Promise<Result<T, E>>`, the outer result reports runtime failure and the inner result carries the domain outcome. In the [lookup example](#handle-a-result-in-a-chain), `lookup(8).into_result().await()` yields `Ok(Err(LookupError::Missing))`.
+
 ## Handle task exceptions
+
+The task and coroutine examples below require `XPP_HAS_EXCEPTIONS=1`. A continuation that throws skips later success callbacks.
 
 ```cpp
 #include <stdexcept>
@@ -125,4 +160,4 @@ int main() {
 }
 ```
 
-[File](../fs.md) and [network](../net/) operations use [`io::Result<T>`](../io/error.md). For example, a missing file is an `Err` value. A pending filesystem request cancelled by loop teardown raises `TaskCancelled`. A [cancellation token](../channels/cancellation_token.md) lets an application signal other operations explicitly.
+[File](../fs.md) and [network](../net/) operations use [`io::Result<T>`](../io/error.md). A missing file is an `Err` in the I/O result. If loop teardown cancels a pending filesystem request, `.into_result()` reports `AsyncError::Cancelled` in the outer result. A [cancellation token](../channels/cancellation_token.md) lets an application signal other operations explicitly.

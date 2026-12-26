@@ -74,6 +74,11 @@ algorithms, type traits and types required by an external signature.
   `XPP_IF_SOME` or `XPP_IF_OK` to bind a value in a C++11 conditional. Inspect
   errors before unwrapping. Reserve `XPP_ASSERT` for invariants that must hold in
   release builds and `XPP_DEBUG_ASSERT` for debug diagnostics.
+- Keep xpp usable with `-fno-exceptions`. Return domain errors in `Result` and
+  propagate runtime failures through the poll context. Call `.into_result()`
+  at the boundary that can handle cancellation or submission failure. Reserve
+  the fatal handler for violated contracts and unchecked failures. Guard code
+  that needs C++ exception handling with `XPP_HAS_EXCEPTIONS`.
 
 ## Async work and teardown
 
@@ -136,6 +141,10 @@ ctest --test-dir build -R '^(task_work_pool_test|xpp_module_headers)$' --no-test
   and library, including the sanitizer configuration, when diagnosing failures.
 - Run ASan for lifetime changes and TSan separately for concurrency changes.
   Both test scripts accept `-B`, `-t`, `-j` and either `--asan` or `--tsan`.
+- `XPP_ENABLE_EXCEPTIONS` defaults off. Set it consistently across translation
+  units. The `xpp_no_exceptions_test` target exercises the default policy even
+  in an exception-enabled build. Run its two CTest cases with
+  `ctest --test-dir build -R '^xpp_no_exceptions_' --output-on-failure`.
 
 ```sh
 zsh scripts/test-mac.sh -B build-asan -t openssl -j 4 --asan

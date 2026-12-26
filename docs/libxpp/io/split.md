@@ -77,7 +77,7 @@ The halves forward operations directly. The stream determines how many
 operations can be pending at once, when they wake and how they report EOF or
 errors. A split `DuplexStream` still allows one pending read and one pending
 write on that endpoint. Polling a second operation that needs an occupied
-slot throws `std::logic_error`.
+slot is a [contract violation](error.md#runtime-failures-and-contract-violations).
 
 `WriteHalf` exposes `write()` and `flush()` only. Dropping the write half
 releases its reference. The read half still owns the stream. In particular,
@@ -138,7 +138,7 @@ int main() {
 
 Use [`.await()`](../promise/await.md) at a synchronous entry point or in
 an independent `xpp::fiber`. In an ordinary task or continuation, return or
-chain the promise. A blocking wait there throws `xpp::BlockingAwaitError`.
+chain the promise.
 
 ## API Reference
 

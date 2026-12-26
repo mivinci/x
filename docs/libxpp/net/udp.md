@@ -36,7 +36,7 @@ A zero-byte datagram succeeds with `Ok(0)` for `recv` and `peek`. The address va
 
 A null buffer with nonzero length returns `InvalidInput`. Each valid transfer tries the syscall immediately, including a zero-length send. `EINTR` triggers an immediate retry. `EAGAIN` or `EWOULDBLOCK` arms the corresponding direction on the owner loop. The worker polling the task retries after notification. Keep `buf` valid until completion or until you drop the promise.
 
-Read and write each allow one pending waiter or transfer. A duplicate in the same direction rejects with `std::logic_error`. A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending promise frees its slot. A read and a write can run concurrently.
+Read and write each allow one pending waiter or transfer. Polling a duplicate in the same direction is a [contract error](./#results-and-cancellation). A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending promise frees its slot. A read and a write can run concurrently.
 
 `connect()` records a new peer only after `::connect` succeeds. A closed socket returns `xErrno_InvalidState`. A syscall failure returns `xErrno_SysError` and preserves the previously recorded peer. Check the return code before relying on `peer_addr()`.
 
@@ -44,7 +44,9 @@ Once `connect()` succeeds, the kernel selects the peer for sends and filters rec
 
 Moving a socket preserves pending operations. Replacing it closes the old registration. Pending retries check that original registration before touching the descriptor, even if the OS has reused its number.
 
-Explicit `close()` settles pending and future transfers with `Err` carrying `EBADF`. Readiness waits succeed on close. Destroying the owning event loop cancels outstanding operations with `xpp::TaskCancelled`, including transfers between notification and retry.
+Explicit `close()` settles pending and future transfers with `Err` carrying `EBADF`. Readiness waits succeed on close. Destroying the owning event loop cancels outstanding operations, including transfers between notification and retry.
+
+To handle [cancellation](./#results-and-cancellation), use `socket.recv_from(buf, len).into_result().await()`. The outer result reports `Err(xpp::AsyncError::Cancelled)` on cancellation. The inner `io::Result` carries the byte count and sender or an I/O error. Calling `.await()` directly on a cancelled promise is fatal by default and throws `xpp::TaskCancelled` with xpp exceptions enabled.
 
 ## Complete C++11 example
 
@@ -145,4 +147,4 @@ xpp::Promise<xpp::io::Result<size_t>> echo_one(xpp::net::UdpSocket &socket) {
 ## Implementation notes
 
 - `bind()` creates a nonblocking `SOCK_DGRAM` socket for the IPv4 or IPv6 address, sets close-on-exec and registers it on the current loop.
-- `bind("host:port")` tries `SocketAddr::parse()` first. For a hostname, `lookup_host_port()` applies the requested port to every candidate. Binding uses the first candidate and propagates resolver errors.
+- `bind(const char *)` takes a NUL-terminated `host:port` and tries [`SocketAddr::parse()`](./#address-input) first. For a hostname, [`parse_host_port()`](dns.md#hostnames-and-ports) separates the host and port. The resolver copies the hostname during submission. Binding uses the first candidate with the requested port and propagates resolver errors.

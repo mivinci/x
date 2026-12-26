@@ -64,7 +64,7 @@ struct Layout {
 
 ### AllocError
 
-`AllocError` is an empty struct. `allocate` returns `Result<Span<uint8_t>, AllocError>` — callers must handle the error path. (Smart pointers panic on allocation failure, matching the existing `::operator new` behavior that throws `std::bad_alloc`.)
+`AllocError` is an empty struct. Check the `Result<Span<uint8_t>, AllocError>` from `allocate` before using the storage. Infallible smart pointer constructors treat allocation failure as fatal.
 
 ### Span<uint8_t>
 

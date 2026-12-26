@@ -134,8 +134,8 @@ xpp::Promise<xpp::p2p::Result<void>> echo(xpp::p2p::DataChannel channel) {
 }
 ```
 
-- Create, use and release peers on the owning event loop thread. Synchronous negotiation on a different loop returns `InvalidState`. Loop teardown cancels retained async operations with `xpp::TaskCancelled`.
-- Copies of a peer or channel share state. Operations and streams keep their endpoint alive. Each candidate, incoming-channel or message queue permits one live reader. A second reader throws `std::logic_error`. Dropping a pending `next()` unregisters its waiter and preserves unread items.
+- Create, use and release peers on the owning event loop thread. Synchronous negotiation on a different loop returns `InvalidState`. Loop teardown cancels retained async operations. [`.into_result()`](promise/error.md#handle-a-runtime-failure) reports `xpp::AsyncError::Cancelled` in the outer result.
+- Copies of a peer or channel share state. Operations and streams keep their endpoint alive. Each candidate, incoming-channel or message queue permits one live reader. Creating a second reader is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](promise/error.md#choose-an-exception-mode). Dropping a pending `next()` unregisters its waiter and preserves unread items.
 - Sending starts on the first poll. A successful send means SCTP has accepted the entire message locally. A pending send retains its payload until capacity returns. A second sender on the same channel gets `Busy`. Dropping a pending send frees the writer slot. Dropping a pending channel open closes any stream it already requested.
 - `DataChannel::close()` stops new sends. Keep the peer connection alive and read the channel until EOF to drain in-flight messages. `PeerConnection::close()` tears down the whole association. If the remote peer tears down the association before the channel close handshake finishes, the reader can receive `Transport`. Receive errors follow queued messages once, then the stream ends.
 

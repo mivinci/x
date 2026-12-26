@@ -188,7 +188,8 @@ auto v = co_await rx.recv();
 | `send(value)` | `Result<Void, TrySendError<T>>` | Consume the permit and enqueue immediately. A closed channel or a spent or moved-from permit returns `TrySendError<T>::Closed` with the unsent value. |
 
 Pass `std::move(value)` for a move-only message. A permit covers capacity,
-so its send can never report `Full`. If moving into the ring throws, the
+so its send can never report `Full`. Use nonthrowing moves in the default build.
+With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), if moving into the ring throws, the
 exception propagates and the permit is spent. The ring frees the slot
 immediately if it can rewind the write. If a later write already owns the
 next position, the receiver frees the failed slot as it skips over it.
@@ -257,8 +258,8 @@ next position, the receiver frees the failed slot as it skips over it.
 - Both channel types allow one active receive. Creating a `recv()` promise
   is lazy. Its first poll takes the receive slot until completion or
   cancellation. Polling a second receive or calling `try_recv()` while the
-  slot is occupied throws `std::logic_error`. The first receive keeps its
-  place even if a sender has already woken it.
+  slot is occupied is fatal by default. With xpp exceptions enabled, it throws
+  `std::logic_error` and the first receive keeps its place even if a sender has already woken it.
 
 ## C++11 compatibility
 

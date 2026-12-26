@@ -7,8 +7,9 @@ objects. Each is both an `AsyncReader` and an `AsyncWriter`. A write to one
 stream supplies the other stream's next read. Use the pair to test a protocol
 in memory without opening sockets.
 
-Each direction has its own `size`-byte ring buffer. `duplex(0)` throws
-`std::invalid_argument`. For a one-way pipe, see [simplex](simplex.md).
+Each direction has its own `size`-byte ring buffer. `duplex(0)` is fatal by
+default and throws `std::invalid_argument` with xpp exceptions enabled.
+For a one-way pipe, see [simplex](simplex.md).
 
 ```text
 client.write() ──▶ server's receive buffer ──▶ server.read()
@@ -61,8 +62,9 @@ the available bytes. A write accepts at most the free space. Use
 
 Each ring has a slot for one pending read and one pending write. A wake
 schedules a new poll. The slot stays occupied until the operation completes
-or is dropped. Polling another transfer that needs the same slot throws
-`std::logic_error`. The two rings can make progress independently.
+or is dropped. Polling another transfer that needs the same slot is a
+[contract violation](error.md#runtime-failures-and-contract-violations).
+The two rings can make progress independently.
 
 ### Close and errors
 

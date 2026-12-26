@@ -11,10 +11,9 @@ bytes the wrapper accepted. Those bytes may still be in memory.
 **Await `flush()` and check its `io::Result<void>` before closing or dropping
 the writer.** Destruction discards any bytes left in the buffer.
 
-Use `.await()` at a synchronous entry point or in an independent `xpp::fiber`.
+Use [`.await()`](../promise/await.md) at a synchronous entry point or in an independent `xpp::fiber`.
 Return or chain the promise in an ordinary `spawn` task or `.then()` callback.
-Use `co_await` in a C++20 coroutine. Calling `.await()` in those tasks,
-callbacks or coroutines throws `xpp::BlockingAwaitError`.
+Use `co_await` in a C++20 coroutine.
 
 ## Example — `.await()`
 
@@ -107,22 +106,26 @@ A flush retries short writes. A zero count with data still pending gives
 A legacy writer's negative signed count maps to `ErrorKind::Other`. A direct
 write forwards the inner count, including a possible `Ok(0)`.
 
-**Retry only the unwritten suffix.** If a flush fails or is cancelled after
-sending `ab` from `abcdef`, the same writer keeps `cdef`. Once the inner
+**Retry only the unwritten suffix.** If a flush fails after the inner writer
+reports writing `ab` from `abcdef`, the same writer keeps `cdef`. Once the inner
 writer can make progress, call `flush()` again. Repeating the original write
 would duplicate data. If an automatic flush fails, the new input is still
 unaccepted. Retry that input after the older bytes have drained. After a
 short direct write, the caller owns the unsent suffix.
+
+After cancellation, retry `flush()` only if a cancelled inner write makes
+no progress. `BufWriter` advances its offset only on a reported success.
+A write already submitted to [TLS](../net/tls.md) can finish after the flush
+is dropped, so retrying can send the same bytes twice.
 
 Pending `write()` and `flush()` promises retain the writer and buffer across
 moves or destruction of the wrapper. Keep the borrowed source readable and
 unchanged until completion or until you drop the promise. Helpers such as
 `write_all` also borrow the wrapper, which must stay alive and unmoved.
 
-Polling a second nonempty write or flush while one is pending throws
-`std::logic_error`. The same exception signals an inner count larger than
-the requested length. Completion, cancellation or dropping the pending
-promise releases the slot.
+Polling a second nonempty write or flush while one is pending or reporting
+more bytes than requested is a [contract violation](error.md#runtime-failures-and-contract-violations).
+Completion, cancellation or dropping the pending promise releases the slot.
 
 ## API Reference
 
@@ -221,8 +224,8 @@ xpp::Promise<Status> upload_async(xpp::io::BufWriter<W> &writer, const char *dat
 ### Retry a cancelled flush
 
 A two-byte [pipe](simplex.md) accepts `ab` and then fills up. `timeout(0, ...)`
-polls once and drops the pending flush. After the reader frees space, the
-next flush writes just `cd`.
+polls once and drops the pending flush. The cancelled pipe write transfers
+no bytes. After the reader frees space, the next flush writes just `cd`.
 
 ```cpp
 #include <xpp/io/simplex.h>
@@ -258,8 +261,9 @@ Status retry_flush() {
 Closing the inner [TCP stream](../net/tcp.md) leaves the wrapper's buffer
 intact. A small write can still fit, but a flush requiring TCP I/O or a
 pending TCP write fails with `EBADF`. Shutting down the owning loop can
-cancel pending TCP I/O with `xpp::TaskCancelled`. Check the flush before
-calling `close()` so the caller can handle any error with the writer alive.
+cancel pending TCP I/O. `.into_result()` reports `xpp::AsyncError::Cancelled`.
+Check the flush before calling `close()` so the caller can handle any error
+with the writer alive.
 
 ```cpp
 Status finish(Writer &writer) {

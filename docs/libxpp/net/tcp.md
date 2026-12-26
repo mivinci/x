@@ -12,6 +12,8 @@ All asynchronous TCP methods return `Promise<io::Result<T>>`. Awaiting yields `x
 - `std::move(result).unwrap()` moves a successful stream, listener or accepted pair out of the result. Use `is_ok()` directly for `io::Result<void>`.
 - `unwrap_err()` gives access to `kind()`, `raw_os_error()`, `raw_xerrno()` and `message()`. Calling either unwrap method on the wrong branch aborts the program.
 
+To handle [cancellation](./#results-and-cancellation), use `.into_result()` before awaiting. For example, `listener.accept().into_result().await()` reports `Err(xpp::AsyncError::Cancelled)` if the listener is destroyed while the accept is pending. A socket error stays in the inner `io::Result`. Calling `.await()` directly on a cancelled promise is fatal by default and throws `xpp::TaskCancelled` with xpp exceptions enabled.
+
 ## TcpStream
 
 `TcpStream` owns an `xTcpConn` and adopts the connection's existing socket registration.
@@ -40,9 +42,9 @@ All asynchronous TCP methods return `Promise<io::Result<T>>`. Awaiting yields `x
 
 A syscall failure carries its original code in `unwrap_err().raw_os_error()`. Use that saved code after awaiting. The synchronous `try_read` and `try_write` methods return POSIX counts. Check `errno` immediately when they return `-1`. A closed stream sets `errno` to `EBADF`.
 
-Explicit close settles pending and future transfers with `EBADF` and readiness waits with `Ok`. A completed transfer keeps its result. Destroying the owning loop rejects pending operations with `xpp::TaskCancelled`, including a transfer awaiting its retry after notification.
+Explicit close settles pending and future transfers with `EBADF` and readiness waits with `Ok`. A completed transfer keeps its result. Destroying the owning loop cancels pending operations, including a transfer awaiting its retry after notification.
 
-Each direction permits one pending wait or transfer. A second pending operation in that direction rejects with `std::logic_error`. A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending operation releases its slot. A read and a write can run concurrently.
+Each direction permits one pending wait or transfer. Polling a second operation in that direction is a [contract error](./#results-and-cancellation). A synchronous `try_*` call on a busy direction reports `EBUSY`. Dropping a pending operation releases its slot. A read and a write can run concurrently.
 
 Passing a `TlsContext` enables encryption and decryption through the libx transport. A TLS `peek()` returns `Err` with `raw_os_error() == EOPNOTSUPP`. The owner loop follows the TLS backend's readiness request. A read may need a writable socket and a write may need a readable one. Asynchronous operations can run from other workers. Synchronous `try_read()` and `try_write()` on a TLS connection report `EOPNOTSUPP` away from the owner loop.
 
@@ -50,7 +52,9 @@ TLS keeps up to 16 KiB per direction in connection-owned buffers. After a cancel
 
 ### Connection and lifetime
 
-`TcpStream::connect()` passes the original hostname or the IP from a `SocketAddr` to `xTcpConnectManaged()`. The C connector handles resolution, tries candidate addresses and keeps the original host for TLS verification. Synchronous validation and submission failures resolve the `Promise<io::Result<TcpStream>>` with `Err`. Loop shutdown rejects an outstanding connect with `TaskCancelled`. Dropping the promise releases its consumer. The connector retains its resolver through completion, shutdown or the default 10-second timeout.
+Pass a [`SocketAddr`](./#address-input) or a NUL-terminated `host:port` to `TcpStream::connect()`. For text input, `connect()` first tries a numeric address, then [`parse_host_port()`](dns.md#hostnames-and-ports). The C connector `xTcpConnectManaged()` copies the host during submission, resolves it, tries candidate addresses and keeps the original host for TLS verification.
+
+Synchronous validation and submission failures resolve the `Promise<io::Result<TcpStream>>` with `Err`. Loop shutdown cancels an outstanding connect. Dropping the promise releases its consumer. The connector retains its resolver through completion, shutdown or the default 10-second timeout.
 
 `TcpStream` is move-only. The shared registration follows the move, a moved-from stream is closed (`is_open() == false`, `fd() == -1`), and a pending peek/read remains associated with the original socket. Closing the stream schedules deregistration on its owner loop. See [ownership and migration](./#ownership-and-migration) for when the descriptor is released.
 
@@ -89,20 +93,20 @@ The optional `TlsContext` is borrowed for the call to `connect()`. The connector
 | `is_open()` | `bool` | Whether this wrapper still owns a live listener. |
 | `std::move(listener).into_raw()` | `xTcpListener` | Transfer a paused listener to libx on its owning loop. Returns null on failure. |
 
-Release a listener by assignment (`listener = TcpListener()`) or let it go out of scope. Destruction or closing the owning loop cancels a pending accept with `xpp::TaskCancelled`. An accept issued on a different event loop than the listener's owner rejects with `std::logic_error`.
+Release a listener by assignment (`listener = TcpListener()`) or let it go out of scope. Destroying the listener or its owning loop cancels a pending accept.
 
 ### One pending accept and moves
 
 Binding creates a listening socket with acceptance paused. The kernel queues incoming connections up to the listen backlog. Calling `accept()` arms the listener immediately. The first accepted connection completes that promise with the stream and its peer address, then acceptance pauses again. Dropping a pending accept on its owning thread also pauses acceptance. A later call can take the next queued connection.
 
-One accept may be pending at a time. A second call rejects with `std::logic_error`. Moving a listener preserves the pending operation. Keep the new owner alive until completion or cancellation. The moved-from listener reports `is_open() == false`.
+Call `accept()` on the owning loop with at most one accept pending. A duplicate accept or a call on another loop returns a promise that reports a [contract error](./#results-and-cancellation) when polled. Moving a listener preserves the pending operation. Keep the new owner alive until completion or cancellation. The moved-from listener reports `is_open() == false`.
 
 ### Incoming connections
 
 `xpp::net::incoming(std::move(listener))` in `<xpp/net/tcp.h>` produces a
 [Stream](../stream.md) of `io::Result<std::pair<TcpStream, SocketAddr>>`.
 Move the listener on its owner loop after finishing any direct `accept()`.
-An active accept or the wrong loop raises `std::logic_error` before transfer.
+An active accept or the wrong loop triggers a contract error before transfer.
 
 The first poll of a pull arms acceptance. Cancelling the wait pauses an armed
 listener. If the callback already accepted a peer, the stream keeps that
@@ -132,8 +136,8 @@ the first missing byte. Each successful frame owns its payload.
 | Payload buffer allocation fails | `Err(OutOfMemory)` |
 
 A framing or transport error closes the connection and is delivered once.
-Later pulls see EOF. Closing the owner loop cancels pending TCP operations
-with `TaskCancelled`. See [pulling a frame](../stream.md#errors-and-end-of-stream).
+Later pulls see EOF. Closing the owner loop cancels pending TCP operations.
+See [pulling a frame](../stream.md#errors-and-end-of-stream).
 
 ### Handing a listener to HTTP
 

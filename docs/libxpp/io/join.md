@@ -70,8 +70,7 @@ readable and unchanged for the duration of the operation.
 
 Use [`.await()`](../promise/await.md) at a synchronous entry point or in an
 independent `xpp::fiber`. Ordinary tasks and continuations can return the
-promise or chain another operation. A blocking wait there throws
-`xpp::BlockingAwaitError`.
+promise or chain another operation.
 
 ## Read from a pipe and write to a sink — `co_await` (C++20)
 

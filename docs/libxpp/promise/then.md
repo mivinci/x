@@ -27,13 +27,15 @@ int main() {
 }
 ```
 
-Use `.discard()` when only completion and exceptions matter. It consumes the source and returns a `Promise<void>`, including when the source already has type `Promise<void>`.
+`.discard()` consumes the source and returns a `Promise<void>`, including when the source already has type `Promise<void>`. It discards any value, including a domain `Err`, and propagates a rejection.
 
 ## Return another promise
 
 A callback returning `Promise<U>` produces a chain of type `Promise<U>`. The chain polls the inner promise until it completes. This lets the owner loop run other work while the inner operation is pending.
 
 ```cpp
+#include <utility>
+
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 
@@ -43,12 +45,15 @@ int main() {
     xpp::Promise<int> answer = xpp::resolve(21).then([](int x) {
         return xpp::after(1).then([x] { return 2 * x; });
     });
-    int value = answer.await();
-    XPP_ASSERT(value == 42, "expected the inner promise to double the input");
+    auto result = std::move(answer).into_result().await();
+    if (result.is_err()) return 1;
+    XPP_ASSERT(result.unwrap() == 42, "expected the inner promise to double the input");
 }
 ```
 
-A synchronous `.await()` inside the callback throws `xpp::BlockingAwaitError` before polling. See [Waiting for a promise](await.md).
+A rejection skips `.then()` callbacks until [`.into_result()`](error.md#handle-a-runtime-failure) turns a runtime failure into `Err`. Here it covers the whole chain, including timer registration.
+
+A synchronous [`.await()` inside the callback](await.md#return-a-promise-from-an-asynchronous-task) fails before polling. It is fatal by default and throws `xpp::BlockingAwaitError` with [xpp exceptions enabled](error.md#choose-an-exception-mode).
 
 ## Derive two values from one input
 
@@ -69,7 +74,7 @@ int main() {
 }
 ```
 
-Calling `.then()` on an empty promise throws `std::logic_error` immediately. Returning an empty promise from a callback raises `std::logic_error` when the chain reaches that callback.
+Calling `.then()` on an empty promise fails immediately. Returning an empty promise fails when the chain reaches that callback. Both are fatal by default and throw `std::logic_error` with xpp exceptions enabled.
 
 ## Handle a domain error
 
@@ -164,7 +169,9 @@ int main() {
 
 As with `then`, the chain stores the callback and invokes it as an lvalue. Pass a move-only callback with `std::move` or as a temporary. The callback stays alive while the child is pending. Dropping the chain releases the child before the callback.
 
-An empty source throws `std::logic_error` immediately. An empty child returned by `and_then` throws when the chain reaches that callback. Exceptions such as `xpp::TaskCancelled` reach the consumer directly and skip later callbacks, including `map_err`. See [Error handling](error.md).
+The same empty-promise checks apply to these methods. A runtime rejection skips all three callbacks, including `map_err`. Applying `.into_result()` to `Promise<Result<T, E>>` keeps a domain error inside `Ok(Err(e))` and reports a runtime failure as `Err(AsyncError)`.
+
+By default, handle any exceptions from user code inside the callback. With xpp exceptions enabled, ordinary callback exceptions propagate to the consumer. See [Error handling](error.md).
 
 ## Allocation
 

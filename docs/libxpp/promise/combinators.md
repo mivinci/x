@@ -105,7 +105,7 @@ int main() {
 }
 ```
 
-Keep borrowed buffers and handles alive for the entire operation. An outstanding wait retains the operation even if its handle is dropped. A second concurrent wait and any wait after the value or exception has been consumed raise `std::logic_error`. Releasing the last owner drops the underlying promise. Effects already committed, such as bytes written, remain visible.
+Keep borrowed buffers and handles alive for the entire operation. An outstanding wait retains the operation even if its handle is dropped. A value or rejection consumes the operation. Polling a second concurrent wait or a wait after consumption is fatal by default and throws `std::logic_error` with [xpp exceptions enabled](error.md#choose-an-exception-mode). Releasing the last owner drops the underlying promise. Effects already committed, such as bytes written, remain visible.
 
 ## `xpp::timeout(ms, operation)`
 
@@ -132,7 +132,7 @@ int main() {
 }
 ```
 
-A move-only function object can own the connection and its buffers. Each step can borrow that state across suspension. Dropping the loop destroys the pending step before the callable. Exceptions propagate through the outer promise. An empty step promise raises `std::logic_error`. For fallible I/O, inspect the [transfer result](../io/utils.md#exact-transfers) before deciding whether to continue.
+A move-only function object can own the connection and its buffers. Each step can borrow that state across suspension. Dropping the loop destroys the pending step before the callable. A rejected step rejects the outer promise. Returning an empty step promise is fatal by default and throws `std::logic_error` with xpp exceptions enabled. For fallible I/O, inspect the [transfer result](../io/utils.md#exact-transfers) before deciding whether to continue.
 
 ## Bounded traversal
 
@@ -143,9 +143,11 @@ A move-only function object can own the connection and its buffers. Each step ca
 | `Promise<void>` | `Promise<void>` completes after every item |
 | `Promise<Result<void, E>>` | `Promise<Result<void, E>>` returns `Ok` on success or the first observed `Err` |
 
-This C++11 example schedules two delays at a time. Each callback updates its own element and reports an expected failure through `Result`.
+This C++11 example schedules two delays at a time. Each callback updates its own element and reports an invalid delay through `Result`. The caller checks the outer result for a runtime failure and the inner result for an invalid delay.
 
 ```cpp
+#include <utility>
+
 #include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
@@ -165,17 +167,18 @@ int main() {
         });
     });
     XPP_ASSERT(delays[0] == 5, "delay changed before the first poll");
-    auto result = batch.await();
-    if (!result) return 1;
+    auto result = std::move(batch).into_result().await();
+    if (result.is_err()) return 1;
+    if (result.unwrap().is_err()) return 2;
     for (int ms : delays) XPP_ASSERT(ms == 0, "expected every delay to finish");
 }
 ```
 
-Keep a named range, its iterators and any borrowed elements valid until completion or cancellation. The batch stores the callable by value and accepts a move-only rvalue. A coroutine callback can borrow that callable across suspension. A positive limit is required even for an empty range. Zero raises `std::invalid_argument` and a callback returning an empty promise raises `std::logic_error`.
+Keep a named range, its iterators and any borrowed elements valid until completion or cancellation. The batch stores the callable by value and accepts a move-only rvalue. A coroutine callback can borrow that callable across suspension. A positive limit is required even for an empty range. Zero and an empty step promise are fatal by default. With xpp exceptions enabled, zero throws `std::invalid_argument` and an empty step promise throws `std::logic_error`.
 
-On `Err`, traversal stops pulling items and releases the other active promises before the downstream continuation runs. Completion order depends on polling. An exception propagates to the consumer. Dropping the batch, including through [`timeout`](timers.md#apply-a-timeout), also drops its children. Already completed writes stay visible and an independently spawned task follows its own [cancellation rules](executor.md#join-detach-and-abort).
+On a domain `Err`, traversal stops pulling items and releases the other active promises before the downstream continuation runs. Completion order depends on polling. A runtime rejection stops the batch. With xpp exceptions enabled, an exception from user code also stops the batch and propagates to the consumer. Dropping the batch, including through [`timeout`](timers.md#apply-a-timeout), also drops its children. Already completed writes stay visible and an independently spawned task follows its own [cancellation rules](executor.md#join-detach-and-abort).
 
-A step that submits [thread-pool work](adapter.md) should move or copy its inputs into the worker. A running worker can outlive cancellation of the batch. When waiting synchronously across loops, any runnable child can free a slot or report an error. If only another loop on this thread can make progress, `.await()` raises `BlockingAwaitError`. Re-enter that loop's `WaitScope` and retry the same batch.
+A step that submits [thread-pool work](adapter.md) should move or copy its inputs into the worker. A running worker can outlive cancellation of the batch. When waiting synchronously across loops, any runnable child can free a slot or report an error. If only another loop on this thread can make progress, [`.await()` fails](await.md#wait-on-the-owning-loop). This is fatal by default. With xpp exceptions enabled, catch `BlockingAwaitError`, re-enter that loop's `WaitScope` and retry the pending promise.
 
 To collect a report for every item, handle each result in the step and return `Promise<void>`. The [HTTP batch example](../#build-the-example-applications) uses this pattern to continue after individual failures.
 
@@ -189,7 +192,9 @@ On an entered loop's main stack, `.await()` drives `X_RUN_WAIT` and checks its n
 
 ## Branch cleanup
 
-`race` and `timeout` destroy losing branches before the next continuation runs. A child exception propagates to the consumer and unwinding releases the remaining branches. `all`, `race` and `timeout` treat a returned `Result<T, E>` as a normal completion, including when `is_err()` is true.
+`race` and `timeout` destroy losing branches before the next continuation runs. `all`, `race` and `timeout` treat a returned `Result<T, E>` as a normal completion, including when `is_err()` is true.
+
+When a child rejects during polling, the combined promise propagates that failure. Apply [`.into_result()`](error.md#handle-a-runtime-failure) to the combined promise to release the remaining branches before handling a runtime failure. Applying it to an input makes a runtime failure on that branch a ready `Err`.
 
 | Node | Destructor behavior |
 | ------ | --------------------- |

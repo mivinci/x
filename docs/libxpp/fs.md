@@ -1,14 +1,14 @@
 # Filesystem
 
-Include `<xpp/fs/file.h>` and link `xfs`. Submit work through `xpp::Runtime::block_on`. It drives a root task on the runtime's event loop. `xpp::EventLoop` with `xpp::WaitScope` remains the lower-level entry for driving a loop directly. Every path-taking operation accepts `xpp::Path`, `xpp::PathBuf`, `xpp::OsStr`, a native `OsChar *` (on Windows, `wchar_t *`) or a narrow C string. The wrapper copies the path during submission, including both names in `rename`, so the caller need not keep a borrowed path alive after the call.
+Include `<xpp/fs/file.h>` and link `xfs`. Submit work through `xpp::Runtime::block_on`. It drives a root task on the runtime's event loop. `xpp::EventLoop` with `xpp::WaitScope` remains the lower-level entry for driving a loop directly.
 
-Native paths use the operating system's filesystem encoding. Unix uses the original path bytes and Windows submits wide native units. A native `Path`, `PathBuf` or `OsStr` containing an interior NUL returns `io::ErrorKind::InvalidInput` before submission. A narrow C `const char *` is consumed only up to its first NUL, so later bytes cannot be checked. On Windows, mixing a wide native path with a narrow C string in `rename` also returns `InvalidInput` before submission. Other Windows name restrictions and filesystem failures come from the OS and propagate as their actual errors.
+Use `xpp::PathBuf` to own a native path and `xpp::Path` to borrow one. Unix preserves the original bytes, including non-UTF-8 names. Windows submits native UTF-16 units. The wrapper copies each path during the call, including both names in `rename`. See [path operations](#path-operations) for accepted arguments and validation.
 
-Every asynchronous filesystem operation returns `xpp::Promise<xpp::io::Result<T>>`. A successful read from an empty file yields `Ok(0)` or an empty collection. A missing file yields `Err` with `ErrorKind::NotFound`. Check the result before using the file or its contents. See [I/O errors](io/error.md) and [result continuations](promise/then.md).
+Every asynchronous filesystem operation returns `xpp::Promise<xpp::io::Result<T>>`. A successful read from an empty file yields `Ok(0)` or an empty collection. Opening a missing file for reading yields `Err` with `ErrorKind::NotFound`. These [I/O errors](io/error.md) are values in both exception modes. For a rejected promise, see [submission and cancellation](#submission-and-cancellation).
 
 ## Read text with C++11
 
-This program prints the number of bytes in a UTF-8 file. It builds a `PathBuf` from the argument and passes `as_path()`. Names containing non-UTF-8 bytes on Unix or full Unicode on Windows work correctly. `runtime.block_on` submits the read task. `and_then` skips the read on an open error. `map_ok` runs only after successful validation. The worker owns a duplicate descriptor, so the local `File` can go out of scope after `read_to_string()` returns.
+This program prints the number of bytes in a UTF-8 file. It builds a `PathBuf` from the native argument and passes `as_path()`. The [result continuations](promise/then.md) skip the read on an open error and count bytes only after successful UTF-8 validation. The worker owns a duplicate descriptor, so the local `File` can go out of scope after `read_to_string()` returns.
 
 ```cpp
 #include <cstdio>
@@ -16,6 +16,7 @@ This program prints the number of bytes in a UTF-8 file. It builds a `PathBuf` f
 #include <xpp/fs/file.h>
 #include <xpp/path.h>
 #include <xpp/runtime.h>
+#include <xpp/string.h>
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t **argv) {
@@ -26,11 +27,14 @@ int main(int argc, char **argv) {
     xpp::PathBuf path(argv[1]);
     xpp::Runtime runtime;
 
-    auto length = runtime.block_on([&path] {
+    auto outcome = runtime.block_on([&path] {
         return xpp::fs::File::open(path.as_path())
             .and_then([](xpp::fs::File file) { return file.read_to_string(); })
-            .map_ok([](xpp::String text) { return text.len(); });
+            .map_ok([](xpp::String text) { return text.len(); })
+            .into_result();
     });
+    if (!outcome) return 3;
+    const auto &length = *outcome;
     if (!length) {
         std::fprintf(stderr, "%s\n", length.unwrap_err().message());
         return 1;
@@ -40,7 +44,7 @@ int main(int argc, char **argv) {
 }
 ```
 
-For arbitrary bytes, use `fs::read(path)` or `file.read_all()`. Invalid UTF-8 produces `InvalidData` only when converting to text.
+The outer result reports a runtime failure such as cancellation. The inner `io::Result<size_t>` reports the byte count or an I/O error. Invalid UTF-8 in the file contents produces `InvalidData`. For arbitrary bytes, use `fs::read(path)` or `file.read_all()`.
 
 ## Copy a file with C++20
 
@@ -95,7 +99,7 @@ A failed copy can leave a partial destination. To guarantee durability before re
 
 The logical cursor starts at zero. `read(buf, len)` and `write(buf, len)` submit a positional operation at the current cursor. Their continuation advances the cursor by the successful count when the result is consumed. If `len` exceeds `max(off_t)` minus the current cursor, `read(buf, len)` and `write(buf, len)` return an `Err` whose `raw_os_error()` is `EOVERFLOW` before submission, leaving the file and cursor unchanged. Finish one cursor operation before starting the next. Two outstanding operations can observe the same offset. Keep the `File` open and unmoved until the continuation completes.
 
-The overloads with an explicit offset allow independent operations. They leave the logical cursor in place. Keep the descriptor open and each borrowed buffer alive until completion or cancellation. A positional write taking a string borrows its storage too. Use the three-argument form `write(data, len, offset)` for a literal at an explicit offset. The two-argument form `write("abc", 3)` writes three bytes at the cursor.
+The overloads with an explicit offset allow independent operations. They leave the logical cursor in place. Keep the descriptor open and each borrowed buffer alive until completion or cancellation. For `write(text, offset)`, pass a named `xpp::String` or an `xpp::Str` slice and keep the backing storage alive and unmodified. The compiler rejects a temporary `String` here. Use `write("abc", 3, offset)` for a literal at an explicit offset. The two-argument form `write("abc", 3)` writes three bytes at the cursor.
 
 ## File API
 
@@ -109,13 +113,15 @@ The result column gives `T` in `Promise<io::Result<T>>`.
 | `read(buf, len)`, `write(buf, len)` | `size_t` | One transfer at the cursor, possibly short |
 | `read(buf, len, offset)`, `write(buf, len, offset)` | `size_t` | One positional transfer |
 | `read(Span<uint8_t>, offset)`, `write(Span<const uint8_t>, offset)` | `size_t` | Borrow the span's storage |
-| `write(string, offset)` | `size_t` | Borrow `xpp::String` or `std::string` |
+| `write(text, offset)` | `size_t` | Borrow a `String` lvalue or a `Str` slice |
 | `read_all()` | `Vec<uint8_t>` | Read from offset zero up to the size reported by `fstat` |
 | `read_to_string()` | `xpp::String` | Read the same bytes and validate UTF-8 |
-| `write_all(buf, len)`, `write_all(string)` | `void` | Copy the input during the call and write it from offset zero, retrying short writes |
+| `write_all(buf, len)`, `write_all(text)` | `void` | Copy bytes, a `String`, a `Str` or a C string during the call and write from offset zero, retrying short writes |
 | `stat()` | `fs::Stat` | Query descriptor metadata |
 | `sync_all()` | `void` | Run `fsync` |
 | `close()` | `void` | Transfer the descriptor immediately and close it once. Repeated close succeeds |
+
+Both `write` and `write_all` use the full byte length of a `String` or `Str`, including embedded NULs. `write_all(const char *)` stops at the first NUL and returns `InvalidInput` for a null pointer.
 
 The bulk methods, `stat()` and `sync_all()` duplicate the descriptor during submission. The original handle can then move or close. These operations leave the cursor in place. `File::write_all` overwrites a prefix and preserves any existing suffix. Use `fs::write` to replace the contents of a path.
 
@@ -123,7 +129,7 @@ The bulk methods, `stat()` and `sync_all()` duplicate the descriptor during subm
 
 ## Path operations
 
-The wrapper copies paths during the call, including both paths for `rename`. A null pointer or a native path with an interior NUL returns `InvalidInput` before submission. A narrow C string has no length. It ends at its first NUL, so a later interior NUL cannot reach validation. A well-formed path that does not name an existing entry returns `NotFound` when the operation needs that entry. The following functions live in `xpp::fs`. Their path arguments accept `Path`, `PathBuf`, `OsStr`, a native `OsChar *` or a narrow C string.
+The `File` factories and the functions below in `xpp::fs` accept `Path`, `PathBuf`, `OsStr`, a native `const OsChar *` or a narrow `const char *`. On Windows, `OsChar` is `wchar_t`. A null pointer or an interior NUL in a length-delimited path returns `io::ErrorKind::InvalidInput` before submission. Pointer arguments end at the first NUL. On Windows, `rename` also returns `InvalidInput` when one path is wide and the other is narrow.
 
 | Operation | T | Behavior |
 | --- | --- | --- |
@@ -140,7 +146,9 @@ The wrapper copies paths during the call, including both paths for `rename`. A n
 
 ## Submission and cancellation
 
-- Open, close, direct reads and writes, and path metadata changes submit [libx filesystem requests](../libx/fs/) during the call. A dropped request retires its borrowed buffers before returning. Cancellation can wait for an active system call. Destroying the loop rejects an undelivered request with `xpp::TaskCancelled`.
+The xpp headers default to `XPP_HAS_EXCEPTIONS=0`, even when the compiler supports exceptions. If loop teardown cancels an undelivered filesystem request, `std::move(pending).into_result().await()` returns an outer `Err(xpp::AsyncError::Cancelled)` in either mode. Directly awaiting that rejected promise is fatal by default. With `XPP_ENABLE_EXCEPTIONS=1`, it throws `xpp::TaskCancelled`. See [promise error handling](promise/error.md#handle-a-runtime-failure).
+
+- Open, close, direct reads and writes, and path metadata changes submit [libx filesystem requests](../libx/fs/) during the call. A dropped request retires its borrowed buffers before returning. Cancellation can wait for an active system call.
 - `fs::read` and `fs::write` submit the open or create step immediately. Polling the chain after a successful open starts the bulk step. Creation or truncation can therefore happen before the first poll.
 - Bulk operations, `File::stat()` and `sync_all()` publish their results from the worker. A retained promise can deliver that result after the loop drains its workers during teardown. Dropping the promise skips a queued callable that has yet to start. Work already running can finish, and bytes already written stay written.
 - `close()` relinquishes ownership immediately. If the request is dropped before the worker takes it, the wrapper still closes the descriptor. Await the result to observe errors.

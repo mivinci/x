@@ -164,18 +164,16 @@ This is a linear scan (O(N)) that beats `std::visit` for small N (2–4 types, w
 
 ### Exception safety
 
-Copy assignment uses copy-and-swap:
+With [xpp exceptions enabled](promise/error.md#choose-an-exception-mode), copy assignment constructs the replacement before releasing the current value.
 
 ```cpp
 Enum& operator=(const Enum &o) {
     if (this != &o) {
-        Enum tmp(o);     // Copy first (may throw)
-        destroy();          // Only then destroy old value
-        m_index = tmp.m_index;
-        move_from(std::move(tmp));  // Move tmp's value in
+        Enum tmp(o);
+        *this = std::move(tmp);
     }
     return *this;
 }
 ```
 
-If `copy_from` throws, `*this` is left unchanged. If it succeeds, the destroy-move sequence is noexcept for moveable types, providing the strong exception-safety guarantee.
+If copying fails, the original alternative survives. If moving from the temporary throws, the destination becomes valueless. Move construction and assignment are `noexcept` when every alternative is nothrow move-constructible.

@@ -103,7 +103,7 @@ int main() {
 }
 ```
 
-The TLS and HTTP builders also accept `Path`. They convert or copy the path during the builder call. A borrowed `Path` only needs to remain valid for that call. `TlsConfig::server`, `with_cert`, `with_key` and `with_ca` throw `std::invalid_argument` when a path cannot be converted for the linked TLS backend. `ClientBuilder::tls` records that failure and `build()` returns `http::Error::Kind::Protocol`. On Windows OpenSSL consumes UTF-8 paths. Windows mbedTLS accepts only paths that strictly round-trip through the process ANSI code page.
+The TLS and HTTP builders convert or copy a borrowed `Path` during the builder call. `ClientBuilder::tls` records conversion failures and `build()` returns `http::Error::Kind::Protocol`. Pass validated paths to `TlsConfig::server`, `with_cert`, `with_key` and `with_ca`. A conversion failure there is fatal by default and throws `std::invalid_argument` with [xpp exceptions enabled](promise/error.md#choose-an-exception-mode). On Windows OpenSSL consumes UTF-8 paths. Windows mbedTLS accepts only paths that strictly round-trip through the process ANSI code page.
 
 ## C boundary rules
 

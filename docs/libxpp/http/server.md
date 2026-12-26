@@ -63,7 +63,7 @@ Pass a third argument of type `xpp::Promise<void>` to choose when to stop. The [
 4. The server initiates a 1001 close on upgraded WebSockets. A pending route that attempts an upgrade during the drain receives HTTP 503. Streaming responses marked with `Response::builder().end_on_shutdown()` finish at shutdown. [SSE channels](sse.md#publishing-to-a-live-response) set this flag automatically. Ordinary response streams can keep the drain pending until their producers close.
 5. The service returns `Ok` after the last HTTP connection closes, buffered writes finish and WebSocket sessions exit. Each WebSocket has its own close deadline. Use [`timeout`](../promise/timers.md) around the service for an overall deadline.
 
-Dropping the service promise directly closes its listener and connections. This also applies before the first poll and when the operation loses a `race`. A shutdown signal that throws propagates the exception and cancels the service. A closed stream wakes its pending handler or response writer for cancellation on the owner loop. While the service is alive, a suspended handler gets a final poll to observe an interrupted upload. Once the service is cancelled, pending handlers release their operations on the next poll.
+Dropping the service promise directly closes its listener and connections. This also applies before the first poll and when the operation loses a `race`. A rejected shutdown signal cancels the service and propagates its failure. A closed stream wakes its pending handler or response writer for cancellation on the owner loop. While the service is alive, a suspended handler gets a final poll to observe an interrupted upload. Once the service is cancelled, pending handlers release their operations on the next poll.
 
 ## Running on a Runtime
 
@@ -139,11 +139,11 @@ int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
 
 The server above accepts clients without client certificates. Clients still verify the server certificate. For mutual TLS configure a client CA and keep verification enabled. Omit `options.tls` for cleartext HTTP. For QUIC over UDP use the [HTTP/3 handle API](#http3).
 
-The explicit executor list can select a subset of workers or a separate pool. Bind and poll the service on the same loop, which can itself be a selected worker. The service invokes the factory copies concurrently. Protect shared mutable captures or exchange messages over a channel.
+The explicit executor list can select a subset of workers or a separate pool. Bind and poll the service on the same loop, which can itself be a selected worker. Each worker gets its own copy of the `xpp::http::Callback<Router()>` factory. These copies can run concurrently. Protect shared mutable captures or exchange messages over a channel.
 
 The listener reserves space in a worker queue before accepting a connection. It rotates among available workers and pauses when every queue is full. The first free slot lets it resume accepting from the kernel backlog. `queue_capacity` defaults to 64 pending sockets per worker and must be positive. Established connections and HTTP/2 streams use separate resources. `idle_timeout_ms` defaults to 60,000 and must fit in an `int`. Zero selects the underlying server default.
 
-The optional `on_ready` callback runs once on the listener loop after every worker has initialized its router and TLS context. A shutdown signal ready on the first poll skips startup. A worker setup failure or an exception from the factory or callback closes the listener and joins the workers before reporting the error. Resolving `shutdown` releases the port, lets workers take queued sockets and [drains admitted requests](#graceful-shutdown). Aborting a service task also waits for request cleanup when you join it. Other services sharing the runtime can continue running.
+The optional `ServeOptions::on_ready` callback (`xpp::http::Callback<void()>`) runs once on the listener loop after every worker has initialized its router and TLS context. A shutdown signal ready on the first poll skips startup. On setup failure the service closes the listener and joins the workers before reporting the error. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), the same cleanup precedes rethrowing an exception from the factory or `on_ready`. Resolving `shutdown` releases the port, lets workers take queued sockets and [drains admitted requests](#graceful-shutdown). Aborting a service task also waits for request cleanup when you join it. Other services sharing the runtime can continue running.
 
 ## Routes and path parameters
 
@@ -242,6 +242,10 @@ The default response is 404 for a missing route. `fallback(handler)` supplies a 
 
 A layer receives a `Router::HandlerFn` and returns another handler of the same type. The first registered layer is outermost. Matching happens before middleware, so `req.param("id")` is available there. A layer can return an early response or forward the request to `next`.
 
+In `xpp::http`, `Router::HandlerFn` is `Callback<Promise<Result<Response>>(Request)>` and `Router::LayerFn` is `Callback<HandlerFn(HandlerFn)>`. Both accept copyable lambdas and function pointers directly.
+
+`xpp::http::Callback<Signature>` in `<xpp/http/callback.h>` owns its callable. Each copy has its own mutable captures by value. Moving leaves the source empty. Use `reset()` or assign `nullptr` to clear a callback. Check `if (callback)` before invoking an optional callback. Calling an empty one [panics](../panic.md#xpp_panic) in both modes.
+
 These alternative layers count responses with a 200 status. The caller owns `count` and keeps it alive through all requests on the loop. Each layer passes errors through to the caller.
 
 ```cpp
@@ -277,15 +281,15 @@ Register the layer with `app.layer(count_ok(count))` before dispatching. A neste
 
 ## Handler execution
 
-Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Each request gets its own [task group](../promise/structured.md#joining-a-subtree) on the server loop. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. Synchronous `.await()` on that task would throw `BlockingAwaitError`.
+Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Each request gets its own [task group](../promise/structured.md#joining-a-subtree) on the server loop. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. A blocking `.await()` there is fatal by default and throws `xpp::BlockingAwaitError` with xpp exceptions enabled.
 
-Call `request.scope()` in the server handler to obtain the request's `xpp::task::Scope`. Submit owned computation with `group.spawn(fn, input)` and loop-bound work with `group.spawn_local(fn, input)`. Capture the group by value for later submissions by children. A client-built request or an unrelated task calling `request.scope()` raises `std::logic_error`.
+Call `request.scope()` in the server handler to obtain the request's `xpp::task::Scope`. Submit owned computation with `group.spawn(fn, input)` and loop-bound work with `group.spawn_local(fn, input)`. Capture the group by value for later submissions by children. Calling `request.scope()` on a client-built request or from an unrelated task is fatal by default and throws `std::logic_error` with xpp exceptions enabled.
 
 With `http::serve`, a disconnect cancels the request subtree. A [Server handle](#server-handle-api) lets a started handler finish and discards its reply after a disconnect. An independent `xpp::spawn` has its own lifetime. Dropping a scoped child's handle or calling `detach()` keeps it in the request group.
 
-The server waits for a handler's children before sending a buffered response. A streaming response can send chunks while its producer runs. An unhandled child exception stops that request's group. Before the first write the server can answer 500. After it, the server aborts that HTTP/1 connection or the affected HTTP/2 or HTTP/3 stream. Other request groups keep running.
+The server waits for a handler's children before sending a buffered response. A streaming response can send chunks while its producer runs. An unhandled child failure stops that request's group. Before the first write the server can answer 500. After it, the server aborts that HTTP/1 connection or the affected HTTP/2 or HTTP/3 stream. Other request groups keep running.
 
-A handler returning `Err` or a handler or middleware throwing before producing a response also leads to a 500 response. This includes exceptions raised after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
+Return `Err` from a handler to send a 500 response. In the default mode, catch any exceptions inside callbacks. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), the server also answers 500 for uncaught handler or middleware exceptions before a response, including after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
 
 ## Server handle API
 
@@ -316,7 +320,7 @@ if (!server.shutdown()) return 1;
 return running.await() ? 0 : 1;
 ```
 
-Call `shutdown()` once while `serve()` is active. A call before startup, after the stop notification or during an existing shutdown returns an I/O error. `stop()` signals the waiter immediately. The listener can still accept requests while the server lives and its loop runs. Destroying the server closes the listener and active connections and signals any outstanding waiter. It can interrupt a response. A handler already running may finish later, at which point the server discards the response to a closed stream. If the owner loop shuts down first, a pending notification rejects with `xpp::TaskCancelled`.
+Call `shutdown()` once while `serve()` is active. A call before startup, after the stop notification or during an existing shutdown returns an I/O error. `stop()` signals the waiter immediately. The listener can still accept requests while the server lives and its loop runs. Destroying the server closes the listener and active connections and signals any outstanding waiter. It can interrupt a response. A handler already running may finish later, at which point the server discards the response to a closed stream. If the owner loop shuts down first, [`std::move(running).into_result().await()`](./#error-handling) reports `xpp::AsyncError::Cancelled` for the pending notification.
 
 For a TLS listener, move a [server configuration](../net/tls.md) into the builder. This example presents a server certificate and allows clients to connect without a client certificate. Clients verify the server certificate using their configured trust roots.
 

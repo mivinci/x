@@ -395,7 +395,7 @@ Growth and nonempty `try_shrink_to_fit()` share `reallocate()`. Shrinking an emp
 2. Copy trivial elements with `memcpy`. For other types, construct each destination element with `std::move_if_noexcept`. This selects a copy when moving could throw and copying is available.
 3. Once all elements are constructed, destroy the old elements and release the old buffer.
 
-If relocation throws, `Vec` destroys the constructed destination elements and releases the new buffer. The original buffer, length and capacity survive. Copying preserves the original values. If a move-only element throws during a move, some original values may be moved from. If construction of a new element throws after relocation, the new capacity and any elements already appended by `resize` can remain.
+Use nonthrowing element operations with `-fno-exceptions`. When the compiler supports exceptions and relocation throws, `Vec` destroys the constructed destination elements and releases the new buffer. The original buffer, length and capacity survive. Copying preserves the original values. If a move-only element throws during a move, some original values may be moved from. If construction of a new element throws after relocation, the new capacity and any elements already appended by `resize` can remain.
 
 `v.push(v[0])` and `v.resize(n, v[0])` remember the source index across growth. `v.push(std::move(v[0]))` moves from the relocated element. Reallocation invalidates previously borrowed references and iterators.
 

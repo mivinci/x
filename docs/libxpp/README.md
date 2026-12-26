@@ -64,7 +64,9 @@ int main() {
 
 `fetch_value()` submits the worker before either version of `compute` receives its promise. The chain runs its callback once the input is ready. The coroutine starts on its first poll and suspends if it needs to wait for the input.
 
-The root task returns a promise and `block_on` returns its result to `main`. Inside tasks, use `.then()` or `co_await`. The fiber above can call `.await()` because it has its own stack. A blocking wait on a callback stack throws `BlockingAwaitError` before polling. See [Waiting for a promise](promise/await.md).
+The root task returns a promise and `block_on` returns its result to `main`. Inside tasks, use `.then()` or `co_await`. The fiber above can call `.await()` because it has its own stack. A blocking wait on a callback stack fails before polling. See [Waiting for a promise](promise/await.md).
+
+xpp disables exceptions by default. Applications that use exceptions must catch them inside callbacks passed to xpp or [enable exception propagation](promise/error.md#choose-an-exception-mode) in every translation unit.
 
 ## Build the example applications
 
@@ -149,6 +151,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Executors and tasks](promise/executor.md) — `Executor`, `Runtime`, joining and cancellation
   - [Task scopes and cancellation](promise/structured.md) — child lifetimes, deadlines and task-local values
   - [Task groups and concurrency limits](promise/tasks.md) — `JoinSet` and `Semaphore`
+  - [Error handling](promise/error.md) — domain errors, `AsyncError` and exception modes
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
   - [Timers & Timeouts](promise/timers.md) — `after()` and `timeout()`
   - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`, `for_each_concurrent()`
@@ -184,6 +187,6 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages
   - [Server-sent events](http/sse.md) — Stream events, reconnect and resume from a committed ID
 - [WebRTC DataChannels](p2p.md) — Exchange descriptions, open channels, send messages and share files with a browser
-- [Panic](panic.md) — Assert macros
+- [Panic](panic.md) — Assertions and the fatal error handler
 - [Compiler Macros](compiler.md) — Attribute/deprecation helpers
 - [Opaque Handle Wrapper](handle.md) — RAII for `XDEF_HANDLE` typedefs

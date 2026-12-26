@@ -44,7 +44,11 @@ int main() {
 
 ## Publication and errors
 
-The first completion claims the state, writes the payload or exception, then publishes readiness. Later calls have no effect. Use `resolve()` for `async<void>()`. `reject(std::current_exception())` inside a catch block forwards the original failure. A consumer observes it through `.await()` or `co_await`.
+The first completion claims the state, writes the value or failure, then publishes readiness. Later calls have no effect. Use `resolve()` for `async<void>()`. For an expected domain error, resolve a `Result<T, E>` containing `Err`.
+
+Use `reject(xpp::AsyncError::Cancelled)` to report cancellation. In either mode, `std::move(promise).into_result().await()` returns `Err(AsyncError::Cancelled)` for that rejection. A direct `.await()` on a rejected promise is fatal by default. See [Handling a runtime failure](error.md#handle-a-runtime-failure).
+
+With [xpp exceptions enabled](error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), a producer can call `reject(std::current_exception())` inside a `catch` block to forward an exception from user code. A direct `.await()` or `co_await` rethrows it.
 
 The resolver holds a weak reference. Once the consumer releases its state, a late completion simply drops its result. `is_pending()` is a thread-safe snapshot. A competing completion can win immediately after the check. Dropping the only resolver leaves an unresolved promise pending, so arrange a completion or explicit cancellation on every exit path.
 
