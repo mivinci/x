@@ -423,14 +423,15 @@ task::JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions 
 
 template <class T>
 task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Promise<T> promise,
-                                  const TaskOptions &options = {}) {
+                                  TaskOptions options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
-  using Driver = SpawnState<T, JoinOutput<T>>;
-  auto result  = Arc<JoinState<T>>::make(nullptr);
-  auto driver  = Driver::make(nullptr, std::move(promise),
-                              JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
-  auto handle  = driver->handle(std::move(result));
+  using Driver      = SpawnState<T, JoinOutput<T>>;
+  options.lazy_root = !options.parent && !options.scope && !options.isolated && !options.service;
+  auto result       = Arc<JoinState<T>>::make(nullptr);
+  auto driver       = Driver::make(nullptr, std::move(promise),
+                                   JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
+  auto handle       = driver->handle(std::move(result));
   driver.release()->schedule_shared(runtime);
   return handle;
 }

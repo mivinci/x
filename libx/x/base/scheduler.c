@@ -22,9 +22,10 @@
 #include <x/base/trace.h>
 #endif
 
-/* The live list owns one reference through finish. A queued pointer, a
- * stolen batch and an executing worker successively borrow that reference.
- * Only the thread that changes Idle or Running to Scheduled may publish it. */
+/* A shard list owns the completion reference through finish. A queued
+ * pointer, a stolen batch and an executing worker successively borrow that
+ * reference. Only the thread that changes Idle or Running to Scheduled may
+ * publish it. */
 enum Phase {
   Idle,
   Scheduled,
@@ -36,14 +37,14 @@ enum Phase {
 };
 
 struct xRunnable_ {
-  xList       live;
-  xMpsc       ready;
-  int         refs;
-  int         phase;
-  xScheduler  scheduler;
-  xPollFunc   poll;
-  xFinishFunc finish;
-  void       *body;
+  xList                   live;
+  xMpsc                   ready;
+  int                     refs;
+  int                     phase;
+  struct SchedulerShard_ *shard;
+  xPollFunc               poll;
+  xFinishFunc             finish;
+  void                   *body;
 #if X_TRACING
   xTraceContext trace;
 #endif
@@ -62,22 +63,44 @@ static __thread uint64_t tl_active_task_id;
 #define task_trace(task, kind, value) ((void)0)
 #endif
 
+enum {
+  SCHEDULER_SHARDS = 16
+};
+
+/* A runnable keeps its shard across steals and worker detach. The parent
+ * pointer lets it share the scheduler reference without growing the task. */
+struct SchedulerShard_ {
+  xScheduler scheduler;
+  xMutex     lock;
+  xList      live;
+  bool       notify_on_empty;
+};
+
+enum {
+  WAITER_UNIT    = 2,
+  NOTICE_PENDING = 1
+};
+
 struct xScheduler_ {
-  int              refs;
-  int              ready_count; /* hint, includes a batch while it is changing queues */
+  /* Keep the shared counters and injection queue together on the hot path. */
+  int      refs;
+  int      ready_count;  /* hint, includes a batch while it is changing queues */
+  unsigned waiters;      /* waiter count and notice mirror, see set_notice */
+  unsigned worker_count; /* atomic; lifecycle writes are serialized by lock */
+  bool     stopping;
+  bool     accepting; /* written under s->lock and all shard locks */
+  xMpsc   *head;
+  xMpsc   *tail;
+  xMutex   consumer; /* serialize pops independently of admission and wakeup */
+
   xMutex           lock;
   xCond            drained;
-  bool             stopping;
-  unsigned         worker_count;
-  int              waiters; /* backend waits, spinners and external poll registrations */
   xList            workers;
-  xList            live;
-  xMutex           consumer; /* serialize pops independently of admission and wakeup */
-  xMpsc           *head;
-  xMpsc           *tail;
   xList            sleepers;
   xSchedulerWorker spinner;
   xSchedulerWorker notified;
+
+  struct SchedulerShard_ shards[SCHEDULER_SHARDS];
 };
 
 struct xSchedulerWorker_ {
@@ -107,8 +130,10 @@ struct xSchedulerWorker_ {
  * to its single-writer queue. A thread can own more than one loop. */
 #ifdef _MSC_VER
 static __declspec(thread) xSchedulerWorker attached;
+static __declspec(thread) unsigned         tl_shard;
 #else
 static __thread xSchedulerWorker attached;
+static __thread unsigned         tl_shard;
 #endif
 
 static xSchedulerWorker local_worker(xScheduler scheduler) {
@@ -127,6 +152,25 @@ static void worker_release(xSchedulerWorker worker) {
   if (xAtomicSub(&worker->refs, 1, xAtomicAcqRel) == 0) free(worker);
 }
 
+/* Cold-path lock order is s->lock, then all shards in ascending index order.
+ * Nothing may acquire s->lock while holding a shard lock. */
+static void lock_all_shards(xScheduler s) {
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i)
+    xMutexLock(&s->shards[i].lock);
+}
+
+static void unlock_all_shards(xScheduler s) {
+  for (unsigned i = SCHEDULER_SHARDS; i-- > 0;)
+    xMutexUnlock(&s->shards[i].lock);
+}
+
+static struct SchedulerShard_ *first_nonempty_shard_locked(xScheduler s) {
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i) {
+    if (!xListEmpty(&s->shards[i].live)) return &s->shards[i];
+  }
+  return NULL;
+}
+
 xScheduler xSchedulerCreate(void) {
   xScheduler s = calloc(1, sizeof(*s));
   if (!s) return NULL;
@@ -135,7 +179,11 @@ xScheduler xSchedulerCreate(void) {
   xCondInit(&s->drained);
   xListInit(&s->workers);
   xListInit(&s->sleepers);
-  xListInit(&s->live);
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i) {
+    s->shards[i].scheduler = s;
+    xMutexInit(&s->shards[i].lock);
+    xListInit(&s->shards[i].live);
+  }
   xMutexInit(&s->consumer);
   return s;
 }
@@ -149,6 +197,8 @@ void xSchedulerRelease(xScheduler s) {
   xCondDestroy(&s->drained);
   xMutexDestroy(&s->consumer);
   xMutexDestroy(&s->lock);
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i)
+    xMutexDestroy(&s->shards[i].lock);
   free(s);
 }
 
@@ -158,7 +208,7 @@ void xRunnableRetain(xRunnable task) {
 
 void xRunnableRelease(xRunnable task) {
   if (!task || xAtomicSub(&task->refs, 1, xAtomicAcqRel)) return;
-  xSchedulerRelease(task->scheduler);
+  xSchedulerRelease(task->shard->scheduler);
 #if X_TRACING
   xTraceRelease(task->trace);
 #endif
@@ -187,12 +237,18 @@ xErrno xSchedulerAttach(xScheduler s, xEventLoop handle, xSchedulerWorker *out) 
     return xErrno_InvalidState;
   }
   xSchedulerRetain(s);
-  w->seed = ++s->worker_count;
-  if (w->external) xAtomicAdd(&s->waiters, 1, xAtomicAcqRel);
+  unsigned count = xAtomicAdd(&s->worker_count, 1, xAtomicRelaxed);
+  w->seed        = count;
+  if (w->external) xAtomicAdd(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
   w->previous  = attached;
   attached     = w;
   loop->worker = w;
   xListAddTail(&s->workers, &w->link);
+  if (count == 1) {
+    lock_all_shards(s);
+    s->accepting = true;
+    unlock_all_shards(s);
+  }
   xMutexUnlock(&s->lock);
   *out = w;
   return xErrno_Ok;
@@ -227,7 +283,7 @@ void scheduler_external_poll(xSchedulerWorker w) {
   xScheduler s = w->scheduler;
   xMutexLock(&s->lock);
   if (!w->external) {
-    xAtomicAdd(&s->waiters, 1, xAtomicAcqRel);
+    xAtomicAdd(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
     w->external = true;
   }
   xMutexUnlock(&s->lock);
@@ -256,9 +312,18 @@ static xSchedulerWorker pop_sleeper(xScheduler s) {
   return w;
 }
 
-/* Keep the worker and its backend alive through the wake. Coalesce notices
- * for work visible in the shared queues. A direct handoff already has its
- * own recipient and is published only when that worker returns from wait. */
+/* Keep the recipient under s->lock. Only the low bit is visible to
+ * concurrent publishers, which never touch the worker or its backend. */
+static void set_notice(xScheduler s, xSchedulerWorker w) {
+  s->notified = w;
+  xAtomicOr(&s->waiters, NOTICE_PENDING, xAtomicAcqRel);
+}
+
+static void clear_notice(xScheduler s) {
+  s->notified = NULL;
+  xAtomicAnd(&s->waiters, ~(unsigned)NOTICE_PENDING, xAtomicAcqRel);
+}
+
 static void notify_locked(xScheduler s, bool published) {
   if (s->notified || !xAtomicLoad(&s->waiters, xAtomicRelaxed)) return;
   if (!published && !has_work_locked(s)) return;
@@ -273,20 +338,21 @@ static void notify_locked(xScheduler s, bool published) {
     return;
   }
   if (s->spinner) {
-    s->notified = s->spinner;
+    set_notice(s, s->spinner);
     xAtomicXchg(&s->spinner->signalled, 1, xAtomicRelease);
     return;
   }
   xSchedulerWorker w = pop_sleeper(s);
-  s->notified        = w;
+  set_notice(s, w);
   xEventLoopWake(w->loop);
 }
 
-/* Publish before testing for a sleeper. The RMW here and the one before
- * the final ready check in scheduler_prepare_wait are ordered on the same
- * word. Either we see a waiter, or it sees the published queue entries. */
+/* Publish before the RMW. A waiter registering later must see the work
+ * on its final check. If a notice is pending, clearing it acquires every
+ * coalesced publication before the recipient claims or relays the work. */
 static void notify_waiter(xScheduler s, bool published) {
-  if (!xAtomicFetchAdd(&s->waiters, 0, xAtomicAcqRel)) return;
+  unsigned waiters = xAtomicFetchAdd(&s->waiters, 0, xAtomicAcqRel);
+  if (!waiters || (waiters & NOTICE_PENDING)) return;
   xMutexLock(&s->lock);
   notify_locked(s, published);
   xMutexUnlock(&s->lock);
@@ -319,7 +385,7 @@ bool scheduler_prepare_wait(xSchedulerWorker w, bool may_spin) {
   w->received  = false;
   bool recent  = recent_activity(w, may_spin);
   xMutexLock(&s->lock);
-  xAtomicAdd(&s->waiters, 1, xAtomicAcqRel);
+  xAtomicAdd(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
   if (recent && !s->stopping && !s->spinner && !has_work_locked(s)) {
     s->spinner = w;
     xAtomicXchg(&w->signalled, 0, xAtomicRelaxed);
@@ -338,7 +404,7 @@ bool scheduler_prepare_wait(xSchedulerWorker w, bool may_spin) {
     xMutexLock(&s->lock);
     s->spinner = NULL;
     if (s->notified == w) {
-      s->notified = NULL;
+      clear_notice(s);
       w->received = true;
     }
   }
@@ -347,7 +413,7 @@ bool scheduler_prepare_wait(xSchedulerWorker w, bool may_spin) {
     w->sleeping = true;
     xListAddTail(&s->sleepers, &w->sleeper);
   } else {
-    xAtomicSub(&s->waiters, 1, xAtomicAcqRel);
+    xAtomicSub(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
     w->received = true;
   }
   xMutexUnlock(&s->lock);
@@ -358,9 +424,9 @@ void scheduler_end_wait(xSchedulerWorker w) {
   xScheduler s = w->scheduler;
   xMutexLock(&s->lock);
   w->received = s->notified == w;
-  if (w->received) s->notified = NULL;
+  if (w->received) clear_notice(s);
   remove_sleeper(w);
-  xAtomicSub(&s->waiters, 1, xAtomicAcqRel);
+  xAtomicSub(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
   if (w->handoff) {
     /* Publish before dispatching any other event. The owner can now run
      * the task, or relay it to a thief if a callback occupies this loop. */
@@ -377,10 +443,18 @@ xErrno xSchedulerDetach(xSchedulerWorker w) {
   if (!owns_worker(w)) return xErrno_InvalidContext;
   if (w->active) return xErrno_Busy;
   xScheduler s = w->scheduler;
+  /* Lifecycle cold paths take s->lock before shard locks. No path takes
+   * s->lock while holding a shard lock. */
   xMutexLock(&s->lock);
-  if (s->worker_count == 1 && !xListEmpty(&s->live)) {
-    xMutexUnlock(&s->lock);
-    return xErrno_Busy;
+  if (xAtomicLoad(&s->worker_count, xAtomicRelaxed) == 1) {
+    lock_all_shards(s);
+    bool busy = first_nonempty_shard_locked(s) != NULL;
+    if (!busy) s->accepting = false;
+    unlock_all_shards(s);
+    if (busy) {
+      xMutexUnlock(&s->lock);
+      return xErrno_Busy;
+    }
   }
   xEventLoopScheduler *hook = &w->loop->scheduler;
   if (hook->run == hook_run && hook->context == w) {
@@ -393,8 +467,8 @@ xErrno xSchedulerDetach(xSchedulerWorker w) {
   while (*pos != w)
     pos = &(*pos)->previous;
   *pos = w->previous;
-  --s->worker_count;
-  if (w->external) xAtomicSub(&s->waiters, 1, xAtomicAcqRel);
+  xAtomicSub(&s->worker_count, 1, xAtomicRelaxed);
+  if (w->external) xAtomicSub(&s->waiters, WAITER_UNIT, xAtomicAcqRel);
   xListDel(&w->link);
   xRunnable task;
   while ((task = queue_pop(&w->local)) != NULL) {
@@ -424,7 +498,7 @@ static void publish_batch(xScheduler s, xRunnable const *batch, unsigned count) 
 }
 
 static void enqueue(xRunnable task, xSchedulerWorker w) {
-  xScheduler s = task->scheduler;
+  xScheduler s = task->shard->scheduler;
   task_trace(task, xTraceKind_TaskEnqueue, 0);
   xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
   if (!w) {
@@ -445,21 +519,22 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   if (!s || !poll || !finish || !out) return xErrno_InvalidArg;
   xRunnable task = calloc(1, sizeof(*task));
   if (!task) return xErrno_NoMemory;
-  task->refs      = 2;
-  task->phase     = Scheduled;
-  task->scheduler = s;
-  task->poll      = poll;
-  task->finish    = finish;
-  task->body      = body;
+  task->refs   = 2;
+  task->phase  = Scheduled;
+  task->poll   = poll;
+  task->finish = finish;
+  task->body   = body;
+  task->shard  = &s->shards[tl_shard++ % SCHEDULER_SHARDS];
 #if X_TRACING
   xTraceContext trace = xTraceCurrent();
   if (trace.sink) xTraceRetain(trace);
   task->trace = trace;
 #endif
-  xSchedulerWorker w = local_worker(s);
-  xMutexLock(&s->lock);
-  if (s->stopping || !s->worker_count) {
-    xMutexUnlock(&s->lock);
+  xSchedulerWorker        w     = local_worker(s);
+  struct SchedulerShard_ *shard = task->shard;
+  xMutexLock(&shard->lock);
+  if (!s->accepting) {
+    xMutexUnlock(&shard->lock);
 #if X_TRACING
     xTraceRelease(task->trace);
 #endif
@@ -472,13 +547,23 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
     task->trace.task_id = xTraceNextId();
   task_trace(task, xTraceKind_TaskSubmit, 0);
 #endif
-  xListAddTail(&s->live, &task->live);
+  xListAddTail(&shard->live, &task->live);
   *out = task;
+  xMutexUnlock(&shard->lock);
+  /* Registration is complete; Stop can only mark an unpublished task
+   * aborted, so this caller publishes it exactly once. No waiters means
+   * there is no sleeper handoff to protect. Never take s->lock under a
+   * shard lock. */
+  if (!w || !xAtomicLoad(&s->waiters, xAtomicAcquire)) {
+    enqueue(task, w);
+    return xErrno_Ok;
+  }
+  xMutexLock(&s->lock);
   /* A worker can reclaim a new child before a sleeping peer even returns
    * from poll. Give each actual sleeper at most one first turn. Removing
    * it under the wait lock pairs this publication with scheduler_end_wait.
-   * Until then the live list owns the task and abort can still mark it. */
-  if (w && !xListEmpty(&s->sleepers)) {
+   * Until then the shard list owns the task and abort can still mark it. */
+  if (!xListEmpty(&s->sleepers)) {
     task_trace(task, xTraceKind_TaskEnqueue, 0);
     xSchedulerWorker idle = pop_sleeper(s);
     idle->handoff         = task;
@@ -486,15 +571,8 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
     xMutexUnlock(&s->lock);
     return xErrno_Ok;
   }
-  /* External submission and FIFO publication share one critical section. */
-  if (!w) {
-    task_trace(task, xTraceKind_TaskEnqueue, 0);
-    xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
-    xMpscPush(&s->head, &s->tail, &task->ready);
-    notify_locked(s, true);
-  }
   xMutexUnlock(&s->lock);
-  if (w) enqueue(task, w);
+  enqueue(task, w);
   return xErrno_Ok;
 }
 
@@ -530,27 +608,33 @@ static bool signal_task(xRunnable task, bool aborting) {
 }
 
 void xRunnableWake(xRunnable task) {
-  if (task && signal_task(task, false)) enqueue(task, local_worker(task->scheduler));
+  if (task && signal_task(task, false)) enqueue(task, local_worker(task->shard->scheduler));
 }
 
 void xRunnableAbort(xRunnable task) {
-  if (task && signal_task(task, true)) enqueue(task, local_worker(task->scheduler));
+  if (task && signal_task(task, true)) enqueue(task, local_worker(task->shard->scheduler));
 }
 
 void xSchedulerStop(xScheduler s) {
   if (!s) return;
   xMutexLock(&s->lock);
   if (!s->stopping) {
-    s->stopping = true;
-    xList *link;
-    xListForEach(link, &s->live) {
-      xRunnable task = xContainerOf(link, struct xRunnable_, live);
-      if (signal_task(task, true)) {
-        task_trace(task, xTraceKind_TaskEnqueue, 0);
-        xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
-        xMpscPush(&s->head, &s->tail, &task->ready);
+    lock_all_shards(s);
+    s->stopping  = true;
+    s->accepting = false;
+    for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i) {
+      xList *link;
+      xListForEach(link, &s->shards[i].live) {
+        xRunnable task = xContainerOf(link, struct xRunnable_, live);
+        if (signal_task(task, true)) {
+          task_trace(task, xTraceKind_TaskEnqueue, 0);
+          xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
+          xMpscPush(&s->head, &s->tail, &task->ready);
+        }
       }
     }
+    unlock_all_shards(s);
+    xList *link;
     xListForEach(link, &s->workers) {
       xSchedulerWorker w = xContainerOf(link, struct xSchedulerWorker_, link);
       xEventLoopWake(w->loop);
@@ -564,8 +648,14 @@ xErrno xSchedulerDrain(xScheduler s) {
   for (xSchedulerWorker w = attached; w; w = w->previous)
     if (w->scheduler == s) return xErrno_Busy;
   xMutexLock(&s->lock);
-  while (!xListEmpty(&s->live))
+  for (;;) {
+    lock_all_shards(s);
+    struct SchedulerShard_ *nonempty = first_nonempty_shard_locked(s);
+    if (nonempty) nonempty->notify_on_empty = true;
+    unlock_all_shards(s);
+    if (!nonempty) break;
     xCondWait(&s->drained, &s->lock);
+  }
   xMutexUnlock(&s->lock);
   return xErrno_Ok;
 }
@@ -575,18 +665,35 @@ bool xSchedulerReady(xSchedulerWorker w) {
   return xAtomicLoad(&w->scheduler->ready_count, xAtomicAcquire) != 0;
 }
 
-static xRunnable take_global(xScheduler s) {
+bool scheduler_has_peers(xSchedulerWorker w) {
+  return xAtomicLoad(&w->scheduler->worker_count, xAtomicRelaxed) > 1;
+}
+
+/* Amortize the consumer lock under load. A peer can steal the second
+ * item before the first poll returns. Leave single-worker FIFO order and
+ * alternation with existing local work intact. */
+static xRunnable take_global(xSchedulerWorker w, int ready) {
+  xScheduler s = w->scheduler;
+  const bool batch =
+    ready >= STEAL_BATCH && scheduler_has_peers(w) && !queue_count(queue_snapshot(&w->local));
   xMutexLock(&s->consumer);
-  xMpsc *node = xMpscPop(&s->head, &s->tail);
+  xMpsc *first = xMpscPop(&s->head, &s->tail);
+  xMpsc *extra = first && batch ? xMpscPop(&s->head, &s->tail) : NULL;
   xMutexUnlock(&s->consumer);
-  return node ? xContainerOf(node, struct xRunnable_, ready) : NULL;
+  if (!first) return NULL;
+  if (extra) {
+    xRunnable next = xContainerOf(extra, struct xRunnable_, ready);
+    if (!queue_push(&w->local, &next, 1)) xMpscPush(&s->head, &s->tail, extra);
+  }
+  return xContainerOf(first, struct xRunnable_, ready);
 }
 
 static xSchedulerWorker choose_peer_locked(xSchedulerWorker w) {
-  xScheduler s = w->scheduler;
-  if (s->worker_count < 2) return NULL;
+  xScheduler s     = w->scheduler;
+  unsigned   count = xAtomicLoad(&s->worker_count, xAtomicRelaxed);
+  if (count < 2) return NULL;
   w->seed        = w->seed * 1664525u + 1013904223u;
-  unsigned peers = s->worker_count - 1;
+  unsigned peers = count - 1;
   unsigned skip  = (w->seed >> 8) % peers;
   xList   *pos   = &w->link;
   for (unsigned i = 0; i < peers + skip; ++i) {
@@ -636,7 +743,7 @@ static xRunnable claim(xSchedulerWorker w) {
   xRunnable task   = local_first ? queue_pop(&w->local) : NULL;
   bool      from_global = false;
   if (!task) {
-    task        = take_global(s);
+    task        = take_global(w, ready);
     from_global = task != NULL;
   }
   if (!task) {
@@ -650,7 +757,7 @@ static xRunnable claim(xSchedulerWorker w) {
 }
 
 static void finish_task(xRunnable task, bool aborted) {
-  xScheduler s = task->scheduler;
+  xScheduler s = task->shard->scheduler;
   xAtomicXchg(&task->phase, Closed, xAtomicAcqRel);
 #if X_TRACING
   uint64_t previous_task = tl_active_task_id;
@@ -663,10 +770,17 @@ static void finish_task(xRunnable task, bool aborted) {
   xTraceSwap(previous);
   tl_active_task_id = previous_task;
 #endif
-  xMutexLock(&s->lock);
+  struct SchedulerShard_ *shard = task->shard;
+  xMutexLock(&shard->lock);
   xListDel(&task->live);
-  if (xListEmpty(&s->live)) xCondBroadcast(&s->drained);
-  xMutexUnlock(&s->lock);
+  bool notify = xListEmpty(&shard->live) && shard->notify_on_empty;
+  if (notify) shard->notify_on_empty = false;
+  xMutexUnlock(&shard->lock);
+  if (notify) {
+    xMutexLock(&s->lock);
+    xCondBroadcast(&s->drained);
+    xMutexUnlock(&s->lock);
+  }
   xRunnableRelease(task);
 }
 

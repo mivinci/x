@@ -97,8 +97,10 @@ using LoopRef = Arc<LoopState>;
 struct RuntimeState {
   explicit RuntimeState(bool pooled = true) : scheduler(pooled ? xSchedulerCreate() : nullptr) {
     if (pooled && !scheduler) throw std::bad_alloc();
-    xListInit(&tasks);
-    xListInit(&cancelling);
+    for (auto &shard : shards) {
+      xListInit(&shard.tasks);
+      xListInit(&shard.cancelling);
+    }
   }
 
   ~RuntimeState() {
@@ -109,14 +111,21 @@ struct RuntimeState {
   void request_stop(uint64_t grace_ms = 0);
   void release_worker_use();
 
+  static constexpr unsigned shard_count = 16;
+
+  struct Shard {
+    sys::_::Mutex mutex;
+    xList         tasks;
+    xList         cancelling;
+  };
+
   const xScheduler              scheduler;
   std::unique_ptr<RuntimeTrace> trace;
   sys::_::Mutex                 gate;
   std::atomic<bool>             closed{false};
   bool                          aborting = false;
   uint64_t                      abort_at = UINT64_MAX;
-  xList                         tasks;
-  xList                         cancelling;
+  Shard                         shards[shard_count];
   // Admission holds one use until stop is issued. Every accepted body
   // holds another. A join can also wait for a reactor outside this pool.
   std::atomic<size_t>     worker_uses{1};

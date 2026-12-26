@@ -269,6 +269,9 @@ struct xEventLoop_ {
   struct xSignalWatch_ signal_watches[X_SIGNAL_MAX];
 };
 
+/* A scheduling hint. Peers may attach or detach at any time. */
+XCAPI_LOCAL(bool) scheduler_has_peers(xSchedulerWorker worker);
+
 /* Scheduler registration and backend sleep form a single wake protocol. */
 XCAPI_LOCAL(bool) scheduler_prepare_wait(xSchedulerWorker worker, bool may_spin);
 XCAPI_LOCAL(void) scheduler_end_wait(xSchedulerWorker worker);

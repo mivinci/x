@@ -351,16 +351,22 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
 
 /* ───────────────── xEventLoopRun ───────────────── */
 
-#define EVENT_READY_BATCH_MAX 16
-#define EVENT_READY_BATCH_NEAR_TIMER 4
+#define EVENT_READY_BATCH_MAX              16
+#define EVENT_READY_BATCH_NEAR_TIMER       4
+#define EVENT_READY_BATCH_NEAR_TIMER_PEERS 2
 
 static int loop_ready_budget(struct xEventLoop_ *loop) {
   if (!loop->worker) return EVENT_READY_BATCH_MAX;
   /* The loop clock rounds down to milliseconds. A timer one tick away
    * can become due during this batch, even after a short poll. */
   struct xTimer_ *top = xHeapPeek(loop->timer_heap);
-  if (!xListEmpty(&loop->ready_timers) || (top && top->deadline <= loop->time + 1))
+  if (!xListEmpty(&loop->ready_timers) || (top && top->deadline <= loop->time + 1)) {
+    /* A peer can run shared tasks while this loop checks its timers.
+     * Keep longer batches when this loop must do all the work itself. */
+    if (scheduler_has_peers(loop->worker) && xSchedulerReady(loop->worker))
+      return EVENT_READY_BATCH_NEAR_TIMER_PEERS;
     return EVENT_READY_BATCH_NEAR_TIMER;
+  }
   return EVENT_READY_BATCH_MAX;
 }
 

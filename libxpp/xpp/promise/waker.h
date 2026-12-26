@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include <xpp/arc.h>
@@ -71,11 +72,25 @@ struct WakeState : ReadyTask {
   Option<Arc<WakeState>> queued_ref;
   std::atomic<bool>      aborted{false};
 
-  // Protected by the owning loop's gate. Pinned roots can start
-  // without a tree. Their handle can signal them before the first poll.
+  // A shared root can move between loops. Synchronize promotion with
+  // cancellation on the stable waker. Hold this only for the pointer
+  // handoff or to acquire a strong reference, never to send a wake.
+  struct RootGate {
+    std::atomic<bool> held{false};
+
+    void lock() noexcept {
+      while (held.exchange(true, std::memory_order_acquire))
+        std::this_thread::yield();
+    }
+    void unlock() noexcept {
+      held.store(false, std::memory_order_release);
+    }
+  };
+
   std::atomic<bool>      stop_requested{false};
   bool                   local_abort = false;
-  TaskState             *local_root  = nullptr;
+  RootGate               root_gate;
+  TaskState             *local_root = nullptr;
   std::atomic<xRunnable> runnable{nullptr};
 
   // A shared submission may start before its submitter returns. Either

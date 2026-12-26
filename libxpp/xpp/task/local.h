@@ -101,7 +101,7 @@ public:
     return ctx->m_root ? ctx->m_root->lookup(ctx->m_root, create) : ctx->m_task;
   }
 
-  // Membership and placement checks never need to promote a pinned root.
+  // Membership and placement checks never need to promote a lazy root.
   static TaskState *current_task() {
     return task(false);
   }
