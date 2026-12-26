@@ -14,6 +14,29 @@
 #ifndef XPP_COMPILER_H
 #define XPP_COMPILER_H
 
+// xpp uses explicit errors by default, independently of the application.
+// The optional exception bridge must be selected consistently across TUs.
+#if defined(XPP_ENABLE_EXCEPTIONS) && XPP_ENABLE_EXCEPTIONS
+#if !defined(__cpp_exceptions) && !defined(__EXCEPTIONS) && !defined(_CPPUNWIND)
+#error "XPP_ENABLE_EXCEPTIONS requires compiler exception support"
+#endif
+#define XPP_HAS_EXCEPTIONS 1
+#else
+#define XPP_HAS_EXCEPTIONS 0
+#endif
+
+// Keep exceptional cleanup next to the operation it protects. In a build
+// without unwinding the handler is type-checked but never executed.
+#if XPP_HAS_EXCEPTIONS
+#define XPP_TRY        try
+#define XPP_CATCH(...) catch (__VA_ARGS__)
+#define XPP_RETHROW()  throw
+#else
+#define XPP_TRY        if (true)
+#define XPP_CATCH(...) else if (false)
+#define XPP_RETHROW()  XPP_UNREACHABLE()
+#endif
+
 /**
  * @brief Branch-prediction hint: the expression is expected to be false.
  *

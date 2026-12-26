@@ -48,9 +48,9 @@ public:
   }
 
 private:
-  sys::_::Mutex           mutex;
-  std::condition_variable changed;
-  bool                    signalled = false;
+  sys::_::Mutex               mutex;
+  std::condition_variable_any changed;
+  bool                        signalled = false;
 };
 
 // Occupy one worker until released.

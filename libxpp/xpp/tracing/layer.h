@@ -15,6 +15,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
@@ -480,9 +481,10 @@ public:
     if (!m_table || !m_table->enabled) return true;
     ActiveLayer guard(m_object);
     if (!guard) return false;
-    try {
+    XPP_TRY {
       return m_table->enabled(m_object, metadata);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
       return false;
     }
@@ -494,16 +496,21 @@ public:
     ActiveLayer guard(m_object);
     if (!guard) return;
 
-    try {
+    XPP_TRY {
       if (m_table->accepts && !m_table->accepts(m_object, event, context)) return;
       if (m_table->event) {
         m_table->event(m_object, event, context);
         return;
       }
-      if (shared.is_none()) shared = Arc<OwnedEvent>::make(event, context);
+      if (shared.is_none()) {
+        auto snapshot = Arc<OwnedEvent>::make(event, context);
+        if (!snapshot->valid()) return callback_error();
+        shared = std::move(snapshot);
+      }
       Option<Arc<OwnedEvent>> borrowed(shared);
       m_table->owned(m_object, std::move(borrowed).unwrap_unchecked());
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -512,9 +519,10 @@ public:
     if (!m_table || !m_table->new_span) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->new_span(m_object, span);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -523,9 +531,10 @@ public:
     if (!m_table || !m_table->record) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->record(m_object, id, fields);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -534,9 +543,10 @@ public:
     if (!m_table || !m_table->enter) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->enter(m_object, id);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -545,9 +555,10 @@ public:
     if (!m_table || !m_table->exit) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->exit(m_object, id);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -556,9 +567,10 @@ public:
     if (!m_table || !m_table->close_span) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->close_span(m_object, id);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -567,9 +579,10 @@ public:
     if (!m_table || !m_table->runtime_record) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
-    try {
+    XPP_TRY {
       m_table->runtime_record(m_object, record);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
     }
   }
@@ -582,10 +595,11 @@ public:
     if (!guard) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::Other));
 
     if (m_table->open) {
-      try {
+      XPP_TRY {
         io::Result<void> result = m_table->open(m_object);
         if (result.is_err()) return result;
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         callback_error();
         return io::Result<void>(xpp::err, io::Error(io::ErrorKind::Other));
       }
@@ -593,9 +607,10 @@ public:
 
     if (m_table->sample) {
       double rate = 1.0;
-      try {
+      XPP_TRY {
         rate = m_table->sample(m_object);
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         callback_error();
         return io::Result<void>(xpp::err, io::Error(io::ErrorKind::Other));
       }
@@ -634,9 +649,10 @@ public:
     if (!guard || !m_table->stats) return own_stats();
 
     ::xpp::tracing::Stats result;
-    try {
+    XPP_TRY {
       result = m_table->stats(m_object);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
       return own_stats();
     }
@@ -647,9 +663,10 @@ public:
 private:
   void reset() noexcept {
     if (!m_table) return;
-    try {
+    XPP_TRY {
       m_table->release(m_object);
-    } catch (...) {}
+    }
+    XPP_CATCH(...) {}
     m_table       = nullptr;
     m_object      = nullptr;
     m_sample_rate = 1.0;
@@ -667,9 +684,10 @@ private:
   }
 
   Barrier invoke_barrier(BarrierHook hook) noexcept {
-    try {
+    XPP_TRY {
       return hook(m_object);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       callback_error();
       return ready_error(io::ErrorKind::Other);
     }

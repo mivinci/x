@@ -14,6 +14,8 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
+#include <xpp/panic.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/relay.h>
 
@@ -55,22 +57,23 @@ template <class T> class Operation {
     Option<typename _::PromiseNode<T>::ValueType> poll(const PromiseContext &cx) override {
       if (!active) {
         if (state->busy.exchange(true, std::memory_order_acquire))
-          throw std::logic_error("another operation wait is pending");
+          XPP_THROW_AS(std::logic_error, "another operation wait is pending");
         active = true;
         if (!state->node) {
           detach();
-          throw std::logic_error("operation already consumed");
+          XPP_THROW_AS(std::logic_error, "operation already consumed");
         }
       }
-      try {
+      XPP_TRY {
         _::WaitRelay::Scope scope(cx, state->relay);
         if (state->relay.wake) (void)cx.waker();
         auto result = state->node->poll(cx);
-        if (result) consume();
+        if (result || cx.failed()) consume();
         return result;
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         if (active) consume();
-        throw;
+        XPP_RETHROW();
       }
     }
 
@@ -86,7 +89,7 @@ public:
   Operation &operator=(const Operation &)     = delete;
 
   Promise<T> wait() & {
-    if (!m_state) throw std::logic_error("wait() on moved operation");
+    if (!m_state) XPP_THROW_AS(std::logic_error, "wait() on moved operation");
     return Promise<T>(_::OwnPromiseNode<T>(_::promise::allocate<Wait>(nullptr, m_state)));
   }
 

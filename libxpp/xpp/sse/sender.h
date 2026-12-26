@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <xpp/http/response.h>
+#include <xpp/panic.h>
 #include <xpp/sse/event.h>
 #include <xpp/sync/mpsc.h>
 
@@ -85,7 +86,8 @@ struct Channel {
 /// Open a streaming response with a comment so the HTTP headers reach the
 /// subscriber even when no application events have been published yet.
 inline Channel channel(size_t capacity = 16, size_t max_event_bytes = 1024 * 1024) {
-  if (!capacity || !max_event_bytes) throw std::invalid_argument("SSE limits must be positive");
+  if (!capacity || !max_event_bytes)
+    XPP_THROW_AS(std::invalid_argument, "SSE limits must be positive");
   auto pipe = sync::mpsc::channel<Bytes>(capacity);
   auto body = http::Body::from_channel(std::move(pipe.second), {}, Arc<Option<http::Error>>::make(),
                                        Bytes::from(":\n\n"));

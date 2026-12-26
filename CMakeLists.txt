@@ -17,6 +17,7 @@ include(cmake/Functions.cmake)
 # ── Library-build toggles ─────────────────────────────────────────────
 option(X_BUILD_STATIC     "Build libx as static libraries"           OFF)
 option(X_BUILD_TESTS      "Build libx tests"                          ON)
+option(XPP_BUILD_TESTS    "Build libxpp tests"                      ${X_BUILD_TESTS})
 option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
 option(X_HTTP3            "Enable HTTP/3 clients and servers over QUIC" OFF)
 option(X_TRACING          "Build native tracing via the xtrace module" OFF)
@@ -70,9 +71,14 @@ if(X_BUILD_SHARED)
   endif()
 endif()
 
-if(X_BUILD_TESTS)
+if(X_BUILD_TESTS OR XPP_BUILD_TESTS)
   enable_testing()
-  find_package(GTest REQUIRED)
+  if(X_BUILD_TESTS)
+    find_package(GTest REQUIRED)
+  else()
+    # The standalone xpp smoke test also runs without GoogleTest.
+    find_package(GTest QUIET)
+  endif()
   # Promote IMPORTED targets to GLOBAL so sibling subdirs can
   # link against them too.
   foreach(_tgt GTest::gtest GTest::gtest_main)

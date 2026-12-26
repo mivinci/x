@@ -37,9 +37,11 @@
 #include <stdexcept>
 #include <utility>
 
+#include <xpp/compiler.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/promise/allocator.h>
+#include <xpp/promise/error.h>
 #include <xpp/task/state.h>
 
 #if XPP_FIBER
@@ -134,7 +136,7 @@ struct Context : LoopTask {
   }
 
   static void on_cancel(LoopTask *task) {
-    // The suspended park observes stopping() and unwinds the user stack.
+    // Resume on the fiber stack so a checked wait can return cancellation.
     static_cast<Context *>(task)->resume();
   }
 
@@ -180,7 +182,7 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
   const auto &loop = _::LoopState::get(EventLoop::current());
   auto        pair = _::manual_promise<T>(&loop);
   if (loop->closed()) {
-    pair.second.reject(std::make_exception_ptr(ExecutorClosed()));
+    pair.second.reject(AsyncError::ExecutorClosed);
     return std::move(pair.first);
   }
 
@@ -202,10 +204,11 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
       {
         tracing::_::TaskActivation activation(self->trace, self->task_id);
 #endif
-        try {
+        XPP_TRY {
           _::invoke_and_resolve(self->resolver, self->func);
-        } catch (...) {
-          self->resolver.reject(std::current_exception());
+        }
+        XPP_CATCH(...) {
+          self->resolver.reject(_::current_failure());
         }
 #if X_TRACING
       }
@@ -224,13 +227,13 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
   auto *parent        = _::TaskContext::task();
   state->waker->fiber = xFiberCreate(stack_size, &State::trampoline, state.get());
   if (!state->waker->fiber) {
-    state->resolver.reject(std::make_exception_ptr(std::runtime_error("xFiberCreate failed")));
+    state->resolver.reject(_::submission_failure("xFiberCreate failed"));
     return std::move(pair.first);
   }
   if (parent) {
     if (!parent->track_fiber(state->entry, state->waker)) {
       xFiberDestroy(state->waker->fiber);
-      state->resolver.reject(std::make_exception_ptr(_::CancelledJoin()));
+      state->resolver.reject(_::cancelled_join());
       return std::move(pair.first);
     }
     state->task = parent->ref();

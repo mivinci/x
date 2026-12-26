@@ -12,13 +12,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <new>
-#include <thread>
 
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
+#include <xpp/own.h>
+#include <xpp/panic.h>
+#include <xpp/promise/error.h>
 #include <xpp/sys/internal.h>
 #include <xpp/vec.h>
 
@@ -33,20 +34,6 @@ namespace xpp {
 namespace tracing {
 class Subscriber;
 }
-
-/// A task was aborted or its owning loop shut down before completion.
-struct TaskCancelled : std::exception {
-  const char *what() const noexcept override {
-    return "xpp task cancelled";
-  }
-};
-
-/// The target executor had stopped accepting submissions.
-struct ExecutorClosed : std::exception {
-  const char *what() const noexcept override {
-    return "xpp executor closed";
-  }
-};
 
 namespace _ {
 
@@ -121,7 +108,7 @@ public:
 struct RuntimeState {
   explicit RuntimeState(bool pooled = true, xTestClock test_clock = nullptr)
       : scheduler(pooled ? xSchedulerCreate() : nullptr), clock(test_clock) {
-    if (pooled && !scheduler) throw std::bad_alloc();
+    if (pooled && !scheduler) XPP_THROW(std::bad_alloc(), "xpp out of memory");
     for (auto &shard : shards) {
       xListInit(&shard.tasks);
       xListInit(&shard.cancelling);
@@ -173,7 +160,7 @@ struct RuntimeState {
 
   const xScheduler              scheduler;
   const TimerClock              clock;
-  std::unique_ptr<RuntimeTrace> trace;
+  Own<RuntimeTrace>             trace;
   sys::_::Mutex                 gate;
   std::atomic<bool>             closed{false};
   std::atomic<bool>             aborting{false};
@@ -255,8 +242,7 @@ private:
 
 class LoopState {
 public:
-  explicit LoopState(xEventLoop loop)
-      : clock(xEventLoopTestClock(loop)), m_loop(loop), m_owner(std::this_thread::get_id()) {
+  explicit LoopState(xEventLoop loop) : clock(xEventLoopTestClock(loop)), m_loop(loop) {
     xListInit(&m_tasks);
   }
 
@@ -266,9 +252,9 @@ public:
   // The loop owns one reference. Wakers can outlive the loop itself.
   static const LoopRef &get(xEventLoop loop) {
     auto *scheduler = xEventLoopGetScheduler(loop);
-    if (!scheduler) throw ExecutorClosed();
+    if (!scheduler) XPP_THROW(ExecutorClosed(), "xpp executor closed");
     if (!scheduler->context) {
-      scheduler->context = new LoopRef(LoopRef::make(loop));
+      scheduler->context = new_object<LoopRef>(LoopRef::make(loop));
       scheduler->ready   = &ready;
       scheduler->run     = &run;
       scheduler->destroy = &destroy;
@@ -280,7 +266,7 @@ public:
   }
 
   bool is_owner() const {
-    return m_owner == std::this_thread::get_id();
+    return m_owner.is_current();
   }
 
   static bool available() noexcept {
@@ -307,8 +293,8 @@ public:
   void attach(const RuntimeRef &runtime) {
     if (runtime->scheduler) {
       xErrno rc = xSchedulerAttach(runtime->scheduler, m_loop, &m_worker);
-      if (rc == xErrno_NoMemory) throw std::bad_alloc();
-      if (rc != xErrno_Ok) throw ExecutorClosed();
+      if (rc == xErrno_NoMemory) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+      if (rc != xErrno_Ok) XPP_THROW(ExecutorClosed(), "xpp executor closed");
     }
     m_runtime = runtime;
   }
@@ -343,7 +329,7 @@ public:
     static const char key = 0;
     for (auto *entry = m_locals; entry; entry = entry->next)
       if (entry->key == &key) return static_cast<LocalValue<T> *>(entry)->value;
-    auto *entry = new LocalValue<T>(&key);
+    auto *entry = new_object<LocalValue<T>>(&key);
     entry->next = m_locals;
     m_locals    = entry;
     return entry->value;
@@ -355,7 +341,7 @@ public:
   }
 
   void wait() {
-    if (stopping()) throw TaskCancelled();
+    if (stopping()) XPP_THROW(TaskCancelled(), "xpp task cancelled");
     LoopDispatch::run(m_loop, X_RUN_WAIT);
   }
 
@@ -492,7 +478,7 @@ private:
   unsigned              m_pinned_turns  = 0;
   bool                  m_prefer_shared = false;
   xEventLoop            m_loop;
-  const std::thread::id m_owner;
+  const sys::_::ThreadId m_owner;
   sys::_::Mutex         m_gate;
   std::atomic<bool>     m_stopping{false};
   xMpsc                *m_head = nullptr;

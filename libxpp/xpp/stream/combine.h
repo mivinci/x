@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/stream/core.h>
 
@@ -132,7 +133,7 @@ namespace stream {
 
 /// Interleave two streams, alternating priority when both are ready.
 template <class T> Stream<T> merge(Stream<T> &&first, Stream<T> &&second) {
-  if (&first == &second) throw std::logic_error("cannot merge a stream with itself");
+  if (&first == &second) XPP_THROW_AS(std::logic_error, "cannot merge a stream with itself");
   _::StreamAccess::check(first);
   _::StreamAccess::check(second);
   return _::make_stream<T, _::StreamMerge<T>>(_::StreamAccess::take(first),
@@ -142,7 +143,7 @@ template <class T> Stream<T> merge(Stream<T> &&first, Stream<T> &&second) {
 /// Pair items in order, ending and releasing both inputs at the first EOF.
 template <class A, class B> Stream<std::pair<A, B>> zip(Stream<A> &&first, Stream<B> &&second) {
   if (static_cast<const void *>(&first) == static_cast<const void *>(&second))
-    throw std::logic_error("cannot zip a stream with itself");
+    XPP_THROW_AS(std::logic_error, "cannot zip a stream with itself");
   _::StreamAccess::check(first);
   _::StreamAccess::check(second);
   return _::make_stream<std::pair<A, B>, _::StreamZip<A, B>>(_::StreamAccess::take(first),

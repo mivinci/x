@@ -21,6 +21,7 @@
 #include <xpp/p2p/data_channel.h>
 #include <xpp/p2p/message.h>
 #include <xpp/p2p/state.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/stream/core.h>
 #include <xpp/string.h>
@@ -163,7 +164,7 @@ private:
     return value && *value && std::strlen(value) <= XTURN_MAX_CREDENTIAL_LEN;
   }
   void check_handle() const {
-    if (!m_peer) throw std::logic_error("PeerConnection was moved");
+    if (!m_peer) XPP_THROW_AS(std::logic_error, "PeerConnection was moved");
   }
   template <size_t N> static bool copy_text(char (&dst)[N], const char *src) {
     if (!src) return false;

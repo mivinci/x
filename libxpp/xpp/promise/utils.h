@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/node.h>
 
@@ -43,7 +44,7 @@ template <class Items, class Func> struct TryNext {
   Func   fn;
 
   P operator()() {
-    if (idx >= items.size()) throw std::invalid_argument("try_next requires a candidate");
+    if (idx >= items.size()) XPP_THROW_AS(std::invalid_argument, "try_next requires a candidate");
     size_t first = idx;
     idx          = items.size();
     auto *node   = _::promise::allocate<Attempts>(nullptr, std::move(items), first, std::move(fn));

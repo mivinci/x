@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/task/state.h>
 
 namespace xpp {
@@ -119,13 +120,14 @@ public:
     auto *root    = TaskContext::local_root();
     if (!owner->is_current_loop() || (current && current->migratable()) ||
         (root && !root->wake->loop))
-      throw std::logic_error("local task result requires a pinned consumer on its owning loop");
+      XPP_THROW_AS(std::logic_error,
+                   "local task result requires a pinned consumer on its owning loop");
     return true;
   }
 
-  Option<T> take() {
+  Option<T> take(const PromiseContext &cx) {
     auto *slot = m_slot.as_deref();
-    if (!check(slot->owner.get())) throw TaskCancelled();
+    if (!check(slot->owner.get())) return cx.cancel();
     auto value = slot->value.take();
     slot->close();
     return value;
@@ -146,7 +148,7 @@ template <class T, bool Local = LocalResult<T>::value> struct TaskStorage {
     slot = none;
   }
   static void          check(const LoopState *) {}
-  static Option<Value> take(Option<Stored> &&slot) {
+  static Option<Value> take(Option<Stored> &&slot, const PromiseContext &) {
     return std::move(slot);
   }
 };
@@ -163,11 +165,11 @@ template <class T> struct TaskStorage<T, true> {
     slot = none;
   }
   static void check(const LoopState *owner) {
-    if (!owner) throw std::logic_error("local task result requires a pinned producer");
+    if (!owner) XPP_THROW_AS(std::logic_error, "local task result requires a pinned producer");
     Stored::check(owner);
   }
-  static Option<Value> take(Option<Stored> &&slot) {
-    return slot.unwrap().take();
+  static Option<Value> take(Option<Stored> &&slot, const PromiseContext &cx) {
+    return slot.unwrap().take(cx);
   }
 };
 

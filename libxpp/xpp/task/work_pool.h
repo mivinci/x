@@ -18,21 +18,16 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise/adapter/work.h>
+#include <xpp/promise/error.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task/result.h>
 
 #include <x/base/task.h>
 
 namespace xpp {
-
-/// All worker slots and the bounded waiting queue are occupied.
-struct WorkPoolFull : std::exception {
-  const char *what() const noexcept override {
-    return "xpp work pool full";
-  }
-};
 
 namespace _ {
 
@@ -63,13 +58,13 @@ public:
       }
     }
     if (error == xErrno_Busy)
-      job->reject(std::make_exception_ptr(WorkPoolFull()));
+      job->reject(async_failure(AsyncError::WorkPoolFull));
     else if (error == xErrno_InvalidState)
-      job->reject(std::make_exception_ptr(ExecutorClosed()));
+      job->reject(async_failure(AsyncError::ExecutorClosed));
     else if (error == xErrno_NoMemory)
-      job->reject(std::make_exception_ptr(std::bad_alloc()));
+      job->reject(async_failure(AsyncError::OutOfMemory));
     else
-      job->reject(std::make_exception_ptr(std::runtime_error(xstrerror(error))));
+      job->reject(submission_failure(xstrerror(error)));
   }
 
   ~WorkPoolAdapter() {
@@ -99,7 +94,7 @@ private:
   }
 
   static void stop(void *arg) {
-    take(arg)->reject(std::make_exception_ptr(TaskCancelled()));
+    take(arg)->reject(async_failure(AsyncError::Cancelled));
   }
 
   ArcWeak<Job> m_job;
@@ -114,13 +109,13 @@ public:
   /// Start workers on demand. Both limits must be positive.
   WorkPool(size_t threads, size_t queue_capacity) {
     if (!threads || !queue_capacity)
-      throw std::invalid_argument("WorkPool requires positive worker and queue limits");
+      XPP_THROW_AS(std::invalid_argument, "WorkPool requires positive worker and queue limits");
     const size_t max = std::numeric_limits<long>::max();
     if (threads > max || queue_capacity > max - threads)
-      throw std::length_error("WorkPool capacity exceeds the pending task limit");
+      XPP_THROW_AS(std::length_error, "WorkPool capacity exceeds the pending task limit");
     xTaskGroupConf conf = {threads, queue_capacity};
     m_group             = xTaskGroupCreate(&conf);
-    if (!m_group) throw std::bad_alloc();
+    if (!m_group) XPP_THROW(std::bad_alloc(), "xpp out of memory");
   }
 
   WorkPool(const WorkPool &)            = delete;

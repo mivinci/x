@@ -98,7 +98,9 @@ TEST_F(CheckedSubmission, AbortReleasesRegistrationBeforeJoin) {
   auto task    = runtime.spawn(checked::receive, std::move(socket).unwrap(), count);
   ASSERT_TRUE(suspended());
   task.abort();
-  EXPECT_THROW(xpp::timeout(kTimeoutMs, task.join()).await(), xpp::TaskCancelled);
+  auto cancelled = xpp::timeout(kTimeoutMs, task.join()).into_result().await();
+  ASSERT_TRUE(cancelled.is_err());
+  EXPECT_EQ(cancelled.unwrap_err(), xpp::AsyncError::Cancelled);
   EXPECT_TRUE(xpp::net::UdpSocket::bind(address).await());
   EXPECT_EQ(count->load(), 1);
 }

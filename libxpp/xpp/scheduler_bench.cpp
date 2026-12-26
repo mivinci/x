@@ -7,25 +7,44 @@
 #include <time.h>
 
 #include <algorithm>
-#include <chrono>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
-#include <thread>
 #include <tuple>
 #include <utility>
-#include <vector>
 
 #include <benchmark/benchmark.h>
+#include <xpp/event.h>
 #include <xpp/fiber.h>
+#include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/timer.h>
 #include <xpp/vec.h>
 
+#include <x/base/thread.h>
 #include <x/base/time.h>
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using Nanoseconds = int64_t;
+
+Nanoseconds now_ns() {
+  return static_cast<Nanoseconds>(xMonoNs());
+}
+
+double seconds(Nanoseconds ns) {
+  return static_cast<double>(ns) * 1e-9;
+}
+
+void sleep_ms(unsigned ms) {
+#ifdef _WIN32
+  Sleep(ms);
+#else
+  timespec delay{static_cast<time_t>(ms / 1000), static_cast<long>(ms % 1000) * 1000000L};
+  while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+#endif
+}
 
 void BM_ReadyAwait(benchmark::State &state) {
   xpp::EventLoop loop;
@@ -139,13 +158,13 @@ void BM_FiberWake(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   for (auto _ : state) {
-    auto gate = xpp::async<Clock::time_point>();
+    auto gate = xpp::async<Nanoseconds>();
     auto task = xpp::fiber([&gate] {
       auto start = gate.first.await();
-      return Clock::now() - start;
+      return now_ns() - start;
     });
-    gate.second.resolve(Clock::now());
-    state.SetIterationTime(std::chrono::duration<double>(task.await()).count());
+    gate.second.resolve(now_ns());
+    state.SetIterationTime(seconds(task.await()));
   }
 }
 BENCHMARK(BM_FiberWake)->UseManualTime();
@@ -174,15 +193,15 @@ void BM_RemoteExecutor(benchmark::State &state) {
 }
 BENCHMARK(BM_RemoteExecutor)->UseRealTime();
 
-xpp::Promise<Clock::duration> wake_then(xpp::Promise<Clock::time_point> pending) {
-  return pending.then([](Clock::time_point start) { return Clock::now() - start; });
+xpp::Promise<Nanoseconds> wake_then(xpp::Promise<Nanoseconds> pending) {
+  return pending.then([](Nanoseconds start) { return now_ns() - start; });
 }
 
 template <class Fn> struct WakeTask {
-  Fn                              wait;
-  xpp::Promise<Clock::time_point> pending;
+  Fn                        wait;
+  xpp::Promise<Nanoseconds> pending;
 
-  xpp::Promise<Clock::duration> operator()() {
+  xpp::Promise<Nanoseconds> operator()() {
     return wait(std::move(pending));
   }
 };
@@ -190,13 +209,13 @@ template <class Fn> struct WakeTask {
 template <class Fn>
 void wake_latency(benchmark::State &state, const xpp::Executor &executor, Fn wait) {
   for (auto _ : state) {
-    auto gate = xpp::async<Clock::time_point>();
+    auto gate = xpp::async<Nanoseconds>();
     auto task = executor.spawn(WakeTask<Fn>{wait, std::move(gate.first)});
     // FIFO on this exact loop ensures the first poll has installed the waker.
     // Time only resolve to continuation entry, excluding setup and return.
     executor.spawn([] {}).join().await();
-    gate.second.resolve(Clock::now());
-    state.SetIterationTime(std::chrono::duration<double>(task.join().await()).count());
+    gate.second.resolve(now_ns());
+    state.SetIterationTime(seconds(task.join().await()));
   }
 }
 
@@ -216,9 +235,9 @@ void BM_RemoteWake(benchmark::State &state) {
 BENCHMARK(BM_RemoteWake)->UseManualTime();
 
 #if XPP_HAS_COROUTINES
-xpp::Promise<Clock::duration> wake_coroutine(xpp::Promise<Clock::time_point> pending) {
+xpp::Promise<Nanoseconds> wake_coroutine(xpp::Promise<Nanoseconds> pending) {
   auto start = co_await std::move(pending);
-  co_return Clock::now() - start;
+  co_return now_ns() - start;
 }
 
 void BM_LocalCoroutineWake(benchmark::State &state) {
@@ -237,22 +256,22 @@ void BM_RemoteCoroutineWake(benchmark::State &state) {
 BENCHMARK(BM_RemoteCoroutineWake)->UseManualTime();
 #endif
 
-using Samples = xpp::Vec<std::chrono::nanoseconds>;
+using Samples = xpp::Vec<Nanoseconds>;
 
 // Nearest rank over the full run, not an average of per-batch percentiles.
 double p99_us(Samples &samples) {
   auto rank = samples.end() - 1 - samples.len() / 100;
   std::nth_element(samples.begin(), rank, samples.end());
-  return std::chrono::duration<double, std::micro>(*rank).count();
+  return static_cast<double>(*rank) / 1000.0;
 }
 
 // Include timer granularity in the observed drift. A late callback does
 // not shift the deadline of the next tick.
 xpp::Timer sample_timer(Samples &drift) {
-  uint64_t deadline = xMonoNs();
+  Nanoseconds deadline = now_ns();
   return xpp::Timer(1, [&drift, deadline]() mutable {
     deadline += 1000000;
-    drift.push(std::chrono::nanoseconds(xMonoNs() - deadline));
+    drift.push(now_ns() - deadline);
   });
 }
 
@@ -266,12 +285,12 @@ uint64_t xorshift_rounds(uint64_t value, int rounds) {
 }
 
 struct ComputeTask {
-  uint64_t          value;
-  int               rounds;
-  Clock::time_point submitted;
+  uint64_t    value;
+  int         rounds;
+  Nanoseconds submitted;
 
-  Clock::duration operator()() {
-    auto delay = Clock::now() - submitted;
+  Nanoseconds operator()() {
+    auto delay = now_ns() - submitted;
     value      = xorshift_rounds(value, rounds);
     benchmark::DoNotOptimize(value);
     return delay;
@@ -279,11 +298,11 @@ struct ComputeTask {
 };
 
 void BM_RuntimeSubmit(benchmark::State &state, bool mixed) {
-  constexpr int                           batch = 256;
-  Samples                                 queue(state.max_iterations + batch);
-  Samples                                 drift;
-  xpp::Runtime                            runtime(state.range(0));
-  xpp::Vec<xpp::Promise<Clock::duration>> tasks(batch);
+  constexpr int                       batch = 256;
+  Samples                             queue(state.max_iterations + batch);
+  Samples                             drift;
+  xpp::Runtime                        runtime(state.range(0));
+  xpp::Vec<xpp::Promise<Nanoseconds>> tasks(batch);
 
   // Sample a worker's event loop under the same load as the tasks.
   auto owner = runtime.executor();
@@ -297,7 +316,7 @@ void BM_RuntimeSubmit(benchmark::State &state, bool mixed) {
     for (uint64_t i = 0; i < batch; ++i) {
       // Spread long jobs across round-robin workers in the old Runtime too.
       const int rounds = mixed && i % 17 == 0 ? 65536 : 2048;
-      tasks.push(runtime.spawn(ComputeTask{i + 1, rounds, Clock::now()}).join());
+      tasks.push(runtime.spawn(ComputeTask{i + 1, rounds, now_ns()}).join());
     }
     for (auto &task : tasks)
       queue.push(task.await());
@@ -320,22 +339,22 @@ void BM_RuntimeChildren(benchmark::State &state, int rounds) {
   constexpr int producers    = 8;
   constexpr int per_producer = 32;
   xpp::Runtime  runtime(state.range(0));
-  auto          owner    = runtime.executor();
-  auto          owner_id = owner.spawn([] { return std::this_thread::get_id(); }).join().await();
-  Samples       queue;
-  size_t        local   = 0;
-  auto          produce = [&] {
+  auto          owner = runtime.executor();
+  owner.spawn([] {}).join().await();
+  Samples queue;
+  size_t  local   = 0;
+  auto    produce = [&] {
     int left = per_producer;
     return xpp::repeat_while([&, left]() mutable {
-      ComputeTask job{static_cast<uint64_t>(left), rounds, Clock::now()};
+      ComputeTask job{static_cast<uint64_t>(left), rounds, now_ns()};
       const bool  more = --left != 0;
       return runtime
-        .spawn([job, owner_id]() mutable {
+        .spawn([job, &owner]() mutable {
           auto delay = job();
-          return std::make_pair(delay, std::this_thread::get_id() == owner_id);
+          return std::make_pair(delay, owner.is_current());
         })
         .join()
-        .then([&, more](std::pair<Clock::duration, bool> sample) {
+        .then([&, more](std::pair<Nanoseconds, bool> sample) {
           queue.push(sample.first);
           local += sample.second;
           return more;
@@ -359,26 +378,26 @@ BENCHMARK_CAPTURE(BM_RuntimeChildren, Short, 2048)->Arg(1)->Arg(4)->UseRealTime(
 BENCHMARK_CAPTURE(BM_RuntimeChildren, Long, 131072)->Arg(1)->Arg(4)->UseRealTime();
 
 struct RuntimeWaiter {
-  xpp::Promise<Clock::time_point> pending;
-  xpp::PromiseResolver<void>      registered;
+  xpp::Promise<Nanoseconds>  pending;
+  xpp::PromiseResolver<void> registered;
 
-  xpp::Promise<Clock::duration> operator()() {
+  xpp::Promise<Nanoseconds> operator()() {
     // all() polls in argument order. A FIFO fence on one executor cannot
     // establish that a migratable task has installed its waker.
     return xpp::all(wake_then(std::move(pending)), xpp::lazy([this] { registered.resolve(); }))
-      .then([](std::tuple<Clock::duration, xpp::Void> result) { return std::get<0>(result); });
+      .then([](std::tuple<Nanoseconds, xpp::Void> result) { return std::get<0>(result); });
   }
 };
 
 void BM_RuntimeWake(benchmark::State &state, int batch) {
-  xpp::Runtime                                      runtime(state.range(0));
-  Samples                                           queue(state.max_iterations + batch);
-  xpp::Vec<xpp::Promise<Clock::duration>>           tasks(batch);
-  xpp::Vec<xpp::Promise<void>>                      ready(batch);
-  xpp::Vec<xpp::PromiseResolver<Clock::time_point>> gates(batch);
+  xpp::Runtime                                runtime(state.range(0));
+  Samples                                     queue(state.max_iterations + batch);
+  xpp::Vec<xpp::Promise<Nanoseconds>>         tasks(batch);
+  xpp::Vec<xpp::Promise<void>>                ready(batch);
+  xpp::Vec<xpp::PromiseResolver<Nanoseconds>> gates(batch);
   while (state.KeepRunningBatch(batch)) {
     for (int i = 0; i < batch; ++i) {
-      auto gate      = xpp::async<Clock::time_point>();
+      auto gate      = xpp::async<Nanoseconds>();
       auto installed = xpp::async<void>();
       tasks.push(
         runtime.spawn(RuntimeWaiter{std::move(gate.first), std::move(installed.second)}).join());
@@ -387,16 +406,16 @@ void BM_RuntimeWake(benchmark::State &state, int batch) {
     }
     for (auto &ack : ready)
       ack.await();
-    if (batch == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (batch == 1) sleep_ms(1);
 
     // Throughput spans the first resolve through the last join. Each
     // continuation measures its own resolve-to-entry delay.
-    auto start = Clock::now();
+    auto start = now_ns();
     for (auto &gate : gates)
-      gate.resolve(Clock::now());
+      gate.resolve(now_ns());
     for (auto &task : tasks)
       queue.push(task.await());
-    state.SetIterationTime(std::chrono::duration<double>(Clock::now() - start).count());
+    state.SetIterationTime(seconds(now_ns() - start));
     ready.clear();
     gates.clear();
     tasks.clear();
@@ -412,7 +431,7 @@ void BM_RuntimeIdleCPU(benchmark::State &state) {
   xpp::Runtime runtime(state.range(0));
   runtime.spawn([] {}).join().await();
   for (auto _ : state)
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    sleep_ms(100);
 }
 BENCHMARK(BM_RuntimeIdleCPU)->Arg(1)->Arg(4)->UseRealTime()->MeasureProcessCPUTime();
 
@@ -423,6 +442,43 @@ static double process_cpu_seconds() {
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 #endif
+
+template <class T> xpp::Vec<xpp::Promise<T>> promise_window(size_t window) {
+  xpp::Vec<xpp::Promise<T>> slots(window);
+  for (size_t i = 0; i < window; ++i)
+    slots.push(xpp::Promise<T>{});
+  return slots;
+}
+
+struct ScalingProducer {
+  xpp::Runtime &runtime;
+  Nanoseconds  *queue;
+  size_t        producer;
+  size_t        count;
+  size_t        window;
+  int           rounds;
+  xThread       thread;
+
+  static void *run(void *arg) {
+    static_cast<ScalingProducer *>(arg)->produce();
+    return nullptr;
+  }
+
+  void produce() {
+    auto   inflight = promise_window<Nanoseconds>(window);
+    size_t head     = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (i >= window) queue[i - window] = inflight[head].await();
+      const uint64_t seed = producer * 1000003ULL + i + 1;
+      inflight[head]      = runtime.spawn(ComputeTask{seed, rounds, now_ns()}).join();
+      head                = (head + 1) % window;
+    }
+    for (size_t i = count - window; i < count; ++i) {
+      queue[i] = inflight[head].await();
+      head     = (head + 1) % window;
+    }
+  }
+};
 
 // Fixed total work with a bounded in-flight window: separates scheduling
 // scalability from producer backlog and keeps queue latency meaningful.
@@ -438,39 +494,32 @@ void BM_RuntimeScaling(benchmark::State &state) {
   for (auto _ : state) {
     const size_t per_producer = static_cast<size_t>(total_tasks / producers);
     Samples      queue;
-    queue.resize(static_cast<size_t>(total_tasks), std::chrono::nanoseconds{});
+    queue.resize(static_cast<size_t>(total_tasks), Nanoseconds{});
 
-    xpp::Vec<std::thread> threads;
-    auto                  start = Clock::now();
+    // Finish building the argument array before handing out pointers to the threads.
+    xpp::Vec<ScalingProducer> jobs(static_cast<size_t>(producers));
+    for (size_t p = 0; p < static_cast<size_t>(producers); ++p)
+      jobs.push({runtime, queue.data() + p * per_producer, p, per_producer, window, rounds, {}});
+
+    auto start = now_ns();
 #if !defined(_WIN32)
     const double cpu0 = process_cpu_seconds();
 #endif
-    for (int64_t p = 0; p < producers; ++p) {
-      threads.push(std::thread([&, p] {
-        std::vector<xpp::Promise<Clock::duration>> inflight(window);
-        size_t                                     head   = 0;
-        const size_t                               offset = static_cast<size_t>(p) * per_producer;
-        for (size_t i = 0; i < per_producer; ++i) {
-          if (i >= window) queue[offset + i - window] = inflight[head].await();
-          inflight[head] = runtime
-                             .spawn(ComputeTask{static_cast<uint64_t>(p) * 1000003ULL +
-                                                  static_cast<uint64_t>(i) + 1,
-                                                rounds, Clock::now()})
-                             .join();
-          head = (head + 1) % window;
-        }
-        for (size_t i = 0; i < window; ++i) {
-          queue[offset + per_producer - window + i] = inflight[head].await();
-          head                                      = (head + 1) % window;
-        }
-      }));
+    size_t started = 0;
+    for (auto &job : jobs) {
+      if (xThreadCreate(&job.thread, ScalingProducer::run, &job) != 0) break;
+      ++started;
     }
-    for (auto &thread : threads)
-      thread.join();
+    for (size_t i = 0; i < started; ++i)
+      xThreadJoin(jobs[i].thread);
+    if (started != jobs.len()) {
+      state.SkipWithError("failed to start producer thread");
+      return;
+    }
 #if !defined(_WIN32)
     const double cpu1 = process_cpu_seconds();
 #endif
-    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const double wall = seconds(now_ns() - start);
 
     state.SetIterationTime(wall);
     state.SetItemsProcessed(total_tasks);
@@ -491,8 +540,8 @@ BENCHMARK(BM_RuntimeScaling)
 // of joins, with no per-task clock reads in the throughput measurement.
 xpp::Promise<void> pool_producer(xpp::Runtime &pool, size_t producer, size_t count, size_t window,
                                  int rounds, uint64_t *results) {
-  std::vector<xpp::Promise<uint64_t>> pending(window);
-  size_t                              head = 0;
+  auto   pending = promise_window<uint64_t>(window);
+  size_t head    = 0;
   for (size_t i = 0; i < count; ++i) {
     if (i >= window) results[i - window] = co_await std::move(pending[head]);
     const uint64_t seed = producer * 1000003ULL + i + 1;
@@ -515,13 +564,14 @@ void BM_RuntimePool(benchmark::State &state) {
 
   xpp::Runtime runtime(workers);
   runtime.spawn([] {}).join().await();
-  std::vector<uint64_t>        results(total_tasks);
+  xpp::Vec<uint64_t> results;
+  results.resize(total_tasks, 0);
   xpp::Vec<xpp::Promise<void>> tasks(producers);
   for (auto _ : state) {
 #if !defined(_WIN32)
     const double cpu0 = process_cpu_seconds();
 #endif
-    auto start = Clock::now();
+    auto start = now_ns();
     for (size_t p = 0; p < producers; ++p) {
       tasks.push(runtime
                    .spawn([&, p] {
@@ -532,7 +582,7 @@ void BM_RuntimePool(benchmark::State &state) {
     }
     for (auto &task : tasks)
       task.await();
-    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const double wall = seconds(now_ns() - start);
 #if !defined(_WIN32)
     state.counters["cpu_cores"] = (process_cpu_seconds() - cpu0) / wall;
 #endif

@@ -6,15 +6,23 @@
  * dns_test.cpp — Tests for xpp::net::lookup_host.
  */
 
+#include "dns.h"
+
 #include <cstdio>
 #include <thread>
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/net/dns.h>
+#include <xpp/c_string.h>
+#include <xpp/compiler.h>
+#include <xpp/event.h>
+#include <xpp/io/error.h>
+#include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/udp.h>
 #include <xpp/promise.h>
+#include <xpp/promise/error.h>
+#include <xpp/vec.h>
 
 #include <x/base/event.h>
 
@@ -41,7 +49,13 @@ TEST(DnsResolveTest, LoopShutdownCancelsOutstandingLookup) {
   }
   xpp::EventLoop other;
   xpp::WaitScope scope(other);
+#if XPP_HAS_EXCEPTIONS
   EXPECT_THROW(pending.await(), xpp::TaskCancelled);
+#else
+  auto result = std::move(pending).into_result().await();
+  ASSERT_TRUE(result.is_err());
+  EXPECT_EQ(result.unwrap_err(), xpp::AsyncError::Cancelled);
+#endif
 }
 
 TEST(DnsResolveTest, DropOnAnotherLoopBeforeDispatch) {
@@ -71,6 +85,34 @@ TEST(DnsResolveTest, RequiresHostAndDecimalPort) {
   EXPECT_TRUE(xpp::net::parse_host_port("host:0000065536").is_err());
   EXPECT_EQ(xpp::net::parse_host_port("host:65535").unwrap().second, 65535);
   EXPECT_EQ(xpp::net::parse_host_port("host:0").unwrap().second, 0);
+}
+
+TEST(DnsResolveTest, HostPortOwnsTheOriginalHostnameBytes) {
+  char address[] = "raw\xff:80";
+  auto parsed    = xpp::net::parse_host_port(address);
+  ASSERT_TRUE(parsed.is_ok());
+  address[0] = 'x';
+
+  const xpp::CString &host = parsed->first;
+  EXPECT_STREQ(host.c_str(), "raw\xff");
+  EXPECT_EQ(host.len(), 4u);
+  EXPECT_FALSE(host.to_str());
+  EXPECT_EQ(parsed->second, 80);
+}
+
+TEST(DnsResolveTest, LookupCopiesTheHostnameBeforeTheOwnerIsDropped) {
+  xpp::EventLoop       loop;
+  xpp::WaitScope       scope(loop);
+  xpp::Promise<Lookup> pending;
+  {
+    auto parsed = xpp::net::parse_host_port("127.0.0.1:80");
+    ASSERT_TRUE(parsed.is_ok());
+    pending = lookup_host(parsed->first.c_str());
+  }
+  auto result = pending.await();
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_FALSE(result->empty());
+  EXPECT_EQ((*result)[0].ip().to_string(), "127.0.0.1");
 }
 
 TEST(DnsResolveTest, ResolveLocalhost) {

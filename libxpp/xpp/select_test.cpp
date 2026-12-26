@@ -25,20 +25,19 @@ TEST(SelectTest, FirstReadyPrioritySkipsOrdinaryInputsAndRandomDraws) {
   inbox.first.try_send(7).unwrap();
   sync::CancellationToken stop;
   stop.cancel();
-  auto before = _::select_engine();
+  auto before = _::select_seed();
   auto result =
     XPP_SELECT((inbox.second.recv(), [](Option<int> message) { return message.unwrap(); }),
                (priority(stop.cancelled()), [] { return resolve(1); }),
                (priority(resolve()), [] { return 2; }));
   EXPECT_EQ(result.await(), 1);
-  EXPECT_TRUE(_::select_engine() == before);
+  EXPECT_EQ(_::select_seed(), before);
   EXPECT_EQ(inbox.second.try_recv().unwrap(), 7);
   EXPECT_EQ(race(resolve(1), resolve(2)).await(), 1);
 }
 
 TEST(SelectTest, OrdinaryInputsIncludeTheFirstAndSkipSleepingBranches) {
-  auto &engine = _::select_engine();
-  engine.seed(619);
+  _::select_seed() = 619;
   unsigned wins[3] = {};
   for (int i = 0; i < 3000; ++i) {
     auto blocked = async<int>();
@@ -58,14 +57,13 @@ TEST(SelectTest, OrdinaryInputsIncludeTheFirstAndSkipSleepingBranches) {
 }
 
 TEST(SelectTest, FirstReadyOrdinaryInputNeedsOnlyOneDraw) {
-  auto &engine = _::select_engine();
-  engine.seed(71);
-  auto expected = engine;
-  auto index    = std::uniform_int_distribution<size_t>(0, 2)(expected);
+  _::select_seed() = 71;
+  auto expected    = _::select_seed();
+  auto index       = _::select_index(expected, 3);
   auto chosen   = XPP_SELECT((resolve(), [] { return 0u; }), (resolve(), [] { return 1u; }),
                              (resolve(), [] { return 2u; }));
   EXPECT_EQ(chosen.await(), index);
-  EXPECT_TRUE(engine == expected);
+  EXPECT_EQ(_::select_seed(), expected);
 }
 
 TEST(SelectTest, ReleasesLosersBeforeTheOnlyHandlerStartsAndSuspends) {

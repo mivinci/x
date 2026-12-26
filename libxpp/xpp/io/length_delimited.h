@@ -18,6 +18,7 @@
 #include <xpp/io/error.h>
 #include <xpp/net/tcp.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/stream/core.h>
 #include <xpp/vec.h>
 
@@ -36,9 +37,9 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
     if (reader.is_open()) {
       auto *state = reader.state();
       if (!state->usable_here())
-        throw std::logic_error("length_delimited requires the connection's event loop");
+        XPP_THROW_AS(std::logic_error, "length_delimited requires the connection's event loop");
       if (!state->idle())
-        throw std::logic_error("finish outstanding I/O before calling length_delimited");
+        XPP_THROW_AS(std::logic_error, "finish outstanding I/O before calling length_delimited");
     }
     return std::move(reader);
   }
@@ -68,7 +69,8 @@ struct LengthDelimited final : xpp::_::StreamSource<Result<Bytes>> {
       auto result = std::move(ready).unwrap();
       if (result.is_err()) return fail(std::move(result).unwrap_err());
       const size_t count = result.unwrap();
-      if (count > left) throw std::logic_error("TCP read exceeded the requested byte count");
+      if (count > left)
+        XPP_THROW_AS(std::logic_error, "TCP read exceeded the requested byte count");
       if (count == 0) {
         if (header_at == 0) return Option<Item>(none);
         return fail(Error(ErrorKind::UnexpectedEof));

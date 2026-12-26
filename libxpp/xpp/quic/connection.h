@@ -15,6 +15,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise/context.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/node.h>
@@ -79,7 +80,8 @@ template <class T, class Owner> struct Incoming final : xpp::_::StreamSource<Res
       return Option<Result<T>>(Result<T>(ok, T(item.take())));
     }
     done     = true;
-    auto why = state.terminal(status);
+    auto why = state.terminal(cx, status);
+    if (cx.failed()) return none;
     if (!why) return Option<Result<T>>(none);
     budget.consumed(cx);
     return Option<Result<T>>(Result<T>(err, why.unwrap()));
@@ -126,7 +128,8 @@ template <class T> struct Open final : xpp::_::PromiseNode<Result<T>>, OpenReque
       dropped = this->unlink();
       opened  = std::move(this->stream);
     }
-    if (this->status) return Result<T>(err, state.failure(this->status));
+    if (this->status == xErrno_Cancelled) return cx.cancel();
+    if (this->status) return Result<T>(err, state.error_of(this->status));
     return Result<T>(ok, T(opened.take()));
   }
 
@@ -190,7 +193,7 @@ private:
   }
 
   template <class T> Stream<Result<T>> incoming(xQuicDirection dir) const {
-    if (!m_session) throw std::logic_error("QUIC connection was moved");
+    if (!m_session) XPP_THROW_AS(std::logic_error, "QUIC connection was moved");
     return xpp::_::make_stream<Result<T>, _::Incoming<T, _::Session>>(m_session, dir);
   }
 

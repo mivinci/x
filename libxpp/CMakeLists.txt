@@ -7,22 +7,37 @@
 #target_link_libraries(myapp xpp)
 #pulls in both libxpp and libx automatically.
 
+option(XPP_ENABLE_EXCEPTIONS "Enable C++ exception propagation in xpp" OFF)
+
+# Only repository executables opt into compiler flags. Applications choose their own.
+function(xpp_disable_exceptions target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /EHs-c-)
+    target_compile_definitions(${target} PRIVATE _HAS_EXCEPTIONS=0)
+  else()
+    target_compile_options(${target} PRIVATE -fno-exceptions)
+  endif()
+endfunction()
+
 # ── Sub - modules ─────────────────────────────────────────────────────
 add_subdirectory(xpp)
 
 # Build an example explicitly with --target xpp_<name>.
-foreach(example chat drop file_transfer framed_echo http_batch http_download process runtime stream_proxy tracing)
+set(xpp_examples chat drop file_transfer framed_echo http_batch http_download process runtime
+    stream_proxy tracing)
+if(X_HTTP3)
+  list(APPEND xpp_examples http3)
+endif()
+foreach(example IN LISTS xpp_examples)
   add_executable(xpp_${example} EXCLUDE_FROM_ALL examples/${example}.cpp)
   target_link_libraries(xpp_${example} PRIVATE xpp)
+  if(NOT XPP_ENABLE_EXCEPTIONS)
+    xpp_disable_exceptions(xpp_${example})
+  endif()
 endforeach()
 
 if(MINGW)
   target_link_options(xpp_process PRIVATE -municode)
-endif()
-
-if(X_HTTP3)
-  add_executable(xpp_http3 EXCLUDE_FROM_ALL examples/http3.cpp)
-  target_link_libraries(xpp_http3 PRIVATE xpp)
 endif()
 
 if(TARGET xquic)
@@ -31,6 +46,11 @@ if(TARGET xquic)
   target_include_directories(xpp_quic_echo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_compile_features(xpp_quic_echo PRIVATE cxx_std_11)
   target_link_libraries(xpp_quic_echo PRIVATE xquic xbase)
+  if(XPP_ENABLE_EXCEPTIONS)
+    target_compile_definitions(xpp_quic_echo PRIVATE XPP_ENABLE_EXCEPTIONS=1)
+  else()
+    xpp_disable_exceptions(xpp_quic_echo)
+  endif()
 endif()
 
 # ── End-to-end benchmark servers/clients (wrk/ab/hey) ────────────────

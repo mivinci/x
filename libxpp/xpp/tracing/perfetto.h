@@ -10,9 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <new>
-#include <unordered_map>
 #include <utility>
 
 #if defined(_WIN32)
@@ -23,16 +21,23 @@
 
 #include <xpp/arc.h>
 #include <xpp/c_string.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/span.h>
+#include <xpp/string.h>
+#include <xpp/sys/internal.h>
 #include <xpp/tracing/event.h>
+#include <xpp/tracing/field.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/writer.h>
 #include <xpp/vec.h>
 
+#include <x/base/error.h>
+#include <x/base/map.h>
 #include <x/base/time.h>
 #include <x/base/trace.h>
 #include <x/log/writer.h>
@@ -136,21 +141,32 @@ struct PerfettoEnter {
 struct PerfettoSpan {
   PerfettoSpan(const SpanData &data, uint64_t creator_thread)
       : fields(data.fields), context(data.context), started_ns(data.started_ns),
-        creator_thread(creator_thread) {
-    for (size_t i = 0; i < data.name.size(); ++i)
-      name.push(static_cast<uint8_t>(data.name.data()[i]));
-  }
+        creator_thread(creator_thread) {}
 
   Text name_text() const noexcept {
     return Text(reinterpret_cast<const char *>(name.data()), name.size());
   }
 
+  // Keep the count in the fallibly allocated span. The map owns one reference
+  // until close or teardown, and each queued payload pins its own reference.
+  PerfettoSpan *retain() noexcept {
+    m_refs.fetch_add(1, std::memory_order_relaxed);
+    return this;
+  }
+
+  void release() noexcept {
+    if (m_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
+
   xpp::Vec<uint8_t>       name;
   OwnedFields             fields;
-  Context                 context;
+  const Context           context;
   uint64_t                started_ns;
   uint64_t                creator_thread;
   xpp::Vec<PerfettoEnter> entries;
+
+private:
+  std::atomic<size_t> m_refs{1};
 };
 
 #endif
@@ -176,15 +192,59 @@ public:
   double                m_rate = 1.0;
 
 #if X_TRACING
-  std::mutex                                    m_mutex;
-  std::unordered_map<SpanId, Arc<PerfettoSpan>> m_spans;
-  uint64_t                                      m_next_flow = 0;
+  ~PerfettoState() {
+    xMapIterate(
+      m_spans,
+      [](const void *, void *value, void *) {
+        static_cast<PerfettoSpan *>(value)->release();
+        return true;
+      },
+      nullptr);
+    xMapDestroy(m_spans);
+  }
+
+  sys::_::Mutex m_mutex;
+
+  // The caller holds m_mutex for the lookup and any changes to entries.
+  PerfettoSpan *find_span(SpanId id) const noexcept {
+    return static_cast<PerfettoSpan *>(xMapGet(m_spans, &id));
+  }
+
+  bool insert_span(PerfettoSpan *span) noexcept {
+    if (!m_spans) {
+      m_spans = xMapCreate(xMapType_Hash, 0, hash_id, same_id);
+      if (!m_spans) return false;
+    }
+    // xMapSet on a duplicate would keep the old key and replace its owner.
+    const SpanId *key = &span->context.span_id;
+    if (xMapGet(m_spans, key) || xMapSet(m_spans, key, span) != xErrno_Ok) return false;
+    span->retain();
+    return true;
+  }
+
+  PerfettoSpan *remove_span(SpanId id) noexcept {
+    return static_cast<PerfettoSpan *>(xMapDel(m_spans, &id));
+  }
 
   uint64_t next_flow() noexcept {
     ++m_next_flow;
     if (m_next_flow == 0) ++m_next_flow;
     return m_next_flow;
   }
+
+private:
+  static uint64_t hash_id(const void *key) noexcept {
+    const SpanId   id   = *static_cast<const SpanId *>(key);
+    const uint64_t hash = (id ^ (id >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
+    return hash ^ (hash >> 32);
+  }
+
+  static bool same_id(const void *a, const void *b) noexcept {
+    return *static_cast<const SpanId *>(a) == *static_cast<const SpanId *>(b);
+  }
+
+  xMap     m_spans     = nullptr;
+  uint64_t m_next_flow = 0;
 #endif
 };
 
@@ -203,28 +263,19 @@ struct PerfettoPayload {
         thread_id(thread_id_) {}
 
 #if X_TRACING
-  PerfettoPayload(PerfettoPayloadKind kind_, const PerfettoSpan *span_, uint64_t timestamp_ns_,
-                  uint64_t thread_id_)
-      : kind(kind_), span(span_), timestamp_ns(timestamp_ns_), thread_id(thread_id_), entry(),
-        pending() {}
+  PerfettoPayload(PerfettoPayloadKind kind_, uint64_t timestamp_ns_, uint64_t thread_id_) noexcept
+      : kind(kind_), timestamp_ns(timestamp_ns_), thread_id(thread_id_) {}
 
-  PerfettoPayload(PerfettoPayloadKind kind_, const PerfettoSpan *span_, const PerfettoEnter &entry_,
-                  uint64_t timestamp_ns_, uint64_t thread_id_)
-      : kind(kind_), span(span_), timestamp_ns(timestamp_ns_), thread_id(thread_id_), entry(entry_),
-        pending() {}
-
-  PerfettoPayload(const PerfettoSpan *span_, xpp::Vec<PerfettoEnter> &&pending,
-                  uint64_t timestamp_ns_, uint64_t thread_id_)
-      : kind(PerfettoPayloadKind::Close), span(span_), timestamp_ns(timestamp_ns_),
-        thread_id(thread_id_), entry(), pending(std::move(pending)) {}
+  ~PerfettoPayload() {
+    if (span) span->release();
+  }
 #endif
 
   PerfettoPayloadKind     kind;
   Option<Arc<OwnedEvent>> event;
 #if X_TRACING
-  const PerfettoSpan       *span;
-  Option<Arc<PerfettoSpan>> span_owner;
-  Option<Arc<OwnedFields>>  record_fields;
+  PerfettoSpan    *span = nullptr;
+  Own<OwnedFields> record_fields;
 #endif
   uint64_t timestamp_ns;
   uint64_t thread_id;
@@ -325,7 +376,7 @@ inline int encode_perfetto_span(PerfettoPayload &payload, FormatBuffer &out) {
     perfetto_append_prefix(out, span.name_text(), "xpp.span.record", "i", payload.timestamp_ns,
                            payload.thread_id);
     out.append_literal(",\"s\":\"t\"");
-    perfetto_append_span_args(out, span, payload.record_fields.as_deref()->view(), false);
+    perfetto_append_span_args(out, span, payload.record_fields->view(), false);
     out.append('}');
     break;
   }
@@ -372,7 +423,7 @@ inline int encode_perfetto_payload(void *raw, const char **bytes, size_t *length
   if (!payload || !bytes || !length) return EINVAL;
   *bytes  = nullptr;
   *length = 0;
-  try {
+  XPP_TRY {
     FormatBuffer out(512);
 #if X_TRACING
     if (payload->kind == PerfettoPayloadKind::Event) {
@@ -393,12 +444,14 @@ inline int encode_perfetto_payload(void *raw, const char **bytes, size_t *length
     if (payload->kind != PerfettoPayloadKind::Event || !payload->event) return EINVAL;
     encode_perfetto_event(*payload, out);
 #endif
-    payload->formatted                  = out.finish();
+    payload->formatted = out.finish();
+    if (payload->formatted.empty()) return ENOMEM;
     const xpp::Span<const uint8_t> view = payload->formatted.as_bytes();
     *bytes                              = reinterpret_cast<const char *>(view.data());
     *length                             = view.size();
     return 0;
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     return ENOMEM;
   }
 }
@@ -417,15 +470,17 @@ inline int encode_perfetto_runtime(void *raw, const char **bytes, size_t *length
   if (!payload || !bytes || !length) return EINVAL;
   *bytes  = nullptr;
   *length = 0;
-  try {
+  XPP_TRY {
     FormatBuffer out(384);
     perfetto_append_runtime(out, payload->record);
-    payload->formatted                  = out.finish();
+    payload->formatted = out.finish();
+    if (payload->formatted.empty()) return ENOMEM;
     const xpp::Span<const uint8_t> view = payload->formatted.as_bytes();
     *bytes                              = reinterpret_cast<const char *>(view.data());
     *length                             = view.size();
     return 0;
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     return ENOMEM;
   }
 }
@@ -443,20 +498,6 @@ inline void drop_perfetto_payload(void *raw) noexcept {
 } // namespace _
 
 namespace _ {
-struct PerfettoPayloadOwner {
-  explicit PerfettoPayloadOwner(PerfettoPayload *payload) noexcept : payload(payload) {}
-  ~PerfettoPayloadOwner() {
-    delete payload;
-  }
-  void release() noexcept {
-    payload = nullptr;
-  }
-  PerfettoPayload *operator->() const noexcept {
-    return payload;
-  }
-  PerfettoPayload *payload;
-};
-
 #if X_TRACING
 struct PerfettoRuntimePayloadOwner {
   explicit PerfettoRuntimePayloadOwner(PerfettoRuntimePayload *payload) noexcept
@@ -538,20 +579,18 @@ public:
     const uint64_t    timestamp_ns = xMonoNs();
     const uint64_t    thread_id    = _::perfetto_thread_id();
     _::PerfettoState *state        = ensure_state();
-    if (!event || !state || !state->sample_event(event->context())) return;
+    if (!event || !state) return;
+    if (!event->valid()) return drop_local();
+    if (!state->sample_event(event->context())) return;
 
-    _::PerfettoPayload *payload =
-      new (std::nothrow) _::PerfettoPayload(event, timestamp_ns, thread_id);
-    if (!payload) {
-      drop_local();
-      return;
-    }
-    _::PerfettoPayloadOwner payload_owner(payload);
-    size_t                  retained = sizeof(_::PerfettoPayload);
-    retained                         = _::perfetto_saturating_add(retained, sizeof(OwnedEvent));
-    retained                         = _::perfetto_saturating_add(retained, event->size_bytes());
-    retained                         = _::perfetto_saturating_add(retained, 2 * sizeof(size_t));
-    submit(payload_owner, retained);
+    Own<_::PerfettoPayload> payload(new (std::nothrow)
+                                      _::PerfettoPayload(event, timestamp_ns, thread_id));
+    if (!payload) return drop_local();
+    size_t retained = sizeof(_::PerfettoPayload);
+    retained        = _::perfetto_saturating_add(retained, sizeof(OwnedEvent));
+    retained        = _::perfetto_saturating_add(retained, event->size_bytes());
+    retained        = _::perfetto_saturating_add(retained, 2 * sizeof(size_t));
+    submit(std::move(payload), retained);
   }
 
 #if X_TRACING
@@ -559,61 +598,53 @@ public:
     const uint64_t    thread_id = _::perfetto_thread_id();
     _::PerfettoState *state     = ensure_state();
     if (!state || !state->sample_span(span.context.trace_id)) return;
-    try {
-      Arc<_::PerfettoSpan> owned   = Arc<_::PerfettoSpan>::make(span, thread_id);
-      _::PerfettoPayload  *payload = new (std::nothrow) _::PerfettoPayload(
-        _::PerfettoPayloadKind::SpanBegin, owned.get(), span.started_ns, thread_id);
-      if (!payload) {
-        drop_local();
-        return;
-      }
-      _::PerfettoPayloadOwner payload_owner(payload);
-      payload->span_owner = owned;
+    XPP_TRY {
+      Own<_::PerfettoPayload> payload(new (std::nothrow) _::PerfettoPayload(
+        _::PerfettoPayloadKind::SpanBegin, span.started_ns, thread_id));
+      if (!payload) return drop_local();
+      payload->span = new (std::nothrow) _::PerfettoSpan(span, thread_id);
+      auto *owned   = payload->span;
+      if (!owned || !owned->fields.valid() || !_::try_copy_text(owned->name, span.name))
+        return drop_local();
       {
-        std::lock_guard<std::mutex> lock(state->m_mutex);
-        if (!state->m_spans.emplace(span.context.span_id, owned).second) {
-          drop_local();
-          return;
-        }
+        sys::_::Lock lock(state->m_mutex);
+        if (!state->insert_span(owned)) return drop_local();
       }
       size_t retained = sizeof(_::PerfettoPayload);
       retained        = _::perfetto_saturating_add(retained, sizeof(_::PerfettoSpan));
       retained        = _::perfetto_saturating_add(retained, owned->name.size());
       retained        = _::perfetto_saturating_add(retained, owned->fields.size_bytes());
-      submit(payload_owner, retained);
-    } catch (...) {
+      submit(std::move(payload), retained);
+    }
+    XPP_CATCH(...) {
       drop_local();
     }
   }
 
   void on_record(SpanId id, Fields fields) noexcept {
-    const uint64_t timestamp_ns = xMonoNs();
-    const uint64_t thread_id    = _::perfetto_thread_id();
-    if (!current_state() || m_sample <= 0.0) return;
-    try {
-      Option<Arc<_::PerfettoSpan>> span_slot;
+    const uint64_t    timestamp_ns = xMonoNs();
+    const uint64_t    thread_id    = _::perfetto_thread_id();
+    _::PerfettoState *state        = current_state();
+    if (!state || m_sample <= 0.0) return;
+    XPP_TRY {
+      Own<_::PerfettoPayload> payload;
       {
-        std::lock_guard<std::mutex> lock(current_state()->m_mutex);
-        auto                        found = current_state()->m_spans.find(id);
-        if (found == current_state()->m_spans.end()) return;
-        span_slot = found->second;
+        sys::_::Lock lock(state->m_mutex);
+        auto        *span = state->find_span(id);
+        if (!span) return;
+        payload.reset(new (std::nothrow) _::PerfettoPayload(_::PerfettoPayloadKind::SpanRecord,
+                                                            timestamp_ns, thread_id));
+        if (!payload) return drop_local();
+        payload->span = span->retain();
       }
-      const _::PerfettoSpan *span    = span_slot.as_deref();
-      Arc<OwnedFields>       owned   = Arc<OwnedFields>::make(fields);
-      _::PerfettoPayload    *payload = new (std::nothrow)
-        _::PerfettoPayload(_::PerfettoPayloadKind::SpanRecord, span, timestamp_ns, thread_id);
-      if (!payload) {
-        drop_local();
-        return;
-      }
-      _::PerfettoPayloadOwner payload_owner(payload);
-      payload->span_owner    = std::move(span_slot);
-      payload->record_fields = owned;
-      size_t retained        = sizeof(_::PerfettoPayload);
-      retained               = _::perfetto_saturating_add(retained, sizeof(OwnedFields));
-      retained               = _::perfetto_saturating_add(retained, owned->size_bytes());
-      submit(payload_owner, retained);
-    } catch (...) {
+      payload->record_fields.reset(new (std::nothrow) OwnedFields(fields));
+      if (!payload->record_fields || !payload->record_fields->valid()) return drop_local();
+      size_t retained = sizeof(_::PerfettoPayload);
+      retained        = _::perfetto_saturating_add(retained, sizeof(OwnedFields));
+      retained        = _::perfetto_saturating_add(retained, payload->record_fields->size_bytes());
+      submit(std::move(payload), retained);
+    }
+    XPP_CATCH(...) {
       drop_local();
     }
   }
@@ -623,41 +654,21 @@ public:
     const uint64_t    thread_id    = _::perfetto_thread_id();
     _::PerfettoState *state        = current_state();
     if (!state || m_sample <= 0.0) return;
-    try {
-      Option<Arc<_::PerfettoSpan>> span_slot;
-      {
-        std::lock_guard<std::mutex> lock(state->m_mutex);
-        auto                        found = state->m_spans.find(id);
-        if (found == state->m_spans.end()) return;
-        span_slot = found->second;
-        if (!span_slot) return;
-      }
-      _::PerfettoEnter entry;
-      entry.started_ns            = timestamp_ns;
-      entry.thread_id             = thread_id;
-      const _::PerfettoSpan *span = span_slot.as_deref();
-      {
-        std::lock_guard<std::mutex> lock(state->m_mutex);
-        auto                        found = state->m_spans.find(id);
-        if (found == state->m_spans.end()) return;
-        entry.flow_id = state->next_flow();
-        found->second->entries.push(entry);
-      }
-      _::PerfettoPayload *payload = new (std::nothrow)
-        _::PerfettoPayload(_::PerfettoPayloadKind::Enter, span, entry, timestamp_ns, thread_id);
-      if (!payload) {
-        std::lock_guard<std::mutex> lock(state->m_mutex);
-        auto                        found = state->m_spans.find(id);
-        if (found != state->m_spans.end()) remove_entry(*found->second, entry.flow_id);
-        drop_local();
-        return;
-      }
-      _::PerfettoPayloadOwner payload_owner(payload);
-      payload->span_owner = std::move(span_slot);
-      submit(payload_owner, sizeof(_::PerfettoPayload));
-    } catch (...) {
-      drop_local();
+    Own<_::PerfettoPayload> payload;
+    {
+      sys::_::Lock lock(state->m_mutex);
+      auto        *span = state->find_span(id);
+      if (!span) return;
+      payload.reset(new (std::nothrow)
+                      _::PerfettoPayload(_::PerfettoPayloadKind::Enter, timestamp_ns, thread_id));
+      if (!payload) return drop_local();
+      payload->entry.started_ns = timestamp_ns;
+      payload->entry.thread_id  = thread_id;
+      payload->entry.flow_id    = state->next_flow();
+      if (span->entries.try_push(payload->entry).is_err()) return drop_local();
+      payload->span = span->retain();
     }
+    submit(std::move(payload), sizeof(_::PerfettoPayload));
   }
 
   void on_exit(SpanId id) noexcept {
@@ -665,29 +676,21 @@ public:
     const uint64_t    thread_id    = _::perfetto_thread_id();
     _::PerfettoState *state        = current_state();
     if (!state || m_sample <= 0.0) return;
-    _::PerfettoEnter             entry;
-    Option<Arc<_::PerfettoSpan>> span_slot;
+    Own<_::PerfettoPayload> payload;
     {
-      std::lock_guard<std::mutex> lock(state->m_mutex);
-      auto                        found = state->m_spans.find(id);
-      if (found == state->m_spans.end()) return;
-      const size_t index = find_entry(*found->second, thread_id);
+      sys::_::Lock lock(state->m_mutex);
+      auto        *span = state->find_span(id);
+      if (!span) return;
+      const size_t index = find_entry(*span, thread_id);
       if (index == SIZE_MAX) return;
-      entry = found->second->entries[index];
-      (void)found->second->entries.swap_remove(index);
-      span_slot = found->second;
-      if (!span_slot) return;
+      const auto entry = span->entries.swap_remove(index);
+      payload.reset(new (std::nothrow)
+                      _::PerfettoPayload(_::PerfettoPayloadKind::Exit, timestamp_ns, thread_id));
+      if (!payload) return drop_local();
+      payload->entry = entry;
+      payload->span  = span->retain();
     }
-    const _::PerfettoSpan *span    = span_slot.as_deref();
-    _::PerfettoPayload    *payload = new (std::nothrow)
-      _::PerfettoPayload(_::PerfettoPayloadKind::Exit, span, entry, timestamp_ns, thread_id);
-    if (!payload) {
-      drop_local();
-      return;
-    }
-    _::PerfettoPayloadOwner payload_owner(payload);
-    payload->span_owner = std::move(span_slot);
-    submit(payload_owner, sizeof(_::PerfettoPayload));
+    submit(std::move(payload), sizeof(_::PerfettoPayload));
   }
 
   void on_close(SpanId id) noexcept {
@@ -695,36 +698,25 @@ public:
     const uint64_t    thread_id    = _::perfetto_thread_id();
     _::PerfettoState *state        = current_state();
     if (!state || m_sample <= 0.0) return;
-    try {
-      Option<Arc<_::PerfettoSpan>> span_slot;
-      xpp::Vec<_::PerfettoEnter>   pending;
-      size_t                       pending_capacity = 0;
-      {
-        std::lock_guard<std::mutex> lock(state->m_mutex);
-        auto                        found = state->m_spans.find(id);
-        if (found == state->m_spans.end()) return;
-        span_slot = found->second;
-        if (!span_slot) return;
-        pending          = std::move(found->second->entries);
-        pending_capacity = pending.capacity();
-        state->m_spans.erase(found);
-      }
-      const _::PerfettoSpan *span = span_slot.as_deref();
-      _::PerfettoPayload    *payload =
-        new (std::nothrow) _::PerfettoPayload(span, std::move(pending), timestamp_ns, thread_id);
-      if (!payload) {
-        drop_local();
-        return;
-      }
-      _::PerfettoPayloadOwner payload_owner(payload);
-      payload->span_owner = std::move(span_slot);
-      size_t retained     = sizeof(_::PerfettoPayload);
-      retained            = _::perfetto_saturating_add(
-        retained, _::perfetto_saturating_mul(pending_capacity, sizeof(_::PerfettoEnter)));
-      submit(payload_owner, retained);
-    } catch (...) {
-      drop_local();
+    _::PerfettoSpan *span;
+    {
+      sys::_::Lock lock(state->m_mutex);
+      span = state->remove_span(id);
     }
+    if (!span) return;
+    // Removal transfers the map reference and exclusive access to entries.
+    Own<_::PerfettoPayload> payload(new (std::nothrow) _::PerfettoPayload(
+      _::PerfettoPayloadKind::Close, timestamp_ns, thread_id));
+    if (!payload) {
+      span->release();
+      return drop_local();
+    }
+    payload->span         = span;
+    payload->pending      = std::move(span->entries);
+    const size_t retained = _::perfetto_saturating_add(
+      sizeof(_::PerfettoPayload),
+      _::perfetto_saturating_mul(payload->pending.capacity(), sizeof(_::PerfettoEnter)));
+    submit(std::move(payload), retained);
   }
 
   void on_runtime(const xTraceRecord &record) noexcept {
@@ -752,12 +744,13 @@ public:
     if (m_writer) {
       return io::Result<void>(xpp::err, io::Error(io::ErrorKind::AlreadyExists));
     }
-    if (!ensure_state()) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
+    _::PerfettoState *state = ensure_state();
+    if (!state) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
     if (m_path_invalid || !m_path || m_path.unwrap().empty() || m_capacity_records == 0 ||
         m_capacity_bytes == 0 || !std::isfinite(m_sample) || m_sample < 0.0 || m_sample > 1.0) {
       return io::Result<void>(xpp::err, io::Error(io::ErrorKind::InvalidInput));
     }
-    ensure_state()->m_rate = m_sample;
+    state->m_rate = m_sample;
 
     xLogWriterOptions options = {};
     options.path              = m_path.unwrap().c_str();
@@ -809,41 +802,31 @@ private:
 
   Perfetto()
       : m_path_invalid(false), m_sample(1.0), m_capacity_records(_::kPerfettoDefaultRecords),
-        m_capacity_bytes(_::kPerfettoDefaultBytes), m_state(none) {}
+        m_capacity_bytes(_::kPerfettoDefaultBytes) {}
 
   _::PerfettoState *ensure_state() noexcept {
-    if (m_state) return m_state.as_deref();
-    try {
-      m_state = Arc<_::PerfettoState>::make();
-    } catch (...) {
-      m_state = none;
+    if (m_state) return m_state.get();
+    XPP_TRY {
+      m_state.reset(new (std::nothrow) _::PerfettoState());
     }
-    return m_state.as_deref();
+    XPP_CATCH(...) {
+      return nullptr;
+    }
+    return m_state.get();
   }
 
   _::PerfettoState *current_state() const noexcept {
-    return const_cast<_::PerfettoState *>(m_state.as_deref());
+    return m_state.get();
   }
 
 #if X_TRACING
-  static size_t find_entry(_::PerfettoSpan &span, uint64_t thread_id) noexcept {
+  static size_t find_entry(const _::PerfettoSpan &span, uint64_t thread_id) noexcept {
     size_t index = span.entries.len();
     while (index != 0) {
       --index;
       if (span.entries[index].thread_id == thread_id) return index;
     }
     return SIZE_MAX;
-  }
-
-  static void remove_entry(_::PerfettoSpan &span, uint64_t flow_id) noexcept {
-    size_t index = span.entries.len();
-    while (index != 0) {
-      --index;
-      if (span.entries[index].flow_id == flow_id) {
-        (void)span.entries.swap_remove(index);
-        return;
-      }
-    }
   }
 #endif
 
@@ -852,24 +835,19 @@ private:
     if (state) _::perfetto_atomic_increment(state->m_dropped);
   }
 
-  void submit(_::PerfettoPayloadOwner &owner, size_t retained) noexcept {
-    _::PerfettoPayload *payload = owner.payload;
-    if (!m_writer) {
-      drop_local();
-      return;
-    }
-    (void)m_writer->push(false, retained, payload, &_::encode_perfetto_payload,
+  void submit(Own<_::PerfettoPayload> payload, size_t retained) noexcept {
+    if (!m_writer) return drop_local();
+    (void)m_writer->push(false, retained, payload.release(), &_::encode_perfetto_payload,
                          &_::drop_perfetto_payload);
-    owner.release();
   }
 
-  Own<_::Writer>                m_writer;
-  Option<CString>               m_path;
-  bool                          m_path_invalid;
-  double                        m_sample;
-  size_t                        m_capacity_records;
-  size_t                        m_capacity_bytes;
-  Option<Arc<_::PerfettoState>> m_state;
+  Own<_::Writer>        m_writer;
+  Option<CString>       m_path;
+  bool                  m_path_invalid;
+  double                m_sample;
+  size_t                m_capacity_records;
+  size_t                m_capacity_bytes;
+  Own<_::PerfettoState> m_state;
 };
 
 /// Construct a bounded JSON-array Perfetto output. The path is copied.

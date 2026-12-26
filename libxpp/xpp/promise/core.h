@@ -124,6 +124,16 @@ public:
   /// losing race or timeout. The operation still has a single consumer.
   Operation<T> into_operation() &&;
 
+  /// Observe runtime failures as Result<T, AsyncError>. A borrowed T& becomes
+  /// a T* with the same lifetime. Business errors stay inside the success value.
+  Promise<_::CheckedResult<T>> into_result() && {
+    using Result = _::CheckedResult<T>;
+    auto  source = _::_extract_node(std::move(*this), "into_result() on empty promise");
+    auto *pred   = source.get();
+    return Promise<Result>(
+      _::OwnPromiseNode<Result>(_::promise::append<_::CheckedNode<T>>(pred, std::move(source))));
+  }
+
   /**
    * @brief Consume this promise and chain a transformation on its value.
    *
@@ -191,13 +201,16 @@ public:
    *         context guard runs.
    */
   ValueType await() {
-    if (!m_node) throw std::logic_error("await() on empty promise");
+    if (!m_node) XPP_THROW_AS(std::logic_error, "await() on empty promise");
     _::AwaitGuard  guard;
     auto           node = _::_extract_node(std::move(*this));
     PromiseContext cx;
     cx.m_blocking = true;
     while (true) {
       Option<ValueType> result = node->poll(cx);
+#if !XPP_HAS_EXCEPTIONS
+      if (cx.failed()) _::unhandled_error(cx.take_failure().message, __FILE__, __LINE__);
+#endif
       if (result.is_some()) {
         return std::move(result).unwrap();
       }
@@ -205,9 +218,10 @@ public:
         // The chain is still pending. Retain its progress for a retry on
         // the owner, including any already completed children of all().
         if (!m_node) *this = Promise(std::move(node));
-        throw BlockingAwaitError("await() needs the owning event loop. Enter its WaitScope first.");
+        XPP_THROW_AS(BlockingAwaitError,
+                     "await() needs the owning event loop. Enter its WaitScope first.");
       }
-      cx.park_waiter();
+      if (!cx.park_waiter()) return _::CancelledAwait<ValueType>::finish();
     }
   }
 
@@ -278,7 +292,7 @@ template <class T> std::pair<Promise<T>, PromiseResolver<T>> async();
 namespace _ {
 
 template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&p, const char *error) {
-  if (!p) throw std::logic_error(error);
+  if (!p) XPP_THROW_AS(std::logic_error, error);
   return OwnPromiseNode<U>(p.m_node.release());
 }
 

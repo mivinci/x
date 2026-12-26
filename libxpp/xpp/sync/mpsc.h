@@ -40,6 +40,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
 #include <xpp/sync/list.h>
@@ -128,7 +129,7 @@ public:
   void acquire(sys::_::Atomic<bool> &active) {
     if (m_active) return; // Resuming the pending receive.
     if (active.exchange(true, std::memory_order_acquire))
-      throw std::logic_error("mpsc receiver already has an active receive");
+      XPP_THROW_AS(std::logic_error, "mpsc receiver already has an active receive");
     m_active = &active;
   }
 

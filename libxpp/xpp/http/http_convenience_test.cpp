@@ -12,6 +12,7 @@
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
+#include <xpp/string.h>
 
 namespace xpp {
 namespace http {
@@ -101,16 +102,13 @@ TEST(ClientConvenienceTest, UrlOverloadsCompileAndRoundTrip) {
   auto backing = CString::from_string(url).unwrap();
   ASSERT_TRUE(client.get(backing.c_str()).await().is_ok());
   ASSERT_TRUE(client.get(url).await().is_ok());
+  ASSERT_TRUE(client.get(url.as_str()).await().is_ok());
   // post with Body / String / Vec / const char*
   ASSERT_TRUE(client.post(url, Body::from("b")).await().is_ok());
   ASSERT_TRUE(client.post(url, String::from_utf8("s").unwrap()).await().is_ok());
   Vec<uint8_t> v;
   v.push('v');
   ASSERT_TRUE(client.post(url, std::move(v)).await().is_ok());
-#if __cpp_lib_string_view
-  std::string_view sv(backing.c_str(), url.len());
-  ASSERT_TRUE(client.get(sv).await().is_ok());
-#endif
 }
 
 } // namespace

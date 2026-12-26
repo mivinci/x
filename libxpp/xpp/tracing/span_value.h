@@ -10,11 +10,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <new>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/option.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/tracing/event.h>
 #include <xpp/tracing/subscriber.h>
 #include <xpp/vec.h>
 
@@ -78,16 +79,9 @@ namespace _ {
 class SpanState {
 public:
   SpanState(const Subscriber &subscriber_, Option<Arc<SpanState>> parent_, Context context_,
-            Text name, Fields fields)
-      : subscriber(subscriber_), parent(std::move(parent_)), context(context_), route(), m_name(),
-        m_fields(initial_fields(fields)) {
-    if (name.size() != 0) {
-      auto reserved = m_name.try_reserve(name.size());
-      if (reserved.is_err()) throw std::bad_alloc();
-      for (size_t i = 0; i < name.size(); ++i)
-        m_name.push(static_cast<uint8_t>(name.data()[i]));
-    }
-  }
+            Vec<uint8_t> name, Option<OwnedFields> fields)
+      : subscriber(subscriber_), parent(std::move(parent_)), context(context_), route(),
+        m_name(std::move(name)), m_fields(std::move(fields)) {}
 
   ~SpanState() noexcept {
     route.close(context.span_id);
@@ -131,7 +125,7 @@ public:
               break;
             }
           }
-          if (!replaced && merged.try_push(existing[i]).is_err()) throw std::bad_alloc();
+          if (!replaced && !check_allocation(merged.try_push(existing[i]).is_ok())) return;
         }
       }
       for (size_t i = 0; i < incoming.size(); ++i) {
@@ -142,11 +136,13 @@ public:
             break;
           }
         }
-        if (!shadowed && merged.try_push(incoming[i]).is_err()) throw std::bad_alloc();
+        if (!shadowed && !check_allocation(merged.try_push(incoming[i]).is_ok())) return;
       }
       Option<OwnedFields> next;
-      if (!merged.empty())
-        next = Option<OwnedFields>(OwnedFields(Fields(merged.data(), merged.len())));
+      if (!merged.empty()) {
+        next = OwnedFields(Fields(merged.data(), merged.len()));
+        if (!next.unwrap().valid()) return;
+      }
       current = std::move(next);
     }
     route.record(context.span_id, incoming);
@@ -166,11 +162,6 @@ public:
   _::SpanRoute           route;
 
 private:
-  static Option<OwnedFields> initial_fields(Fields fields) {
-    if (fields.empty()) return Option<OwnedFields>();
-    return Option<OwnedFields>(OwnedFields(fields));
-  }
-
   Vec<uint8_t>                            m_name;
   mutable sys::Mutex<Option<OwnedFields>> m_fields;
 };
@@ -248,9 +239,16 @@ inline Span Span::create(const Subscriber &subscriber, const Span &parent, const
 
   const Context context(trace_id, span_id, parent_id);
 
-  const uint64_t    started_ns = xMonoNs();
-  Arc<_::SpanState> state =
-    Arc<_::SpanState>::make(subscriber, std::move(parent_arc), context, name, fields);
+  const uint64_t started_ns = xMonoNs();
+  Vec<uint8_t>   owned_name;
+  if (!_::check_allocation(_::try_copy_text(owned_name, name))) return Span();
+  Option<OwnedFields> owned_fields;
+  if (!fields.empty()) {
+    owned_fields = OwnedFields(fields);
+    if (!owned_fields.unwrap().valid()) return Span();
+  }
+  auto           state = Arc<_::SpanState>::make(subscriber, std::move(parent_arc), context,
+                                                 std::move(owned_name), std::move(owned_fields));
   const SpanData data(context, state->name_text(), fields, started_ns);
   _::SpanRoute   route = subscriber.new_span(data, metadata, parent_route);
   state->assign_route(std::move(route));

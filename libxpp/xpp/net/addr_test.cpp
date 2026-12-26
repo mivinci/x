@@ -5,8 +5,12 @@
  *
  * addr_test.cpp — Tests for xpp::net address types.
  */
+
+#include "addr.h"
+
 #include <gtest/gtest.h>
-#include <xpp/net/addr.h>
+#include <xpp/span.h>
+#include <xpp/string.h>
 
 using xpp::net::IpAddr;
 using xpp::net::Ipv4Addr;
@@ -37,6 +41,28 @@ TEST(AddrTest, ParsesTheEntireStringAndRejectsIncompletePorts) {
   EXPECT_TRUE(SocketAddr::parse(xpp::String::from_utf8(port, sizeof(port) - 1).unwrap()).is_err());
   const char ip[] = "127.0.0.1\0x";
   EXPECT_TRUE(IpAddr::parse(xpp::Span<const char>(ip, sizeof(ip) - 1)).is_err());
+  EXPECT_TRUE(Ipv4Addr::parse(xpp::Str::from_utf8(ip, sizeof(ip) - 1).unwrap()).is_err());
+}
+
+TEST(AddrTest, ParsesBorrowedSlicesAndFormatsOwnedText) {
+  auto v4 = xpp::Str::from_utf8("255.255.255.255:65535/extra").unwrap();
+  auto ip = v4.substr(0, sizeof("255.255.255.255") - 1);
+  EXPECT_EQ(Ipv4Addr::parse(ip).unwrap(), Ipv4Addr::broadcast());
+  EXPECT_EQ(IpAddr::parse(ip).unwrap().to_string(), "255.255.255.255");
+  auto socket = SocketAddrV4::parse(v4.substr(0, sizeof("255.255.255.255:65535") - 1));
+  ASSERT_TRUE(socket.is_ok());
+  xpp::String text = socket.unwrap().to_string();
+  EXPECT_EQ(text, "255.255.255.255:65535");
+  EXPECT_EQ(SocketAddr::parse(text.as_str()).unwrap().as_v4(), socket.unwrap());
+
+  auto v6       = xpp::Str::from_utf8("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535/").unwrap();
+  auto host     = v6.substr(1, sizeof("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff") - 1);
+  auto endpoint = v6.substr(0, v6.len() - 1);
+  auto parsed   = SocketAddrV6::parse(endpoint);
+  ASSERT_TRUE(parsed.is_ok());
+  EXPECT_EQ(Ipv6Addr::parse(host).unwrap(), parsed->ip());
+  xpp::String formatted = SocketAddr::from(parsed.unwrap()).to_string();
+  EXPECT_EQ(formatted.as_str(), endpoint);
 }
 
 /* ── Ipv4Addr ──────────────────────────────────────────────────────── */

@@ -21,9 +21,11 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/own.h>
 #include <xpp/promise/adapter/core.h>
 #include <xpp/promise/allocator.h>
+#include <xpp/promise/error.h>
 #include <xpp/sys/mutex.h>
 #if X_TRACING
 #include <xpp/tracing/work_context.h>
@@ -46,20 +48,22 @@ template <class T, class Func> struct WorkerCall {
 
   void run() noexcept {
     if (!resolver.is_pending()) return;
-    try {
+    XPP_TRY {
 #if X_TRACING
       if (trace) return trace->invoke(&invoke, this);
 #endif
       invoke(this);
-    } catch (...) {
-      reject(std::current_exception());
+    }
+    XPP_CATCH(...) {
+      reject(current_failure());
     }
   }
 
-  void reject(std::exception_ptr error) noexcept {
-    try {
+  void reject(Failure error) noexcept {
+    XPP_TRY {
       resolver.reject(std::move(error));
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       // The result was published before waking the consumer. A throwing
       // wake callback must not unwind through the C worker or stop loop.
     }
@@ -68,7 +72,7 @@ template <class T, class Func> struct WorkerCall {
   PromiseResolver<T> resolver;
   Func               func;
 #if X_TRACING
-  std::unique_ptr<tracing::_::WorkContext> trace;
+  Own<tracing::_::WorkContext> trace;
 #endif
 
 private:
@@ -89,7 +93,7 @@ private:
  */
 template <class T, class Func> class WorkAdapter {
   static void reject_submission(PromiseResolver<T> &resolver) {
-    resolver.reject(std::make_exception_ptr(std::runtime_error("xWorkSubmit failed")));
+    resolver.reject(submission_failure("xWorkSubmit failed"));
   }
 
 public:
@@ -138,9 +142,10 @@ private:
 
   static void finish(void *a, void *) {
     OwnedCtx ctx(static_cast<Ctx *>(a));
-    try {
+    XPP_TRY {
       return finish_catching(std::move(ctx));
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       // Completion cannot report an error, but must retire its callback.
     }
   }

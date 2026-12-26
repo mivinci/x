@@ -13,6 +13,7 @@
 
 #include <xpp/http/client.h>
 #include <xpp/net/url.h>
+#include <xpp/promise/context.h>
 #include <xpp/sse/decode.h>
 
 namespace xpp {
@@ -74,7 +75,7 @@ struct Subscription final : xpp::_::StreamSource<http::Result<Event>> {
       loop  = xEventLoopCurrent();
       owner = xpp::_::LoopState::get(loop);
     }
-    if (owner.as_deref()->stopping()) throw TaskCancelled();
+    if (owner.as_deref()->stopping()) return cx.cancel();
     if (!cx.require_loop(loop)) return none;
 
     while (budget.allow(cx)) {

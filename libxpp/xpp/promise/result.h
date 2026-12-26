@@ -9,9 +9,11 @@
 #ifndef XPP_PROMISE_RESULT_H
 #define XPP_PROMISE_RESULT_H
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
 #include <xpp/result.h>
 
@@ -20,6 +22,94 @@ namespace xpp {
 template <class T> Promise<T> resolve(T value);
 
 namespace _ {
+
+// A borrowed value keeps its identity. A void success has no payload.
+template <class T> struct CheckedValue {
+  using Type = Result<T, AsyncError>;
+  static Type success(T &&value) {
+    return Type(ok, std::move(value));
+  }
+};
+
+template <class T> struct CheckedValue<T &> {
+  using Type = Result<T *, AsyncError>;
+  static Type success(T &value) {
+    return Type(ok, std::addressof(value));
+  }
+};
+
+template <> struct CheckedValue<void> {
+  using Type = Result<void, AsyncError>;
+  static Type success(Void) {
+    return Type(ok);
+  }
+};
+
+template <class T> using CheckedResult = typename CheckedValue<T>::Type;
+
+// A fiber can be cancelled while its caller is parked, outside a node's
+// poll(). A checked wait must still return to the fiber for stack cleanup.
+template <class T> struct CancelledAwait {
+  static T finish() {
+    XPP_THROW(TaskCancelled(), "xpp task cancelled");
+  }
+};
+
+template <class T> struct CancelledAwait<Result<T, AsyncError>> {
+  static Result<T, AsyncError> finish() {
+    return err(AsyncError::Cancelled);
+  }
+};
+
+// This boundary consumes only runtime failures. A business Result remains
+// the payload, and a user exception outside the known types keeps unwinding.
+template <class T> class CheckedNode final : public PromiseNode<CheckedResult<T>> {
+  using Output = CheckedResult<T>;
+
+public:
+  explicit CheckedNode(OwnPromiseNode<T> source) : m_source(std::move(source)) {}
+
+  Option<Output> poll(const PromiseContext &cx) override {
+    const bool outer = cx.m_undriven;
+#if XPP_HAS_EXCEPTIONS
+    try {
+#endif
+      auto value = m_source->poll(cx);
+#if !XPP_HAS_EXCEPTIONS
+      if (cx.failed()) {
+        auto failure = cx.take_failure();
+        if (failure.origin == Failure::Contract)
+          unhandled_error(failure.message, __FILE__, __LINE__);
+        return reject(cx, outer, failure.code);
+      }
+#endif
+      if (!value) return none;
+      return CheckedValue<T>::success(std::move(value).unwrap());
+#if XPP_HAS_EXCEPTIONS
+    } catch (const TaskCancelled &) {
+      return reject(cx, outer, AsyncError::Cancelled);
+    } catch (const ExecutorClosed &) {
+      return reject(cx, outer, AsyncError::ExecutorClosed);
+    } catch (const WorkPoolFull &) {
+      return reject(cx, outer, AsyncError::WorkPoolFull);
+    } catch (const std::bad_alloc &) {
+      return reject(cx, outer, AsyncError::OutOfMemory);
+    } catch (const SubmissionFailed &) {
+      return reject(cx, outer, AsyncError::SubmissionFailed);
+    }
+#endif
+  }
+
+private:
+  Output reject(const PromiseContext &cx, bool outer, AsyncError error) {
+    // Release waiters from abandoned siblings before continuing on Err.
+    m_source.reset();
+    cx.m_undriven = outer;
+    return Output(err, error);
+  }
+
+  OwnPromiseNode<T> m_source;
+};
 
 // Match the outer type without requiring a complete value or error type.
 template <class R> struct ResultInput;

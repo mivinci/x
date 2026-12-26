@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
@@ -55,7 +56,8 @@ template <class T> struct ReceiverState {
     xpp::sys::_::Mutex             m_mutex;
     xpp::sync::_::WaitList         m_notify;
 
-    explicit Channel(size_t cap) : m_buf(new Slot[cap]), m_cap(cap) {
+    explicit Channel(size_t cap)
+        : m_buf(xpp::_::require_allocation(new(std::nothrow) Slot[cap])), m_cap(cap) {
       XPP_ASSERT(cap > 0, "broadcast channel capacity must be positive");
     }
 

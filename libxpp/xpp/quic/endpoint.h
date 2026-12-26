@@ -13,10 +13,12 @@
 #include <utility>
 
 #include <xpp/c_string.h>
+#include <xpp/compiler.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise/context.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/node.h>
@@ -100,9 +102,10 @@ struct Socket final : Resident<Socket, xQuicEndpoint> {
     while (!xListEmpty(&dialing)) {
       auto &request = *static_cast<DialRequest *>(static_cast<Request *>(dialing.next));
       if (!dead()) {
-        try {
+        XPP_TRY {
           request.status = dial(request);
-        } catch (...) {
+        }
+        XPP_CATCH(...) {
           request.status = xErrno_NoMemory;
         }
         request.done = true;
@@ -132,12 +135,12 @@ struct Socket final : Resident<Socket, xQuicEndpoint> {
     return result;
   }
 
-  Option<Error> terminal(xErrno result) {
+  Option<Error> terminal(const PromiseContext &cx, xErrno result) {
     {
       Lock lock(gate);
       if (closed) return none;
     }
-    if (result == xErrno_Cancelled) throw TaskCancelled();
+    if (result == xErrno_Cancelled) return cx.cancel();
     return error(result);
   }
 
@@ -184,10 +187,8 @@ struct Connect final : xpp::_::PromiseNode<Result<Connection>>, DialRequest {
 
   Option<Result<Connection>> poll(const PromiseContext &cx) override {
     if (!started && !start(cx)) return none;
-    if (this->status) {
-      if (this->status == xErrno_Cancelled) throw TaskCancelled();
-      return Result<Connection>(err, error(this->status));
-    }
+    if (this->status == xErrno_Cancelled) return cx.cancel();
+    if (this->status) return Result<Connection>(err, error(this->status));
     auto &state = *this->session.as_deref()->state;
     if (!state.reach(cx)) return none;
     xErrno handshake;
@@ -202,7 +203,8 @@ struct Connect final : xpp::_::PromiseNode<Result<Connection>>, DialRequest {
         }))
       return none;
     detach();
-    if (handshake) return Result<Connection>(err, state.failure(handshake));
+    if (handshake == xErrno_Cancelled) return cx.cancel();
+    if (handshake) return Result<Connection>(err, state.error_of(handshake));
     return Result<Connection>(ok, Connection(this->session.take()));
   }
 
@@ -266,7 +268,7 @@ public:
   }
 
   Stream<Result<Connection>> incoming() const {
-    if (!m_socket) throw std::logic_error("QUIC endpoint was moved");
+    if (!m_socket) XPP_THROW_AS(std::logic_error, "QUIC endpoint was moved");
     return xpp::_::make_stream<Result<Connection>, _::Incoming<Connection, _::Socket>>(
       m_socket, xQuicDirection_Bidi);
   }

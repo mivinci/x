@@ -469,7 +469,7 @@ struct ArcTail {
     static_assert(std::is_trivial<Tail>::value, "tail must be raw storage");
     const size_t padding = alignof(Tail) > alignof(Inner) ? alignof(Tail) - 1 : 0;
     size_t       space   = sizeof(Tail) + padding;
-    Own<void>    block(::operator new(sizeof(Inner) + space));
+    Own<void>    block(require_allocation(::operator new(sizeof(Inner) + space, std::nothrow)));
     auto        *inner = ::new (block.get()) Inner(GlobalAllocator{}, std::forward<Args>(args)...);
     void        *ptr   = static_cast<char *>(block.release()) + sizeof(Inner);
     if (padding) std::align(alignof(Tail), sizeof(Tail), ptr, space);

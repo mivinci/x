@@ -20,12 +20,14 @@
 #include <type_traits>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
 #include <xpp/tracing/event.h>
+#include <xpp/tracing/field.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/perfetto.h>
@@ -330,6 +332,41 @@ TEST(PerfettoTest, CapacityRejectsOversizeAndWritesWithinBounds) {
   EXPECT_TRUE(has(contents, "\"name\":\"allowed-one\""));
   EXPECT_TRUE(has(contents, "\"name\":\"allowed-two\""));
 }
+
+#if X_TRACING
+TEST(PerfettoTest, WideSpanIdsSurviveGrowthDuplicateBeginAndReuse) {
+  TempFile file("wide");
+  Layer    output = make_layer(file.path);
+  ASSERT_TRUE(output.open().is_ok());
+  constexpr SpanId kSpanCount = 64;
+  for (SpanId i = 1; i <= kSpanCount; ++i) {
+    const SpanId id = (i << 32) | 7;
+    output.new_span(SpanData(Context(1, id), "original", Fields(), 1));
+  }
+
+  const SpanId first = (UINT64_C(1) << 32) | 7;
+  output.new_span(SpanData(Context(1, first), "duplicate", Fields(), 2));
+  output.enter(first);
+  output.close_span(first); // Close emits the pending exit with the original name.
+  output.close_span(first);
+  output.new_span(SpanData(Context(1, first), "reused", Fields(), 3));
+  for (SpanId i = kSpanCount; i != 0; --i)
+    output.close_span((i << 32) | 7);
+
+  ASSERT_TRUE(output.barrier(true).await().is_ok());
+  const Stats stats = output.stats();
+  EXPECT_EQ(stats.dropped, 1u);
+  EXPECT_EQ(stats.errors, 0u);
+  const std::string contents = read_file(file.path);
+  EXPECT_FALSE(has(contents, "duplicate"));
+  EXPECT_EQ(count_of(contents, "\"name\":\"original\",\"cat\":\"xpp.span.enter\""), 2u);
+  EXPECT_EQ(count_of(contents, "\"name\":\"reused\""), 2u);
+  for (SpanId i = 1; i <= kSpanCount; ++i) {
+    const SpanId id = (i << 32) | 7;
+    EXPECT_EQ(count_of(contents, "\"id\":\"" + hex_id(id) + "\""), id == first ? 4u : 2u);
+  }
+}
+#endif
 
 TEST(PerfettoTest, NativeRecordsAndSpanActivities) {
 #if X_TRACING

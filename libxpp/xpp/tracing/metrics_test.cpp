@@ -13,9 +13,15 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
+#include <xpp/option.h>
 #include <xpp/tracing/event.h>
+#include <xpp/tracing/field.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/metrics.h>
+
+#include <x/base/time.h>
+#include <x/base/trace.h>
 
 namespace {
 
@@ -237,6 +243,28 @@ TEST(TracingMetrics, RepeatedClosedSpansLeaveNoActiveState) {
   EXPECT_EQ(metrics.snapshot().spans_active, 1u);
   metrics.on_close(live);
   EXPECT_EQ(metrics.snapshot().spans_active, 0u);
+}
+
+TEST(TracingMetrics, DistinguishesHighBitsAcrossGrowthAndRemoval) {
+  Metrics          metrics    = xpp::tracing::metrics();
+  constexpr SpanId kSpanCount = 64;
+  for (SpanId i = 1; i <= kSpanCount; ++i) {
+    const SpanId id = (i << 32) | 7;
+    metrics.on_new_span(SpanData(Context(1, id), "wide", Fields(), xMonoNs()));
+    metrics.on_enter(id);
+  }
+  EXPECT_EQ(metrics.snapshot().spans_active, kSpanCount);
+
+  for (SpanId i = kSpanCount; i != 0; --i) {
+    const SpanId id = (i << 32) | 7;
+    metrics.on_exit(id);
+    metrics.on_close(id);
+    metrics.on_close(id);
+  }
+  const MetricsSnapshot snapshot = metrics.snapshot();
+  EXPECT_EQ(snapshot.spans_active, 0u);
+  EXPECT_EQ(snapshot.spans_closed, kSpanCount);
+  EXPECT_EQ(snapshot.exits, kSpanCount);
 }
 
 TEST(TracingMetrics, ConcurrentCallbacksAccumulateExactly) {

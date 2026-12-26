@@ -23,8 +23,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
-#include <iostream>
 #include <limits>
 #include <utility>
 
@@ -35,7 +33,10 @@
 #include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
+#include <xpp/promise.h>
+#include <xpp/promise/error.h>
 #include <xpp/runtime.h>
+#include <xpp/string.h>
 #include <xpp/vec.h>
 
 static int usage(const char *program) {
@@ -102,10 +103,34 @@ static void report_ready(uint16_t port) {
   fflush(stdout);
 }
 
+static const char *async_message(xpp::AsyncError error) {
+  switch (error) {
+  case xpp::AsyncError::Cancelled:
+    return "task cancelled";
+  case xpp::AsyncError::ExecutorClosed:
+    return "executor closed";
+  case xpp::AsyncError::WorkPoolFull:
+    return "work pool full";
+  case xpp::AsyncError::OutOfMemory:
+    return "out of memory";
+  case xpp::AsyncError::SubmissionFailed:
+    return "submission failed";
+  }
+  return "unknown async error";
+}
+
 static int run_server(xpp::Promise<xpp::http::Result<void>> service) {
-  auto result = service.await();
+  auto completed = std::move(service).into_result().await();
+  if (completed.is_err()) {
+    fprintf(stderr, "HTTP service failed: %s\n", async_message(completed.unwrap_err()));
+    return 1;
+  }
+  auto &result = completed.unwrap();
   if (result.is_ok()) return 0;
-  std::cerr << "HTTP service failed: " << result.unwrap_err().message() << '\n';
+  auto message = result.unwrap_err().message().as_bytes();
+  fputs("HTTP service failed: ", stderr);
+  if (!message.empty()) fwrite(message.data(), 1, message.size(), stderr);
+  fputc('\n', stderr);
   return 1;
 }
 
@@ -114,7 +139,9 @@ int main(int argc, char *argv[]) {
   size_t   workers = 0;
   if (argc == 4 || argc > 5) return usage(argv[0]);
   if (argc > 1 && !parse_number(argv[1], port)) return usage(argv[0]);
-  if (argc > 2 && (!parse_number(argv[2], workers) || workers == 0)) return usage(argv[0]);
+  if (argc > 2 && (!parse_number(argv[2], workers) || workers == 0 ||
+                   workers > SIZE_MAX / sizeof(xpp::Executor)))
+    return usage(argv[0]);
   if (argc == 5 && (!*argv[3] || !*argv[4])) return usage(argv[0]);
 
   xpp::EventLoop loop;
@@ -125,7 +152,14 @@ int main(int argc, char *argv[]) {
   xpp::WaitScope scope(loop);
 
   auto address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::unspecified(), port);
-  auto bound   = xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address)).await();
+  auto binding =
+    xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address)).into_result().await();
+  if (binding.is_err()) {
+    fprintf(stderr, "Failed to bind 0.0.0.0:%u: %s\n", static_cast<unsigned>(port),
+            async_message(binding.unwrap_err()));
+    return 1;
+  }
+  auto &bound = binding.unwrap();
   if (bound.is_err()) {
     fprintf(stderr, "Failed to bind 0.0.0.0:%u: %s\n", static_cast<unsigned>(port),
             bound.unwrap_err().message());
@@ -145,32 +179,27 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  try {
-    if (workers == 0) {
-      auto service = xpp::http::serve(std::move(listener), make_router(), stop.signal.cancelled());
-      report_ready(port);
-      return run_server(std::move(service));
-    }
-
-    xpp::http::ServeOptions options;
-    options.on_ready = [port] { report_ready(port); };
-    options.shutdown = stop.signal.cancelled();
-    if (argc == 5) {
-#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
-      // Authenticate the server without requiring client certificates.
-      options.tls = xpp::net::TlsConfig::server(argv[3], argv[4]).with_skip_verify(true);
-#else
-      fprintf(stderr, "HTTPS requires a TLS backend\n");
-      return 1;
-#endif
-    }
-
-    xpp::Runtime runtime(workers);
-    auto         service =
-      xpp::http::serve(std::move(listener), runtime.executors(), make_router, std::move(options));
+  if (workers == 0) {
+    auto service = xpp::http::serve(std::move(listener), make_router(), stop.signal.cancelled());
+    report_ready(port);
     return run_server(std::move(service));
-  } catch (const std::exception &error) {
-    fprintf(stderr, "HTTP service failed: %s\n", error.what());
-    return 1;
   }
+
+  xpp::http::ServeOptions options;
+  options.on_ready = [port] { report_ready(port); };
+  options.shutdown = stop.signal.cancelled();
+  if (argc == 5) {
+#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+    // Authenticate the server without requiring client certificates.
+    options.tls = xpp::net::TlsConfig::server(argv[3], argv[4]).with_skip_verify(true);
+#else
+    fprintf(stderr, "HTTPS requires a TLS backend\n");
+    return 1;
+#endif
+  }
+
+  xpp::Runtime runtime(workers);
+  auto         service =
+    xpp::http::serve(std::move(listener), runtime.executors(), make_router, std::move(options));
+  return run_server(std::move(service));
 }

@@ -21,8 +21,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/layer.h>
@@ -235,9 +237,10 @@ public:
   Stats stats() const noexcept {
     const Subscriber self = *this;
     if (!self.m_state) return Stats();
-    try {
+    XPP_TRY {
       return self.m_state.as_deref()->registry.operator->()->stats();
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       return Stats();
     }
   }
@@ -245,9 +248,10 @@ public:
   Promise<io::Result<void>> flush() const {
     const Subscriber self = *this;
     if (!self.m_state) return _::ready_ok();
-    try {
+    XPP_TRY {
       return self.m_state.as_deref()->registry.operator->()->barrier(false);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       return _::ready_error(io::ErrorKind::Other);
     }
   }
@@ -255,9 +259,10 @@ public:
   Promise<io::Result<void>> close() const {
     const Subscriber self = *this;
     if (!self.m_state) return _::ready_ok();
-    try {
+    XPP_TRY {
       return self.m_state.as_deref()->registry.operator->()->barrier(true);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       return _::ready_error(io::ErrorKind::Other);
     }
   }
@@ -283,9 +288,9 @@ public:
     m_level        = metadata.level;
     m_line         = metadata.line;
     m_file_present = metadata.file != nullptr;
-    copy(m_target, metadata.target);
-    copy(m_file, Text(metadata.file));
-    m_valid = true;
+    // The computed mask is usable for this call even if its key cannot be cached.
+    m_valid = check_allocation(try_copy_text(m_target, metadata.target) &&
+                               try_copy_text(m_file, Text(metadata.file)));
   }
 
   void invalidate() noexcept {
@@ -306,14 +311,6 @@ private:
   static bool equal(const Vec<uint8_t> &stored, Text text) noexcept {
     return stored.len() == text.size() &&
            (text.empty() || std::memcmp(stored.data(), text.data(), text.size()) == 0);
-  }
-
-  static void copy(Vec<uint8_t> &stored, Text text) {
-    stored.clear();
-    if (text.empty()) return;
-    if (stored.try_reserve(text.size()).is_err()) throw std::bad_alloc();
-    for (size_t i = 0; i < text.size(); ++i)
-      stored.push(static_cast<uint8_t>(text.data()[i]));
   }
 
   bool         m_valid;
@@ -379,7 +376,8 @@ public:
     for (size_t i = 0; i < layers.len(); ++i) {
       Layer &layer = layers[i];
       if ((!events || !layer.events()) && (!spans || !layer.spans())) continue;
-      if (layer.enabled(metadata) && !result.m_local.set(i)) throw std::bad_alloc();
+      if (layer.enabled(metadata) && !check_allocation(result.m_local.set(i)))
+        return CallsiteMask();
     }
     return result;
   }
@@ -662,13 +660,13 @@ inline _::SpanRoute Subscriber::new_span(const SpanData &span, const Metadata &m
   _::Mask           mask;
   const bool        admitted = metadata.level >= _::filter_level(packed);
   if (admitted && !registry->layers.empty()) {
-    if (!mask.prepare(registry->layers.len())) throw std::bad_alloc();
+    if (!_::check_allocation(mask.prepare(registry->layers.len()))) return _::SpanRoute();
     for (size_t i = 0; i < registry->layers.len(); ++i) {
       _::Layer &layer = registry->layers[i];
       if (!layer.spans() || !layer.enabled(metadata)) continue;
       if (!_::sampled_span(span.context.trace_id, layer.sample_rate(), state->registry_rate))
         continue;
-      if (!mask.set(i)) throw std::bad_alloc();
+      if (!_::check_allocation(mask.set(i))) return _::SpanRoute();
     }
   }
   (void)parent;
@@ -690,12 +688,13 @@ public:
   Registry &operator=(Registry &&) noexcept = default;
 
   template <class T> Registry &with(T &&layer) {
-    m_layers.push(_::Layer::make<typename std::decay<T>::type>(std::forward<T>(layer)));
-    return *this;
+    return emplace<typename std::decay<T>::type>(std::forward<T>(layer));
   }
 
   template <class L, class... Args> Registry &emplace(Args &&...args) {
-    m_layers.push(_::Layer::make<L>(std::forward<Args>(args)...));
+    if (!m_allocation_failed)
+      m_allocation_failed =
+        m_layers.try_push(_::Layer::make<L>(std::forward<Args>(args)...)).is_err();
     return *this;
   }
 
@@ -716,10 +715,11 @@ public:
   }
 
   io::Result<Subscriber> build() {
+    if (m_allocation_failed) return fail(io::ErrorKind::OutOfMemory);
     if (!_::valid_level(m_level) || !_::valid_rate(m_sample) || m_shards == 0 || m_per_shard == 0 ||
         m_shards > std::numeric_limits<size_t>::max() / m_per_shard)
       return fail(io::ErrorKind::InvalidInput);
-    try {
+    XPP_TRY {
       Arc<_::RegistryState> state  = Arc<_::RegistryState>::make(std::move(m_layers), m_sample);
       io::Result<void>      opened = state.operator->()->open(m_shards, m_per_shard);
       if (opened.is_err()) return io::Result<Subscriber>(xpp::err, std::move(opened).unwrap_err());
@@ -727,9 +727,11 @@ public:
       Arc<_::SubscriberState> subscriber_state =
         Arc<_::SubscriberState>::make(std::move(state), id, m_sample, m_level);
       return io::Result<Subscriber>(xpp::ok, Subscriber(std::move(subscriber_state)));
-    } catch (const std::bad_alloc &) {
+    }
+    XPP_CATCH(const std::bad_alloc &) {
       return fail(io::ErrorKind::OutOfMemory);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       return fail(io::ErrorKind::Other);
     }
   }
@@ -744,6 +746,7 @@ private:
   double        m_sample;
   size_t        m_shards;
   size_t        m_per_shard;
+  bool          m_allocation_failed = false;
 };
 
 inline Registry registry() {

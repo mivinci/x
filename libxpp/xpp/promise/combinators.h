@@ -25,6 +25,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <new>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -34,6 +35,7 @@
 #include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/promise/core.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
 #include <xpp/promise/operation.h>
 #include <xpp/promise/relay.h>
@@ -91,6 +93,7 @@ public:
   }
 
   bool allow(size_t i) {
+    if (m_cx.failed()) return false;
     if (m_scanned < kSlice && m_cx.remaining_budget()) {
       ++m_scanned;
       return true;
@@ -241,6 +244,7 @@ public:
   // one-shot promise, including a pending pull alongside active children.
   template <class F>
   auto poll_branch(F &&poll_one) -> decltype(poll_one(std::declval<const PromiseContext &>())) {
+    if (m_cx.failed()) return none;
     m_cx.m_undriven = false;
     auto result     = poll_one(m_cx);
     // A completed input cannot wake a traversal that still has work.
@@ -329,6 +333,7 @@ public:
     if (!cx.has_budget()) return none;
     RacePoll race(cx);
     auto     result = race.poll(m_operation);
+    if (cx.failed()) return none;
     if (result) {
       m_timer.reset();
       return Option<Option<Value>>(std::move(result));
@@ -408,7 +413,7 @@ struct BatchRefill final : LoopTask {
     cancel = [](LoopTask *task) {
       Own<BatchRefill> entry(static_cast<BatchRefill *>(task));
       xListDel(entry.get());
-      if (entry->ready.is_pending()) entry->ready.reject(std::make_exception_ptr(TaskCancelled()));
+      if (entry->ready.is_pending()) entry->ready.reject(AsyncError::Cancelled);
     };
   }
 
@@ -421,10 +426,14 @@ struct BatchRefill final : LoopTask {
   static OwnPromiseNode<void> post(xEventLoop loop) {
     const auto      &owner = LoopState::get(loop);
     auto             next  = manual_promise<void>(&owner);
-    Own<BatchRefill> entry(new BatchRefill(std::move(next.second)));
-    if (xEventLoopPost(loop, resume, entry.get()) != xErrno_Ok)
-      throw std::runtime_error("could not schedule for_each_concurrent() refill");
-    owner->track(entry.release());
+    Own<BatchRefill> entry(new (std::nothrow) BatchRefill(std::move(next.second)));
+    if (!entry) {
+      next.second.reject(AsyncError::OutOfMemory);
+    } else if (xEventLoopPost(loop, resume, entry.get()) != xErrno_Ok) {
+      entry->ready.reject(submission_failure("could not schedule for_each_concurrent() refill"));
+    } else {
+      owner->track(entry.release());
+    }
     return _extract_node(std::move(next.first));
   }
 
@@ -591,7 +600,8 @@ template <class Func> Promise<void> repeat_while(Func &&fn) {
 template <class Iterator, class Func>
 auto for_each_concurrent(Iterator first, Iterator last, size_t limit,
                          Func &&fn) -> _::StoredResult<Func, decltype(*first)> {
-  if (!limit) throw std::invalid_argument("for_each_concurrent() requires a positive limit");
+  if (!limit)
+    XPP_THROW_AS(std::invalid_argument, "for_each_concurrent() requires a positive limit");
   using Node = _::ForEachConcurrentNode<Iterator, typename std::decay<Func>::type>;
   using T    = typename Node::T;
   auto *node = _::promise::allocate<Node>(nullptr, std::move(first), std::move(last), limit,

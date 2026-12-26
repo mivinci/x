@@ -16,7 +16,9 @@
 #include <xpp/bytes.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/promise/context.h>
 #include <xpp/result.h>
 #include <xpp/scheduler.h>
 #include <xpp/stream/core.h>
@@ -169,7 +171,10 @@ struct Connection final : xpp::_::LoopTask {
   }
 
   bool ready(const PromiseContext &cx) const {
-    if (cancelled) throw TaskCancelled();
+    if (cancelled) {
+      cx.cancel();
+      return false;
+    }
     return !linked || cx.require_loop(loop);
   }
 
@@ -243,7 +248,8 @@ struct Connection final : xpp::_::LoopTask {
 
 struct Messages final : xpp::_::StreamSource<Result<Message>> {
   explicit Messages(Arc<Connection> state) : state(std::move(state)) {
-    if (this->state->reading) throw std::logic_error("WebSocket already has a message stream");
+    if (this->state->reading)
+      XPP_THROW_AS(std::logic_error, "WebSocket already has a message stream");
     this->state->reading = true;
   }
   ~Messages() {
@@ -348,7 +354,7 @@ struct Close final : xpp::_::PromiseNode<Result<void>> {
 class WebSocket {
 public:
   Stream<Result<Message>> messages() const {
-    if (!m_state) throw std::logic_error("WebSocket was moved");
+    if (!m_state) XPP_THROW_AS(std::logic_error, "WebSocket was moved");
     return xpp::_::make_stream<Result<Message>, _::Messages>(m_state);
   }
 

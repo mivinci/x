@@ -7,21 +7,20 @@
  */
 
 #include <benchmark/benchmark.h>
-
-#include <string>
-
+#include <xpp/event.h>
 #include <xpp/promise.h>
+#include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 
 // ── bounded: try_send + try_recv (channel reuse) ───────────────────
 
 static void BM_Mpsc_BoundedTry(benchmark::State &state) {
-  auto [tx, rx] = xpp::sync::mpsc::channel<int>(16);
-  benchmark::DoNotOptimize(rx);
+  auto channel = xpp::sync::mpsc::channel<int>(16);
+  benchmark::DoNotOptimize(channel.second);
 
   for (auto _ : state) {
-    tx.try_send(42);
-    auto r = rx.try_recv();
+    channel.first.try_send(42);
+    auto r = channel.second.try_recv();
     benchmark::DoNotOptimize(r);
   }
 }
@@ -31,10 +30,10 @@ BENCHMARK(BM_Mpsc_BoundedTry);
 
 static void BM_Mpsc_BoundedTry_Create(benchmark::State &state) {
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::mpsc::channel<int>(16);
-    benchmark::DoNotOptimize(rx);
-    tx.try_send(42);
-    auto r = rx.try_recv();
+    auto channel = xpp::sync::mpsc::channel<int>(16);
+    benchmark::DoNotOptimize(channel.second);
+    channel.first.try_send(42);
+    auto r = channel.second.try_recv();
     benchmark::DoNotOptimize(r);
   }
 }
@@ -47,9 +46,9 @@ static void BM_Mpsc_BoundedAsyncRoundTrip(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::mpsc::channel<int>(4);
-    tx.try_send(42);
-    int val = rx.recv().await().unwrap();
+    auto channel = xpp::sync::mpsc::channel<int>(4);
+    channel.first.try_send(42);
+    int val = channel.second.recv().await().unwrap();
     benchmark::DoNotOptimize(val);
   }
 }
@@ -62,9 +61,9 @@ static void BM_Mpsc_UnboundedRoundTrip(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::mpsc::channel<int>();
-    tx.send(42);
-    int val = rx.recv().await().unwrap();
+    auto channel = xpp::sync::mpsc::channel<int>();
+    channel.first.send(42);
+    int val = channel.second.recv().await().unwrap();
     benchmark::DoNotOptimize(val);
   }
 }
@@ -77,9 +76,9 @@ static void BM_Mpsc_UnboundedString(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, rx] = xpp::sync::mpsc::channel<std::string>();
-    tx.send(std::string("hello world!"));
-    auto val = rx.recv().await();
+    auto channel = xpp::sync::mpsc::channel<xpp::String>();
+    channel.first.send(xpp::String::from_utf8("hello world!").unwrap());
+    auto val = channel.second.recv().await();
     benchmark::DoNotOptimize(val);
   }
 }

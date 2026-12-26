@@ -26,8 +26,10 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise/context.h>
 #include <xpp/scheduler.h>
 #include <xpp/sys/internal.h>
@@ -45,9 +47,10 @@ using sys::_::Lock;
 // Wakers can run foreign code. Never fire or drop one under a gate.
 inline void notify(Option<PromiseWaker> waker) noexcept {
   if (!waker) return;
-  try {
+  XPP_TRY {
     waker.unwrap().wake();
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     xpp::_::LoopDispatch::callback_failed();
   }
 }
@@ -57,7 +60,8 @@ inline void notify(Option<PromiseWaker> waker) noexcept {
 // A local one is only woken, and its next poll does the work itself.
 struct WaitSlot {
   void check(const void *request) const {
-    if (active && active != request) throw std::logic_error("another QUIC operation is pending");
+    if (active && active != request)
+      XPP_THROW_AS(std::logic_error, "another QUIC operation is pending");
   }
 
   Option<PromiseWaker> detach(const void *request) noexcept {
@@ -330,14 +334,15 @@ template <class State> using Ref = Arc<Lease<State>>;
 template <class State, class... Args>
 Ref<State> adopt(typename State::Handle raw, const Args &...args) {
   bool owned = false;
-  try {
+  XPP_TRY {
     auto ref = Ref<State>::make(Arc<State>::make(args...));
     owned    = true;
     ref->state->attach(ref->state, raw);
     return ref;
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     if (!owned) State::destroy(raw);
-    throw;
+    XPP_RETHROW();
   }
 }
 

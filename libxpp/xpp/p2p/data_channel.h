@@ -14,6 +14,7 @@
 
 #include <xpp/io/utils.h>
 #include <xpp/p2p/state.h>
+#include <xpp/panic.h>
 #include <xpp/stream/core.h>
 
 namespace xpp {
@@ -79,7 +80,7 @@ struct Send final : xpp::_::PromiseNode<Result<void>> {
 class DataChannel {
 public:
   const String &label() const {
-    if (!m_channel) throw std::logic_error("DataChannel was moved");
+    if (!m_channel) XPP_THROW_AS(std::logic_error, "DataChannel was moved");
     return m_channel->label;
   }
   uint16_t id() const noexcept {
@@ -92,7 +93,7 @@ public:
     return m_channel ? xDataChannelGetBufferedAmount(m_channel->handle) : 0;
   }
   Stream<Result<Message>> messages() const {
-    if (!m_channel) throw std::logic_error("DataChannel was moved");
+    if (!m_channel) XPP_THROW_AS(std::logic_error, "DataChannel was moved");
     return xpp::_::make_stream<Result<Message>, _::Read<Message>>(m_peer, m_channel->messages,
                                                                   m_channel);
   }

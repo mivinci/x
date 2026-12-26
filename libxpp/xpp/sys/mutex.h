@@ -88,7 +88,7 @@ public:
    * @return Some(guard) if acquired, none otherwise.
    */
   xpp::Option<MutexGuard<T>> try_lock() {
-    _::Lock lock(m_mutex, std::try_to_lock);
+    auto lock = _::Lock::try_lock(m_mutex);
     if (!lock) return xpp::none;
     return xpp::some(MutexGuard<T>(&m_data, std::move(lock)));
   }

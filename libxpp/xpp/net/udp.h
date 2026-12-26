@@ -24,7 +24,6 @@
 
 #include <cerrno>
 #include <cstddef>
-#include <string>
 #include <utility>
 
 #include <xpp/io/async_fd.h>

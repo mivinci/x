@@ -12,6 +12,7 @@
 #include <new>
 #include <utility>
 
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
 #include <xpp/tracing/layer.h>
@@ -104,7 +105,7 @@ private:
   };
 
   static void barrier_callback(void *context, int error) noexcept {
-    try {
+    XPP_TRY {
       struct Release {
         explicit Release(BarrierState *state_) noexcept : state(state_) {}
         ~Release() {
@@ -125,7 +126,8 @@ private:
         error == 0 ? io::Result<void>(xpp::ok)
                    : io::Result<void>(xpp::err, io::Error::from_errno(error > 0 ? error : EIO));
       resolver.resolve(std::move(result));
-    } catch (...) {}
+    }
+    XPP_CATCH(...) {}
   }
 
   Promise<io::Result<void>> publish_barrier(bool close) {

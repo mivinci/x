@@ -476,16 +476,37 @@ TEST_F(FsFileTest, CreateAndWrite) {
   expect_content("hello");
 }
 
-TEST_F(FsFileTest, WriteString) {
+TEST_F(FsFileTest, WriteStringAndSliceAtExplicitOffsets) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
   auto file = File::create(m_path.c_str()).await();
   ASSERT_TRUE(file.is_ok());
-  const std::string text = "hello string";
-  auto              n    = file->write(text, 0).await();
+  auto text = xpp::String::from_utf8("a\0bc", 4);
+  ASSERT_TRUE(text.is_ok());
+  auto n = file->write(text.unwrap(), 0).await();
   ASSERT_TRUE(n.is_ok());
-  EXPECT_EQ(*n, 12u);
+  ASSERT_EQ(*n, 4u);
+  auto patch = file->write(text->as_str().substr(0, 2), 2).await();
+  ASSERT_TRUE(patch.is_ok());
+  EXPECT_EQ(*patch, 2u);
+  expect_content("a\0a\0");
+}
+
+TEST_F(FsFileTest, WriteAllCopiesBorrowedSliceBeforeTheWorkerRuns) {
+  BlockedFileLoop loop;
+  ASSERT_NO_FATAL_FAILURE(loop.start());
+  auto file = File::from_raw_fd(::open(m_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(file.is_open());
+  xpp::Promise<Result<void>> pending;
+  {
+    auto text = xpp::String::from_utf8("[a\0b]", 5);
+    ASSERT_TRUE(text.is_ok());
+    pending = file.write_all(text->as_str().substr(1, 3));
+  }
+  loop.release();
+  ASSERT_TRUE(pending.await().is_ok());
+  expect_content("a\0b");
 }
 
 TEST_F(FsFileTest, WriteAll) {
@@ -494,7 +515,10 @@ TEST_F(FsFileTest, WriteAll) {
 
   auto file = File::create(m_path.c_str()).await();
   ASSERT_TRUE(file.is_ok());
-  ASSERT_TRUE(file->write_all("write all test", 14).await().is_ok());
+  auto invalid = file->write_all(nullptr).await();
+  ASSERT_TRUE(invalid.is_err());
+  EXPECT_EQ(invalid.unwrap_err().kind(), ErrorKind::InvalidInput);
+  ASSERT_TRUE(file->write_all("write all test").await().is_ok());
 
   expect_content("write all test");
 }

@@ -23,6 +23,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/async_fd_adapter.h>
 #include <xpp/io/error.h>
 #include <xpp/io/utils.h>
@@ -71,7 +72,8 @@ inline int set_nonblocking(int fd) noexcept {
  * own == false (the default), the caller must keep the borrowed descriptor
  * open until the registration is closed. Moves preserve the registration.
  * A moved-from wrapper is closed (fd() == -1). Destroying the owning loop
- * rejects outstanding waits and transfers with xpp::TaskCancelled.
+ * cancels outstanding waits and transfers with AsyncError::Cancelled
+ * (xpp::TaskCancelled when exceptions are enabled).
  */
 class AsyncFd {
 public:
@@ -83,11 +85,7 @@ public:
    *             If false (default), the caller keeps ownership and must
    *             keep fd open until the registration is closed.
    */
-  explicit AsyncFd(int fd, bool own = false) try : m_state(Arc<_::AsyncFdState>::make(fd, own)) {
-  } catch (...) {
-    if (own && fd >= 0) ::close(fd);
-    throw;
-  }
+  explicit AsyncFd(int fd, bool own = false) : m_state(make_state(fd, own)) {}
 
   ~AsyncFd() {
     close();
@@ -148,6 +146,16 @@ public:
 private:
   friend Promise<Result<size_t>> read(AsyncFd &, void *, size_t);
   friend Promise<Result<size_t>> write(AsyncFd &, const void *, size_t);
+
+  static Arc<_::AsyncFdState> make_state(int fd, bool own) {
+    XPP_TRY {
+      return Arc<_::AsyncFdState>::make(fd, own);
+    }
+    XPP_CATCH(...) {
+      if (own && fd >= 0) ::close(fd);
+      XPP_RETHROW();
+    }
+  }
 
   // A closed wrapper resolves failure without calling fn. A busy slot rejects
   // without replacing the pending waiter or operation in that direction.

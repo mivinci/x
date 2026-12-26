@@ -14,7 +14,9 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/option.h>
+#include <xpp/promise/context.h>
 #include <xpp/promise/waker.h>
 #include <xpp/quic/owner.h>
 #include <xpp/quic/stream.h>
@@ -61,9 +63,10 @@ template <class Item> struct Intake : WaitSlot {
       return waker.take();
     }
     if (!ready && status == xErrno_Again) {
-      try {
+      XPP_TRY {
         status = accept(owner, dir, ready);
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         status = xErrno_NoMemory;
       }
       if (status == xErrno_Again) return none;
@@ -166,9 +169,10 @@ struct Session final : Resident<Session, xQuicConn> {
       auto  dir     = request.direction;
       if (request.remote && !dead()) {
         if (blocked[dir]) continue;
-        try {
+        XPP_TRY {
           request.status = open(dir, request.stream);
-        } catch (...) {
+        }
+        XPP_CATCH(...) {
           request.status = xErrno_NoMemory;
         }
         if (request.status == xErrno_Again) {
@@ -225,13 +229,9 @@ struct Session final : Resident<Session, xQuicConn> {
     return dead() ? error(xErrno_Cancelled) : detail;
   }
 
-  Error failure(xErrno result) {
-    if (result == xErrno_Cancelled) throw TaskCancelled();
-    return error_of(result);
-  }
-
-  Option<Error> terminal(xErrno result) {
-    auto why = failure(result);
+  Option<Error> terminal(const PromiseContext &cx, xErrno result) {
+    if (result == xErrno_Cancelled) return cx.cancel();
+    auto why = error_of(result);
     if (why.kind == xQuicError_Application && !why.code) return none;
     return why;
   }

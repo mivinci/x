@@ -20,11 +20,13 @@
 
 #include <xpp/arc.h>
 #include <xpp/c_string.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
+#include <xpp/tracing/context.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/layer.h>
@@ -63,15 +65,17 @@ inline int encode_output_event(void *raw, const char **bytes, size_t *length) no
   if (!payload || !bytes || !length) return EINVAL;
   *bytes  = nullptr;
   *length = 0;
-  try {
+  XPP_TRY {
     const OwnedEvent &owned = *payload->event;
     payload->formatted      = payload->json ? format_json(owned.event(), owned.context())
                                             : format_text(owned.event(), owned.context());
+    if (payload->formatted.empty()) return ENOMEM;
     const xpp::Span<const uint8_t> view = payload->formatted.as_bytes();
     *bytes                              = reinterpret_cast<const char *>(view.data());
     *length                             = view.size();
     return 0;
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     return ENOMEM;
   }
 }
@@ -193,7 +197,7 @@ public:
 
   void on_owned_event(const Arc<OwnedEvent> &event) noexcept {
     if (!event) return;
-    if (!m_writer) {
+    if (!event->valid() || !m_writer) {
       drop_local();
       return;
     }
@@ -343,11 +347,7 @@ inline io::Result<void> init() {
   if (built.is_err()) {
     return io::Result<void>(xpp::err, std::move(built).unwrap_err());
   }
-  Subscriber subscriber = std::move(built).unwrap();
-  if (!set_global_default(subscriber)) {
-    return io::Result<void>(xpp::err, io::Error(io::ErrorKind::AlreadyExists));
-  }
-  return io::Result<void>(xpp::ok);
+  return _::install_global_default(std::move(built).unwrap());
 }
 
 } // namespace tracing

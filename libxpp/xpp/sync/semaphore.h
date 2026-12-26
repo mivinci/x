@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sync/wait_queue.h>
 #include <xpp/sys/internal.h>
@@ -40,7 +41,7 @@ class Semaphore {
   // tells the two apart, and only its holder sets or clears Queued.
   struct State {
     explicit State(size_t permits) : available(permits), ambiguous(permits == Queued) {
-      if (!permits) throw std::invalid_argument("Semaphore requires at least one permit");
+      if (!permits) XPP_THROW_AS(std::invalid_argument, "Semaphore requires at least one permit");
     }
 
     size_t count() {

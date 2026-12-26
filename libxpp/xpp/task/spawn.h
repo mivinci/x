@@ -12,16 +12,19 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/compiler.h>
 #include <xpp/event.h>
+#include <xpp/handle.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/promise/context.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
 #include <xpp/task/join.h>
 
@@ -86,7 +89,8 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   using Value   = typename Storage::Stored;
 
   struct Drop {
-    void operator()(SpawnState *self) const noexcept {
+    void deallocate(void *ptr, Layout) const noexcept {
+      auto *self = static_cast<SpawnState *>(ptr);
       if (self->shares_waker_storage) {
         // The driver's own waker may hold the last reference to this block.
         auto keep = std::move(self->waker);
@@ -96,7 +100,22 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
       }
     }
   };
-  using Owner = std::unique_ptr<SpawnState, Drop>;
+  // Drop controls both destruction and storage release for the two layouts.
+  class Owner {
+  public:
+    explicit Owner(SpawnState *state) : m_state(state) {}
+
+    SpawnState *operator->() const noexcept {
+      return static_cast<SpawnState *>(m_state.get());
+    }
+
+    SpawnState *release() noexcept {
+      return static_cast<SpawnState *>(m_state.release());
+    }
+
+  private:
+    OwnedHandle<Drop> m_state;
+  };
 
   SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options,
              PromiseWaker &&initial, bool shares_waker_storage)
@@ -206,7 +225,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #else
     node.reset();
 #endif
-    publish(this, std::make_exception_ptr(ExecutorClosed()));
+    publish(this, async_failure(AsyncError::ExecutorClosed));
     return false;
   }
 
@@ -223,7 +242,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     emit(xTraceKind_TaskEnqueue);
 #endif
     if (!loop->enqueue(this)) {
-      finish(std::make_exception_ptr(ExecutorClosed()), false);
+      finish(async_failure(AsyncError::ExecutorClosed), false);
       return;
     }
   }
@@ -244,9 +263,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #endif
     if (rc != xErrno_Ok) {
       if (rc == xErrno_NoMemory)
-        finish(std::make_exception_ptr(std::bad_alloc()), false);
+        finish(async_failure(AsyncError::OutOfMemory), false);
       else
-        finish(std::make_exception_ptr(ExecutorClosed()), false);
+        finish(async_failure(AsyncError::ExecutorClosed), false);
       return;
     }
     wake.state()->bind(handle);
@@ -287,7 +306,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     tracing::_::TaskActivation activation(trace, native.task_id);
 #endif
     TaskContext context(task.as_deref(), this, bindings);
-    try {
+    XPP_TRY {
       if (task ? !task.as_deref()->may_poll()
                : waker.state()->aborted.load(std::memory_order_acquire) ||
                    (runtime && runtime->aborting.load(std::memory_order_acquire))) {
@@ -295,10 +314,15 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
         return xPoll_Ready;
       }
       Storage::store(result, node->poll(cx));
+      if (cx.failed()) {
+        error = cx.take_failure();
+        return xPoll_Ready;
+      }
       if (result) return xPoll_Ready;
       return cx.m_reschedule ? xPoll_Yield : xPoll_Pending;
-    } catch (...) {
-      error = std::current_exception();
+    }
+    XPP_CATCH(...) {
+      error = current_failure();
       return xPoll_Ready;
     }
   }
@@ -341,7 +365,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     self->finish(self->error, aborted || self->cancelled);
   }
 
-  void finish(std::exception_ptr failure, bool aborted) {
+  void finish(Failure failure, bool aborted) {
 #if X_TRACING
     const bool pinned = waker.state()->loop.is_some();
     if (pinned && aborted) emit(xTraceKind_TaskCancel);
@@ -417,7 +441,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   void local_done() {
     if (task) return task.as_deref()->cleanup_done();
     if (watch_abort && wake->aborted.load(std::memory_order_acquire)) cancelled = true;
-    if (cancelled && !error) error = std::make_exception_ptr(CancelledJoin());
+    if (cancelled && !error) error = cancelled_join();
     if (error && result) {
       // Restore the driver's ticket before the value's destructor can
       // register work or complete it on a different thread.
@@ -429,7 +453,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     publish(this, std::move(error));
   }
 
-  static void publish(void *arg, std::exception_ptr failure) {
+  static void publish(void *arg, Failure failure) {
     Owner self(static_cast<SpawnState *>(arg));
 #if X_TRACING
     tracing::_::TaskActivation activation(self->trace, self->native.task_id);
@@ -438,11 +462,12 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     if (self->lazy_root && self->task) self->task.as_deref()->unlink_local();
     // A move into a JoinSet entry can itself fail. In that case the
     // consumer must still receive exactly one completed entry.
-    try {
+    XPP_TRY {
       bool secondary = self->task && self->task.as_deref()->secondary_failure();
       self->output(std::move(self->result), std::move(failure), secondary);
-    } catch (...) {
-      self->output(none, std::current_exception(), false);
+    }
+    XPP_CATCH(...) {
+      self->output(none, current_failure(), false);
     }
 #if X_TRACING
     self->emit(xTraceKind_TaskPublish);
@@ -459,7 +484,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #endif
   Output             output;
   Option<Value>      result;
-  std::exception_ptr error;
+  Failure            error;
   // Transfer the storage reference only after all throwing constructors.
   PromiseWaker waker;
   const bool   shares_waker_storage;
@@ -503,7 +528,7 @@ task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Body &&body,
 
 inline const LoopRef &current_loop() {
   auto loop = xEventLoopCurrent();
-  if (!loop) throw std::logic_error("task submission requires an event loop");
+  if (!loop) XPP_THROW_AS(std::logic_error, "task submission requires an event loop");
   return LoopState::get(loop);
 }
 

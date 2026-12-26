@@ -25,6 +25,7 @@
 #include <new>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/promise.h>
 #include <xpp/sys/internal.h>
 #include <xpp/sys/mutex.h>
@@ -80,7 +81,7 @@ public:
       xListForEach(item, &m_list) {
         ++count;
       }
-      if (wakes.try_reserve(count).is_err()) throw std::bad_alloc();
+      if (wakes.try_reserve(count).is_err()) XPP_THROW(std::bad_alloc(), "xpp out of memory");
       while (!xListEmpty(&m_list)) {
         auto *listener = static_cast<Listener *>(m_list.next);
         xListDel(listener);
@@ -147,7 +148,8 @@ public:
     if (try_consume()) return xpp::resolve();
     discard_cancelled(*g);
     auto pending = xpp::async<void>();
-    if (g->try_push(std::move(pending.second)).is_err()) throw std::bad_alloc();
+    if (g->try_push(std::move(pending.second)).is_err())
+      XPP_THROW(std::bad_alloc(), "xpp out of memory");
     return std::move(pending.first);
   }
 

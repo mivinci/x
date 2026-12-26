@@ -27,6 +27,7 @@
 
 #include <xpp/allocator.h>
 #include <xpp/arena.h>
+#include <xpp/compiler.h>
 
 namespace xpp {
 namespace _ {
@@ -105,15 +106,16 @@ template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&.
   // Plain operator new in C++11 only guarantees fundamental alignment.
   const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
   size_t       space = sizeof(T) + extra;
-  void        *block = ::operator new(sizeof(PromiseNodeHeader) + space);
+  void *block = require_allocation(::operator new(sizeof(PromiseNodeHeader) + space, std::nothrow));
   void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
   if (extra) std::align(alignof(T), sizeof(T), node, space);
   ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
-  try {
+  XPP_TRY {
     return ::new (node) T(std::forward<Args>(args)...);
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     ::operator delete(block);
-    throw;
+    XPP_RETHROW();
   }
 }
 
@@ -131,7 +133,7 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
 
   auto *pred   = node_header(pred_raw);
   bool  extend = pred->kind == PromiseNodeHeader::ArenaOwner;
-  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new PromiseArena();
+  auto *arena  = extend ? static_cast<PromiseArena *>(pred->storage) : new_object<PromiseArena>();
   void *mem    = arena->allocate(size, alignof(PromiseNodeHeader));
   if (!mem) {
     if (!extend) delete arena;
@@ -142,12 +144,13 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
   // the callable. A throwing move unwinds that predecessor first.
   if (extend) pred->kind = PromiseNodeHeader::Embedded;
   ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
-  try {
+  XPP_TRY {
     return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))
       T(std::forward<Args>(args)...);
-  } catch (...) {
+  }
+  XPP_CATCH(...) {
     delete arena;
-    throw;
+    XPP_RETHROW();
   }
 }
 

@@ -14,17 +14,20 @@
 #ifndef XPP_NET_DNS_H
 #define XPP_NET_DNS_H
 
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <exception>
-#include <string>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/c_string.h>
+#include <xpp/compiler.h>
 #include <xpp/handle.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
+#include <xpp/promise/error.h>
 #include <xpp/result.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/vec.h>
@@ -34,8 +37,8 @@
 namespace xpp {
 namespace net {
 
-/** @brief A hostname/port pair: (hostname, port_number). */
-using HostPort = std::pair<std::string, uint16_t>;
+/** @brief Own the original hostname bytes and their terminator alongside the port. */
+using HostPort = std::pair<CString, uint16_t>;
 
 /**
  * @brief Parse a "hostname:port" string.
@@ -57,14 +60,15 @@ inline io::Result<HostPort> parse_host_port(const char *addr) {
   if (port.is_err()) {
     return io::Result<HostPort>(xpp::err, io::Error::from_kind(io::ErrorKind::InvalidInput));
   }
-  return io::Result<HostPort>(
-    xpp::ok, HostPort(std::string(addr, static_cast<size_t>(colon - addr)), port.unwrap()));
+  // strrchr found the separator before the terminator, so the prefix is NUL-free.
+  auto host = CString::from_bytes(addr, static_cast<size_t>(colon - addr));
+  return ok(HostPort{std::move(host).unwrap(), port.unwrap()});
 }
 
 /**
  * @brief Async DNS resolution.
  *
- * @param hostname Hostname to resolve.
+ * @param hostname NUL-terminated hostname. The resolver copies it during submission.
  * @return A nonempty list of addresses with port zero, or the lookup error.
  */
 Promise<io::Result<Vec<SocketAddr>>> lookup_host(const char *hostname);
@@ -124,8 +128,7 @@ private:
 
   static void on_cancel(void *arg) {
     auto request = finish(arg);
-    if (request->resolver.is_pending())
-      request->resolver.reject(std::make_exception_ptr(TaskCancelled()));
+    if (request->resolver.is_pending()) request->resolver.reject(AsyncError::Cancelled);
   }
 
   static void on_resolve(xDnsResult *result, void *arg) {
@@ -137,7 +140,7 @@ private:
       request->resolver.resolve(Lookup(err, io::Error::from_xerrno(code)));
       return;
     }
-    try {
+    XPP_TRY {
       Vec<SocketAddr> addrs;
       for (auto *a = result->addrs; a; a = a->next) {
         auto sa =
@@ -148,8 +151,9 @@ private:
         request->resolver.resolve(Lookup(err, io::Error(io::ErrorKind::HostNotFound)));
       else
         request->resolver.resolve(Lookup(ok, std::move(addrs)));
-    } catch (...) {
-      request->resolver.reject(std::current_exception());
+    }
+    XPP_CATCH(...) {
+      request->resolver.reject(xpp::_::current_failure());
     }
   }
 

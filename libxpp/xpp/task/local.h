@@ -9,9 +9,11 @@
 
 #include <atomic>
 #include <cstddef>
+#include <new>
 #include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/promise.h>
@@ -51,8 +53,9 @@ using Bindings = Option<Arc<Binding>>;
 struct Binding {
   template <class T>
   Binding(const Arc<LocalKey> &key, const T &value, Bindings outer)
-      : key(key), outer(std::move(outer)), value(new const T(snapshot(value))),
-        destroy([](const void *p) { delete static_cast<const T *>(p); }) {}
+      : key(key), outer(std::move(outer)),
+        value(require_allocation(::new(std::nothrow) const T(snapshot(value)))),
+        destroy([](const void *p) { ::delete static_cast<const T *>(p); }) {}
   ~Binding() {
     destroy(value);
   }

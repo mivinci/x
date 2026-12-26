@@ -22,10 +22,12 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
+#include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
 #include <xpp/void.h>
 
@@ -60,9 +62,8 @@ template <class T> struct ResolveState {
     Ready     = 2, ///< Payload published (release); safe to read.
   };
 
-  // Set only when a task exits through an exception. Published together
-  // with the payload by the release store to Ready.
-  std::exception_ptr exception;
+  // A rejection is published by the same release store as a value.
+  Failure            exception;
   Option<T>          value;
   AtomicPromiseWaker waker;
   std::atomic<State> state{Waiting};
@@ -93,7 +94,7 @@ template <class T> inline Option<T> poll_state(ResolveState<T> &s, const Promise
   }
   if (s.exception) {
     s.report_unobserved = false;
-    std::rethrow_exception(s.exception);
+    return cx.fail(std::move(s.exception));
   }
   return std::move(s.value);
 }
@@ -108,7 +109,7 @@ public:
 
   Option<typename Node::ValueType> poll(const PromiseContext &cx) override {
     auto value = Node::poll(cx);
-    if (value.is_none()) cx.pending_on(*m_owner);
+    if (!value && !cx.failed()) cx.pending_on(*m_owner);
     return value;
   }
 
@@ -176,11 +177,12 @@ public:
     auto  owner = m_weak.upgrade();
     auto *state = owner.as_deref();
     if (!state || !state->claim()) return;
-    try {
+    XPP_TRY {
       state->value = Option<ValueType>(std::forward<ValueType>(value));
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       // Once claimed, even a throwing payload move must settle the waiter.
-      state->exception = std::current_exception();
+      state->exception = _::current_failure();
     }
     state->publish();
   }
@@ -190,8 +192,12 @@ public:
     resolve(ValueType(value));
   }
 
-  void reject(std::exception_ptr exception) {
-    XPP_ASSERT(exception != nullptr, "reject requires an exception");
+  void reject(AsyncError error) {
+    reject(_::async_failure(error));
+  }
+
+  void reject(_::Failure exception) {
+    XPP_ASSERT(exception, "reject requires a failure");
     auto  owner = m_weak.upgrade();
     auto *state = owner.as_deref();
     if (!state || !state->claim()) return;
@@ -230,7 +236,11 @@ public:
     m_resolver.resolve(Void{});
   }
 
-  void reject(std::exception_ptr exception) {
+  void reject(AsyncError error) {
+    m_resolver.reject(error);
+  }
+
+  void reject(_::Failure exception) {
     m_resolver.reject(std::move(exception));
   }
 

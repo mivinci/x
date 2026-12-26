@@ -76,7 +76,10 @@ template <class U> struct ReducePromise<Promise<U>> {
  *   `Some`, `poll()` must never be called again** — the node is
  *   considered consumed and may be destroyed.
  *
- * - `None` — the operation is still pending.  Before returning `None`,
+ * - `None` with `cx.failed()` — the operation failed. Propagate it to the
+ *   next checked boundary or task driver without polling another branch.
+ *
+ * - `None` otherwise — the operation is still pending. Before returning,
  *   the node **must** arrange to be woken up when progress is possible.
  *   It does this by extracting the waker from `cx.waker()` and storing
  *   it (cloning the `PromiseWaker` as needed).  When the underlying

@@ -9,17 +9,18 @@
 #include <atomic>
 #include <cstring>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/c_string.h>
 #include <xpp/net/tls.h>
 #include <xpp/path.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
 
+using xpp::CString;
 using xpp::Path;
 using xpp::PathBuf;
 using xpp::String;
@@ -143,27 +144,24 @@ TEST(TlsConfigTest, NullAndEmptyStringsKeepPointerIdentityAcrossMoves) {
 }
 
 TEST(TlsConfigTest, EmbeddedNulRejectsWholeAlpnUpdate) {
-  TlsConfig        conf;
-  Vec<std::string> protocols;
-  protocols.push("h2");
+  TlsConfig   conf;
+  Vec<String> protocols;
+  protocols.push(String::from_utf8("h2").unwrap());
   conf.with_alpn(protocols);
   const auto previous = conf.raw()->alpn;
-  protocols.push(std::string("h3\0hidden", 9));
+  protocols.push(String::from_utf8("h3\0hidden", 9).unwrap());
   EXPECT_THROW(conf.with_alpn(protocols), std::invalid_argument);
-  Vec<String> native;
-  native.push(String::from_utf8("h3\0hidden", 9).unwrap());
-  EXPECT_THROW(conf.with_alpn(native), std::invalid_argument);
   EXPECT_EQ(conf.raw()->alpn, previous);
   EXPECT_STREQ(conf.raw()->alpn[0], "h2");
   EXPECT_EQ(conf.raw()->alpn[1], nullptr);
 }
 
-TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
-  TlsConfig        conf;
-  Vec<std::string> legacy;
-  legacy.push(std::string("h2"));
-  legacy.push(std::string("http/1.1"));
-  conf.with_alpn(legacy);
+TEST(TlsConfigTest, AlpnOwnsCStringAndStringListsAndMovesPointers) {
+  Vec<CString> protocols;
+  protocols.push(CString("h2"));
+  protocols.push(CString("http/1.1"));
+  auto conf = TlsConfig::client().with_alpn(protocols);
+  protocols.clear();
 
   ASSERT_NE(conf.raw()->alpn, nullptr);
   EXPECT_STREQ(conf.raw()->alpn[0], "h2");
@@ -182,6 +180,7 @@ TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
   native.truncate(1);
   native.push(String::from_utf8("").unwrap());
   conf.with_alpn(native);
+  native.clear();
 
   ASSERT_NE(conf.raw()->alpn, nullptr);
   EXPECT_STREQ(conf.raw()->alpn[0], "h3");
@@ -201,7 +200,9 @@ TEST(TlsConfigTest, AlpnAcceptsCompatAndNativeListsAndMovesPointers) {
   EXPECT_EQ(moved.raw()->alpn[2], nullptr);
 
   TlsConfig assigned;
-  assigned.with_alpn(legacy);
+  protocols.push(CString("\xff"));
+  assigned.with_alpn(std::move(protocols));
+  EXPECT_STREQ(assigned.raw()->alpn[0], "\xff");
   assigned = std::move(moved);
   EXPECT_EQ(moved.raw()->alpn, nullptr);
   EXPECT_EQ(assigned.raw()->alpn, alpn_storage);

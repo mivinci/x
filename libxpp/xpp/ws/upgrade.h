@@ -12,11 +12,13 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/http/response.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/promise/allocator.h>
+#include <xpp/promise/context.h>
 #include <xpp/void.h>
 #include <xpp/ws/socket.h>
 
@@ -44,14 +46,16 @@ struct Session final : xpp::_::PromiseNode<void> {
     state->session.release(this);
     if (handler) {
       uint16_t code = 1000;
-      try {
+      XPP_TRY {
         auto result = handler->poll(cx);
+        if (cx.failed()) return none;
         if (!result && state->handle) {
           state->session.wait(this, cx);
           return none;
         }
         if (result && !result.unwrap()) code = 1011;
-      } catch (...) {
+      }
+      XPP_CATCH(...) {
         code = 1011;
       }
       handler.reset();

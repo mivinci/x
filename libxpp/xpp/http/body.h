@@ -29,12 +29,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <utility>
 
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/enum.h>
+#include <xpp/http/callback.h>
 #include <xpp/http/error.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
@@ -209,10 +209,9 @@ public:
    * @param initial Optional bytes delivered before the first channel item.
    * @return A body that owns the receiver.
    */
-  static Body from_channel(sync::mpsc::Receiver<Bytes> rx,
-                           std::function<void()>       on_drain   = std::function<void()>(),
-                           Arc<Option<Error>>          xfer_error = Arc<Option<Error>>::make(),
-                           Bytes                       initial    = {}) {
+  static Body from_channel(sync::mpsc::Receiver<Bytes> rx, Callback<void()> on_drain = {},
+                           Arc<Option<Error>> xfer_error = Arc<Option<Error>>::make(),
+                           Bytes              initial    = {}) {
     Body b;
     b.m_pending    = std::move(initial);
     b.m_on_drain   = std::move(on_drain);
@@ -344,7 +343,7 @@ private:
   Option<_::BodyConsumer> m_consumer;
 
   // Backpressure hook: fired after each successful recv (see from_channel).
-  std::function<void()> m_on_drain;
+  Callback<void()> m_on_drain;
 
   // The producer writes this before closing the channel.
   Option<Arc<Option<Error>>> m_xfer_error;
@@ -457,10 +456,7 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
 
 struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
   using Item = Result<Bytes>;
-  explicit ChunkSource(Body &&input) : body(std::move(input)) {
-    // A moved-from std::function can retain a copy of a small callback.
-    input.m_on_drain = nullptr;
-  }
+  explicit ChunkSource(Body &&input) : body(std::move(input)) {}
 
   xpp::_::StreamStep<Item> poll_next(const xpp::PromiseContext &cx,
                                      xpp::_::StreamBudget      &budget) override {

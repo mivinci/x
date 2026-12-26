@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <xpp/panic.h>
 #include <xpp/process/driver.h>
 
 namespace xpp {
@@ -53,7 +54,7 @@ struct Transfer : xpp::_::PromiseNode<io::Result<size_t>> {
     sys::_::Lock         lock(state->gate);
     auto                &pipe = state->pipes[index];
     if (pipe.waiter && pipe.waiter != this)
-      throw std::logic_error("another child pipe transfer is pending");
+      XPP_THROW_AS(std::logic_error, "another child pipe transfer is pending");
     if (registered) {
       pipe.waiter = nullptr;
       old         = pipe.wake.take();
@@ -196,7 +197,7 @@ public:
   /// concurrently. The process and its capture outlive the returned wait.
   Promise<io::Result<Output>> wait_with_output(size_t limit = default_output_limit) {
     auto state = checked_state();
-    if (m_collected) throw std::logic_error("child output already claimed");
+    if (m_collected) XPP_THROW_AS(std::logic_error, "child output already claimed");
     m_collected = true;
     m_input     = none;
     state->capture(m_out.is_some(), m_err.is_some(), limit);
@@ -241,7 +242,7 @@ private:
   }
 
   Arc<_::ProcessState> checked_state() const {
-    if (!m_state) throw std::logic_error("wait on empty child handle");
+    if (!m_state) XPP_THROW_AS(std::logic_error, "wait on empty child handle");
     auto state = m_state;
     return state.take();
   }

@@ -14,6 +14,7 @@
 #define XPP_PROMISE_COROUTINE_H
 
 #include <xpp/compiler.h>
+#include <xpp/panic.h>
 
 #if !XPP_HAS_COROUTINES
 #error "promise/coroutine.h requires C++20 coroutine support"
@@ -54,7 +55,9 @@ public:
   std::coroutine_handle<> m_handle;
   Option<ValueType>       m_result;
   bool                    m_done = false;
+#if XPP_HAS_EXCEPTIONS
   std::exception_ptr      m_exception;
+#endif
   // The suspended frame owns its awaiter, including the child node and
   // result. The pointer is borrowed only until the next resume().
   AwaitState *m_await_state = nullptr;
@@ -70,7 +73,9 @@ public:
       m_handle.resume();
       m_context = nullptr;
     }
+#if XPP_HAS_EXCEPTIONS
     if (m_exception) std::rethrow_exception(m_exception);
+#endif
     return std::move(m_result);
   }
 
@@ -108,8 +113,12 @@ public:
   }
 
   void unhandled_exception() {
+#if XPP_HAS_EXCEPTIONS
     m_node->m_exception = std::current_exception();
     m_node->m_done      = true;
+#else
+    XPP_PANIC("uncaught exception in a coroutine");
+#endif
   }
 
   static Promise<T> get_return_object_on_allocation_failure() {
@@ -143,8 +152,12 @@ public:
   }
 
   void unhandled_exception() {
+#if XPP_HAS_EXCEPTIONS
     m_node->m_exception = std::current_exception();
     m_node->m_done      = true;
+#else
+    XPP_PANIC("uncaught exception in a coroutine");
+#endif
   }
 
   static Promise<void> get_return_object_on_allocation_failure() {
@@ -159,7 +172,7 @@ public:
 template <class T> class PromiseAwaiter final : private _::AwaitState {
 public:
   explicit PromiseAwaiter(Promise<T> &&p) : m_promise(std::move(p)) {
-    if (!m_promise) throw std::logic_error("co_await on empty promise");
+    if (!m_promise) XPP_THROW_AS(std::logic_error, "co_await on empty promise");
   }
 
   bool await_ready() const noexcept {
@@ -180,7 +193,9 @@ public:
   }
 
   T await_resume() {
+#if XPP_HAS_EXCEPTIONS
     if (m_exception) std::rethrow_exception(m_exception);
+#endif
     if constexpr (!std::is_void<T>::value) return std::move(m_value).unwrap();
   }
 
@@ -188,8 +203,10 @@ private:
   bool poll(const PromiseContext &cx) override {
     if (!cx.has_budget()) return false;
     unsigned   before = cx.remaining_budget();
-    const bool outer  = cx.m_undriven;
+#if XPP_HAS_EXCEPTIONS
+    const bool outer = cx.m_undriven;
     try {
+#endif
       if constexpr (std::is_void_v<T>) {
         if (m_promise.m_node.is(_::Checkpoint::Yield)) {
           m_promise = Promise<void>(_::Checkpoint::Budget);
@@ -201,6 +218,7 @@ private:
       m_value = m_promise.m_node.get()->poll(cx);
       if (m_value) cx.completed(before);
       return m_value.is_some();
+#if XPP_HAS_EXCEPTIONS
     } catch (...) {
       cx.completed(before);
       // A failed child has no further dependencies, even if a sibling
@@ -211,11 +229,14 @@ private:
       m_exception = std::current_exception();
       return true;
     }
+#endif
   }
 
   Promise<T>                        m_promise;
   Option<typename FixVoid<T>::Type> m_value;
+#if XPP_HAS_EXCEPTIONS
   std::exception_ptr                m_exception;
+#endif
 };
 
 /* ── operator co_await (ADL, rvalue) ─────────────────────────────── */

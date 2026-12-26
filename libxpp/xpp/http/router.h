@@ -36,10 +36,12 @@
 #ifndef XPP_HTTP_ROUTER_H
 #define XPP_HTTP_ROUTER_H
 
-#include <functional>
+#include <type_traits>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
+#include <xpp/http/callback.h>
 #include <xpp/http/method.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
@@ -70,7 +72,7 @@ struct function_traits<Ret (*)(Args...)> : function_traits<Ret(Args...)> {};
 template <class Ret, class... Args>
 struct function_traits<Ret (&)(Args...)> : function_traits<Ret(Args...)> {};
 template <class Ret, class... Args>
-struct function_traits<std::function<Ret(Args...)>> : function_traits<Ret(Args...)> {};
+struct function_traits<Callback<Ret(Args...)>> : function_traits<Ret(Args...)> {};
 template <class Ret, class C, class... Args>
 struct function_traits<Ret (C::*)(Args...) const> : function_traits<Ret(Args...)> {};
 template <class Ret, class C, class... Args>
@@ -110,7 +112,7 @@ struct RouteEntry {
   String      method;      ///< "" = any method (pattern had no METHOD part)
   Vec<String> segments;    ///< literal text or ":name"
   Vec<String> param_names; ///< ":name" segments in pattern order
-  std::function<Promise<Result<Response>>(Request, Vec<String>)> invoke;
+  Callback<Promise<Result<Response>>(Request, Vec<String>)> invoke;
 };
 
 /// Parse "METHOD /path" or "/path" into method + segments + param names.
@@ -217,9 +219,9 @@ inline bool method_equal(const String &a, const char *b) {
 class Router {
 public:
   /// Unified async handler type (hyper Service::call ↔): Request → response.
-  using HandlerFn = std::function<Promise<Result<Response>>(Request)>;
+  using HandlerFn = Callback<Promise<Result<Response>>(Request)>;
   /// Middleware: Handler → Handler (tower Layer, direct function form).
-  using LayerFn = std::function<HandlerFn(HandlerFn)>;
+  using LayerFn = Callback<HandlerFn(HandlerFn)>;
 
   Router()                              = default;
   Router(Router &&) noexcept            = default;
@@ -248,11 +250,11 @@ public:
                "handler parameter count must match :param count in the pattern");
 
     H_t  stored        = std::forward<H>(handler);
-    auto state         = Own<_::RouteEntry>(new _::RouteEntry());
+    auto state         = Own<_::RouteEntry>(xpp::_::new_object<_::RouteEntry>());
     state->method      = std::move(method);
     state->segments    = std::move(segments);
     state->param_names = std::move(param_names);
-    state->invoke      = [stored](Request req, Vec<String> params) -> Promise<Result<Response>> {
+    state->invoke      = [stored](Request req, Vec<String> params) mutable {
       return _::invoke_with_params(stored, std::move(req), params,
                                         typename xpp::_::MakeIndexSequence<Traits::arity - 1>::Type());
     };
@@ -309,7 +311,7 @@ public:
       p = p.substr(0, p.len() - 1);
     }
     XPP_ASSERT(p.find(":").is_none(), "nest prefix must not contain :params");
-    m_nested.push(Nested{std::move(p), Own<Router>(new Router(std::move(sub)))});
+    m_nested.push(Nested{std::move(p), Own<Router>(xpp::_::new_object<Router>(std::move(sub)))});
     return *this;
   }
 
@@ -330,7 +332,8 @@ public:
     for (auto &r : other.m_routes)
       m_routes.push(std::move(r));
     for (auto &n : other.m_nested)
-      m_nested.push(Nested{n.prefix, Own<Router>(new Router(std::move(*n.router)))});
+      m_nested.push(
+        Nested{n.prefix, Own<Router>(xpp::_::new_object<Router>(std::move(*n.router)))});
     if (m_fallback.is_none() && other.m_fallback.is_some())
       m_fallback = std::move(other.m_fallback);
     return *this;
@@ -352,9 +355,8 @@ public:
     using H_t = typename std::decay<H>::type;
     static_assert(_::function_traits<H_t>::arity == 1, "fallback handler takes a single (Request)");
     H_t stored = std::forward<H>(handler);
-    m_fallback = HandlerFn([stored](Request req) -> Promise<Result<Response>> {
-      return _::adapt_handler_result(stored(std::move(req)));
-    });
+    m_fallback = HandlerFn(
+      [stored](Request req) mutable { return _::adapt_handler_result(stored(std::move(req))); });
     return *this;
   }
 

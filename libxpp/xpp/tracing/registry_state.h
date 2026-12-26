@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/tracing/barrier_batch.h>
 #include <xpp/tracing/layer.h>
@@ -39,7 +40,7 @@ private:
 
 #if X_TRACING
   static void consume(void *arg, const xTraceRecord *records, size_t count) {
-    try {
+    XPP_TRY {
       if (arg == nullptr || records == nullptr || count == 0) return;
       const Arc<LayerSet> &set = *static_cast<Arc<LayerSet> *>(arg);
       if (set->closing.load(std::memory_order_acquire)) return;
@@ -58,7 +59,8 @@ private:
           layer.runtime_record(record);
         }
       }
-    } catch (...) {}
+    }
+    XPP_CATCH(...) {}
   }
 
   static void drop(void *arg) {
@@ -99,14 +101,8 @@ public:
 
 #if X_TRACING
     if (has_runtime && m_native_rate > 0.0) {
-      Arc<LayerSet> *callback_arg = nullptr;
-      try {
-        callback_arg = new Arc<LayerSet>(m_set);
-      } catch (const std::bad_alloc &) {
-        return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
-      } catch (...) {
-        return io::Result<void>(xpp::err, io::Error(io::ErrorKind::Other));
-      }
+      Arc<LayerSet> *callback_arg = new (std::nothrow) Arc<LayerSet>(m_set);
+      if (!callback_arg) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
 
       xTracer   opened_tracer = nullptr;
       const int error = xTracerOpen(shards, per_shard, m_native_rate, &RegistryState::consume,

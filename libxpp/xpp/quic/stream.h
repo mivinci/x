@@ -13,11 +13,15 @@
 #include <cstring>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
+#include <xpp/compiler.h>
 #include <xpp/io/utils.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/error.h>
 #include <xpp/quic/owner.h>
 #include <xpp/vec.h>
 
@@ -251,7 +255,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
       : stream(stream), slot(stream->state->writer), src(src), len(len) {}
   Transfer(const Ref<StreamState> &stream, Bytes bytes)
       : Transfer(stream, bytes.data(), bytes.size()) {
-    storage.reset(new Bytes(std::move(bytes)));
+    storage.reset(xpp::_::new_object<Bytes>(std::move(bytes)));
     owned = true;
   }
 
@@ -299,7 +303,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
       dropped = slot.detach(this);
     }
     storage.reset();
-    if (status == xErrno_Cancelled) throw TaskCancelled();
+    if (status == xErrno_Cancelled) return cx.cancel();
     if (!status) return io::Result<size_t>(ok, count);
     if (status == xErrno_InvalidState)
       return io::Result<size_t>(
@@ -335,7 +339,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
     }
     copy.resize(staged, 0);
     std::memcpy(copy.data(), src, staged);
-    storage.reset(new Bytes(Bytes::from(std::move(copy))));
+    storage.reset(xpp::_::new_object<Bytes>(Bytes::from(std::move(copy))));
   }
 
   void unstage() {
@@ -483,7 +487,9 @@ private:
   Result<void> command(StreamState::Command what, uint64_t code = 0) const {
     auto status = m_stream ? m_stream->state->command(what, code) : xErrno_InvalidArg;
     if (!status) return ok;
+#if XPP_HAS_EXCEPTIONS
     if (status == xErrno_Cancelled) throw TaskCancelled();
+#endif
     auto detail = error_of(what == StreamState::Stop ? StreamState::Read : StreamState::Write);
     return err(detail.status == status ? detail : error(status));
   }

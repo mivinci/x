@@ -21,7 +21,6 @@
 #include <climits>
 #include <cstddef>
 #include <stdexcept>
-#include <string>
 #include <utility>
 
 #if defined(_WIN32) && defined(X_HAS_MBEDTLS)
@@ -31,6 +30,7 @@
 #include <xpp/c_string.h>
 #include <xpp/handle.h>
 #include <xpp/option.h>
+#include <xpp/panic.h>
 #include <xpp/path.h>
 #include <xpp/string.h>
 #include <xpp/vec.h>
@@ -196,7 +196,8 @@ public:
   /** @brief Set the certificate (PEM) file path from native path bytes. */
   TlsConfig &with_cert(Path path) & {
     auto text = net::_::cert_path_c_string(path);
-    if (!text) throw std::invalid_argument("certificate path contains invalid native characters");
+    if (!text)
+      XPP_THROW_AS(std::invalid_argument, "certificate path contains invalid native characters");
     m_cert      = std::move(text).unwrap();
     m_conf.cert = xpp::_::c_str(m_cert);
     return *this;
@@ -218,7 +219,8 @@ public:
   /** @brief Set the private key (PEM) file path from native path bytes. */
   TlsConfig &with_key(Path path) & {
     auto text = net::_::cert_path_c_string(path);
-    if (!text) throw std::invalid_argument("private key path contains invalid native characters");
+    if (!text)
+      XPP_THROW_AS(std::invalid_argument, "private key path contains invalid native characters");
     m_key      = std::move(text).unwrap();
     m_conf.key = xpp::_::c_str(m_key);
     return *this;
@@ -240,7 +242,7 @@ public:
   /** @brief Set the CA certificate (PEM) file path from native path bytes. */
   TlsConfig &with_ca(Path path) & {
     auto text = net::_::cert_path_c_string(path);
-    if (!text) throw std::invalid_argument("CA path contains invalid native characters");
+    if (!text) XPP_THROW_AS(std::invalid_argument, "CA path contains invalid native characters");
     m_ca      = std::move(text).unwrap();
     m_conf.ca = xpp::_::c_str(m_ca);
     return *this;
@@ -259,19 +261,33 @@ public:
     with_key_password(password);
     return std::move(*this);
   }
-  /** @brief Set ALPN protocol list (e.g. {"h2", "http/1.1"}). */
-  TlsConfig &with_alpn(const Vec<std::string> &protocols) & {
-    set_alpn(protocols);
+  /// Own the NUL-terminated ALPN identifiers and the pointer table passed to libx.
+  TlsConfig &with_alpn(Vec<CString> protocols) & {
+    Vec<const char *> pointers;
+    if (!protocols.empty()) {
+      pointers.reserve(protocols.len() + 1);
+      for (const auto &protocol : protocols)
+        pointers.push(protocol.c_str());
+      pointers.push(nullptr);
+    }
+    m_alpn      = std::move(protocols);
+    m_alpn_ptrs = std::move(pointers);
+    m_conf.alpn = m_alpn_ptrs.empty() ? nullptr : m_alpn_ptrs.data();
     return *this;
   }
-  TlsConfig &&with_alpn(const Vec<std::string> &protocols) && {
-    with_alpn(protocols);
+  TlsConfig &&with_alpn(Vec<CString> protocols) && {
+    with_alpn(std::move(protocols));
     return std::move(*this);
   }
-  /** @brief Set ALPN protocol list from xpp::String protocols. */
+  /// Validate the entire text list before replacing the current protocols.
   TlsConfig &with_alpn(const Vec<String> &protocols) & {
-    set_alpn(protocols);
-    return *this;
+    Vec<CString> owned(protocols.len());
+    for (const auto &protocol : protocols) {
+      auto text = CString::from_string(protocol);
+      if (!text) XPP_THROW_AS(std::invalid_argument, "ALPN protocol contains a NUL byte");
+      owned.push(std::move(text).unwrap());
+    }
+    return with_alpn(std::move(owned));
   }
   TlsConfig &&with_alpn(const Vec<String> &protocols) && {
     with_alpn(protocols);
@@ -322,31 +338,6 @@ private:
   Vec<CString>      m_alpn;
   Vec<const char *> m_alpn_ptrs;
   xTlsConf          m_conf{};
-
-  static Result<CString, NulError> copy_protocol(const std::string &protocol) {
-    return CString::from_bytes(protocol.data(), protocol.size());
-  }
-  static Result<CString, NulError> copy_protocol(const String &protocol) {
-    return CString::from_string(protocol);
-  }
-
-  template <class Protocol> void set_alpn(const Vec<Protocol> &protocols) {
-    Vec<CString>      owned(protocols.len());
-    Vec<const char *> pointers;
-    if (!protocols.empty()) {
-      pointers.reserve(protocols.len() + 1);
-      for (const auto &protocol : protocols) {
-        auto text = copy_protocol(protocol);
-        if (!text) throw std::invalid_argument("ALPN protocol contains a NUL byte");
-        owned.push(std::move(*text));
-        pointers.push(owned.last().unwrap().c_str());
-      }
-      pointers.push(nullptr);
-    }
-    m_alpn      = std::move(owned);
-    m_alpn_ptrs = std::move(pointers);
-    m_conf.alpn = m_alpn_ptrs.data();
-  }
 
   void fixup_ptrs() noexcept {
     m_conf.cert         = xpp::_::c_str(m_cert);

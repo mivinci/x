@@ -23,10 +23,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <new>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/promise/allocator.h>
@@ -153,7 +155,8 @@ public:
   /// `timeout_ms` away.
   bool start() {
     if (!m_state || is_active()) return false;
-    auto *reg    = new Registration{m_state, nullptr};
+    auto *reg = new (std::nothrow) Registration{m_state, nullptr};
+    if (!reg) return false;
     auto  result = _::start_managed_timer(&fire, Own<Registration>(reg), &cancel,
                                           m_state->timeout_ms, m_state->repeat_ms);
     if (result.is_err()) return false;
@@ -226,9 +229,10 @@ private:
       return;
     }
     // Keep the callable alive if it destroys or restarts its Timer.
-    try {
+    XPP_TRY {
       state->callback->invoke();
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       if (state->repeat_ms && state->handle.compare_exchange_strong(id, nullptr)) xTimerStop(id);
       _::LoopDispatch::callback_failed();
     }

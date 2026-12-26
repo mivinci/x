@@ -7,21 +7,20 @@
  */
 
 #include <benchmark/benchmark.h>
-
-#include <string>
-
+#include <xpp/event.h>
 #include <xpp/promise.h>
+#include <xpp/string.h>
 #include <xpp/sync/watch.h>
 
 // ── send (sync) throughput ─────────────────────────────────────────
 
 static void BM_Watch_Send(benchmark::State &state) {
-  auto [tx, rx] = xpp::sync::watch::channel(int{0});
+  auto channel = xpp::sync::watch::channel(int{0});
 
   for (auto _ : state) {
-    tx.send(42);
+    channel.first.send(42);
   }
-  benchmark::DoNotOptimize(rx);
+  benchmark::DoNotOptimize(channel.second);
 }
 BENCHMARK(BM_Watch_Send);
 
@@ -32,9 +31,9 @@ static void BM_Watch_RoundTrip(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, mut_rx] = xpp::sync::watch::channel(int{0});
-    tx.send(42);
-    auto r = mut_rx.changed().await();
+    auto channel = xpp::sync::watch::channel(int{0});
+    channel.first.send(42);
+    auto r = channel.second.changed().await();
     benchmark::DoNotOptimize(r);
   }
 }
@@ -43,12 +42,12 @@ BENCHMARK(BM_Watch_RoundTrip);
 // ── has_changed() (no version change, sync fast path) ──────────────
 
 static void BM_Watch_HasChanged(benchmark::State &state) {
-  auto [tx, rx] = xpp::sync::watch::channel(int{0});
-  tx.send(42);
-  rx.borrow_and_update(); // sync seen version
+  auto channel = xpp::sync::watch::channel(int{0});
+  channel.first.send(42);
+  channel.second.borrow_and_update(); // sync seen version
 
   for (auto _ : state) {
-    auto r = rx.has_changed();
+    auto r = channel.second.has_changed();
     benchmark::DoNotOptimize(r);
   }
 }
@@ -57,13 +56,13 @@ BENCHMARK(BM_Watch_HasChanged);
 // ── borrow (peek without version tracking) ─────────────────────────
 
 static void BM_Watch_Borrow(benchmark::State &state) {
-  auto [tx, rx] = xpp::sync::watch::channel(int{42});
+  auto channel = xpp::sync::watch::channel(int{42});
 
   for (auto _ : state) {
-    auto ref = rx.borrow();
+    auto ref = channel.second.borrow();
     benchmark::DoNotOptimize(ref);
   }
-  benchmark::DoNotOptimize(tx);
+  benchmark::DoNotOptimize(channel.first);
 }
 BENCHMARK(BM_Watch_Borrow);
 
@@ -74,9 +73,9 @@ static void BM_Watch_String(benchmark::State &state) {
   xpp::WaitScope scope(loop);
 
   for (auto _ : state) {
-    auto [tx, mut_rx] = xpp::sync::watch::channel(std::string("hello"));
-    tx.send(std::string("world!"));
-    auto r = mut_rx.changed().await();
+    auto channel = xpp::sync::watch::channel(xpp::String::from_utf8("hello").unwrap());
+    channel.first.send(xpp::String::from_utf8("world!").unwrap());
+    auto r = channel.second.changed().await();
     benchmark::DoNotOptimize(r);
   }
 }

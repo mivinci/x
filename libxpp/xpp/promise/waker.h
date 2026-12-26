@@ -11,15 +11,16 @@
 #define XPP_PROMISE_WAKER_H
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/panic.h>
 #include <xpp/scheduler.h>
 #include <xpp/sys/internal.h>
 
@@ -48,8 +49,8 @@ struct WaitRelay;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
-  sys::_::Mutex           mutex;
-  std::condition_variable changed;
+  sys::_::Mutex   mutex;
+  sys::_::Condvar changed;
 };
 
 struct WakeState : ReadyTask {
@@ -79,13 +80,16 @@ struct WakeState : ReadyTask {
     std::atomic<bool> held{false};
 
     void lock() noexcept {
-      while (held.exchange(true, std::memory_order_acquire))
-        std::this_thread::yield();
+      while (held.exchange(true, std::memory_order_acquire)) {
+        while (held.load(std::memory_order_relaxed))
+          sys::_::yield_thread();
+      }
     }
     void unlock() noexcept {
       held.store(false, std::memory_order_release);
     }
   };
+  using RootLock = sys::_::BasicLock<RootGate>;
 
   std::atomic<bool>      stop_requested{false};
   bool                   local_abort = false;
@@ -109,7 +113,7 @@ struct WakeState : ReadyTask {
     if (handle)
       loop = LoopState::get(handle);
     else
-      waiter.reset(new ThreadWait);
+      waiter.reset(new_object<ThreadWait>());
   }
 
   WakeState(const LoopRef &owner, void (*fn)(void *), void *arg)
@@ -168,9 +172,10 @@ struct CallbackTask : ReadyTask {
       if (s.wake_release) s.wake_release(s.wake_arg);
       return;
     }
-    try {
+    XPP_TRY {
       s.wake_cb(s.wake_arg);
-    } catch (...) {
+    }
+    XPP_CATCH(...) {
       LoopDispatch::callback_failed();
     }
   }
@@ -245,7 +250,7 @@ public:
    */
   void attach_wake_arg(void *arg, void (*retain)(void *), void (*release)(void *)) {
     auto *s = state();
-    if (!s) throw std::logic_error("cannot attach an argument to an empty waker");
+    if (!s) XPP_THROW_AS(std::logic_error, "cannot attach an argument to an empty waker");
     s->wake_retain  = retain;
     s->wake_release = release;
     s->wake_arg     = arg;
@@ -321,7 +326,7 @@ inline void PromiseWaker::wake() const {
   } else if (loop) {
     auto previous = s->notification.exchange(_::WakeState::Notified, std::memory_order_acq_rel);
     if (s->wake_cb) {
-      auto *entry = new _::CallbackTask(m_state);
+      auto *entry = _::new_object<_::CallbackTask>(m_state);
       if (!loop->enqueue(entry)) entry->dispatch(entry, true);
     } else if (previous == _::WakeState::Armed) {
       loop->wake();
