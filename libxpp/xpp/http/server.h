@@ -61,7 +61,12 @@
 #include <xpp/vec.h>
 
 #include <x/base/error.h>
+#include <x/base/trace.h>
 #include <x/http/server.h>
+
+#if X_TRACING
+#include <xpp/tracing/context.h>
+#endif
 
 namespace xpp {
 namespace http {
@@ -616,6 +621,21 @@ struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
     server.lifetime->cancel_handlers = true;
   }
 
+#if X_TRACING
+  void accept_tls_client(int fd) {
+    const xTraceContext worker = xTraceCurrent();
+    if (worker.trace_id || !worker.task_id) {
+      xHttpServerAcceptFd(server.m_server, fd);
+      return;
+    }
+    // The worker task is long-lived; each TLS connection samples by its own subject.
+    const tracing::Subscriber subscriber = tracing::current();
+    const xTraceContext       previous   = xTraceSwap(subscriber.native_context());
+    xHttpServerAcceptFd(server.m_server, fd);
+    xTraceSwap(previous);
+  }
+#endif
+
   Option<Result<void>> poll(const PromiseContext &cx) override {
     if (server.lifetime->destroyed) throw TaskCancelled();
     if (!server.m_server) {
@@ -642,6 +662,12 @@ struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
       }
       // As with a local listener, a failed connection consumes its fd
       // without taking down the other clients on this worker.
+#if X_TRACING
+      if (config->tls) {
+        accept_tls_client(fd.unwrap().release());
+        continue;
+      }
+#endif
       xHttpServerAcceptFd(server.m_server, fd.unwrap().release());
     }
     if (server.lifetime->drained && !server.lifetime->sessions) return Result<void>(ok);

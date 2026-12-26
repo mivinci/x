@@ -535,6 +535,9 @@ struct xHttpStream_ *xHttpStreamCreate(struct xHttpConn_ *conn, int64_t stream_i
 void xHttpStreamDestroy(struct xHttpStream_ *stream) {
   if (!stream) return;
 
+#if X_TRACING
+  xHttpTraceEnd(&stream->trace, 0);
+#endif
   free(stream->method);
   xBufferDestroy(stream->url);
   xBufferDestroy(stream->headers_raw);
@@ -555,6 +558,9 @@ void xHttpStreamDestroy(struct xHttpStream_ *stream) {
 void xHttpStreamReset(struct xHttpStream_ *stream) {
   if (!stream) return;
 
+#if X_TRACING
+  xHttpTraceEnd(&stream->trace, 0);
+#endif
   free(stream->method);
   stream->method = NULL;
   xBufferReset(stream->url);
@@ -588,6 +594,9 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   stream->writer.sent         = 0;
   stream->writer.streaming    = 0;
   stream->writer.framed       = 0;
+#if X_TRACING
+  memset(&stream->trace, 0, sizeof(stream->trace));
+#endif
 }
 
 static void conn_reset_request_state(struct xHttpConn_ *conn) {
@@ -997,6 +1006,9 @@ void xHttpStreamResolve(struct xHttpStream_ *stream) {
   stream->ctx.internal_   = stream;
 
   /* Call the resolver */
+#if X_TRACING
+  xHttpTraceBegin(&stream->trace);
+#endif
   if (s->resolve) {
     const xHttpRouteInfo *route = s->resolve(s->router, &stream->ctx);
     if (conn->closed) return;
@@ -1195,8 +1207,17 @@ xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len) {
   w->sent = 1;
 
   struct xHttpConn_ *conn = stream->conn;
+#if X_TRACING
+  xHttpTraceState trace       = xHttpTraceTake(&stream->trace);
+  int             status_code = w->status_code;
+#endif
   int rc = conn->proto.send_response(stream, w->status_code, w->headers, body, body_len);
-  return conn_write_response(conn, rc, 1);
+  rc     = conn_write_response(conn, rc, 1);
+#if X_TRACING
+  int value = rc == xErrno_Ok ? status_code : 0;
+  xHttpTraceEnd(&trace, (uint64_t)(unsigned)value);
+#endif
+  return rc;
 }
 
 xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len) {
@@ -1245,11 +1266,25 @@ xErrno xHttpCtxAbortStream(xHttpCtx *ctx) {
   if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
   xHttpStreamCancelWait(stream);
   if (!conn->proto.abort_stream) {
+#if X_TRACING
+    xHttpTraceState trace = xHttpTraceTake(&stream->trace);
+#endif
     xHttpConnClose(conn);
+#if X_TRACING
+    xHttpTraceEnd(&trace, 0);
+#endif
     return xErrno_Ok;
   }
   stream->writer.sent = 1;
-  return conn_write_response(conn, conn->proto.abort_stream(stream), 1);
+#if X_TRACING
+  xHttpTraceState trace = xHttpTraceTake(&stream->trace);
+#endif
+  int rc = conn->proto.abort_stream(stream);
+  rc     = conn_write_response(conn, rc, 1);
+#if X_TRACING
+  xHttpTraceEnd(&trace, 0);
+#endif
+  return rc;
 }
 
 xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
@@ -1260,8 +1295,17 @@ xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
   if (conn->closed) return xErrno_InvalidState;
   if (stream->writer.on_writable) return xErrno_Busy;
   if (stream->writer.streaming && !stream->writer.sent) {
+#if X_TRACING
+    xHttpTraceState trace       = xHttpTraceTake(&stream->trace);
+    int             status_code = stream->writer.status_code;
+#endif
     int rc = conn->proto.end_stream(stream);
-    return conn_write_response(conn, rc, 1);
+    rc     = conn_write_response(conn, rc, 1);
+#if X_TRACING
+    int value = rc == xErrno_Ok ? status_code : 0;
+    xHttpTraceEnd(&trace, (uint64_t)(unsigned)value);
+#endif
+    return rc;
   }
   conn_after_response(conn);
   return xErrno_Ok;
@@ -1342,7 +1386,16 @@ void xHttpConnSendError(struct xHttpConn_ *conn, int status_code, const char *re
   xHttpStreamCancelWait(stream);
   if (stream->writer.streaming) {
     stream->writer.sent = 1;
-    if (conn->proto.abort_stream && conn->proto.abort_stream(stream) < 0) conn->write_failed = 1;
+#if X_TRACING
+    xHttpTraceState trace = xHttpTraceTake(&stream->trace);
+#endif
+    int abort_rc = conn->proto.abort_stream ? conn->proto.abort_stream(stream) : 0;
+    if (abort_rc < 0) {
+      conn->write_failed = 1;
+    }
+#if X_TRACING
+    xHttpTraceEnd(&trace, 0);
+#endif
     return;
   }
 
@@ -1355,10 +1408,19 @@ void xHttpConnSendError(struct xHttpConn_ *conn, int status_code, const char *re
   stream_set_header(stream, "Content-Type", "text/html");
 
   stream->writer.sent = 1;
-  if (conn->proto.send_response(stream, status_code, stream->writer.headers, body,
-                                (size_t)body_len) < 0)
+#if X_TRACING
+  xHttpTraceState trace = xHttpTraceTake(&stream->trace);
+#endif
+  int send_rc =
+    conn->proto.send_response(stream, status_code, stream->writer.headers, body, (size_t)body_len);
+  if (send_rc < 0) {
     conn->write_failed = 1;
+  }
   if (!conn->proto.flush_frames) xHttpConnTryFlush(conn);
+#if X_TRACING
+  int value = send_rc >= 0 && !conn->write_failed ? status_code : 0;
+  xHttpTraceEnd(&trace, (uint64_t)(unsigned)value);
+#endif
 }
 
 static int conn_finish_response(struct xHttpConn_ *conn) {

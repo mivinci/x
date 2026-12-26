@@ -65,6 +65,9 @@ XDEF_STRUCT(xTlsMbedTLS_) {
   int                 wait_direction; /**< Last TLS wait direction (Done when not waiting). */
   unsigned char       peer_ip[16];
   size_t              peer_ip_len;
+#if X_TRACING
+  xTransportTlsTrace_ trace;
+#endif
 };
 
 static int mbed_send_cb(void *ctx, const unsigned char *buf, size_t len) {
@@ -164,9 +167,17 @@ int xTransportWant(const xTransport *transport) {
 }
 
 static int mbed_handshake(void *ctx) {
-  xTlsMbedTLS_ *t   = (xTlsMbedTLS_ *)ctx;
-  int           ret = mbedtls_ssl_handshake(&t->ssl);
-  if (ret == 0) return xTransportResult_Done;
+  xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)ctx;
+#if X_TRACING
+  xTransportTlsTraceBegin_(&t->trace);
+#endif
+  int ret = mbedtls_ssl_handshake(&t->ssl);
+  if (ret == 0) {
+#if X_TRACING
+    xTransportTlsTraceEnd_(&t->trace, 0);
+#endif
+    return xTransportResult_Done;
+  }
 
   switch (ret) {
   case MBEDTLS_ERR_SSL_WANT_READ:
@@ -174,6 +185,9 @@ static int mbed_handshake(void *ctx) {
   case MBEDTLS_ERR_SSL_WANT_WRITE:
     return xTransportResult_WantWrite;
   default:
+#if X_TRACING
+    xTransportTlsTraceEnd_(&t->trace, (uint64_t)xErrno_SysError);
+#endif
     return xTransportResult_Error;
   }
 }
@@ -186,7 +200,11 @@ static const char *mbed_alpn(void *ctx) {
 
 static void mbed_destroy(void *ctx) {
   xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)ctx;
-  /* Only send close_notify if the handshake was completed */
+#if X_TRACING
+  if (!t->trace.ended && t->trace.context.sink)
+    xTransportTlsTraceEnd_(&t->trace, (uint64_t)xErrno_Cancelled);
+#endif
+    /* Only send close_notify if the handshake was completed */
 #if MBEDTLS_VERSION_NUMBER >= 0x03000000
   if (mbedtls_ssl_is_handshake_over(&t->ssl)) {
     mbedtls_ssl_close_notify(&t->ssl);
@@ -245,6 +263,9 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->wait_direction = xTransportResult_Done;
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
+#if X_TRACING
+  xTransportTlsTraceCapture_(&t->trace);
+#endif
 
   transport->read      = mbed_read;
   transport->writev    = mbed_writev;
@@ -313,6 +334,9 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->wait_direction = xTransportResult_Done;
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
+#if X_TRACING
+  xTransportTlsTraceCapture_(&t->trace);
+#endif
 
   /* Fill transport vtable */
   transport->read      = mbed_read;
@@ -329,5 +353,13 @@ fail:
   free(t);
   return -1;
 }
+
+#if X_TRACING
+void xTransportTlsTraceAttach(xTransport *transport, xTraceContext context, uint64_t subject) {
+  if (!transport || transport->read != mbed_read || !transport->ctx) return;
+  xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)transport->ctx;
+  xTransportTlsTraceAdopt_(&t->trace, context, subject);
+}
+#endif
 
 #endif /* X_HAS_MBEDTLS */

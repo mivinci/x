@@ -1,0 +1,22 @@
+file(GLOB_RECURSE XTRACE_HEADERS "*.h")
+file(GLOB_RECURSE XTRACE_SOURCES "*.c")
+add_library(xtrace ${X_LIB_TYPE} ${XTRACE_SOURCES} ${XTRACE_HEADERS})
+x_source_group(xtrace "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(xtrace PROPERTIES FOLDER "libx")
+
+target_link_libraries(xtrace PUBLIC xbase)
+
+message(STATUS "xtrace: native tracing buffer module enabled")
+
+option(XTRACE_BUILD_TESTS "Build xtrace tests" ${X_BUILD_TESTS})
+if(XTRACE_BUILD_TESTS)
+  file(GLOB_RECURSE XTRACE_TEST_SOURCES "*_test.cpp")
+  if(XTRACE_TEST_SOURCES)
+    add_executable(xtrace_test ${XTRACE_TEST_SOURCES})
+    target_link_libraries(xtrace_test PRIVATE xtrace GTest::gtest_main)
+    x_source_group(xtrace_test "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_target_properties(xtrace_test PROPERTIES FOLDER "libx")
+    add_test(NAME xtrace_test COMMAND xtrace_test)
+    set_tests_properties(xtrace_test PROPERTIES LABELS "libx")
+  endif()
+endif()

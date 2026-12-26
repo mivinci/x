@@ -19,6 +19,9 @@ endif()
 if(TARGET xquic)
   target_link_libraries(xpp INTERFACE xquic)
 endif()
+if(TARGET xtrace)
+  target_link_libraries(xpp INTERFACE xtrace)
+endif()
 if(XPP_FIBER)
   target_compile_definitions(xpp INTERFACE XPP_FIBER=1)
 endif()
@@ -52,6 +55,7 @@ if(XPP_BUILD_TESTS)
     sync/notify_test.cpp
     sync/oneshot_test.cpp
     sync/watch_test.cpp
+    tracing/coroutine_test.cpp
     ws/coroutine_test.cpp
   )
 

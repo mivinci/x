@@ -105,7 +105,7 @@ public:
     Option<PromiseWaker> removed;
     {
       sys::_::Lock lock(m_mutex);
-      removed = m_waiting.take(entry);
+      removed = m_waiting.cancel(entry);
       if (removed && m_waiting.empty()) {
         m_owners.fetch_and(~Queued, std::memory_order_release);
         return;
@@ -121,9 +121,9 @@ protected:
   /// Queue a waiter that needs no availability check. The caller holds
   /// m_mutex, and either owns the lock exclusively or knows of another
   /// queued waiter, so the next release is bound to see the marker.
-  void enqueue(LockWaiter &entry, PromiseWaker waker) {
+  void enqueue_transfer(LockWaiter &entry, PromiseWaker waker) {
     if (m_waiting.empty()) m_owners.fetch_or(Queued, std::memory_order_relaxed);
-    m_waiting.register_or_update(entry, std::move(waker));
+    m_waiting.register_transfer(entry, std::move(waker));
   }
 
   sys::_::Mutex m_mutex;
@@ -151,7 +151,7 @@ private:
         if (!next) return;
         const size_t held = m_owners.load(std::memory_order_acquire) & ~Queued;
         if (!available(held, next->exclusive)) return;
-        waker           = m_waiting.take(*next);
+        waker           = m_waiting.wake(*next);
         const bool last = m_waiting.empty();
         more            = !last && !next->exclusive;
         m_owners.fetch_add(units(next->exclusive) - (last ? Queued : 0), std::memory_order_acq_rel);

@@ -10,11 +10,24 @@
 #include "event_private.h"
 #include "task_private.h"
 
+#ifndef X_TRACING
+#define X_TRACING 0
+#endif
+
+#if X_TRACING
+static void work_trace(struct xWork_ *w, xTraceKind kind, uint64_t value) {
+  X_TRACE_AT(w->trace, kind, w->trace_subject, value);
+}
+#endif
+
 /* Publishing transfers ownership of w to the loop. Drop the liveness
  * count before waking: the loop may dispatch the item and check for
  * more work before the wake syscall returns. Keep the backend alive
  * separately until this publisher's last access to the loop. */
 static void offload_publish(struct xEventLoop_ *loop, struct xWork_ *w) {
+#if X_TRACING
+  work_trace(w, xTraceKind_WorkPublish, 0);
+#endif
   xAtomicFetchAdd(&loop->work_wakers, 1, xAtomicRelaxed);
   xMpscPush(&loop->done_head, &loop->done_tail, &w->mpsc);
   xAtomicFetchSub(&loop->inflight, 1, xAtomicRelease);
@@ -25,7 +38,15 @@ static void offload_publish(struct xEventLoop_ *loop, struct xWork_ *w) {
 static void *offload_worker(void *arg) {
   struct xWork_      *w    = (struct xWork_ *)arg;
   struct xEventLoop_ *loop = (struct xEventLoop_ *)w->loop;
-  w->result                = w->work_fn(w->arg);
+#if X_TRACING
+  xTraceContext previous = xTraceSwap(w->trace);
+  work_trace(w, xTraceKind_WorkBegin, 0);
+#endif
+  w->result = w->work_fn(w->arg);
+#if X_TRACING
+  work_trace(w, xTraceKind_WorkEnd, 0);
+  xTraceSwap(previous);
+#endif
 
   /* A fast worker can finish before submission returns. The second
    * side to arrive publishes the item, so the submitter never writes
@@ -63,9 +84,21 @@ xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
   w->arg       = arg;
   w->loop      = (xEventLoop)loop;
 
+#if X_TRACING
+  xTraceContext trace = xTraceCurrent();
+  if (trace.sink) {
+    xTraceRetain(trace);
+    w->trace         = trace;
+    w->trace_subject = xTraceNextId();
+    work_trace(w, xTraceKind_WorkSubmit, 0);
+  }
+#endif
   xAtomicFetchAdd(&loop->inflight, 1, xAtomicRelease);
   xTask t = task_submit_detached(group, offload_worker, w);
   if (!t) {
+#if X_TRACING
+    if (w->trace.sink) work_trace(w, xTraceKind_WorkPublish, xErrno_Unknown);
+#endif
     event_work_free(loop, w);
     xAtomicFetchSub(&loop->inflight, 1, xAtomicRelease);
     return NULL;

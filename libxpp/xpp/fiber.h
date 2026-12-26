@@ -45,6 +45,13 @@
 #if XPP_FIBER
 #include <x/base/event.h>
 #include <x/base/fiber.h>
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
+#endif
+
+#if XPP_FIBER && X_TRACING
+#include <xpp/tracing/span.h>
 #endif
 
 namespace xpp {
@@ -58,7 +65,15 @@ namespace fiber {
 
 struct Context : LoopTask {
   explicit Context(const LoopRef &loop)
-      : waker(Arc<WakeState>::make(loop, &on_wake, this)), bindings(TaskContext::snapshot()) {
+      : waker(Arc<WakeState>::make(loop, &on_wake, this)), bindings(TaskContext::snapshot())
+#if X_TRACING
+        ,
+        trace(tracing::_::snapshot()), task_id(xTraceCurrent().task_id)
+#endif
+  {
+#if X_TRACING
+    if (!trace.subscriber && !trace.span) trace.subscriber = tracing::current();
+#endif
     cancel = &on_cancel;
   }
 
@@ -69,17 +84,38 @@ struct Context : LoopTask {
   // Always switch back to the actual resumer. A nested fiber's creator
   // may have parked, or even finished, since the previous switch.
   void resume() {
+#if X_TRACING
+    tracing::_::ActivationFrame *const resumer_active = tracing::_::active();
+    const xTraceContext                resumer_native = xTraceCurrent();
+    xTraceLoopScope                    fiber_scope;
+    fiber_scope.sink   = saved_active ? tracing::_::default_loop_sink() : nullptr;
+    fiber_scope.active = saved_active != nullptr;
+    const xTraceLoopScope resumer_loop_scope = xTraceSwapLoopScope(fiber_scope);
+#endif
     auto        snapshot = bindings;
     TaskContext context(task.as_deref(), snapshot);
-    auto *previous  = current_waker();
-    current_waker() = &waker;
-    waker->resumer  = xFiberCurrent() ? xFiberCurrent() : xFiberMain();
+    auto       *previous = current_waker();
+    current_waker()      = &waker;
+    waker->resumer       = xFiberCurrent() ? xFiberCurrent() : xFiberMain();
     // A resume can come from a different dispatch depth than the initial
     // call. Only code on this fiber's own stack may synchronously wait.
     waker->run_depth = xEventLoopRunDepth();
     waker->parked    = false;
+#if X_TRACING
+    for (auto *frame = saved_active; frame; frame = frame->previous)
+      frame->depth = waker->run_depth;
+    tracing::_::active() = saved_active;
+    xTraceSwap(saved_native);
+#endif
     xFiberSwitch(waker->fiber);
     current_waker() = previous;
+#if X_TRACING
+    saved_active = tracing::_::active();
+    saved_native = xTraceCurrent();
+    xTraceSwapLoopScope(resumer_loop_scope);
+    tracing::_::active() = resumer_active;
+    xTraceSwap(resumer_native);
+#endif
     if (!waker->parked) {
       // Back on the resumer's stack. No cleanup post can be lost at close.
       waker->detach();
@@ -104,7 +140,13 @@ struct Context : LoopTask {
 
   void (*destroy)(Context *);
   Arc<WakeState> waker;
-  Bindings        bindings;
+  Bindings       bindings;
+#if X_TRACING
+  tracing::_::Snapshot         trace;
+  uint64_t                     task_id;
+  tracing::_::ActivationFrame *saved_active = nullptr;
+  xTraceContext                saved_native = xTraceContext();
+#endif
   Option<TaskRef> task;
   FiberEntry      entry;
 };
@@ -146,17 +188,28 @@ auto fiber(size_t stack_size, Func &&func) -> Promise<_::StoredResult<Func>> {
     State(const _::LoopRef &owner, Func &&fn, PromiseResolver<T> &&r)
         : Context(owner), func(std::forward<Func>(fn)), resolver(std::move(r)) {
       destroy = [](Context *ctx) {
-        Own<State, _::PromiseNodeAllocator> owner(static_cast<State *>(ctx));
+        auto *self = static_cast<State *>(ctx);
+#if X_TRACING
+        tracing::_::TaskActivation activation(self->trace, self->task_id);
+#endif
+        Own<State, _::PromiseNodeAllocator> owner(self);
       };
     }
 
     static void trampoline(void *arg) {
       auto *self = static_cast<State *>(arg);
-      try {
-        _::invoke_and_resolve(self->resolver, self->func);
-      } catch (...) {
-        self->resolver.reject(std::current_exception());
+#if X_TRACING
+      {
+        tracing::_::TaskActivation activation(self->trace, self->task_id);
+#endif
+        try {
+          _::invoke_and_resolve(self->resolver, self->func);
+        } catch (...) {
+          self->resolver.reject(std::current_exception());
+        }
+#if X_TRACING
       }
+#endif
       xFiberSwitch(self->waker->resumer);
     }
 

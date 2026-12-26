@@ -151,6 +151,7 @@ If you want to dive into the details behind each piece:
 - **[Threading Model](libxpp/promise/executor.md)** — `spawn` distributes work across a runtime's pool and `spawn_local` pins a task to the current loop. Use [`Arc<T>` and `sys::Mutex<T>`](libxpp/smart-pointers/shared.md) to share mutable state across threads. Tasks can wait asynchronously on [channels](libxpp/channels/) and [semaphores](libxpp/promise/tasks.md).
 - **[Network](libxpp/net/)** — async TCP, UDP, DNS, and TLS, all built on the same `Promise<T>` foundation.
 - **[Filesystem](libxpp/fs.md)** — async file I/O with cursor tracking, `stat`, and directory operations.
+- **[Tracing and structured logging](libxpp/tracing.md)** — typed events, scoped spans, bounded asynchronous outputs, metrics, sampling and Perfetto traces.
 - **[Timers and timeouts](libxpp/promise/timers.md)** — use `after()` for a delay and `race()` to set a deadline.
 
 The design philosophy throughout is the same: leverage what C++ gives us (move semantics, RAII, coroutine code generation) to build an async experience that feels like Rust with Tokio, still runs on a C foundation, and fits into existing C++ codebases without requiring a language fork or a custom compiler.

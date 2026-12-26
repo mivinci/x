@@ -144,6 +144,7 @@ public:
   /// The owner found the predicate false. Sleep first, then unlock. The value
   /// is unchanged, so there is nothing to check.
   void park(ConditionWaiter<T> &entry, const PromiseWaker &waker) {
+    Option<PromiseWaker> replaced; // Dropped after unlocking.
     {
       sys::_::Lock lock(this->m_mutex);
       auto        &condition = *entry.condition;
@@ -153,11 +154,24 @@ public:
         xListAddTail(&m_active, &condition);
         m_active_count.fetch_add(1, std::memory_order_relaxed);
       }
-      condition.sleepers.register_or_update(entry, waker);
+      replaced       = condition.sleepers.register_or_update(entry, waker);
       entry.sleeping = true;
       entry.granted.store(false, std::memory_order_relaxed);
     }
     LockState::release(true);
+  }
+
+  /// Refresh a waiter still sleeping in its condition. Returns true when the
+  /// waiter stayed asleep, or false when another thread moved or woke it.
+  bool refresh_sleeper(ConditionWaiter<T> &entry, PromiseWaker waker) {
+    Option<PromiseWaker> replaced; // Dropped after unlocking.
+    bool                 sleeping;
+    {
+      sys::_::Lock lock(this->m_mutex);
+      sleeping = entry.sleeping;
+      if (sleeping) replaced = entry.condition->sleepers.refresh(entry, std::move(waker));
+    }
+    return sleeping;
   }
 
   /// Abandon a wait. An unused single wake goes to the next sleeper.
@@ -168,7 +182,7 @@ public:
       sys::_::Lock lock(this->m_mutex);
       auto        &condition = *entry.condition;
       if (entry.sleeping) {
-        removed = leave(condition, entry);
+        removed = leave(condition, entry, true);
         return;
       }
       if (entry.selected) {
@@ -231,12 +245,13 @@ private:
   }
 
   void relock(Condition<T> &condition, ConditionWaiter<T> &entry) {
-    this->enqueue(entry, leave(condition, entry).unwrap());
+    this->enqueue_transfer(entry, leave(condition, entry).unwrap());
   }
 
   // Unlink a sleeper. The last one also takes its condition off the list.
-  Option<PromiseWaker> leave(Condition<T> &condition, ConditionWaiter<T> &entry) {
-    auto waker     = condition.sleepers.take(entry);
+  Option<PromiseWaker> leave(Condition<T> &condition, ConditionWaiter<T> &entry,
+                             bool cancelled = false) {
+    auto waker = cancelled ? condition.sleepers.cancel(entry) : condition.sleepers.transfer(entry);
     entry.sleeping = false;
     if (condition.sleepers.empty()) {
       xListDel(&condition);
@@ -267,6 +282,7 @@ public:
     if (!cx.has_budget()) return none;
     auto &state = *this->condition->state;
     // While asleep this only refreshes the waker.
+    if (state.refresh_sleeper(*this, cx.waker())) return none;
     if (!state.acquire(*this, cx)) return none;
     // The grant stays with this node until it is delivered or parked. If
     // waker() throws, destruction returns it.

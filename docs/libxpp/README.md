@@ -70,9 +70,9 @@ From the repository root, select the C++ standard in a separate build directory.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_runtime xpp_process xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build11 --target xpp_runtime xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_runtime xpp_process xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build20 --target xpp_runtime xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 ```
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `Runtime::block_on` to run one root task on the calling thread. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
@@ -88,6 +88,7 @@ The network examples parse [command-line arguments](cli.md) before starting the 
 - `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and sums [body chunks](http/body.md#reading-chunks) with `fold` for streaming responses. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 - [`xpp_process -- PROGRAM [ARG ...]`](process.md#run-the-example) runs a command with a deadline and a combined output limit, then forwards both output streams and the exit code.
+- [`xpp_tracing [--log FILE] [--trace FILE] [--sample RATE]`](tracing.md#run-the-example) emits typed events and spans on a two-worker Runtime. Console and JSON file filters are independent; optional Perfetto output records complete spans and native scheduler events when full native tracing is enabled.
 
 With the optional protocol backends enabled, build [`xpp_quic_echo`](quic.md) for bidirectional QUIC streams or [`xpp_http3`](http/server.md#http3) for a router serving HTTPS over TCP and QUIC on the same port.
 
@@ -173,6 +174,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [Timer](timer.md) — Callback-based timer with pause/resume
 - [Filesystem](fs.md) — Async file I/O (`File`, `stat`, `exists`, `create_dir`, `rename`)
 - [Child processes](process.md) — Run a command or service in a task scope, pipe data and collect exit status
+- [Tracing and structured logging](tracing.md) — Typed events, spans, bounded outputs, metrics, sampling and Perfetto traces
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
 - [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
 - [QUIC streams](quic.md) — Open and accept bidirectional and unidirectional byte streams on a shared UDP socket

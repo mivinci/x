@@ -15,6 +15,7 @@
 #include <exception>
 #include <future>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <thread>
@@ -26,6 +27,8 @@
 #include <xpp/runtime/executor.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task/spawn.h>
+#include <xpp/tracing/context.h>
+#include <xpp/tracing/subscriber.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -42,41 +45,20 @@ class Runtime {
 public:
   /// A caller-driven runtime. Its creator drives the loop in block_on()
   /// and during shutdown. No pool or worker thread is allocated.
-  Runtime() : m_state(_::RuntimeRef::make(false)), m_loop(EventLoop{}) {
-    if (!m_loop.unwrap()) throw std::runtime_error("event loop setup failed");
-    WaitScope scope(m_loop.unwrap());
-    auto      executor = Executor::current();
-    executor.m_loop->attach(m_state);
-    m_state->workers.push(ArcWeak<_::LoopState>(executor.m_loop));
-    m_executors.push(std::move(executor));
+  Runtime() : Runtime(tracing::Subscriber()) {}
+
+  /// A caller-driven runtime with an explicit default tracing subscriber.
+  explicit Runtime(const tracing::Subscriber &subscriber) : m_state(_::RuntimeRef::make(false)) {
+    initialize_local();
+    install_trace(subscriber);
   }
 
   /// Start a pool, including a separate worker for Runtime(1).
-  explicit Runtime(size_t threads) {
-    if (!threads) throw std::invalid_argument("Runtime requires at least one thread");
-    const size_t max = std::numeric_limits<size_t>::max();
-    if (threads > max / sizeof(std::thread) || threads > max / sizeof(Executor))
-      throw std::length_error("Runtime thread count exceeds storage capacity");
-    // Once a thread starts, recording it and its executor must not allocate.
-    // Track each thread before waiting so shutdown() also joins a failed start.
-    try {
-      auto workers = m_workers.lock();
-      if (workers->try_reserve(threads).is_err() || m_executors.try_reserve(threads).is_err() ||
-          m_state->workers.try_reserve(threads).is_err())
-        throw std::bad_alloc();
-      for (size_t i = 0; i < threads; ++i) {
-        std::promise<Startup> startup;
-        auto                  ready = startup.get_future();
-        workers->push_unchecked(std::thread(&Runtime::worker, m_state, std::move(startup)));
-        auto result = ready.get();
-        if (result.is_err()) throw std::runtime_error(result.unwrap_err());
-        m_executors.push_unchecked(std::move(result).unwrap());
-        m_state->workers.push_unchecked(ArcWeak<_::LoopState>(m_executors[i].m_loop));
-      }
-    } catch (...) {
-      shutdown();
-      throw;
-    }
+  explicit Runtime(size_t threads) : Runtime(threads, tracing::Subscriber()) {}
+
+  /// Start a pool with an explicit default tracing subscriber.
+  explicit Runtime(size_t threads, const tracing::Subscriber &subscriber) {
+    initialize_pool(threads, subscriber);
   }
 
   Runtime(const Runtime &)            = delete;
@@ -111,7 +93,8 @@ public:
     using T = _::TaskResult<Func, Args...>;
     _::AwaitGuard::check_block_on();
     if (m_state->closed.load(std::memory_order_acquire)) throw ExecutorClosed();
-    auto worker = executor();
+    tracing::_::RuntimeDefault runtime_default(default_subscriber());
+    auto                       worker = executor();
     if (!m_state->scheduler) {
       if (!worker.m_loop->is_owner())
         throw std::logic_error("current-thread runtime must be driven by its owner");
@@ -151,29 +134,100 @@ public:
       auto &owner = m_executors[0].m_loop;
       if (!owner->is_owner() || !m_loop || xEventLoopRunDepth()) return;
       {
-        WaitScope scope(m_loop.unwrap());
+        WaitScope                  scope(m_loop.unwrap());
+        tracing::_::RuntimeDefault runtime_default(default_subscriber());
         owner->run_worker();
       }
       m_loop = none;
+      if (m_state->trace) m_state->trace->flush_once();
       return;
     }
     for (const auto &executor : m_executors) {
       if (executor.m_loop->is_owner()) return;
     }
-    auto workers = m_workers.lock();
-    for (auto &thread : *workers) {
-      if (thread.joinable()) thread.join();
+    {
+      auto workers = m_workers.lock();
+      for (auto &thread : *workers) {
+        if (thread.joinable()) thread.join();
+      }
     }
+    if (m_state->trace) m_state->trace->flush_once();
   }
 
 private:
+  struct ActiveWorker {
+    explicit ActiveWorker(_::RuntimeTrace *value) noexcept : trace(value) {
+      if (trace) trace->enter_worker();
+    }
+
+    ~ActiveWorker() noexcept {
+      if (trace) trace->leave_worker();
+    }
+
+    _::RuntimeTrace *trace;
+  };
+
+  struct TraceHandle final : _::RuntimeTrace {
+    explicit TraceHandle(const tracing::Subscriber &value) : m_subscriber(value) {}
+
+    const tracing::Subscriber &subscriber() const noexcept override {
+      return m_subscriber;
+    }
+
+    void flush() noexcept override {
+      try {
+        if (m_subscriber) (void)m_subscriber.flush();
+      } catch (...) {}
+    }
+
+    tracing::Subscriber m_subscriber;
+  };
+
+  void initialize_local() {
+    m_loop = Option<EventLoop>(EventLoop{});
+    if (!m_loop.unwrap()) throw std::runtime_error("event loop setup failed");
+    WaitScope scope(m_loop.unwrap());
+    auto      executor = Executor::current();
+    executor.m_loop->attach(m_state);
+    m_state->workers.push(ArcWeak<_::LoopState>(executor.m_loop));
+    m_executors.push(std::move(executor));
+  }
+
+  void initialize_pool(size_t threads, const tracing::Subscriber &subscriber) {
+    if (!threads) throw std::invalid_argument("Runtime requires at least one thread");
+    const size_t max = std::numeric_limits<size_t>::max();
+    if (threads > max / sizeof(std::thread) || threads > max / sizeof(Executor))
+      throw std::length_error("Runtime thread count exceeds storage capacity");
+    install_trace(subscriber);
+    try {
+      auto workers = m_workers.lock();
+      if (workers->try_reserve(threads).is_err() || m_executors.try_reserve(threads).is_err() ||
+          m_state->workers.try_reserve(threads).is_err())
+        throw std::bad_alloc();
+      for (size_t i = 0; i < threads; ++i) {
+        std::promise<Startup> startup;
+        auto                  ready = startup.get_future();
+        workers->push_unchecked(std::thread(&Runtime::worker, m_state, std::move(startup)));
+        auto result = ready.get();
+        if (result.is_err()) throw std::runtime_error(result.unwrap_err());
+        m_executors.push_unchecked(std::move(result).unwrap());
+        m_state->workers.push_unchecked(ArcWeak<_::LoopState>(m_executors[i].m_loop));
+      }
+    } catch (...) {
+      shutdown();
+      throw;
+    }
+  }
+
   static void worker(_::RuntimeRef runtime, std::promise<Startup> startup) {
     EventLoop loop;
     if (!loop) {
       startup.set_value(err("event loop setup failed"));
       return;
     }
-    WaitScope scope(loop);
+    WaitScope    scope(loop);
+    auto        *trace = runtime->trace.get();
+    ActiveWorker active(trace);
     try {
       auto executor = Executor::current();
       executor.m_loop->attach(runtime);
@@ -182,10 +236,19 @@ private:
       startup.set_exception(std::current_exception());
       return;
     }
-    const auto &state = _::LoopState::get(loop.handle());
-    // Task exceptions go to their joins. A standalone callback failure
-    // has no caller to rethrow to, so report it at the callback boundary.
+    const auto                &state = _::LoopState::get(loop.handle());
+    tracing::_::RuntimeDefault runtime_default(trace ? trace->subscriber() : tracing::Subscriber());
     state->run_worker();
+  }
+
+  tracing::Subscriber default_subscriber() const {
+    return m_state->trace ? m_state->trace->subscriber() : tracing::Subscriber();
+  }
+
+  void install_trace(const tracing::Subscriber &subscriber) {
+    tracing::Subscriber selected = subscriber ? subscriber : tracing::global_default();
+    if (!selected) return;
+    m_state->trace.reset(new TraceHandle(selected));
   }
 
   _::RuntimeRef                m_state = _::RuntimeRef::make();

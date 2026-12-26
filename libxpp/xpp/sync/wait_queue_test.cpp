@@ -37,7 +37,7 @@ TEST(WaitQueueTest, UpdatesInPlaceAndTakesEachWaiterOnce) {
   Entry     first(1), second(2), third(3);
   EXPECT_TRUE(queue.empty());
   EXPECT_EQ(queue.front(), nullptr);
-  EXPECT_FALSE(queue.take(first));
+  EXPECT_FALSE(queue.cancel(first));
 
   EXPECT_FALSE(queue.register_or_update(first, old_waker));
   EXPECT_FALSE(queue.register_or_update(second, old_waker));
@@ -45,21 +45,44 @@ TEST(WaitQueueTest, UpdatesInPlaceAndTakesEachWaiterOnce) {
   EXPECT_TRUE(queue.register_or_update(first, new_waker));
   ASSERT_EQ(queue.front(), &first); // A new waker keeps the position.
 
-  EXPECT_TRUE(queue.take(second));
-  EXPECT_FALSE(queue.take(second));
-  auto waker = queue.take(first);
+  EXPECT_TRUE(queue.cancel(second));
+  EXPECT_FALSE(queue.cancel(second));
+  auto waker = queue.wake(first);
   ASSERT_TRUE(waker);
   waker.unwrap().wake();
   ASSERT_EQ(queue.front(), &third);
 
   EXPECT_FALSE(queue.register_or_update(first, new_waker)); // Rejoins at the tail.
   EXPECT_EQ(queue.front(), &third);
-  EXPECT_TRUE(queue.take(third));
-  EXPECT_TRUE(queue.take(first));
+  EXPECT_TRUE(queue.cancel(third));
+  EXPECT_TRUE(queue.cancel(first));
   EXPECT_TRUE(queue.empty());
   loop.run(RunMode::NoWait);
   EXPECT_EQ(stale, 0);
   EXPECT_EQ(fresh, 1);
+}
+
+TEST(WaitQueueTest, TransferMovesAWaitWithoutLosingItsWaker) {
+  EventLoop loop;
+  WaitScope scope(loop);
+  int       wakes = 0;
+  auto      waker = PromiseWaker::create_with_wake_cb(count_wake, &wakes);
+  Queue     first, second;
+  Entry     entry(1);
+
+  EXPECT_FALSE(first.register_or_update(entry, waker));
+  auto moved = first.transfer(entry);
+  ASSERT_TRUE(moved);
+  EXPECT_TRUE(first.empty());
+  second.register_transfer(entry, std::move(moved).unwrap());
+  ASSERT_EQ(second.front(), &entry);
+
+  auto woken = second.wake(entry);
+  ASSERT_TRUE(woken);
+  woken.unwrap().wake();
+  EXPECT_TRUE(second.empty());
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 1);
 }
 
 } // namespace

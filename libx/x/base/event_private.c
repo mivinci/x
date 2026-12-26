@@ -108,11 +108,17 @@ int loop_run_timers(struct xEventLoop_ *loop) {
 /* The MPSC pop already acquired the worker's result. The task group
  * may have reclaimed the underlying xTask before loop dispatch. */
 static void offload_dispatch(struct xEventLoop_ *loop, struct xWork_ *w, int destroying) {
+#if X_TRACING
+  xTraceContext previous = xTraceSwap(w->trace);
+#endif
   event_work_lock(loop);
   xWorkDoneFunc callback = destroying || w->state == WORK_CANCELLED ? w->on_cancel : w->done_fn;
   w->state               = WORK_DISPATCHING;
   event_work_unlock(loop);
   if (callback) callback(w->arg, w->result);
+#if X_TRACING
+  xTraceSwap(previous);
+#endif
 }
 
 int loop_run_done(struct xEventLoop_ *loop, int max_batch) {
@@ -139,7 +145,12 @@ void loop_cleanup_done(struct xEventLoop_ *loop) {
   xMpsc *node;
   while ((node = xMpscPop(&loop->done_head, &loop->done_tail)) != NULL) {
     struct xWork_ *w = xContainerOf(node, struct xWork_, mpsc);
-    if (w->work_fn) offload_dispatch(loop, w, 1);
+    if (w->work_fn) {
+      offload_dispatch(loop, w, 1);
+    }
+#if X_TRACING
+    event_work_trace_drop(w);
+#endif
     free(w);
   }
 }

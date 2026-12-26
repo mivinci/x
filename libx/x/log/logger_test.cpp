@@ -16,12 +16,21 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <process.h>
+#endif
+
 #include <gtest/gtest.h>
 
+#include <x/base/atomic.h>
 #include <x/base/event.h>
 #include <x/base/log.h>
 #include <x/base/test_helper.h>
 #include <x/log/logger.h>
+#include <x/log/logger_private.h>
 
 /* ───────────────────── Helpers ───────────────────── */
 
@@ -47,6 +56,19 @@ static void cleanup_files(const char *path, int max_files = 10) {
     snprintf(buf, sizeof(buf), "%s.%d", path, i);
     std::remove(buf);
   }
+}
+
+/** A process-unique relative path; parallel test processes cannot remove each other's logs. */
+static std::string unique_test_path(const char *label) {
+  static std::atomic<unsigned> sequence{0};
+#ifdef _WIN32
+  const long pid = static_cast<long>(_getpid());
+#else
+  const long pid = static_cast<long>(getpid());
+#endif
+  char path[128];
+  snprintf(path, sizeof(path), "xlog_%s_%ld_%u.log", label, pid, sequence.fetch_add(1));
+  return path;
 }
 
 /* pump_loop removed — use run_for from <x/base/test_helper.h> instead. */
@@ -481,4 +503,204 @@ TEST_F(LoggerTest, ContextMacrosUseCurrentLogger) {
   std::string content = read_file(test_path);
   EXPECT_NE(content.find("context info message"), std::string::npos);
   EXPECT_NE(content.find("context warn message"), std::string::npos);
+}
+
+/* ========== Flush Barriers and Shutdown Tests ========== */
+
+TEST_F(LoggerTest, OwnerFlushDrainsThroughItsMarker) {
+  const std::string path = unique_test_path("owner_flush");
+  cleanup_files(path.c_str());
+  xLoggerConf conf = {};
+  conf.loop        = loop;
+  conf.path        = path.c_str();
+  conf.mode        = xLogMode_Notify;
+  conf.level       = xLogLevel_Info;
+
+  xLogger logger = xLoggerCreate(conf);
+  ASSERT_NE(logger, nullptr);
+
+  for (int iteration = 0; iteration < 4; ++iteration) {
+    char before[64];
+    char after[64];
+    snprintf(before, sizeof(before), "owner before %d", iteration);
+    snprintf(after, sizeof(after), "owner after %d", iteration);
+
+    XLOG_INFO_L(logger, "%s", before);
+    xLoggerFlush(logger);
+    std::string content = read_file(path.c_str());
+    EXPECT_NE(content.find(before), std::string::npos);
+
+    XLOG_INFO_L(logger, "%s", after);
+    content = read_file(path.c_str());
+    EXPECT_EQ(content.find(after), std::string::npos);
+    xLoggerFlush(logger);
+  }
+
+  xLoggerDestroy(logger);
+  cleanup_files(path.c_str());
+}
+
+#ifndef _WIN32
+static off_t log_file_size(const char *path) {
+  struct stat info = {};
+  return stat(path, &info) == 0 ? info.st_size : static_cast<off_t>(-1);
+}
+#endif
+
+TEST_F(LoggerTest, ConcurrentExternalFlushWaitsForActualStdioFlush) {
+#ifdef _WIN32
+  GTEST_SKIP() << "The stdio lock probe uses the POSIX flockfile/stat interfaces";
+#else
+  const std::string path = unique_test_path("external_flush");
+  cleanup_files(path.c_str());
+  xLoggerConf conf = {};
+  conf.loop        = loop;
+  conf.path        = path.c_str();
+  conf.mode        = xLogMode_Notify;
+  conf.level       = xLogLevel_Info;
+
+  xLogger logger = xLoggerCreate(conf);
+  ASSERT_NE(logger, nullptr);
+  xMpsc *const initial_head = xAtomicLoad(&lgr(logger)->head, xAtomicAcquire);
+  ASSERT_EQ(initial_head, nullptr);
+
+  constexpr int readers = 4;
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    XLOG_INFO_L(logger, "external flush iteration %d", iteration);
+    xMpsc *const first = xAtomicLoad(&lgr(logger)->head, xAtomicAcquire);
+    ASSERT_NE(first, nullptr);
+    const off_t before = log_file_size(path.c_str());
+    ASSERT_GE(before, 0);
+
+    std::atomic<int>  started{0};
+    std::atomic<int>  completed{0};
+    std::atomic<int>  early{0};
+    std::atomic<bool> file_locked{false};
+    std::atomic<bool> dequeued{false};
+    std::atomic<bool> release_file{false};
+    FILE *const       stream = lgr(logger)->fp;
+
+    std::thread blocker([&] {
+      flockfile(stream);
+      file_locked.store(true, std::memory_order_release);
+      while (first == xAtomicLoad(&lgr(logger)->head, xAtomicAcquire))
+        std::this_thread::yield();
+      dequeued.store(true, std::memory_order_release);
+      while (!release_file.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      funlockfile(stream);
+    });
+    std::thread releaser([&] {
+      while (started.load(std::memory_order_acquire) != readers)
+        std::this_thread::yield();
+      if (log_file_size(path.c_str()) != before) early.fetch_add(1);
+      release_file.store(true, std::memory_order_release);
+    });
+
+    while (!file_locked.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    std::vector<std::thread> observers;
+    for (int observer = 0; observer < readers; ++observer) {
+      observers.emplace_back([&] {
+        while (!dequeued.load(std::memory_order_acquire))
+          std::this_thread::yield();
+        started.fetch_add(1, std::memory_order_acq_rel);
+        xLoggerFlush(logger);
+        if (log_file_size(path.c_str()) <= before) early.fetch_add(1);
+        completed.fetch_add(1, std::memory_order_acq_rel);
+      });
+    }
+
+    /* No fixed delay opens the race window: the loop first dequeues and
+     * blocks in fwrite on the locked FILE while every caller publishes
+     * its marker. Only then is fwrite allowed to finish. */
+    run_until_count(loop, completed, readers);
+    release_file.store(true, std::memory_order_release);
+    for (auto &observer : observers)
+      observer.join();
+    releaser.join();
+    blocker.join();
+
+    EXPECT_EQ(completed.load(), readers);
+    EXPECT_EQ(early.load(), 0);
+    if (completed.load() != readers) GTEST_SKIP() << "Watchdog stopped the loop while flushing";
+    EXPECT_GT(log_file_size(path.c_str()), before);
+    xLoggerFlush(logger);
+  }
+
+  xLoggerDestroy(logger);
+  const std::string content = read_file(path.c_str());
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    char expected[64];
+    snprintf(expected, sizeof(expected), "external flush iteration %d", iteration);
+    EXPECT_NE(content.find(expected), std::string::npos);
+  }
+  cleanup_files(path.c_str());
+#endif
+}
+
+TEST_F(LoggerTest, NonOwnerDestroyIsAllowedWhenLoopIsStoppedAndQuiescent) {
+  const std::string path = unique_test_path("quiescent_destroy");
+  cleanup_files(path.c_str());
+  xLoggerConf conf = {};
+  conf.loop        = loop;
+  conf.path        = path.c_str();
+  conf.mode        = xLogMode_Timer;
+  conf.level       = xLogLevel_Info;
+
+  xLogger logger = xLoggerCreate(conf);
+  ASSERT_NE(logger, nullptr);
+  XLOG_INFO_L(logger, "quiescent non-owner shutdown");
+  ASSERT_EQ(xEventLoopRunDepth(), 0u);
+
+  std::thread destroyer([&] { xLoggerDestroy(logger); });
+  destroyer.join();
+
+  EXPECT_NE(read_file(path.c_str()).find("quiescent non-owner shutdown"), std::string::npos);
+  cleanup_files(path.c_str());
+}
+
+TEST(LoggerLifecycleTest, CreatorWithoutLoopBindingCanFlushAndDestroy) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  ASSERT_EQ(xEventLoopCurrent(), nullptr);
+
+  const std::string path = unique_test_path("unbound_owner");
+  cleanup_files(path.c_str());
+  for (xLogMode mode : {xLogMode_Timer, xLogMode_Notify}) {
+    xLoggerConf conf = {};
+    conf.loop        = loop;
+    conf.path        = path.c_str();
+    conf.mode        = mode;
+    conf.level       = xLogLevel_Info;
+    xLogger logger   = xLoggerCreate(conf);
+    ASSERT_NE(logger, nullptr);
+    ASSERT_EQ(xEventLoopCurrent(), nullptr);
+
+    XLOG_INFO_L(logger, "flush with no event-loop binding %d", static_cast<int>(mode));
+    std::atomic<bool> finished{false};
+    std::thread       watchdog([&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (!finished.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+      if (finished.load(std::memory_order_acquire)) return;
+      xEventLoopEnter(loop);
+      /* Preserve ownership on the original creating thread; pumping here
+       * only releases a regression's would-be blocked synchronous call. */
+      xEventLoopRun(loop, X_RUN_NOWAIT);
+      xEventLoopLeave();
+    });
+    xLoggerFlush(logger);
+    finished.store(true, std::memory_order_release);
+    watchdog.join();
+    EXPECT_NE(read_file(path.c_str()).find("flush with no event-loop binding"), std::string::npos);
+
+    xLoggerDestroy(logger);
+    EXPECT_EQ(xEventLoopCurrent(), nullptr);
+  }
+
+  EXPECT_NE(read_file(path.c_str()).find("flush with no event-loop binding"), std::string::npos);
+  cleanup_files(path.c_str());
+  xEventLoopDestroy(loop);
 }

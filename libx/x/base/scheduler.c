@@ -14,6 +14,14 @@
 
 #include <stdlib.h>
 
+#ifndef X_TRACING
+#define X_TRACING 0
+#endif
+
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
+
 /* The live list owns one reference through finish. A queued pointer, a
  * stolen batch and an executing worker successively borrow that reference.
  * Only the thread that changes Idle or Running to Scheduled may publish it. */
@@ -36,7 +44,23 @@ struct xRunnable_ {
   xPollFunc   poll;
   xFinishFunc finish;
   void       *body;
+#if X_TRACING
+  xTraceContext trace;
+#endif
 };
+
+#if X_TRACING
+static inline void task_trace(struct xRunnable_ *task, xTraceKind kind, uint64_t value) {
+  X_TRACE_AT(task->trace, kind, task->trace.task_id, value);
+}
+#ifdef _MSC_VER
+static __declspec(thread) uint64_t tl_active_task_id;
+#else
+static __thread uint64_t tl_active_task_id;
+#endif
+#else
+#define task_trace(task, kind, value) ((void)0)
+#endif
 
 struct xScheduler_ {
   int              refs;
@@ -135,6 +159,9 @@ void xRunnableRetain(xRunnable task) {
 void xRunnableRelease(xRunnable task) {
   if (!task || xAtomicSub(&task->refs, 1, xAtomicAcqRel)) return;
   xSchedulerRelease(task->scheduler);
+#if X_TRACING
+  xTraceRelease(task->trace);
+#endif
   free(task);
 }
 
@@ -370,8 +397,10 @@ xErrno xSchedulerDetach(xSchedulerWorker w) {
   if (w->external) xAtomicSub(&s->waiters, 1, xAtomicAcqRel);
   xListDel(&w->link);
   xRunnable task;
-  while ((task = queue_pop(&w->local)) != NULL)
+  while ((task = queue_pop(&w->local)) != NULL) {
+    task_trace(task, xTraceKind_TaskEnqueue, 0);
     xMpscPush(&s->head, &s->tail, &task->ready);
+  }
   notify_locked(s, !xMpscEmpty(&s->head));
   xMutexUnlock(&s->lock);
   worker_release(w);
@@ -396,6 +425,7 @@ static void publish_batch(xScheduler s, xRunnable const *batch, unsigned count) 
 
 static void enqueue(xRunnable task, xSchedulerWorker w) {
   xScheduler s = task->scheduler;
+  task_trace(task, xTraceKind_TaskEnqueue, 0);
   xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
   if (!w) {
     xMpscPush(&s->head, &s->tail, &task->ready);
@@ -415,20 +445,33 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   if (!s || !poll || !finish || !out) return xErrno_InvalidArg;
   xRunnable task = calloc(1, sizeof(*task));
   if (!task) return xErrno_NoMemory;
-  task->refs         = 2;
-  task->phase        = Scheduled;
-  task->scheduler    = s;
-  task->poll         = poll;
-  task->finish       = finish;
-  task->body         = body;
+  task->refs      = 2;
+  task->phase     = Scheduled;
+  task->scheduler = s;
+  task->poll      = poll;
+  task->finish    = finish;
+  task->body      = body;
+#if X_TRACING
+  xTraceContext trace = xTraceCurrent();
+  if (trace.sink) xTraceRetain(trace);
+  task->trace = trace;
+#endif
   xSchedulerWorker w = local_worker(s);
   xMutexLock(&s->lock);
   if (s->stopping || !s->worker_count) {
     xMutexUnlock(&s->lock);
+#if X_TRACING
+    xTraceRelease(task->trace);
+#endif
     free(task);
     return xErrno_InvalidState;
   }
   xSchedulerRetain(s);
+#if X_TRACING
+  if (task->trace.sink && (!task->trace.task_id || task->trace.task_id == tl_active_task_id))
+    task->trace.task_id = xTraceNextId();
+  task_trace(task, xTraceKind_TaskSubmit, 0);
+#endif
   xListAddTail(&s->live, &task->live);
   *out = task;
   /* A worker can reclaim a new child before a sleeping peer even returns
@@ -436,6 +479,7 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
    * it under the wait lock pairs this publication with scheduler_end_wait.
    * Until then the live list owns the task and abort can still mark it. */
   if (w && !xListEmpty(&s->sleepers)) {
+    task_trace(task, xTraceKind_TaskEnqueue, 0);
     xSchedulerWorker idle = pop_sleeper(s);
     idle->handoff         = task;
     xEventLoopWake(idle->loop);
@@ -444,6 +488,7 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   }
   /* External submission and FIFO publication share one critical section. */
   if (!w) {
+    task_trace(task, xTraceKind_TaskEnqueue, 0);
     xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
     xMpscPush(&s->head, &s->tail, &task->ready);
     notify_locked(s, true);
@@ -471,7 +516,16 @@ static bool signal_task(xRunnable task, bool aborting) {
     default:
       return false;
     }
-    if (xAtomicCasStrong(&task->phase, &phase, next, xAtomicAcqRel)) return phase == Idle;
+    if (xAtomicCasStrong(&task->phase, &phase, next, xAtomicAcqRel)) {
+#if X_TRACING
+      if (aborting) {
+        task_trace(task, xTraceKind_TaskCancel, 0);
+      } else if (phase == Idle || phase == Running) {
+        task_trace(task, xTraceKind_TaskWake, 0);
+      }
+#endif
+      return phase == Idle;
+    }
   }
 }
 
@@ -492,6 +546,7 @@ void xSchedulerStop(xScheduler s) {
     xListForEach(link, &s->live) {
       xRunnable task = xContainerOf(link, struct xRunnable_, live);
       if (signal_task(task, true)) {
+        task_trace(task, xTraceKind_TaskEnqueue, 0);
         xAtomicAdd(&s->ready_count, 1, xAtomicRelease);
         xMpscPush(&s->head, &s->tail, &task->ready);
       }
@@ -558,8 +613,16 @@ static xRunnable steal(xSchedulerWorker w) {
   unsigned  count = queue_transfer(&peer->local, batch, false);
   worker_release(peer);
   if (!count) return NULL;
-  if (count > 1 && !queue_push(&w->local, batch + 1, count - 1))
-    publish_batch(s, batch + 1, count - 1);
+#if X_TRACING
+  for (unsigned i = 0; i < count; ++i)
+    task_trace(batch[i], xTraceKind_TaskSteal, count);
+  if (count > 1)
+    for (unsigned i = 1; i < count; ++i)
+      task_trace(batch[i], xTraceKind_TaskEnqueue, 0);
+#endif
+  if (count > 1) {
+    if (!queue_push(&w->local, batch + 1, count - 1)) publish_batch(s, batch + 1, count - 1);
+  }
   return batch[0];
 }
 
@@ -589,7 +652,17 @@ static xRunnable claim(xSchedulerWorker w) {
 static void finish_task(xRunnable task, bool aborted) {
   xScheduler s = task->scheduler;
   xAtomicXchg(&task->phase, Closed, xAtomicAcqRel);
+#if X_TRACING
+  uint64_t previous_task = tl_active_task_id;
+  tl_active_task_id      = task->trace.task_id;
+  xTraceContext previous = xTraceSwap(task->trace);
+#endif
   task->finish(task->body, aborted);
+#if X_TRACING
+  task_trace(task, xTraceKind_TaskFinish, aborted ? 1 : 0);
+  xTraceSwap(previous);
+  tl_active_task_id = previous_task;
+#endif
   xMutexLock(&s->lock);
   xListDel(&task->live);
   if (xListEmpty(&s->live)) xCondBroadcast(&s->drained);
@@ -607,8 +680,19 @@ static int run_task(xSchedulerWorker w, xRunnable task, int budget) {
   int used = 0;
   for (;;) {
     ++used;
+#if X_TRACING
+    uint64_t previous_task = tl_active_task_id;
+    tl_active_task_id      = task->trace.task_id;
+    xTraceContext previous = xTraceSwap(task->trace);
+    task_trace(task, xTraceKind_TaskPollBegin, 0);
+#endif
     xPoll result = task->poll(task->body, task);
-    w->polled    = true;
+#if X_TRACING
+    task_trace(task, xTraceKind_TaskPollEnd, (uint64_t)result);
+    xTraceSwap(previous);
+    tl_active_task_id = previous_task;
+#endif
+    w->polled = true;
     if (result == xPoll_Ready) {
       finish_task(task, false);
       return used;
@@ -632,7 +716,10 @@ static int run_task(xSchedulerWorker w, xRunnable task, int budget) {
       }
       if (!xAtomicCasStrong(&task->phase, &phase, next, xAtomicAcqRel)) continue;
       if (next == Running) break;
-      if (next == Scheduled) enqueue(task, w);
+      if (next == Scheduled) {
+        if (result == xPoll_Yield) task_trace(task, xTraceKind_TaskYield, 0);
+        enqueue(task, w);
+      }
       return used;
     }
   }

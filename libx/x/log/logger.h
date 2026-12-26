@@ -66,6 +66,7 @@ XDEF_STRUCT(xLoggerConf) {
  *
  * Opens the log file (if path is specified) in append mode and initialises
  * the internal MPSC queue, timer, and/or pipe according to the chosen mode.
+ * Zero-initialise the structure before selecting non-default fields.
  *
  * @param conf Logger configuration.
  * @return     A logger handle, or NULL on failure.
@@ -77,6 +78,9 @@ XCAPI(xLogger) xLoggerCreate(xLoggerConf conf);
  *
  * Synchronously flushes any remaining log entries before closing the file
  * handle, cancelling timers, and freeing memory. Passing NULL is a no-op.
+ * Calls from the event loop's owner thread may occur while the loop is
+ * running; calls from another thread are supported once the loop is stopped,
+ * provided no logging or flush operations are in flight.
  *
  * @param logger The logger to destroy.
  */
@@ -103,6 +107,10 @@ XCAPI(void) xLoggerLog(xLogger logger, xLogLevel level, const char *fmt, ...);
  *
  * Blocks the calling thread until the event loop thread has written and
  * fflush'd all queued entries. May be called from any thread.
+ * For an external caller, all entries published before its flush marker are
+ * written and fflush'd before this function returns. The event loop must be
+ * dispatched by its owner while such a caller is waiting. Calls made by the
+ * loop owner drain directly, so dispatch is not required.
  *
  * @param logger The logger.
  */

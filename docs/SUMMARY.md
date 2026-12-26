@@ -47,6 +47,7 @@
   - [Timer](libxpp/timer.md)
   - [Filesystem](libxpp/fs.md)
   - [Child processes](libxpp/process.md)
+  - [Tracing and structured logging](libxpp/tracing.md)
   - [I/O](libxpp/io/README.md)
     - [AsyncFd](libxpp/io/async_fd.md)
     - [I/O Error](libxpp/io/error.md)

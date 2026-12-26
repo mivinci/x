@@ -9,7 +9,9 @@
 #define XPP_SCHEDULER_H
 
 #include <atomic>
+#include <cstddef>
 #include <exception>
+#include <memory>
 #include <new>
 #include <thread>
 
@@ -23,6 +25,10 @@
 #include <x/base/scheduler.h>
 
 namespace xpp {
+
+namespace tracing {
+class Subscriber;
+}
 
 /// A task was aborted or its owning loop shut down before completion.
 struct TaskCancelled : std::exception {
@@ -39,6 +45,37 @@ struct ExecutorClosed : std::exception {
 };
 
 namespace _ {
+
+class RuntimeTrace {
+public:
+  RuntimeTrace() noexcept = default;
+  virtual ~RuntimeTrace() = default;
+
+  RuntimeTrace(const RuntimeTrace &)            = delete;
+  RuntimeTrace &operator=(const RuntimeTrace &) = delete;
+
+  virtual const tracing::Subscriber &subscriber() const noexcept = 0;
+  virtual void                       flush() noexcept            = 0;
+
+  void enter_worker() noexcept {
+    active_workers.fetch_add(1, std::memory_order_acq_rel);
+  }
+
+  void leave_worker() noexcept {
+    if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) flush_once();
+  }
+
+  void flush_once() noexcept {
+    bool expected = false;
+    if (flushed.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                        std::memory_order_acquire))
+      flush();
+  }
+
+private:
+  std::atomic<bool>   flushed{false};
+  std::atomic<size_t> active_workers{0};
+};
 
 // The queue owns each entry until dispatch. Detach it before calling user
 // code so a reentrant run can safely consume the next entry.
@@ -65,19 +102,21 @@ struct RuntimeState {
   }
 
   ~RuntimeState() {
+    if (trace) trace->flush_once();
     xSchedulerRelease(scheduler);
   }
 
   void request_stop(uint64_t grace_ms = 0);
   void release_worker_use();
 
-  const xScheduler  scheduler;
-  sys::_::Mutex     gate;
-  std::atomic<bool> closed{false};
-  bool              aborting = false;
-  uint64_t          abort_at = UINT64_MAX;
-  xList             tasks;
-  xList             cancelling;
+  const xScheduler              scheduler;
+  std::unique_ptr<RuntimeTrace> trace;
+  sys::_::Mutex                 gate;
+  std::atomic<bool>             closed{false};
+  bool                          aborting = false;
+  uint64_t                      abort_at = UINT64_MAX;
+  xList                         tasks;
+  xList                         cancelling;
   // Admission holds one use until stop is issued. Every accepted body
   // holds another. A join can also wait for a reactor outside this pool.
   std::atomic<size_t>     worker_uses{1};

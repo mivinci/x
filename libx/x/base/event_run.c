@@ -42,6 +42,40 @@ static __thread xEventLoop tl_loop;
 static __thread unsigned   tl_run_depth;
 #endif
 
+#if X_TRACING
+#ifdef _MSC_VER
+static __declspec(thread) xTraceLoopScope tl_trace_loop_scope;
+#else
+static __thread xTraceLoopScope tl_trace_loop_scope;
+#endif
+
+xTraceLoopScope xTraceSwapLoopScope(xTraceLoopScope next) {
+  xTraceLoopScope previous = tl_trace_loop_scope;
+  tl_trace_loop_scope      = next;
+  return previous;
+}
+
+struct TraceLoopSaved {
+  bool          active;
+  xTraceContext previous;
+};
+
+static struct TraceLoopSaved trace_loop_enter(void) {
+  struct TraceLoopSaved saved = {0};
+  saved.active                = tl_trace_loop_scope.active;
+  if (saved.active) {
+    xTraceContext inner = {0};
+    inner.sink          = tl_trace_loop_scope.sink;
+    saved.previous      = xTraceSwap(inner);
+  }
+  return saved;
+}
+
+static void trace_loop_leave(struct TraceLoopSaved saved) {
+  if (saved.active) xTraceSwap(saved.previous);
+}
+#endif
+
 /* Nesting chain ("which loop to restore on Leave") is per-THREAD state,
  * kept entirely in TLS. It must not live in the loop struct: Enter/Leave
  * may be called from any thread (e.g. workers binding the loop before
@@ -177,12 +211,18 @@ void xEventLoopDestroy(xEventLoop loop_) {
    * teardown after the original WaitScope has already been left. */
   loop_push_binding(loop_);
   ++tl_run_depth;
+#if X_TRACING
+  struct TraceLoopSaved trace_saved = trace_loop_enter();
+#endif
   if (loop->worker) scheduler_destroy_worker(loop->worker);
   if (loop->scheduler.destroy) {
     loop->scheduler.destroy(loop->scheduler.context);
     memset(&loop->scheduler, 0, sizeof(loop->scheduler));
   }
   loop->backend->destroy(loop);
+#if X_TRACING
+  trace_loop_leave(trace_saved);
+#endif
   --tl_run_depth;
   /* An owning handle can be released while its WaitScope still exists.
    * Preserve the matching Leave calls without restoring a retired loop. */
@@ -332,6 +372,9 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop || loop_closing(loop)) return 0;
   ++tl_run_depth;
+#if X_TRACING
+  struct TraceLoopSaved trace_saved = trace_loop_enter();
+#endif
   ++loop->run_depth;
   /* A C loop can be prepared on one thread and then run on another.
    * Its driver must be able to retire a timer before freeing its argument. */
@@ -348,6 +391,9 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
     if (loop->ready_steps < EVENT_READY_BATCH_MAX) {
       int alive = loop_alive(loop);
       --loop->run_depth;
+#if X_TRACING
+      trace_loop_leave(trace_saved);
+#endif
       --tl_run_depth;
       return alive;
     }
@@ -393,6 +439,9 @@ int xEventLoopRun(xEventLoop loop_, int mode) {
     xAtomicXchg(&loop->stopped, 0, xAtomicAcqRel);
   }
   --loop->run_depth;
+#if X_TRACING
+  trace_loop_leave(trace_saved);
+#endif
   --tl_run_depth;
 
   return alive;
