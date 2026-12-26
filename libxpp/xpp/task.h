@@ -9,6 +9,7 @@
 #ifndef XPP_TASK_H
 #define XPP_TASK_H
 
+#include <xpp/cpu_pool.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>

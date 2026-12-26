@@ -8,7 +8,6 @@
  */
 
 #include "event_private.h"
-#include "task_private.h"
 
 #ifndef X_TRACING
 #define X_TRACING 0
@@ -94,8 +93,8 @@ xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
   }
 #endif
   xAtomicFetchAdd(&loop->inflight, 1, xAtomicRelease);
-  xTask t = task_submit_detached(group, offload_worker, w);
-  if (!t) {
+  xTask t;
+  if (xTaskSubmitDetached(group, offload_worker, NULL, w, &t) != xErrno_Ok) {
 #if X_TRACING
     if (w->trace.sink) work_trace(w, xTraceKind_WorkPublish, xErrno_Unknown);
 #endif

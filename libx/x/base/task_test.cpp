@@ -32,6 +32,26 @@ static void *noop(void *) {
   return nullptr;
 }
 
+struct TaskGate {
+  explicit TaskGate(int count) : remaining(count) {}
+
+  std::atomic<int>         remaining;
+  std::promise<void>       started, release;
+  std::future<void>        ready = started.get_future();
+  std::shared_future<void> open  = release.get_future().share();
+
+  bool allStarted() {
+    return ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  }
+
+  static void *run(void *arg) {
+    auto &gate = *static_cast<TaskGate *>(arg);
+    if (--gate.remaining == 0) gate.started.set_value();
+    EXPECT_EQ(gate.open.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    return nullptr;
+  }
+};
+
 /* ── Fixture ── */
 
 class TaskTest : public ::testing::Test {
@@ -96,6 +116,26 @@ TEST_F(TaskTest, SubmitNullGroupReturnsNull) {
 }
 
 /* ========== Multiple Tasks ========== */
+
+TEST_F(TaskTest, WarmGroupRunsBurstInParallel) {
+  xTaskGroupConf conf = {.nthreads = 2, .queue_cap = 0};
+  xTaskGroup     warm = xTaskGroupCreate(&conf);
+  ASSERT_NE(warm, nullptr);
+  EXPECT_NE(xTaskSubmit(warm, noop, nullptr), nullptr);
+  EXPECT_EQ(xTaskGroupWait(warm), xErrno_Ok);
+  EXPECT_EQ(xTaskGroupThreads(warm), 1u);
+
+  // Both callbacks must start before either can return.
+  TaskGate gate(2);
+  xTask    first  = xTaskSubmit(warm, TaskGate::run, &gate);
+  xTask    second = xTaskSubmit(warm, TaskGate::run, &gate);
+  EXPECT_NE(first, nullptr);
+  EXPECT_NE(second, nullptr);
+  EXPECT_TRUE(gate.allStarted());
+  EXPECT_EQ(xTaskGroupThreads(warm), 2u);
+  gate.release.set_value();
+  xTaskGroupDestroy(warm);
+}
 
 TEST_F(TaskTest, SubmitManyAndWaitAll) {
   constexpr int      N = 1000;
@@ -317,46 +357,75 @@ TEST_F(TaskTest, CancelNullReturnsError) {
 }
 
 TEST_F(TaskTest, CancelQueuedTask) {
-  /* Use a single-threaded group and block the worker so tasks queue up. */
-  std::atomic<bool> unblock{false};
-  auto              block_fn = [](void *arg) -> void              *{
-    auto *flag = static_cast<std::atomic<bool> *>(arg);
-    while (!flag->load(std::memory_order_acquire)) {
-      std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    return nullptr;
-  };
-
-  xTaskGroupConf conf   = {.nthreads = 1, .queue_cap = 0};
+  xTaskGroupConf conf   = {.nthreads = 1, .queue_cap = 1};
   xTaskGroup     single = xTaskGroupCreate(&conf);
   ASSERT_NE(single, nullptr);
 
-  /* Block the worker */
-  xTask blocker = xTaskSubmit(single, block_fn, &unblock);
-  ASSERT_NE(blocker, nullptr);
+  TaskGate gate(1);
+  EXPECT_NE(xTaskSubmit(single, TaskGate::run, &gate), nullptr);
+  EXPECT_TRUE(gate.allStarted());
 
-  /* Give the worker time to pick up the blocking task */
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Counter cancelled, replacement;
+  xTask   t = xTaskSubmit(single, increment, &cancelled);
+  EXPECT_NE(t, nullptr);
+  EXPECT_EQ(xTaskSubmit(single, noop, nullptr), nullptr);
 
-  /* Submit a task that should stay queued */
-  Counter c;
-  xTask   t = xTaskSubmit(single, increment, &c);
-  ASSERT_NE(t, nullptr);
-
-  /* Cancel should succeed — task is still queued */
+  // Only cancellation can free the slot while the worker is blocked.
   EXPECT_EQ(xTaskCancel(t), xErrno_Ok);
-
-  /* Cancellation signals the handle before the worker dequeues it. */
+  EXPECT_NE(xTaskSubmit(single, increment, &replacement), nullptr);
   EXPECT_EQ(xTaskWait(t, nullptr), xErrno_Cancelled);
 
-  /* Unblock the worker and wait for everything to drain */
-  unblock.store(true, std::memory_order_release);
-  xTaskGroupWait(single);
-
-  /* The cancelled task's fn should NOT have been called */
-  EXPECT_EQ(c.value.load(), 0);
-
+  gate.release.set_value();
   xTaskGroupDestroy(single);
+  EXPECT_EQ(cancelled.value.load(), 0);
+  EXPECT_EQ(replacement.value.load(), 1);
+}
+
+TEST(TaskGroupStop, WithdrawsOnlyCancellableDetachedJobsAndDrainsTheRest) {
+  xTaskGroupConf conf{1, 4};
+  auto           group = xTaskGroupCreate(&conf);
+  ASSERT_NE(group, nullptr);
+  TaskGate gate(1);
+  EXPECT_NE(xTaskSubmit(group, TaskGate::run, &gate), nullptr);
+  EXPECT_TRUE(gate.allStarted());
+
+  struct State {
+    xTaskGroup group;
+    int        stops;
+  } state{group, 0};
+  auto run = [](void *) -> void * {
+    ADD_FAILURE() << "Withdrawn job ran";
+    return nullptr;
+  };
+  auto stop = [](void *arg) {
+    auto &s = *static_cast<State *>(arg);
+    ++s.stops;
+    EXPECT_FALSE(xTaskIsWorker());
+    xTaskGroupStop(s.group);
+    EXPECT_EQ(xTaskSubmit(s.group, noop, nullptr), nullptr);
+  };
+
+  Counter drained;
+  auto    regular   = xTaskSubmit(group, increment, &drained);
+  xTask   cancelled = nullptr;
+  EXPECT_EQ(xTaskSubmitDetached(group, run, stop, &state, &cancelled), xErrno_Ok);
+  EXPECT_EQ(xTaskSubmitDetached(group, run, stop, &state, nullptr), xErrno_Ok);
+  EXPECT_EQ(xTaskSubmitDetached(group, increment, nullptr, &drained, nullptr), xErrno_Ok);
+  xTask rejected = regular;
+  EXPECT_EQ(xTaskSubmitDetached(group, run, stop, &state, &rejected), xErrno_Busy);
+  EXPECT_EQ(rejected, nullptr);
+  EXPECT_EQ(xTaskCancel(cancelled), xErrno_Ok);
+  EXPECT_EQ(state.stops, 0);
+  xTaskGroupStop(group);
+  EXPECT_EQ(state.stops, 1);
+  EXPECT_EQ(xTaskGroupPending(group), 3u);
+  EXPECT_EQ(xTaskSubmitDetached(group, run, stop, &state, nullptr), xErrno_InvalidState);
+  gate.release.set_value();
+  EXPECT_EQ(xTaskWait(regular, nullptr), xErrno_Ok);
+  EXPECT_EQ(xTaskGroupWait(group), xErrno_Ok);
+  EXPECT_EQ(drained.value.load(), 2);
+  EXPECT_EQ(xTaskGroupPending(group), 0u);
+  xTaskGroupDestroy(group);
 }
 
 TEST_F(TaskTest, CancelRunningTaskReturnsInProgress) {

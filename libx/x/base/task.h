@@ -24,6 +24,9 @@
  */
 typedef void *(*xTaskFunc)(void *arg);
 
+/** Reclaim a queued detached job when its group stops. */
+typedef void (*xTaskStopFunc)(void *arg);
+
 /**
  * @brief Opaque handle to a submitted task.
  *
@@ -37,8 +40,8 @@ XDEF_HANDLE(xTask);
  * @ingroup xTask
  */
 XDEF_STRUCT(xTaskGroupConf) {
-  size_t nthreads;  /**< Number of worker threads (M). 0 = auto-detect. */
-  size_t queue_cap; /**< Task queue capacity. 0 = unbounded. */
+  size_t nthreads;  /**< Maximum number of worker threads. 0 = unlimited. */
+  size_t queue_cap; /**< Waiting jobs beyond worker slots. 0 = unbounded. */
 };
 
 /**
@@ -55,9 +58,18 @@ XDEF_HANDLE(xTaskGroup);
 XCAPI(xTaskGroup) xTaskGroupCreate(const xTaskGroupConf *conf);
 
 /**
+ * Close admission. Queued detached jobs with an on_stop callback are
+ * withdrawn and their callbacks run on the caller outside the queue lock.
+ * Other jobs drain normally. Safe to request from a worker.
+ */
+XCAPI(void) xTaskGroupStop(xTaskGroup g);
+
+/**
  * @brief Destroy a task group.
  *
- * Waits for all pending tasks to complete, then releases resources.
+ * Stops the group and joins its workers. When a worker or stop callback
+ * releases the last owner, cleanup follows the last worker and callback.
+ * Call once, after all other users have finished accessing the group.
  *
  * @ingroup xTask
  * @param g The task group to destroy.
@@ -74,6 +86,19 @@ XCAPI(void) xTaskGroupDestroy(xTaskGroup g);
  */
 XCAPI(xTask) xTaskSubmit(xTaskGroup g, xTaskFunc fn, void *arg);
 
+/**
+ * Submit a job whose slot is recycled automatically. Returns xErrno_Busy
+ * on saturation and xErrno_InvalidState after stop. On failure the caller
+ * retains arg. On success exactly one of fn, on_stop (if supplied) or a
+ * successful xTaskCancel takes ownership of arg.
+ *
+ * The optional out handle may only be used for cancellation. Synchronize
+ * its use with both callbacks, which can run before submission returns.
+ * The handle expires on successful cancellation or callback return.
+ */
+XCAPI(xErrno) xTaskSubmitDetached(xTaskGroup g, xTaskFunc fn, xTaskStopFunc on_stop, void *arg,
+                                  xTask *out);
+
 /** True while the calling thread is a task group worker, including xWorkSubmit jobs. */
 XCAPI(bool) xTaskIsWorker(void);
 
@@ -89,13 +114,14 @@ XCAPI(xErrno) xTaskWait(xTask t, void **result);
 /**
  * @brief Attempt to cancel a queued task.
  *
- * If the task is still waiting in the queue, it is marked as cancelled
- * and will not be executed.  The caller may safely release the task's
+ * If the task is still waiting, it is removed and the queue slot becomes
+ * available immediately. The caller may safely release the task's
  * argument after a successful cancel.
  *
  * If the task is already running or has completed, the cancel fails
  * and xErrno_InProgress is returned.  In that case the caller must call
- * xTaskWait() before releasing the argument.
+ * xTaskWait() before releasing the argument of a regular task. A detached
+ * job's callback owns its argument in this case.
  *
  * @ingroup xTask
  * @param t The task handle.
