@@ -87,7 +87,7 @@ The factories copy lvalues and move rvalues. Use an explicit reference element, 
 
 ## Build the example applications
 
-From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations.
+From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations. The `xpp_drop` target requires `xp2p`. Omit it when building with `-DX_TLS_BACKEND=none`.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
