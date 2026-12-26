@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -53,16 +55,28 @@ template <class Func, class... Args> struct TaskCall {
   }
 };
 
-template <class Func> Promise<TaskResult<Func>> defer_task(Func &&fn) {
-  return xpp::lazy(std::forward<Func>(fn));
+// Forward directly into the driver's lazy node when there are no arguments.
+template <class Func> Func &&defer_task(Func &&fn) {
+  return std::forward<Func>(fn);
 }
 
 template <class Func, class... Args>
-Promise<TaskResult<Func, Args...>> defer_task(Func &&fn, Args &&...args) {
+TaskCall<typename std::decay<Func>::type, typename std::decay<Args>::type...>
+defer_task(Func &&fn, Args &&...args) {
   using Call      = TaskCall<typename std::decay<Func>::type, typename std::decay<Args>::type...>;
   using Arguments = decltype(Call::args);
-  return xpp::lazy(Call{std::forward<Func>(fn), Arguments(std::forward<Args>(args)...)});
+  return Call{std::forward<Func>(fn), Arguments(std::forward<Args>(args)...)};
 }
+
+// Internal drivers can also submit an operation already constructed on its loop.
+template <class Body> struct Submission {
+  using Type = TaskResult<Body>;
+};
+template <class T> struct Submission<Promise<T>> {
+  using Type = T;
+};
+template <class Body>
+using SubmissionResult = typename Submission<typename std::decay<Body>::type>::Type;
 
 // The two scheduling paths share the body, context and exit barrier. Only
 // pinned tasks use the intrusive loop links. A shared task transfers poll
@@ -70,19 +84,32 @@ Promise<TaskResult<Func, Args...>> defer_task(Func &&fn, Args &&...args) {
 template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, LocalRoot {
   using Storage = TaskStorage<T>;
   using Value   = typename Storage::Stored;
-  using Owner   = Own<SpawnState, PromiseNodeAllocator>;
 
-  SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options)
+  struct Drop {
+    void operator()(SpawnState *self) const noexcept {
+      if (self->shares_waker_storage) {
+        // The driver's own waker may hold the last reference to this block.
+        auto keep = std::move(self->waker);
+        self->~SpawnState();
+      } else {
+        Own<SpawnState, PromiseNodeAllocator> owner(self);
+      }
+    }
+  };
+  using Owner = std::unique_ptr<SpawnState, Drop>;
+
+  SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options,
+             PromiseWaker &&initial, bool shares_waker_storage)
       : node(_extract_node(std::move(promise))),
-        waker(loop ? Arc<WakeState>::make(*loop, &on_wake, nullptr) : Arc<WakeState>::make()),
         task(options.lazy_root
                ? Option<TaskRef>()
-               : Option<TaskRef>(TaskState::create(waker, options, this, &publish))),
+               : Option<TaskRef>(TaskState::create(initial, options, this, &publish))),
         bindings(options.parent || options.scope ? TaskContext::snapshot() : Bindings()),
 #if X_TRACING
         trace(options.parent || options.scope ? tracing::_::snapshot() : tracing::_::Snapshot()),
 #endif
-        output(std::move(out)) {
+        output(std::move(out)), waker(std::move(initial)),
+        shares_waker_storage(shares_waker_storage) {
     lazy_root = options.lazy_root;
     if (lazy_root) {
       wake   = waker.state();
@@ -99,8 +126,31 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   static Owner make(const LoopRef *loop, Promise<T> promise, Output out,
                     const TaskOptions &options) {
-    return Owner(
-      promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out), options));
+    PromiseWaker initial(loop ? Arc<WakeState>::make(*loop, &on_wake, nullptr)
+                              : Arc<WakeState>::make());
+    return Owner(promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out),
+                                               options, std::move(initial), false));
+  }
+
+  template <class Func>
+  static Owner make(const LoopRef *loop, Func &&fn, Output out, const TaskOptions &options) {
+    using Node = LazyNode<Func>;
+    struct Block {
+      alignas(SpawnState) unsigned char driver[sizeof(SpawnState)];
+      promise::Slot<Node> body;
+    };
+    // A stale waker may outlive publication. Bound the trailing storage
+    // and keep large captures and results independently reclaimable.
+    constexpr size_t max_inline_bytes = 512;
+    if (sizeof(Block) > max_inline_bytes)
+      return make(loop, xpp::lazy(std::forward<Func>(fn)), std::move(out), options);
+
+    Block       *block;
+    PromiseWaker initial(loop ? ArcTail::make<WakeState>(block, *loop, &on_wake, nullptr)
+                              : ArcTail::make<WakeState>(block));
+    Promise<T>   body(OwnPromiseNode<T>(block->body.emplace(nullptr, std::forward<Func>(fn))));
+    return Owner(::new (block->driver) SpawnState(loop, std::move(body), std::move(out), options,
+                                                  std::move(initial), true));
   }
 
 #if X_TRACING
@@ -387,7 +437,6 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   OwnPromiseNode<T> node;
-  PromiseWaker      waker;
   Option<TaskRef>   task;
   RuntimeEntry      registration;
   Bindings          bindings;
@@ -398,38 +447,41 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   Output             output;
   Option<Value>      result;
   std::exception_ptr error;
-  bool               cancelled    = false;
-  bool               lazy_root    = false;
-  bool               closing_body = false;
-  bool               watch_abort  = false;
-  bool               polling      = false;
-  bool               repoll       = false;
+  // Transfer the storage reference only after all throwing constructors.
+  PromiseWaker waker;
+  const bool   shares_waker_storage;
+  bool         cancelled    = false;
+  bool         lazy_root    = false;
+  bool         closing_body = false;
+  bool         watch_abort  = false;
+  bool         polling      = false;
+  bool         repoll       = false;
 };
 
 // Build the handle before publishing a runnable. Another worker may finish
 // and delete the driver before the scheduling call returns.
-template <class T>
-task::JoinHandle<T> submit(const LoopRef &loop, Promise<T> promise, TaskOptions options = {}) {
+template <class Body, class T = SubmissionResult<Body>>
+task::JoinHandle<T> submit(const LoopRef &loop, Body &&body, TaskOptions options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope;
   auto result       = Arc<JoinState<T>>::make(&loop);
-  auto driver =
-    Driver::make(&loop, std::move(promise), JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
-  auto handle = driver->handle(std::move(result));
+  auto driver       = Driver::make(&loop, std::forward<Body>(body),
+                                   JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
+  auto handle       = driver->handle(std::move(result));
   driver.release()->schedule(loop);
   return handle;
 }
 
-template <class T>
-task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Promise<T> promise,
+template <class Body, class T = SubmissionResult<Body>>
+task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Body &&body,
                                   TaskOptions options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope && !options.isolated && !options.service;
   auto result       = Arc<JoinState<T>>::make(nullptr);
-  auto driver       = Driver::make(nullptr, std::move(promise),
+  auto driver       = Driver::make(nullptr, std::forward<Body>(body),
                                    JoinOutput<T>{ArcWeak<JoinState<T>>(result)}, options);
   auto handle       = driver->handle(std::move(result));
   driver.release()->schedule_shared(runtime);
@@ -442,12 +494,12 @@ inline const LoopRef &current_loop() {
   return LoopState::get(loop);
 }
 
-template <class T>
-task::JoinHandle<T> submit_current(Promise<T> promise, const TaskOptions &options = {}) {
+template <class Body, class T = SubmissionResult<Body>>
+task::JoinHandle<T> submit_current(Body &&body, const TaskOptions &options = {}) {
   const auto &loop    = current_loop();
   auto        runtime = loop->runtime();
-  if (loop->shared()) return submit_shared(runtime.take(), std::move(promise), options);
-  return submit(loop, std::move(promise), options);
+  if (loop->shared()) return submit_shared(runtime.take(), std::forward<Body>(body), options);
+  return submit(loop, std::forward<Body>(body), options);
 }
 
 // Connection drivers already hold a constructed operation on their loop.

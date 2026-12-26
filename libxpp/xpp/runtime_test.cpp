@@ -559,6 +559,36 @@ TEST_F(RuntimeTest, WakesAndAbortDuringPollRespectItsResult) {
   }
 }
 
+TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
+  for (bool shared : {false, true}) {
+    for (bool abort : {false, true}) {
+      Probe probe;
+      auto  capture = Arc<int>::make(2);
+      {
+        Runtime runtime(1);
+        auto    body = [&probe, capture] { return probe.promise(*capture); };
+        auto    job =
+          shared ? runtime.spawn(std::move(body)) : runtime.executor().spawn(std::move(body));
+        ASSERT_TRUE(probe.started.wait());
+        if (abort) {
+          job.abort();
+          EXPECT_THROW(timeout(kTimeoutMs, job.join()).await(), TaskCancelled);
+        } else {
+          probe.wake_repeatedly();
+          EXPECT_EQ(timeout(kTimeoutMs, job.join()).await().unwrap_or(-1), 42);
+        }
+        EXPECT_EQ(capture.strong_count(), 1u);
+      }
+      std::thread late([&] {
+        probe.wake_repeatedly();
+        probe.waker = none;
+      });
+      late.join();
+      probe.check(abort ? 1 : 2);
+    }
+  }
+}
+
 TEST_F(RuntimeTest, StopClosesAdmissionAndDrainsSuspendedRunningAndQueuedTasks) {
   Gate    inside;
   Probe   suspended, running;

@@ -341,12 +341,9 @@ inline Promise<void> after(uint64_t ms) {
 /** Wrap a synchronous function as a lazy promise (runs on first poll). */
 template <class Func>
 auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type> {
-  using Out    = _::StoredResult<Func>;
-  using Result = typename _::ReducePromise<Out>::Type;
-  using Lazy   = _::LazyPromiseNode<Out, typename std::decay<Func>::type>;
-  using Node   = typename _::ReducePromise<Out>::template Node<Lazy>;
-  return Promise<Result>(
-    _::OwnPromiseNode<Result>(_::promise::allocate<Node>(nullptr, std::forward<Func>(fn))));
+  using Result = typename _::ReducePromise<_::StoredResult<Func>>::Type;
+  return Promise<Result>(_::OwnPromiseNode<Result>(
+    _::promise::allocate<_::LazyNode<Func>>(nullptr, std::forward<Func>(fn))));
 }
 
 /** Run synchronous work on the thread pool. Chain async steps on the returned

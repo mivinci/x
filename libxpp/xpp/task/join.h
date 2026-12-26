@@ -36,6 +36,38 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
 
   Option<LoopRef>     loop;
   std::atomic<Access> access{Free};
+  std::atomic<bool>   occupied{false};
+
+  // The wait can be the last owner. Keep the reference outside the node
+  // until its destructor and the allocator's header lookup have finished.
+  struct WaitSlot : PromiseNodeHeader::SharedStorage {
+    Option<Arc<JoinState>>     owner;
+    promise::Slot<JoinWait<T>> node;
+
+    static void reuse(SharedStorage *storage) noexcept {
+      auto keep = static_cast<WaitSlot *>(storage)->owner.take();
+      keep->occupied.store(false, std::memory_order_release);
+    }
+
+    static void destroy(SharedStorage *storage) noexcept {
+      delete static_cast<WaitSlot *>(storage);
+    }
+  } slot;
+
+  static Promise<T> wait(Option<Arc<JoinState>> result) {
+    // Issuing a wait only claims storage. The first poll reserves the result.
+    auto *state  = result.as_deref();
+    auto *waiter = &state->slot;
+    // Pair with reuse() before overwriting the previous wait's storage.
+    if (state->occupied.exchange(true, std::memory_order_acquire)) {
+      waiter          = new WaitSlot;
+      waiter->release = &WaitSlot::destroy;
+    } else {
+      waiter->release = &WaitSlot::reuse;
+    }
+    waiter->owner = std::move(result);
+    return Promise<T>(OwnPromiseNode<T>(waiter->node.emplace(waiter, state)));
+  }
 };
 
 template <class T> struct JoinOutput {
@@ -66,7 +98,7 @@ template <class T> class JoinWait : public PromiseNode<T> {
   using Storage = TaskStorage<T>;
 
 public:
-  explicit JoinWait(Option<Arc<State>> state) : m_state(state.take()) {}
+  explicit JoinWait(State *state) noexcept : m_state(state) {}
 
   ~JoinWait() override {
     if (!m_active) return;
@@ -109,8 +141,8 @@ private:
     m_state->access.store(State::Taken, std::memory_order_release);
   }
 
-  Arc<State> m_state;
-  bool       m_active = false;
+  State *m_state;
+  bool   m_active = false;
 };
 
 template <class T, bool Timed> class ScopeNode;
@@ -130,7 +162,7 @@ public:
   /// releases that reservation. A value or exception can be taken once.
   Promise<T> join() const {
     if (!m_result) throw std::logic_error("join on empty task handle");
-    return _::make_pending<T, _::JoinWait<T>>(nullptr, m_result);
+    return _::JoinState<T>::wait(m_result);
   }
 
   bool is_finished() const {

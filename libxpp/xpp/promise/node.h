@@ -199,6 +199,10 @@ private:
   Func m_fn;
 };
 
+template <class Func, class Out = StoredResult<Func>>
+using LazyNode =
+  typename ReducePromise<Out>::template Node<LazyPromiseNode<Out, typename std::decay<Func>::type>>;
+
 /* ── TransformPromiseNode ────────────────────────────────────── */
 
 template <class U, class T, class Func> class TransformPromiseNode final : public PromiseNode<U> {
