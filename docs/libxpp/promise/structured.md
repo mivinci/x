@@ -151,7 +151,7 @@ Use arithmetic types, enums, `xpp::String` or `xpp::Bytes`. A string is copied w
 
 ## Cooperative scheduling
 
-Synchronous code runs until it returns control. Split a long compute loop into bounded chunks or use a [dedicated CPU pool](executor.md#isolate-cpu-work) for a call that cannot yield.
+Synchronous code runs until it returns control. Split a long compute loop into bounded chunks or use a dedicated [`xpp::WorkPool`](executor.md#isolate-synchronous-work) for a call that cannot yield.
 
 `xpp::task::consume_budget()` charges one step against the current turn's budget. With credit available, the coroutine continues immediately. Otherwise it yields and charges the step on resumption. Use `xpp::task::yield_now()` to request another turn even with credit left. `xpp::yield()` completes immediately, like `xpp::resolve()`.
 

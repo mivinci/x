@@ -15,8 +15,8 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/cpu_pool.h>
 #include <xpp/promise.h>
+#include <xpp/task.h>
 #if X_TRACING
 #include <xpp/tracing/span.h>
 
@@ -28,20 +28,20 @@ namespace {
 
 constexpr unsigned kTimeoutMs = 5000;
 
-class CpuPoolApiTest : public ::testing::Test {
+class WorkPoolApiTest : public ::testing::Test {
 protected:
   EventLoop loop;
   WaitScope scope{loop};
 };
 
-TEST_F(CpuPoolApiTest, RejectsInvalidLimits) {
-  EXPECT_THROW(CpuPool(0, 1), std::invalid_argument);
-  EXPECT_THROW(CpuPool(1, 0), std::invalid_argument);
-  EXPECT_THROW(CpuPool(1, std::numeric_limits<size_t>::max()), std::length_error);
+TEST_F(WorkPoolApiTest, RejectsInvalidLimits) {
+  EXPECT_THROW(WorkPool(0, 1), std::invalid_argument);
+  EXPECT_THROW(WorkPool(1, 0), std::invalid_argument);
+  EXPECT_THROW(WorkPool(1, std::numeric_limits<size_t>::max()), std::length_error);
 }
 
-TEST_F(CpuPoolApiTest, RunsOnWorkerAndContinuesOnLoop) {
-  CpuPool      pool(1, 1);
+TEST_F(WorkPoolApiTest, RunsOnWorkerAndContinuesOnLoop) {
+  WorkPool     pool(1, 1);
   auto         caller = std::this_thread::get_id();
   Promise<int> job    = pool.submit([caller] {
     EXPECT_NE(std::this_thread::get_id(), caller);
@@ -56,9 +56,9 @@ TEST_F(CpuPoolApiTest, RunsOnWorkerAndContinuesOnLoop) {
   EXPECT_EQ(timeout(kTimeoutMs, std::move(result)).await().unwrap_or(-1), 42);
 }
 
-TEST_F(CpuPoolApiTest, PropagatesExceptionAndRunsNextVoidJob) {
+TEST_F(WorkPoolApiTest, PropagatesExceptionAndRunsNextVoidJob) {
   std::atomic<int> calls{0};
-  CpuPool          pool(1, 1);
+  WorkPool         pool(1, 1);
   auto             failed = pool.submit([]() -> int { throw std::domain_error("job failed"); });
   EXPECT_THROW(timeout(kTimeoutMs, std::move(failed)).await(), std::domain_error);
 
@@ -67,21 +67,21 @@ TEST_F(CpuPoolApiTest, PropagatesExceptionAndRunsNextVoidJob) {
   EXPECT_EQ(calls.load(), 1);
 }
 
-TEST_F(CpuPoolApiTest, MovesCallableAndResult) {
+TEST_F(WorkPoolApiTest, MovesCallableAndResult) {
   struct Job {
     std::unique_ptr<int> value;
     std::unique_ptr<int> operator()() {
       return std::move(value);
     }
   };
-  CpuPool pool(1, 1);
-  auto    result = timeout(kTimeoutMs, pool.submit(Job{std::unique_ptr<int>(new int(42))})).await();
+  WorkPool pool(1, 1);
+  auto result = timeout(kTimeoutMs, pool.submit(Job{std::unique_ptr<int>(new int(42))})).await();
   ASSERT_TRUE(result);
   ASSERT_TRUE(result.unwrap());
   EXPECT_EQ(*result.unwrap(), 42);
 }
 
-TEST_F(CpuPoolApiTest, CopiesAlignedCallableAndReleasesCapturesBeforeAwait) {
+TEST_F(WorkPoolApiTest, CopiesAlignedCallableAndReleasesCapturesBeforeAwait) {
   struct alignas(128) Job {
     std::shared_ptr<int> input;
     int                  operator()()                  &{
@@ -89,7 +89,7 @@ TEST_F(CpuPoolApiTest, CopiesAlignedCallableAndReleasesCapturesBeforeAwait) {
       return *input;
     }
   };
-  CpuPool            pool(1, 2);
+  WorkPool           pool(1, 2);
   Job                fn{std::make_shared<int>(42)};
   std::weak_ptr<int> capture = fn.input;
   auto               first   = pool.submit(fn);
@@ -100,10 +100,10 @@ TEST_F(CpuPoolApiTest, CopiesAlignedCallableAndReleasesCapturesBeforeAwait) {
   EXPECT_EQ(first.await(), 42);
 }
 
-TEST_F(CpuPoolApiTest, BoundsConcurrencyAndRejectsOverflowWhileOrdinaryWorkProgresses) {
+TEST_F(WorkPoolApiTest, BoundsConcurrencyAndRejectsOverflowWhileOrdinaryWorkProgresses) {
   std::atomic<int>   active{0};
   std::promise<void> started[2];
-  CpuPool            pool(2, 1);
+  WorkPool           pool(2, 1);
   std::promise<void> release;
   auto               gate = release.get_future().share();
   Promise<bool>      running[2];
@@ -122,7 +122,7 @@ TEST_F(CpuPoolApiTest, BoundsConcurrencyAndRejectsOverflowWhileOrdinaryWorkProgr
   auto queued   = pool.submit([&] { return active.load(); });
   auto rejected = pool.submit([] { ADD_FAILURE() << "rejected job ran"; });
   // A zero timeout polls once while both workers are still held.
-  EXPECT_THROW(timeout(0, std::move(rejected)).await(), CpuPoolFull);
+  EXPECT_THROW(timeout(0, std::move(rejected)).await(), WorkPoolFull);
   for (auto &signal : started)
     ASSERT_EQ(signal.get_future().wait_for(std::chrono::milliseconds(kTimeoutMs)),
               std::future_status::ready);
@@ -136,22 +136,22 @@ TEST_F(CpuPoolApiTest, BoundsConcurrencyAndRejectsOverflowWhileOrdinaryWorkProgr
 }
 
 #if XPP_HAS_COROUTINES
-Promise<int> await_cpu_job(CpuPool &pool) {
+Promise<int> await_pool_job(WorkPool &pool) {
   int value = co_await pool.submit([] { return 41; });
   co_return value + 1;
 }
 
-TEST_F(CpuPoolApiTest, SupportsCoAwait) {
-  CpuPool pool(1, 1);
-  EXPECT_EQ(timeout(kTimeoutMs, await_cpu_job(pool)).await().unwrap_or(-1), 42);
+TEST_F(WorkPoolApiTest, SupportsCoAwait) {
+  WorkPool pool(1, 1);
+  EXPECT_EQ(timeout(kTimeoutMs, await_pool_job(pool)).await().unwrap_or(-1), 42);
 }
 #endif
 
 #if X_TRACING
-TEST_F(CpuPoolApiTest, CapturesAtSubmitAndRestoresWorkerContext) {
+TEST_F(WorkPoolApiTest, CapturesAtSubmitAndRestoresWorkerContext) {
   std::promise<void> started;
   auto               entered = started.get_future();
-  CpuPool            pool(1, 2);
+  WorkPool           pool(1, 2);
 
   // Keep the only worker busy until the submitting scope has exited.
   std::promise<void> release;
@@ -179,7 +179,7 @@ TEST_F(CpuPoolApiTest, CapturesAtSubmitAndRestoresWorkerContext) {
     auto built = tracing::registry().build();
     ASSERT_TRUE(built.is_ok());
     const auto subscriber = std::move(built).unwrap();
-    const auto parent     = tracing::in_scope(subscriber, [] { return tracing::span("cpu"); });
+    const auto parent = tracing::in_scope(subscriber, [] { return tracing::span("work_pool"); });
     ASSERT_TRUE(parent);
     expected = {std::this_thread::get_id(), subscriber.id(), parent.id(),
                 parent.context().trace_id};

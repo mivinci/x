@@ -74,6 +74,8 @@ The resolver protects the result state. Your adapter must also arrange for any c
 
 `xpp::work(fn)` submits immediately to the current loop's task group. It copies an lvalue callable or moves an rvalue into a worker context. The worker publishes the return value or the original exception. Submission failure produces a rejected promise. A continuation runs on the consumer's poll thread.
 
+Use a dedicated [`xpp::WorkPool`](executor.md#isolate-synchronous-work) when a group of synchronous calls needs its own thread limit and queue capacity.
+
 Use the worker for synchronous operations. Calling `.await()` inside `fn` throws `xpp::BlockingAwaitError` before polling, even on a ready promise. This prevents workers from waiting on other jobs queued behind them in the same bounded pool. Chain asynchronous operations on the promise returned by `work`.
 
 The C `xWork` handle is borrowed until dispatch. The built-in adapter shares the handle under a mutex with the loop's completion and cancellation callbacks. Each callback clears it before releasing the context. This prevents a delayed destructor from cancelling a new job in a recycled slot.

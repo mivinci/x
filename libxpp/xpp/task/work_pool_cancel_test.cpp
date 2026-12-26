@@ -11,8 +11,8 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <xpp/cpu_pool.h>
 #include <xpp/promise.h>
+#include <xpp/task/work_pool.h>
 
 namespace xpp {
 namespace {
@@ -20,7 +20,7 @@ namespace {
 constexpr std::chrono::seconds kTimeout(5);
 
 struct HeldWorker {
-  explicit HeldWorker(CpuPool &pool) {
+  explicit HeldWorker(WorkPool &pool) {
     auto entered = std::make_shared<std::promise<void>>();
     auto done    = std::make_shared<std::promise<bool>>();
     auto gate    = release.get_future().share();
@@ -51,8 +51,8 @@ struct HeldWorker {
   std::promise<void> release;
 };
 
-TEST(CpuPoolCancelTest, CrossThreadDropReleasesQueuedCaptureAndSlotImmediately) {
-  CpuPool    pool(1, 1);
+TEST(WorkPoolCancelTest, CrossThreadDropReleasesQueuedCaptureAndSlotImmediately) {
+  WorkPool   pool(1, 1);
   HeldWorker worker(pool);
   ASSERT_EQ(worker.started.wait_for(kTimeout), std::future_status::ready);
 
@@ -72,8 +72,8 @@ TEST(CpuPoolCancelTest, CrossThreadDropReleasesQueuedCaptureAndSlotImmediately) 
   EXPECT_EQ(ready.wait_for(kTimeout), std::future_status::ready);
 }
 
-TEST(CpuPoolCancelTest, DropReturnsWhileRunningJobCanStillFinish) {
-  CpuPool    pool(1, 1);
+TEST(WorkPoolCancelTest, DropReturnsWhileRunningJobCanStillFinish) {
+  WorkPool   pool(1, 1);
   HeldWorker worker(pool);
   ASSERT_EQ(worker.started.wait_for(kTimeout), std::future_status::ready);
 
@@ -82,10 +82,10 @@ TEST(CpuPoolCancelTest, DropReturnsWhileRunningJobCanStillFinish) {
   EXPECT_TRUE(worker.finish());
 }
 
-TEST(CpuPoolCancelTest, RequestStopCancelsOnlyQueuedWorkWithoutALoop) {
+TEST(WorkPoolCancelTest, RequestStopCancelsOnlyQueuedWorkWithoutALoop) {
   // Keep the pool and its teardown inside the timed task in case cleanup deadlocks.
   std::packaged_task<void()> check([] {
-    CpuPool    pool(1, 1);
+    WorkPool   pool(1, 1);
     HeldWorker worker(pool);
     ASSERT_EQ(worker.started.wait_for(kTimeout), std::future_status::ready);
 
@@ -116,8 +116,8 @@ TEST(CpuPoolCancelTest, RequestStopCancelsOnlyQueuedWorkWithoutALoop) {
   done.get();
 }
 
-TEST(CpuPoolCancelTest, StopCallbackCanReleaseLastPoolOwner) {
-  auto       pool = std::make_shared<CpuPool>(1, 2);
+TEST(WorkPoolCancelTest, StopCallbackCanReleaseLastPoolOwner) {
+  auto       pool = std::make_shared<WorkPool>(1, 2);
   HeldWorker worker(*pool);
   ASSERT_EQ(worker.started.wait_for(kTimeout), std::future_status::ready);
 
@@ -134,14 +134,14 @@ TEST(CpuPoolCancelTest, StopCallbackCanReleaseLastPoolOwner) {
   EXPECT_NO_THROW(worker.job.await());
 }
 
-TEST(CpuPoolCancelTest, WorkerCanReleaseLastPoolOwner) {
-  auto                   pool  = std::make_shared<CpuPool>(1, 1);
-  std::weak_ptr<CpuPool> owner = pool;
-  std::promise<void>     release;
-  auto                   gate     = release.get_future().share();
-  auto                   done     = std::make_shared<std::promise<bool>>();
-  auto                   finished = done->get_future();
-  auto                   job      = pool->submit([pool, owner, gate, done]() mutable {
+TEST(WorkPoolCancelTest, WorkerCanReleaseLastPoolOwner) {
+  auto                    pool  = std::make_shared<WorkPool>(1, 1);
+  std::weak_ptr<WorkPool> owner = pool;
+  std::promise<void>      release;
+  auto                    gate     = release.get_future().share();
+  auto                    done     = std::make_shared<std::promise<bool>>();
+  auto                    finished = done->get_future();
+  auto                    job      = pool->submit([pool, owner, gate, done]() mutable {
     if (gate.wait_for(kTimeout) != std::future_status::ready) return;
     pool.reset();
     done->set_value(owner.expired());

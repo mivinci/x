@@ -3,11 +3,11 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * cpu_pool.h - Bounded execution for synchronous computation.
+ * work_pool.h - Dedicated workers and a bounded queue for synchronous work.
  */
 
-#ifndef XPP_CPU_POOL_H
-#define XPP_CPU_POOL_H
+#ifndef XPP_TASK_WORK_POOL_H
+#define XPP_TASK_WORK_POOL_H
 
 #include <cstddef>
 #include <exception>
@@ -28,15 +28,15 @@
 namespace xpp {
 
 /// All worker slots and the bounded waiting queue are occupied.
-struct CpuPoolFull : std::exception {
+struct WorkPoolFull : std::exception {
   const char *what() const noexcept override {
-    return "xpp CPU pool full";
+    return "xpp work pool full";
   }
 };
 
 namespace _ {
 
-template <class T, class Func> class CpuAdapter {
+template <class T, class Func> class WorkPoolAdapter {
   struct Job : WorkerCall<T, Func> {
     using WorkerCall<T, Func>::WorkerCall;
 
@@ -47,7 +47,7 @@ template <class T, class Func> class CpuAdapter {
   };
 
 public:
-  CpuAdapter(PromiseResolver<T> &&resolver, xTaskGroup group, Func &&fn) {
+  WorkPoolAdapter(PromiseResolver<T> &&resolver, xTaskGroup group, Func &&fn) {
     auto   job = Arc<Job>::make(std::move(resolver), std::move(fn));
     xErrno error;
     {
@@ -63,7 +63,7 @@ public:
       }
     }
     if (error == xErrno_Busy)
-      job->reject(std::make_exception_ptr(CpuPoolFull()));
+      job->reject(std::make_exception_ptr(WorkPoolFull()));
     else if (error == xErrno_InvalidState)
       job->reject(std::make_exception_ptr(ExecutorClosed()));
     else if (error == xErrno_NoMemory)
@@ -72,7 +72,7 @@ public:
       job->reject(std::make_exception_ptr(std::runtime_error(xstrerror(error))));
   }
 
-  ~CpuAdapter() {
+  ~WorkPoolAdapter() {
     // Hold a strong reference until after unlocking. A capture's destructor
     // may submit another job or stop its pool.
     auto owner = m_job.upgrade();
@@ -82,8 +82,8 @@ public:
     }
   }
 
-  CpuAdapter(const CpuAdapter &)            = delete;
-  CpuAdapter &operator=(const CpuAdapter &) = delete;
+  WorkPoolAdapter(const WorkPoolAdapter &)            = delete;
+  WorkPoolAdapter &operator=(const WorkPoolAdapter &) = delete;
 
 private:
   static Arc<Job> take(void *arg) {
@@ -107,27 +107,27 @@ private:
 
 } // namespace _
 
-/// A dedicated pool for CPU work that cannot yield to the event loop.
+/// A dedicated pool with independent worker and queue limits for synchronous calls.
 /// Submission is thread-safe and does not require a current event loop.
-class CpuPool {
+class WorkPool {
 public:
   /// Start workers on demand. Both limits must be positive.
-  CpuPool(size_t threads, size_t queue_capacity) {
+  WorkPool(size_t threads, size_t queue_capacity) {
     if (!threads || !queue_capacity)
-      throw std::invalid_argument("CpuPool requires positive worker and queue limits");
+      throw std::invalid_argument("WorkPool requires positive worker and queue limits");
     const size_t max = std::numeric_limits<long>::max();
     if (threads > max || queue_capacity > max - threads)
-      throw std::length_error("CpuPool capacity exceeds the pending task limit");
+      throw std::length_error("WorkPool capacity exceeds the pending task limit");
     xTaskGroupConf conf = {threads, queue_capacity};
     m_group             = xTaskGroupCreate(&conf);
     if (!m_group) throw std::bad_alloc();
   }
 
-  CpuPool(const CpuPool &)            = delete;
-  CpuPool &operator=(const CpuPool &) = delete;
+  WorkPool(const WorkPool &)            = delete;
+  WorkPool &operator=(const WorkPool &) = delete;
 
   /// Stop and join. A worker may release its own pool and finish on exit.
-  ~CpuPool() {
+  ~WorkPool() {
     xTaskGroupDestroy(m_group);
   }
 
@@ -137,7 +137,7 @@ public:
   }
 
   /// Submit immediately. A full or stopped pool rejects the promise with
-  /// CpuPoolFull or ExecutorClosed. Dropping a queued promise frees its slot.
+  /// WorkPoolFull or ExecutorClosed. Dropping a queued promise frees its slot.
   template <class Func>
 #if defined(__clang__)
   __attribute__((annotate("xpp::migratable_entry")))
@@ -146,8 +146,8 @@ public:
   submit(Func &&fn) const -> Promise<typename std::decay<_::StoredResult<Func>>::type> {
     using T        = typename std::decay<_::StoredResult<Func>>::type;
     using Callable = typename std::decay<Func>::type;
-    static_assert(!_::LocalResult<T>::value, "CPU pool results must be transferable");
-    return adapt<T, _::CpuAdapter<T, Callable>>(m_group, Callable(std::forward<Func>(fn)));
+    static_assert(!_::LocalResult<T>::value, "WorkPool results must be transferable");
+    return adapt<T, _::WorkPoolAdapter<T, Callable>>(m_group, Callable(std::forward<Func>(fn)));
   }
 
 private:
@@ -156,4 +156,4 @@ private:
 
 } // namespace xpp
 
-#endif // XPP_CPU_POOL_H
+#endif // XPP_TASK_WORK_POOL_H

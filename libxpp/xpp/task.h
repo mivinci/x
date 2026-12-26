@@ -10,7 +10,6 @@
 #define XPP_TASK_H
 
 // IWYU pragma: begin_exports
-#include <xpp/cpu_pool.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>
@@ -18,6 +17,7 @@
 #include <xpp/task/local.h>
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
+#include <xpp/task/work_pool.h>
 // IWYU pragma: end_exports
 
 #endif // XPP_TASK_H

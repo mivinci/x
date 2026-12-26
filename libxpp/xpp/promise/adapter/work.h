@@ -35,7 +35,7 @@ namespace xpp {
 
 namespace _ {
 
-// Both loop offloads and CPU jobs publish directly from the worker. Their
+// Both xpp::work and WorkPool publish results directly from the worker. Their
 // cancellation handles and the lifetime of their captures differ.
 template <class T, class Func> struct WorkerCall {
   WorkerCall(PromiseResolver<T> &&r, Func &&fn) : resolver(std::move(r)), func(std::move(fn)) {

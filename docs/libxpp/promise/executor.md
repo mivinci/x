@@ -95,21 +95,21 @@ Enable `XPP_BUILD_CHECK` and use `xpp_check_target(app)` for an opt-in Clang che
 
 Use [`xpp::work(fn)`](adapter.md#thread-pool-work) for occasional blocking calls or synchronous computations. This keeps the event loop free to serve other tasks and I/O. By default, these jobs share a pool with asynchronous file operations and system DNS lookups.
 
-## Isolate CPU work
+## Isolate synchronous work
 
 If you control the compute loop, put [checkpoints](structured.md#cooperative-scheduling) between short chunks. For calls such as `std::sort`, consider how many can run at once. The default global pool adds workers on demand without a configured limit. In a shared pool with a thread limit, a burst of sorts can occupy every worker and delay a file read.
 
-Use `xpp::CpuPool(threads, queue_capacity)` to give those calls their own workers and a bounded queue. Both limits must be positive. The pool below starts up to two additional workers on demand and allows eight more jobs to wait.
+Use `xpp::WorkPool(threads, queue_capacity)` to give a group of synchronous calls, such as sorts or blocking SDK requests, its own workers and a bounded queue. Both limits must be positive. The pool below starts up to two workers on demand and allows eight more jobs to wait. Include `<xpp/task.h>` for the task APIs or `<xpp/task/work_pool.h>` for the pool alone.
 
 ```cpp
 #include <algorithm>
 
-#include <xpp/cpu_pool.h>
 #include <xpp/panic.h>
+#include <xpp/task/work_pool.h>
 #include <xpp/vec.h>
 
 int main() {
-    xpp::CpuPool pool(2, 8);
+    xpp::WorkPool pool(2, 8);
     auto job = pool.submit([] {
         const int input[] = {8, 3, 5};
         xpp::Vec<int> samples;
@@ -122,7 +122,7 @@ int main() {
 }
 ```
 
-`pool.submit(fn)` is thread-safe and needs no current loop. It submits immediately and returns a `Promise<T>` for the result of `fn()`, including `void`. Exceptions propagate through the promise. When all worker slots and queue entries are occupied, submission returns a promise already rejected with `xpp::CpuPoolFull`.
+`pool.submit(fn)` is thread-safe and needs no current loop. It submits immediately and returns a `Promise<T>` for the result of `fn()`, including `void`. Exceptions propagate through the promise. When all worker slots and queue entries are occupied, submission returns a promise already rejected with `xpp::WorkPoolFull`.
 
 Capture owned inputs that are safe to use and destroy across threads. The compiler rejects known [thread-bound results](#thread-bound-results). Calling `.await()` or `Runtime::block_on` inside `fn` throws `xpp::BlockingAwaitError`. In a task, use `.then()` or `co_await` on the returned promise. The continuation runs on the thread that polls it.
 
@@ -157,7 +157,7 @@ The C++ headers recognize known local types nested in typed wrappers, including 
 
 ## Move-only callbacks
 
-`.then()`, `xpp::lazy`, `xpp::work`, `CpuPool::submit`, `xpp::fiber` (when enabled), the callable forms of `spawn`, `xpp::task::JoinSet::spawn_on` and `Semaphore::with_permit` store callbacks by value. They copy lvalues and move rvalues. Pass a temporary or use `std::move` on a named move-only callback. The stored object is invoked as an lvalue, so it can define `operator() &`.
+`.then()`, `xpp::lazy`, `xpp::work`, `WorkPool::submit`, `xpp::fiber` (when enabled), the callable forms of `spawn`, `xpp::task::JoinSet::spawn_on` and `Semaphore::with_permit` store callbacks by value. They copy lvalues and move rvalues. Pass a temporary or use `std::move` on a named move-only callback. The stored object is invoked as an lvalue, so it can define `operator() &`.
 
 In C++11 a functor can own its input with [`xpp::Own`](../smart-pointers/own.md). Here the task keeps the functor alive while its returned promise waits on the timer. The continuation can read the input through `this` after suspension.
 
