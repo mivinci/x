@@ -6,10 +6,12 @@
 
 #include <atomic>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
@@ -78,6 +80,25 @@ TEST(SpawnTest, FirstPollReservesTheJoinUntilItIsDropped) {
   EXPECT_THROW(job.join().await(), std::logic_error);
 }
 
+TEST(SpawnTest, ReusesTheFirstWaitSlotWhileAnotherWaitIsPending) {
+  EventLoop      loop;
+  WaitScope      scope(loop);
+  auto           job     = spawn_local([] { return 42; });
+  auto           first   = _::_extract_node(job.join());
+  auto          *slot    = first.get();
+  auto           pending = _::_extract_node(job.join());
+  PromiseContext cx;
+  EXPECT_NE(pending.get(), slot);
+  EXPECT_FALSE(pending->poll(cx));
+  first.reset();
+  auto next = _::_extract_node(job.join());
+  EXPECT_EQ(next.get(), slot);
+  EXPECT_THROW(next->poll(cx), std::logic_error);
+  pending.reset();
+  loop.run();
+  EXPECT_EQ(next->poll(cx).unwrap(), 42);
+}
+
 TEST(SpawnTest, TimeoutAndLosingRaceReleaseOnlyTheWait) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -107,6 +128,38 @@ TEST(SpawnTest, IssuedWaitSurvivesMoveDetachAndHandleDestruction) {
   EXPECT_EQ(wait.await(), 42);
   auto lone = spawn(add, 5, 6).join();
   EXPECT_EQ(lone.await(), 11);
+}
+
+TEST(SpawnTest, ConcurrentWaitsReleaseAnUnconsumedResultAfterDetach) {
+  EventLoop         loop;
+  WaitScope         scope(loop);
+  auto              value = Arc<int>::make(42);
+  auto              job   = spawn_local([value] { return value; });
+  Promise<Arc<int>> first, second;
+  auto              issue = [&](Promise<Arc<int>> &out) {
+    for (int i = 0; i < 128; ++i) {
+      auto discarded = job.join();
+    }
+    out = job.join();
+  };
+  std::thread thread([&] { issue(first); });
+  issue(second);
+  thread.join();
+
+  // Either wait can occupy the inline slot. Both must remain valid when
+  // owned by a continuation and dropped from a different thread.
+  auto a = first.discard();
+  auto b = second.discard();
+  loop.run();
+  job.detach();
+  EXPECT_EQ(value.strong_count(), 2u);
+  std::thread drop([&] {
+    a = Promise<void>();
+    EXPECT_EQ(value.strong_count(), 2u);
+    b = Promise<void>();
+  });
+  drop.join();
+  EXPECT_EQ(value.strong_count(), 1u);
 }
 
 #if XPP_HAS_COROUTINES

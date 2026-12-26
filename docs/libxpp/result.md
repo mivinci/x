@@ -163,6 +163,31 @@ xpp::Result<int, const char*> success = xpp::ok(42);
 xpp::Result<int, const char*> failure = xpp::err("nope");
 ```
 
+### Binding an Ok value
+
+`XPP_IF_OK(name, expr)` evaluates `expr` once and acts like an `if`. Use `*name` or `name->member`
+in the `Ok` branch. `Err` takes the optional `else` branch.
+
+```cpp
+void append_line(xpp::String &out, const char *input) {
+    XPP_IF_OK(line, xpp::String::from_utf8(input)) {
+        if (!line->ends_with("\n")) line->push(U'\n');
+        out.push_str(*line);
+    } else {
+        out.push_str("[invalid UTF-8]\n");
+    }
+}
+```
+
+For an rvalue `Result`, the binding takes ownership of the `Ok` value by moving it (copying it
+for a const rvalue). Here, pointers and references to `*line` expire at the end of the `if`
+statement. For an lvalue, the binding borrows the value and preserves `const`. Save the result
+in a local variable if you need `unwrap_err()` in `else`.
+
+Use `XPP_IF_OK` for local control flow. Use `map` to transform a success or `and_then` to chain
+another `Result` while propagating errors. Use `unwrap_or` when a fallback suffices.
+For `Result<void, E>`, use `is_ok()` directly because success carries no value to bind.
+
 ### map + and_then chains
 
 Here `parse_number` returns `xpp::Result<int, xpp::String>`. Giving the callback the same return type converts the `ok` and `err` carriers to a single result type.

@@ -21,6 +21,7 @@
 #ifndef XPP_EVENT_H
 #define XPP_EVENT_H
 
+#include <cstdint>
 #include <exception>
 
 #include <xpp/handle.h>
@@ -29,6 +30,10 @@
 #include <x/base/log.h>
 
 namespace xpp {
+
+namespace test {
+class Runtime;
+}
 
 namespace _ {
 
@@ -40,6 +45,13 @@ public:
     LoopDispatch dispatch(mode == X_RUN_DEFAULT ? loop : nullptr);
     xEventLoopRun(loop, mode);
     if (dispatch.m_failure) std::rethrow_exception(dispatch.m_failure);
+  }
+
+  static bool step_until(xEventLoop loop, uint64_t target_ns) {
+    LoopDispatch dispatch(nullptr);
+    bool         more = xEventLoopStepUntil(loop, target_ns);
+    if (dispatch.m_failure) std::rethrow_exception(dispatch.m_failure);
+    return more;
   }
 
   static void callback_failed() {
@@ -156,6 +168,9 @@ public:
   }
 
 private:
+  friend class test::Runtime;
+  explicit EventLoop(xEventLoop loop) : m_loop(loop) {}
+
   /// Allocator: calls xEventLoopDestroy on deallocate.
   /// (allocate is never called — handles come from xEventLoopCreate.)
   struct Destroy {
@@ -194,9 +209,7 @@ public:
   }
 
   ~WaitScope() {
-    if (m_loop) {
-      xEventLoopLeave();
-    }
+    leave();
   }
 
   WaitScope(const WaitScope &)            = delete;
@@ -205,6 +218,13 @@ public:
   WaitScope &operator=(WaitScope &&)      = delete;
 
 private:
+  friend class test::Runtime;
+  void leave() {
+    if (!m_loop) return;
+    xEventLoopLeave();
+    m_loop = nullptr;
+  }
+
   xEventLoop m_loop;
 };
 

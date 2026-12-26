@@ -10,7 +10,9 @@
  * ensure no leaks or double-frees slip past the tests.
  */
 
+#include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -72,6 +74,14 @@ int Tracker::alive  = 0;
 int Tracker::copies = 0;
 int Tracker::moves  = 0;
 
+struct MoveOnlyTracker : Tracker {
+  explicit MoveOnlyTracker(int v) : Tracker(v) {}
+  MoveOnlyTracker(const MoveOnlyTracker &) = delete;
+  MoveOnlyTracker(MoveOnlyTracker &&)      = default;
+  // Both borrowed bindings and the owning binding's operator-> must bypass operator&.
+  void operator&() const = delete;
+};
+
 class TrackerTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -81,6 +91,14 @@ protected:
   }
   void TearDown() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
+  }
+
+  template <class Binding> static void expect_const_copy(Binding &item, int expected) {
+    static_assert(std::is_same<decltype(*item), const Tracker &>::value, "preserve const");
+    static_assert(std::is_same<decltype(&item->value), const int *>::value, "preserve const");
+    ASSERT_EQ(Tracker::alive, 1);
+    EXPECT_GT(Tracker::copies, 0);
+    EXPECT_EQ(item->value, expected);
   }
 };
 
@@ -760,6 +778,215 @@ TEST(OptionRefTest, ConstRef) {
 
 TEST(OptionRefTest, SizeofIsPointer) {
   static_assert(sizeof(xpp::Option<int &>) == sizeof(int *), "");
+}
+
+/* ── XPP_IF_SOME ──────────────────────────────────────────────────────── */
+
+TEST(OptionTest, IfSomeEvaluatesOnceInNestedIfElse) {
+  int  calls  = 0;
+  auto select = [&](bool enabled, xpp::Option<int> input) -> int {
+    // Keep the outer if unbraced to check which if each else binds to.
+    // clang-format off
+    if (enabled)
+      XPP_IF_SOME(value, (++calls, input)) {
+        return *value;
+      } else {
+        return -1;
+      }
+    else
+      return -2;
+    // clang-format on
+  };
+
+  EXPECT_EQ(select(false, xpp::some(42)), -2);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(select(true, xpp::some(0)), 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(select(true, xpp::none), -1);
+  EXPECT_EQ(calls, 2);
+}
+
+TEST_F(TrackerTest, IfSomeBorrowsLvaluesAndConsumesMovedOption) {
+  auto        option = xpp::some(MoveOnlyTracker(7));
+  const auto &view   = option;
+  Tracker::moves     = 0;
+
+  XPP_IF_SOME(item, option) {
+    EXPECT_EQ(std::addressof(*item), std::addressof(option.unwrap()));
+    item->value = 42;
+  }
+  else {
+    FAIL();
+  }
+  XPP_IF_SOME(item, view) {
+    static_assert(std::is_same<decltype(*item), const MoveOnlyTracker &>::value, "borrow const T");
+    static_assert(std::is_same<decltype(&item->value), const int *>::value, "preserve const");
+    EXPECT_EQ(std::addressof(*item), std::addressof(view.unwrap()));
+    EXPECT_EQ(item->value, 42);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::moves, 0);
+
+  XPP_IF_SOME(item, std::move(option)) {
+    EXPECT_TRUE(option.is_none());
+    EXPECT_EQ(item->value, 42);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(TrackerTest, IfSomeKeepsMoveOnlyTemporaryAliveUntilBlockExit) {
+  XPP_IF_SOME(item, xpp::some(MoveOnlyTracker(7))) {
+    ASSERT_EQ(Tracker::alive, 1);
+    MoveOnlyTracker taken(std::move(*item));
+    EXPECT_TRUE(item->moved_from);
+    EXPECT_EQ(taken.value, 7);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(TrackerTest, IfSomeOwnsConstTemporary) {
+  auto make = []() -> const xpp::Option<Tracker> { return xpp::some(Tracker(7)); };
+  XPP_IF_SOME(item, make()) {
+    expect_const_copy(item, 7);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(TrackerTest, IfSomeBindsOriginalReference) {
+  MoveOnlyTracker                      number(7);
+  const xpp::Option<MoveOnlyTracker &> ref(number);
+  XPP_IF_SOME(item, ref) {
+    EXPECT_EQ(std::addressof(*item), std::addressof(number));
+    item->value = 21;
+  }
+  else {
+    FAIL();
+  }
+  XPP_IF_SOME(item, xpp::Option<MoveOnlyTracker &>(number)) {
+    EXPECT_EQ(std::addressof(*item), std::addressof(number));
+    item->value *= 2;
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(number.value, 42);
+  EXPECT_EQ(Tracker::copies, 0);
+  EXPECT_EQ(Tracker::moves, 0);
+}
+
+TEST(OptionTest, IfSomeAcceptsTemplateComma) {
+  XPP_IF_SOME(pair, xpp::Option<std::pair<int, int>>(std::make_pair(4, 2))) {
+    EXPECT_EQ(pair->first, 4);
+    EXPECT_EQ(pair->second, 2);
+  }
+  else {
+    FAIL();
+  }
+}
+
+/* ── XPP_IF_OK ────────────────────────────────────────────────────────── */
+
+TEST(ResultTest, IfOkEvaluatesOnceInNestedIfElse) {
+  using Number = xpp::Result<int, int>;
+  int  calls   = 0;
+  auto select  = [&](bool enabled, Number input) -> int {
+    // clang-format off
+    if (enabled)
+      XPP_IF_OK(value, (++calls, input)) {
+        return *value;
+      } else {
+        return -1;
+      }
+    else
+      return -2;
+    // clang-format on
+  };
+
+  EXPECT_EQ(select(false, Number(xpp::ok, 42)), -2);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(select(true, Number(xpp::ok, 0)), 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(select(true, Number(xpp::err, 7)), -1);
+  EXPECT_EQ(calls, 2);
+}
+
+TEST_F(TrackerTest, IfOkBorrowsLvaluesAndMovesOkValue) {
+  xpp::Result<MoveOnlyTracker, int> result(xpp::ok, MoveOnlyTracker(7));
+  const auto                       &view = result;
+  Tracker::moves                         = 0;
+
+  XPP_IF_OK(item, result) {
+    EXPECT_EQ(std::addressof(*item), std::addressof(result.unwrap()));
+    item->value = 42;
+  }
+  else {
+    FAIL();
+  }
+  XPP_IF_OK(item, view) {
+    static_assert(std::is_same<decltype(*item), const MoveOnlyTracker &>::value, "borrow const T");
+    static_assert(std::is_same<decltype(&item->value), const int *>::value, "preserve const");
+    EXPECT_EQ(std::addressof(*item), std::addressof(view.unwrap()));
+    EXPECT_EQ(item->value, 42);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::moves, 0);
+
+  XPP_IF_OK(item, std::move(result)) {
+    EXPECT_GT(Tracker::moves, 0);
+    EXPECT_EQ(item->value, 42);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 1); // The moved-from Result still holds its Tracker.
+}
+
+TEST_F(TrackerTest, IfOkKeepsMoveOnlyTemporaryAliveUntilBlockExit) {
+  XPP_IF_OK(item, xpp::Result<MoveOnlyTracker, int>(xpp::ok, MoveOnlyTracker(7))) {
+    ASSERT_EQ(Tracker::alive, 1);
+    MoveOnlyTracker taken(std::move(*item));
+    EXPECT_TRUE(item->moved_from);
+    EXPECT_EQ(taken.value, 7);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(TrackerTest, IfOkOwnsConstTemporary) {
+  auto make = []() -> const xpp::Result<Tracker, int> { return {xpp::ok, Tracker(7)}; };
+  XPP_IF_OK(item, make()) {
+    expect_const_copy(item, 7);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(TrackerTest, EmptyTemporaryBindingsSkipTheValueBranch) {
+  XPP_IF_SOME(item, xpp::Option<MoveOnlyTracker>()) {
+    FAIL() << item->value;
+  }
+  XPP_IF_OK(item, xpp::Result<MoveOnlyTracker, int>(xpp::err, 7)) {
+    FAIL() << item->value;
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+  EXPECT_EQ(Tracker::moves, 0);
 }
 
 /* ── Result::flatten ──────────────────────────────────────────── */

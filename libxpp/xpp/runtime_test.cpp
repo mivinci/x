@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -247,6 +248,72 @@ TEST_F(RuntimeTest, ConcurrentShutdownShortensTheDeadlineAndWorkersNeverSelfJoin
   EXPECT_THROW(stubborn.join().await(), TaskCancelled);
 }
 
+TEST_F(RuntimeTest, ForcedStopReachesTasksAcrossShardsAfterCooperativeCancellation) {
+  // Sixteen consecutive admissions cover all sixteen shards without reading
+  // private runtime layout.
+  constexpr unsigned         kTasks = 16;
+  Probe                      probes[kTasks];
+  Runtime                    runtime(4);
+  Vec<task::JoinHandle<int>> jobs(kTasks);
+  for (unsigned i = 0; i < kTasks; ++i) {
+    jobs.push(runtime.spawn([&, i] {
+      return task::cancelled().then([&, i] {
+        EXPECT_TRUE(task::is_cancelled());
+        return probes[i].promise(0);
+      });
+    }));
+  }
+  std::thread stopped([&] { runtime.shutdown(60000); });
+  for (unsigned i = 0; i < kTasks; ++i) {
+    const bool started = probes[i].started.wait();
+    EXPECT_TRUE(started);
+    if (!started) break;
+  }
+  runtime.request_stop();
+  stopped.join();
+  for (unsigned i = 0; i < kTasks; ++i) {
+    EXPECT_THROW(timeout(kTimeoutMs, jobs[i].join()).await(), TaskCancelled);
+    probes[i].check(1);
+  }
+  EXPECT_THROW(timeout(kTimeoutMs, runtime.spawn([] { return 0; }).join()).await(), ExecutorClosed);
+}
+
+TEST_F(RuntimeTest, ConcurrentExternalSubmissionAndShutdownSettleEveryJoin) {
+  constexpr unsigned kSubmitters = 4, kTasks = 64;
+  Runtime            runtime(4);
+  Signal             ready[kSubmitters], go;
+  Vec<Promise<int>>  results[kSubmitters];
+  Vec<std::thread>   submitters;
+  for (unsigned i = 0; i < kSubmitters; ++i) {
+    submitters.push(std::thread([&, i] {
+      results[i].push(runtime.spawn([] { return 17; }).join());
+      ready[i].set();
+      EXPECT_TRUE(go.wait());
+      for (unsigned n = 0; n < kTasks; ++n)
+        results[i].push(runtime.spawn([n] { return static_cast<int>(n); }).join());
+    }));
+  }
+  for (unsigned i = 0; i < kSubmitters; ++i)
+    EXPECT_TRUE(ready[i].wait());
+  go.set();
+  runtime.shutdown(60000);
+  for (auto &thread : submitters)
+    thread.join();
+  for (unsigned i = 0; i < kSubmitters; ++i) {
+    ASSERT_EQ(results[i].len(), kTasks + 1);
+    for (size_t n = 0; n < results[i].len(); ++n) {
+      try {
+        auto value = timeout(kTimeoutMs, std::move(results[i][n])).await();
+        ASSERT_TRUE(value) << "submitter " << i << " task " << n;
+        EXPECT_EQ(value.unwrap(), n == 0 ? 17 : static_cast<int>(n - 1));
+      } catch (const ExecutorClosed &) {
+        EXPECT_NE(n, 0u) << "submitter " << i << " seed";
+      }
+    }
+  }
+  EXPECT_TRUE(runtime.executor().is_closed());
+}
+
 Vec<Promise<int>> submit_batch(Runtime &runtime, Executor b) {
   Vec<Promise<int>> results(64);
   for (int i = 0; i < 64; ++i) {
@@ -295,50 +362,75 @@ TEST_F(RuntimeTest, PinnedProducersGetABoundedHeadStartOnlyWithPeers) {
   }
 }
 
-TEST_F(RuntimeTest, PinnedRootCarriesCancellationIntoItsFirstChildOrWait) {
-  for (bool before_child : {false, true}) {
-    Gate    gate;
-    Runtime runtime(2);
-    auto    task = runtime.executor().spawn([&] {
-      if (before_child) {
-        gate.hold();
-        EXPECT_TRUE(task::is_cancelled());
-        return task::cancelled().then([] { return 17; });
-      }
-      return task::scope([&](task::Scope scope) {
-        auto child = scope.spawn([&] {
-          gate.entered.set();
+TEST_F(RuntimeTest, RootCarriesCancellationIntoItsFirstChildOrWait) {
+  for (bool shared : {false, true}) {
+    for (bool before_child : {false, true}) {
+      Gate    gate;
+      Runtime runtime(2);
+      auto    owner = runtime.executor();
+      auto    body  = [&] {
+        if (before_child) {
+          gate.hold();
+          EXPECT_TRUE(task::is_cancelled());
           return task::cancelled().then([] { return 17; });
+        }
+        return task::scope([&](task::Scope scope) {
+          auto child = scope.spawn([&] {
+            gate.entered.set();
+            return task::cancelled().then([] { return 17; });
+          });
+          return child.join();
         });
-        return child.join();
-      });
-    });
-    ASSERT_TRUE(gate.entered.wait());
-    task.cancel();
-    gate.release.set();
-    EXPECT_EQ(timeout(kTimeoutMs, task.join()).await().unwrap_or(-1), 17);
+      };
+      auto job = shared ? runtime.spawn(body) : owner.spawn(body);
+      ASSERT_TRUE(gate.entered.wait());
+      job.cancel();
+      gate.release.set();
+      EXPECT_EQ(timeout(kTimeoutMs, job.join()).await().unwrap_or(-1), 17);
+    }
   }
 }
 
-TEST_F(RuntimeTest, StopCancelsPinnedRootAwaitingExternalCleanupAfterBodyExit) {
-  for (bool promote : {false, true}) {
-    _::TaskCleanup cleanup;
-    Runtime        runtime(1);
-    auto           owner = runtime.executor();
-    auto           job   = owner.spawn([&] {
-      cleanup.begin();
-      if (promote) task::cancelled();
-      return 41;
-    });
-    // Every earlier poll on this loop has returned. Only the outside
-    // acknowledgement should now stand between the root and its result.
-    owner.spawn([] {}).join().await();
-    auto result = job.join().into_operation();
-    EXPECT_FALSE(timeout(0, result.wait()).await());
-    runtime.shutdown();
-    EXPECT_FALSE(timeout(0, result.wait()).await());
-    cleanup.finish();
-    EXPECT_THROW(result.wait().await(), TaskCancelled);
+TEST_F(RuntimeTest, StopBeforeFirstTreeReachesSharedRootAndEscalationCancelsJoin) {
+  Probe   probe;
+  Runtime runtime(1);
+  auto    job = runtime.spawn([&]() -> Promise<int> {
+    // No task tree or cleanup registration exists on the root's first poll.
+    runtime.shutdown(60000);
+    EXPECT_TRUE(task::is_cancelled());
+    return task::cancelled().then([&] { return probe.promise(); });
+  });
+  ASSERT_TRUE(probe.started.wait());
+  runtime.request_stop();
+  EXPECT_THROW(timeout(kTimeoutMs, job.join()).await(), TaskCancelled);
+  probe.check(1);
+}
+
+TEST_F(RuntimeTest, StopCancelsRootAwaitingExternalCleanupAfterBodyExit) {
+  for (bool shared : {false, true}) {
+    for (bool promote : {false, true}) {
+      _::TaskCleanup cleanup;
+      Runtime        runtime(1);
+      auto           owner = runtime.executor();
+      auto           body  = [&] {
+        cleanup.begin();
+        if (promote) task::cancelled();
+        return 41;
+      };
+      auto job = shared ? runtime.spawn(body) : owner.spawn(body);
+      // Every earlier poll on this loop has returned. Only the outside
+      // acknowledgement should now stand between the root and its result.
+      if (shared)
+        runtime.spawn([] {}).join().await();
+      else
+        owner.spawn([] {}).join().await();
+      auto result = job.join().into_operation();
+      EXPECT_FALSE(timeout(0, result.wait()).await());
+      runtime.shutdown();
+      EXPECT_FALSE(timeout(0, result.wait()).await());
+      cleanup.finish();
+      EXPECT_THROW(result.wait().await(), TaskCancelled);
+    }
   }
 }
 
@@ -480,6 +572,79 @@ TEST_F(RuntimeTest, WakesAndAbortDuringPollRespectItsResult) {
     handle.abort();
     runtime.shutdown();
     probe.check(outcome == Repoll ? 2 : 1);
+  }
+}
+
+TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
+  for (bool shared : {false, true}) {
+    for (bool abort : {false, true}) {
+      Probe probe;
+      auto  capture = Arc<int>::make(2);
+      {
+        Runtime runtime(1);
+        auto    body = [&probe, capture] { return probe.promise(*capture); };
+        auto    job =
+          shared ? runtime.spawn(std::move(body)) : runtime.executor().spawn(std::move(body));
+        ASSERT_TRUE(probe.started.wait());
+        if (abort) {
+          job.abort();
+          EXPECT_THROW(timeout(kTimeoutMs, job.join()).await(), TaskCancelled);
+        } else {
+          probe.wake_repeatedly();
+          EXPECT_EQ(timeout(kTimeoutMs, job.join()).await().unwrap_or(-1), 42);
+        }
+        EXPECT_EQ(capture.strong_count(), 1u);
+      }
+      std::thread late([&] {
+        probe.wake_repeatedly();
+        probe.waker = none;
+      });
+      late.join();
+      probe.check(abort ? 1 : 2);
+    }
+  }
+}
+
+TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
+  struct alignas(64) Aligned {
+    explicit Aligned(int value) : value(value) {}
+    Aligned(Aligned &&other) noexcept : value(other.value) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(&other) % alignof(Aligned), 0u);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % alignof(Aligned), 0u);
+    }
+    int value;
+  };
+  struct Pair {
+    int64_t first, second;
+  };
+
+  Vec<Promise<int>>     small;
+  Vec<Promise<Pair>>    larger;
+  Vec<Promise<Aligned>> aligned;
+  {
+    Runtime runtime(1);
+    runtime.block_on([&] {
+      // The first wave drops its last weak references on the worker.
+      // A FIFO barrier makes that storage available for the second wave.
+      for (int i = 0; i < 96; ++i)
+        runtime.spawn([] { return 1; }).detach();
+      return runtime.spawn([] {}).join();
+    });
+    runtime.block_on([&] {
+      for (int i = 0; i < 32; ++i) {
+        small.push(runtime.spawn([i] { return i; }).join());
+        larger.push(runtime.spawn([i] { return Pair{i, i + 1}; }).join());
+        aligned.push(runtime.spawn([i] { return Aligned(i); }).join());
+      }
+      return runtime.spawn([] {}).join();
+    });
+  }
+  for (int i = 0; i < 32; ++i) {
+    EXPECT_EQ(small[i].await(), i);
+    auto pair = larger[i].await();
+    EXPECT_EQ(pair.first, i);
+    EXPECT_EQ(pair.second, i + 1);
+    EXPECT_EQ(aligned[i].await().value, i);
   }
 }
 

@@ -5,6 +5,8 @@
  */
 
 #include <cstddef>
+#include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
@@ -28,13 +30,7 @@ TEST(TaskBudgetTest, RuntimeSharesCreditAcrossImmediatePollsAndResetsItOnYield) 
   struct Repeating : _::PromiseNode<unsigned> {
     Option<unsigned> poll(const PromiseContext &cx) override {
       switch (stage) {
-      case Start:
-        // The first dispatch can be a single blocking step on an idle worker.
-        stage = Repeat;
-        cx.reschedule();
-        break;
       case Repeat:
-        if (!polls) initial = cx.remaining_budget();
         EXPECT_EQ(cx.remaining_budget(), initial - polls);
         EXPECT_TRUE(cx.consume_budget());
         if (++polls == 8) stage = Exhaust;
@@ -59,17 +55,28 @@ TEST(TaskBudgetTest, RuntimeSharesCreditAcrossImmediatePollsAndResetsItOnYield) 
       return none;
     }
     enum {
-      Start,
       Repeat,
       Exhaust,
       Yield,
       Done
-    } stage          = Start;
-    unsigned initial = 0, polls = 0;
+    } stage                = Repeat;
+    const unsigned initial = PromiseContext().remaining_budget();
+    unsigned       polls   = 0;
   };
 
-  Runtime runtime(1);
-  auto    job = runtime.spawn([] { return _::make_pending<unsigned, Repeating>(nullptr); });
+  EventLoop loop;
+  WaitScope wait(loop);
+  auto      runtime = _::RuntimeRef::make();
+  _::LoopState::get(loop.handle())->attach(runtime);
+  auto job = _::submit_shared(runtime, _::make_pending<unsigned, Repeating>(nullptr));
+
+  // Give the shared scheduler room for all eight immediate polls and the
+  // subsequent yields, independent of the event loop's adaptive batch size.
+  auto *hook = xEventLoopGetScheduler(loop.handle());
+  hook->run(hook->context, 16);
+  runtime->request_stop();
+
+  ASSERT_TRUE(job.is_finished());
   EXPECT_EQ(job.join().await(), PromiseContext().remaining_budget());
 }
 
@@ -99,14 +106,17 @@ template <size_t... I> Promise<int> large_race(ScanState *states, _::IndexSequen
   return race(_::make_pending<int, Sleeper>(nullptr, states[I])...);
 }
 
+PromiseWaker counting_waker(int &wakes) {
+  return PromiseWaker::create_with_wake_cb([](void *arg) { ++*static_cast<int *>(arg); }, &wakes);
+}
+
 TEST(TaskBudgetTest, SlicedScanRevisitsAnEarlyWakeAndSleepsAfterAnIdleSweep) {
   EventLoop loop;
   WaitScope wait(loop);
   ScanState states[129];
   auto      work  = _::_extract_node(large_race(states, _::MakeIndexSequence<129>::Type{}));
   int       wakes = 0;
-  auto      waker =
-    PromiseWaker::create_with_wake_cb([](void *arg) { ++*static_cast<int *>(arg); }, &wakes);
+  auto      waker = counting_waker(wakes);
   ASSERT_FALSE(work->poll(PromiseContext(waker)));
   EXPECT_EQ(states[127].polls, 1);
   EXPECT_EQ(states[128].polls, 0);
@@ -146,7 +156,76 @@ TEST(TaskBudgetTest, PendingAndGrantedLockOperationsChargeOnlyOnDelivery) {
   EXPECT_EQ(next.remaining_budget(), initial - 1);
 }
 
+TEST(TaskBudgetTest, MovedCheckpointsSupportThenAndBlockingAwait) {
+  static_assert(sizeof(Promise<void>) == sizeof(void *), "inline checkpoints must fit in one word");
+  static_assert(std::is_same<decltype(task::consume_budget()), Promise<void>>::value,
+                "consume_budget() must return Promise<void>");
+  static_assert(std::is_same<decltype(task::yield_now()), Promise<void>>::value,
+                "yield_now() must return Promise<void>");
+
+  EventLoop     loop;
+  WaitScope     wait(loop);
+  auto          budget = task::consume_budget();
+  Promise<void> checkpoint(std::move(budget));
+  EXPECT_FALSE(budget);
+  ASSERT_TRUE(checkpoint);
+  auto chain = _::_extract_node(checkpoint.then([] { return 42; }));
+  EXPECT_FALSE(checkpoint);
+  PromiseContext cx;
+  const auto     initial = cx.remaining_budget();
+  auto           result  = chain->poll(cx);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result.unwrap(), 42);
+  EXPECT_EQ(cx.remaining_budget(), initial - 1);
+
+  auto pause = task::yield_now();
+  checkpoint = std::move(pause);
+  EXPECT_FALSE(pause);
+  ASSERT_TRUE(checkpoint);
+  auto job = task::spawn([] {});
+  EXPECT_FALSE(job.is_finished());
+  checkpoint.await();
+  EXPECT_TRUE(job.is_finished());
+  EXPECT_FALSE(checkpoint);
+}
+
 #if XPP_HAS_COROUTINES
+TEST(TaskBudgetTest, ExhaustedCheckpointAndManualYieldChargeOnceOnEachResume) {
+  EventLoop loop;
+  WaitScope wait(loop);
+  int       wakes   = 0;
+  auto      waker   = counting_waker(wakes);
+  bool      charged = false;
+  auto      run     = [&]() -> Promise<void> {
+    co_await task::consume_budget();
+    charged = true;
+    co_await task::yield_now();
+    co_await task::consume_budget();
+  };
+  auto work = _::_extract_node(run());
+
+  PromiseContext exhausted(waker);
+  Exhaust{}.poll(exhausted);
+  ASSERT_FALSE(work->poll(exhausted));
+  EXPECT_FALSE(charged);
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 1);
+
+  PromiseContext resumed(waker);
+  const auto     initial = resumed.remaining_budget();
+  ASSERT_FALSE(work->poll(resumed));
+  EXPECT_TRUE(charged);
+  EXPECT_EQ(resumed.remaining_budget(), initial - 1);
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 2);
+
+  PromiseContext after_yield(waker);
+  EXPECT_TRUE(work->poll(after_yield));
+  EXPECT_EQ(after_yield.remaining_budget(), initial - 2);
+  loop.run(RunMode::NoWait);
+  EXPECT_EQ(wakes, 2);
+}
+
 TEST(TaskBudgetTest, CoroutineAndExplicitCheckpointsShareOneTurn) {
   EventLoop loop;
   WaitScope wait(loop);

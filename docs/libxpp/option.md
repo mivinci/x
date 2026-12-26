@@ -136,6 +136,31 @@ auto result = maybe.map([](int x) { return x * 2; })
                    .unwrap_or(0);
 ```
 
+### Binding a Some value
+
+`XPP_IF_SOME(name, expr)` evaluates `expr` once and acts like an `if`. Use `*name` or `name->member`
+in the `Some` branch. `None` takes the optional `else` branch.
+
+```cpp
+void update_peak(xpp::Option<int> &peak, int sample) {
+    XPP_IF_SOME(value, peak) {
+        if (sample > *value) *value = sample;
+    } else {
+        peak = xpp::some(sample);
+    }
+}
+```
+
+- For an lvalue `Option<T>`, the binding borrows the value and preserves `const`. Here, assigning
+  through `*value` updates `peak` in place.
+- For an rvalue `Option<T>`, the binding owns the value until the end of the `if` statement.
+  It moves the value (or copies it from a const rvalue). Pointers and references to it expire then.
+- `Option<T&>` always borrows the original object, even through a temporary or const wrapper.
+  Keep that object alive throughout the borrow.
+
+Use `XPP_IF_SOME` for local control flow, `map` to transform a value, `and_then` when the next step
+returns an `Option`, and `unwrap_or` when you only need a fallback.
+
 ### Short-circuit with and_then
 
 ```cpp

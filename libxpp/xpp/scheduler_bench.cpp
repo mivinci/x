@@ -246,14 +246,23 @@ double p99_us(Samples &samples) {
   return std::chrono::duration<double, std::micro>(*rank).count();
 }
 
-// Match xTimerStartManaged's whole-millisecond deadlines. A late callback
-// does not shift the deadline of the next tick.
+// Include timer granularity in the observed drift. A late callback does
+// not shift the deadline of the next tick.
 xpp::Timer sample_timer(Samples &drift) {
-  uint64_t deadline = xMonoMs() * 1000000;
+  uint64_t deadline = xMonoNs();
   return xpp::Timer(1, [&drift, deadline]() mutable {
     deadline += 1000000;
     drift.push(std::chrono::nanoseconds(xMonoNs() - deadline));
   });
+}
+
+uint64_t xorshift_rounds(uint64_t value, int rounds) {
+  for (int i = 0; i < rounds; ++i) {
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+  }
+  return value;
 }
 
 struct ComputeTask {
@@ -263,11 +272,7 @@ struct ComputeTask {
 
   Clock::duration operator()() {
     auto delay = Clock::now() - submitted;
-    for (int i = 0; i < rounds; ++i) {
-      value ^= value << 13;
-      value ^= value >> 7;
-      value ^= value << 17;
-    }
+    value      = xorshift_rounds(value, rounds);
     benchmark::DoNotOptimize(value);
     return delay;
   }
@@ -480,5 +485,71 @@ BENCHMARK(BM_RuntimeScaling)
   ->ArgsProduct({{1, 4}, {1, 4}, {2048, 8192, 32768, 131072}})
   ->Iterations(1)
   ->UseManualTime();
+
+#if XPP_HAS_COROUTINES
+// A producer shares the worker budget with its children. Keep a FIFO window
+// of joins, with no per-task clock reads in the throughput measurement.
+xpp::Promise<void> pool_producer(xpp::Runtime &pool, size_t producer, size_t count, size_t window,
+                                 int rounds, uint64_t *results) {
+  std::vector<xpp::Promise<uint64_t>> pending(window);
+  size_t                              head = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (i >= window) results[i - window] = co_await std::move(pending[head]);
+    const uint64_t seed = producer * 1000003ULL + i + 1;
+    pending[head] = pool.spawn([seed, rounds] { return xorshift_rounds(seed, rounds); }).join();
+    head          = (head + 1) % window;
+  }
+  for (size_t i = count - window; i < count; ++i) {
+    results[i] = co_await std::move(pending[head]);
+    head       = (head + 1) % window;
+  }
+}
+
+void BM_RuntimePool(benchmark::State &state) {
+  const size_t workers      = static_cast<size_t>(state.range(0));
+  const size_t producers    = static_cast<size_t>(state.range(1));
+  const int    rounds       = static_cast<int>(state.range(2));
+  const size_t total_tasks  = rounds == 0 ? 32768 : 67108864 / rounds;
+  const size_t per_producer = total_tasks / producers;
+  const size_t window       = 64 / producers;
+
+  xpp::Runtime runtime(workers);
+  runtime.spawn([] {}).join().await();
+  std::vector<uint64_t>        results(total_tasks);
+  xpp::Vec<xpp::Promise<void>> tasks(producers);
+  for (auto _ : state) {
+#if !defined(_WIN32)
+    const double cpu0 = process_cpu_seconds();
+#endif
+    auto start = Clock::now();
+    for (size_t p = 0; p < producers; ++p) {
+      tasks.push(runtime
+                   .spawn([&, p] {
+                     return pool_producer(runtime, p, per_producer, window, rounds,
+                                          results.data() + p * per_producer);
+                   })
+                   .join());
+    }
+    for (auto &task : tasks)
+      task.await();
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+#if !defined(_WIN32)
+    state.counters["cpu_cores"] = (process_cpu_seconds() - cpu0) / wall;
+#endif
+    state.SetIterationTime(wall);
+    tasks.clear();
+    uint64_t checksum = 14695981039346656037ULL;
+    for (uint64_t value : results)
+      checksum = (checksum ^ value) * 1099511628211ULL;
+    benchmark::DoNotOptimize(checksum);
+  }
+  state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(total_tasks));
+}
+// Args: workers, producers, rounds. Producers share the pool with their jobs.
+BENCHMARK(BM_RuntimePool)
+  ->ArgsProduct({{1, 4}, {1, 4}, {0, 512, 2048, 8192}})
+  ->Iterations(1)
+  ->UseManualTime();
+#endif
 
 } // namespace

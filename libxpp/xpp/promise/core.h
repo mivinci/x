@@ -20,6 +20,7 @@
 #define XPP_PROMISE_CORE_H
 
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <xpp/compiler.h>
@@ -43,6 +44,11 @@ class Span;
 template <class T> class Operation;
 
 /* ── Forward declarations ────────────────────────────────────────── */
+
+namespace task {
+Promise<void> consume_budget();
+Promise<void> yield_now();
+} // namespace task
 
 namespace _ {
 template <class T, class Adapter> class AdapterPromiseNode;
@@ -96,7 +102,7 @@ template <class T> class Promise {
 public:
   using ValueType = typename FixVoid<T>::Type;
 
-  Promise() : m_node(nullptr) {}
+  Promise() = default;
   explicit Promise(_::OwnPromiseNode<T> node) : m_node(std::move(node)) {}
   Promise(Promise &&o) noexcept : m_node(std::move(o.m_node)) {}
   Promise &operator=(Promise &&o) noexcept {
@@ -155,7 +161,7 @@ public:
 
   /// True if the promise holds a node (not empty).
   explicit operator bool() const {
-    return m_node != nullptr;
+    return static_cast<bool>(m_node);
   }
 
   /**
@@ -187,7 +193,7 @@ public:
   ValueType await() {
     if (!m_node) throw std::logic_error("await() on empty promise");
     _::AwaitGuard  guard;
-    auto           node = std::move(m_node);
+    auto           node = _::_extract_node(std::move(*this));
     PromiseContext cx;
     cx.m_blocking = true;
     while (true) {
@@ -198,7 +204,7 @@ public:
       if (cx.m_undriven) {
         // The chain is still pending. Retain its progress for a retry on
         // the owner, including any already completed children of all().
-        if (!m_node) m_node = std::move(node);
+        if (!m_node) *this = Promise(std::move(node));
         throw BlockingAwaitError("await() needs the owning event loop. Enter its WaitScope first.");
       }
       cx.park_waiter();
@@ -206,10 +212,17 @@ public:
   }
 
 private:
+  template <class U = T, class = typename std::enable_if<std::is_void<U>::value>::type>
+  explicit Promise(_::Checkpoint kind) : m_node(kind) {}
+
   template <class Op, class Func> _::ResultPromise<Op> result_continuation(Func &&func);
 
-  _::OwnPromiseNode<T> m_node;
+  typename std::conditional<std::is_void<T>::value, _::VoidPromiseStorage,
+                            _::OwnPromiseNode<T>>::type m_node;
 
+  friend Promise<void> task::consume_budget();
+  friend Promise<void> task::yield_now();
+  template <class U> friend class PromiseAwaiter;
   template <class U> friend _::OwnPromiseNode<U> _::_extract_node(Promise<U> &&, const char *);
 };
 
@@ -266,7 +279,7 @@ namespace _ {
 
 template <class U> _::OwnPromiseNode<U> _extract_node(Promise<U> &&p, const char *error) {
   if (!p) throw std::logic_error(error);
-  return std::move(p.m_node);
+  return OwnPromiseNode<U>(p.m_node.release());
 }
 
 template <class T, class Node, class... Args>
@@ -341,12 +354,9 @@ inline Promise<void> after(uint64_t ms) {
 /** Wrap a synchronous function as a lazy promise (runs on first poll). */
 template <class Func>
 auto lazy(Func &&fn) -> Promise<typename _::ReducePromise<_::StoredResult<Func>>::Type> {
-  using Out    = _::StoredResult<Func>;
-  using Result = typename _::ReducePromise<Out>::Type;
-  using Lazy   = _::LazyPromiseNode<Out, typename std::decay<Func>::type>;
-  using Node   = typename _::ReducePromise<Out>::template Node<Lazy>;
-  return Promise<Result>(
-    _::OwnPromiseNode<Result>(_::promise::allocate<Node>(nullptr, std::forward<Func>(fn))));
+  using Result = typename _::ReducePromise<_::StoredResult<Func>>::Type;
+  return Promise<Result>(_::OwnPromiseNode<Result>(
+    _::promise::allocate<_::LazyNode<Func>>(nullptr, std::forward<Func>(fn))));
 }
 
 /** Run synchronous work on the thread pool. Chain async steps on the returned

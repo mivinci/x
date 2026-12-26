@@ -6,18 +6,17 @@
  * task.c - N:M concurrent task model implementation
  *
  * Thread pool with lazy thread creation: threads are spawned on-demand
- * when tasks are submitted and no idle thread is available, up to the
+ * when the outstanding work exceeds the worker count, up to the
  * configured max. Beyond that, tasks are queued.
  */
 
 #include "task.h"
 
-#include "task_private.h"
-
+#include <limits.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include <x/base/atomic.h>
+#include <x/base/list.h>
 #include <x/base/mpsc.h>
 #include <x/base/note.h>
 #include <x/base/slab.h>
@@ -36,16 +35,19 @@ struct xTask_ {
   /* Back-pointer to owning group */
   struct xTaskGroup_ *group;
 
-  /* Intrusive queue linkage (task queue) */
-  struct xTask_ *next;
+  /* Exactly one of dequeue, cancel or stop removes this link under qlock. */
+  xList         link;
+  xTaskStopFunc on_stop;
 
   /* Lock-free done-list linkage (xMpsc) */
   xMpsc done_link;
 
-  /* Task lifecycle state — used for cancel and drain.
-   * Type is long for xAtomic* portability (MSVC Interlocked* operates on long). */
-  long state;
-  bool detached; /* internal offloads have no xTaskWait caller */
+  enum {
+    TASK_QUEUED,
+    TASK_CLAIMED,
+    TASK_CANCELLED
+  } state;
+  bool detached;
 };
 
 struct xTaskGroup_ {
@@ -54,12 +56,11 @@ struct xTaskGroup_ {
   size_t   nthreads;
 
   /* Task queue (protected by qlock) */
-  xMutex         qlock;
-  xCond          qcond;
-  struct xTask_ *qhead;
-  struct xTask_ *qtail;
-  size_t         qsize;
-  size_t         qcap;
+  xMutex qlock;
+  xCond  qcond;
+  xList  queue;
+  size_t qsize;
+  size_t qcap;
 
   /* Completed tasks — lock-free MPSC queue.
    * Workers push via xMpscPush (multi-producer), drain happens on a
@@ -67,9 +68,7 @@ struct xTaskGroup_ {
   xMpsc *done_head;
   xMpsc *done_tail;
 
-  /* Idle worker count: workers that have popped a task and finished
-   * their work, waiting for more. When a new task arrives and
-   * idle > 0, we signal qcond to wake one instead of spawning. */
+  /* Workers waiting on qcond, including workers just signalled. */
   size_t idle;
 
   long pending; /* submitted minus finished or cancelled */
@@ -80,10 +79,12 @@ struct xTaskGroup_ {
    * GroupWait caller, leaving it blocked forever. */
   xCond wcond;
 
-  bool shutdown;
+  bool   shutdown;
+  bool   stopping_jobs;
+  bool   destroy_on_exit;
+  size_t live_workers;
 
-  /* Task slab pool — replaces per-thread freelist.  Lock-free multi-threaded
-   * slab so submit thread and wait thread can differ without pessimising. */
+  /* Submission, worker completion and group waits may use different threads. */
   xSlabMt *task_pool;
 };
 
@@ -95,28 +96,15 @@ static inline struct xTask_ *tsk(xTask t) {
   return (struct xTask_ *)t;
 }
 
-/* Task states for the CAS-based cancel protocol.
- * Transitions:
- *   QUEUED   → RUNNING    (worker picks up)
- *   QUEUED   → CANCELLED  (xTaskCancel succeeds)
- *   RUNNING  → DONE       (worker finishes fn)
- *   CANCELLED stays CANCELLED
- */
-enum {
-  TASK_QUEUED    = 0,
-  TASK_RUNNING   = 1,
-  TASK_DONE      = 2,
-  TASK_CANCELLED = 3,
-};
-
 /* ───────────────── Task allocator (xSlabMt) ────────────── */
 
-static inline struct xTask_ *task_alloc(struct xTaskGroup_ *g) {
-  return (struct xTask_ *)xSlabMtAlloc(g->task_pool);
-}
-
-static inline void task_free(struct xTaskGroup_ *g, struct xTask_ *t) {
-  xSlabMtFree(g->task_pool, t);
+static void task_retire(struct xTaskGroup_ *g, struct xTask_ *t) {
+  if (t->detached) {
+    xSlabMtFree(g->task_pool, t);
+  } else {
+    xNoteSignal(&t->note);
+    xMpscPush(&g->done_head, &g->done_tail, &t->done_link);
+  }
 }
 
 static void task_finished(struct xTaskGroup_ *g) {
@@ -130,64 +118,55 @@ static void task_finished(struct xTaskGroup_ *g) {
 /* ───────────────────── Worker ───────────────────── */
 
 #ifdef _MSC_VER
-static __declspec(thread) bool tl_task_worker;
+static __declspec(thread) struct xTaskGroup_ *tl_task_group;
 #else
-static __thread bool tl_task_worker;
+static __thread struct xTaskGroup_ *tl_task_group;
 #endif
 
 bool xTaskIsWorker(void) {
-  return tl_task_worker;
+  return tl_task_group != NULL;
+}
+
+static void group_free(struct xTaskGroup_ *g);
+
+/* A callback can release the group's last owner. The final worker or
+ * stop callback batch then inherits cleanup. Called with qlock held. */
+static void group_leave(struct xTaskGroup_ *g) {
+  bool last = g->destroy_on_exit && !g->live_workers && !g->stopping_jobs;
+  xMutexUnlock(&g->qlock);
+  if (last) group_free(g);
 }
 
 static void *worker_loop(void *arg) {
   struct xTaskGroup_ *g = grp(arg);
-  tl_task_worker        = true;
+  tl_task_group         = g;
 
   for (;;) {
     xMutexLock(&g->qlock);
 
     /* Mark this thread as idle — waiting for work */
     g->idle++;
-    while (!g->qhead && !g->shutdown) {
+    while (xListEmpty(&g->queue) && !g->shutdown) {
       xCondWait(&g->qcond, &g->qlock);
     }
     g->idle--;
 
-    if (g->shutdown && !g->qhead) {
-      xMutexUnlock(&g->qlock);
-      tl_task_worker = false;
+    if (xListEmpty(&g->queue)) {
+      --g->live_workers;
+      tl_task_group = NULL;
+      group_leave(g);
       return NULL;
     }
 
-    /* Dequeue one task */
-    struct xTask_ *task = g->qhead;
-    g->qhead            = task->next;
-    if (!g->qhead) g->qtail = NULL;
-    g->qsize--;
-
+    struct xTask_ *task = xContainerOf(g->queue.next, struct xTask_, link);
+    xListDel(&task->link);
+    --g->qsize;
+    task->state = TASK_CLAIMED;
     xMutexUnlock(&g->qlock);
 
-    /* Try to transition QUEUED → RUNNING.  If the task was cancelled
-     * between enqueue and here, the CAS fails and we skip execution. */
-    long expected = TASK_QUEUED;
-    bool executed = xAtomicCasStrong(&task->state, &expected, TASK_RUNNING, xAtomicAcqRel);
-    if (executed) task->result = task->fn(task->arg);
-
-    if (task->detached) {
-      /* CAS failure is relaxed. Acquire the canceller's last access
-       * before making this slot available to another submission. */
-      if (!executed) (void)xAtomicLoad(&task->state, xAtomicAcquire);
-      task_free(g, task);
-    } else {
-      if (executed) {
-        xAtomicStore(&task->state, TASK_DONE, xAtomicRelease);
-        xNoteSignal(&task->note);
-      }
-      /* A cancelled task was already signalled by xTaskCancel. Publishing
-       * the done link must be the worker's last access to the slot. */
-      xMpscPush(&g->done_head, &g->done_tail, &task->done_link);
-    }
-    if (executed) task_finished(g);
+    task->result = task->fn(task->arg);
+    task_retire(g, task);
+    task_finished(g);
   }
 }
 
@@ -199,7 +178,7 @@ static void drain_done(struct xTaskGroup_ *g) {
   xMpsc *node;
   while ((node = xMpscPop(&g->done_head, &g->done_tail)) != NULL) {
     struct xTask_ *t = xContainerOf(node, struct xTask_, done_link);
-    task_free(g, t);
+    xSlabMtFree(g->task_pool, t);
   }
 }
 
@@ -220,6 +199,7 @@ static bool spawn_one_worker(struct xTaskGroup_ *g) {
   }
 
   g->nthreads++;
+  g->live_workers++;
   return true;
 }
 
@@ -231,12 +211,11 @@ xTaskGroup xTaskGroupCreate(const xTaskGroupConf *conf) {
   g = (struct xTaskGroup_ *)calloc(1, sizeof(struct xTaskGroup_));
   if (!g) return NULL;
 
-  /* max_threads: 0 means unlimited (no cap) — use a large default cap */
+  /* A zero thread limit means unlimited. */
   g->max_threads = (conf && conf->nthreads) ? conf->nthreads : (size_t)-1;
-  g->nthreads    = 0;
-  g->workers     = NULL;
-  g->qcap        = (conf && conf->queue_cap) ? conf->queue_cap : 0;
+  g->qcap        = conf ? conf->queue_cap : 0;
 
+  xListInit(&g->queue);
   xMutexInit(&g->qlock);
   xCondInit(&g->qcond);
   xCondInit(&g->wcond);
@@ -250,38 +229,51 @@ xTaskGroup xTaskGroupCreate(const xTaskGroupConf *conf) {
     return NULL;
   }
 
-  xAtomicStore(&g->pending, 0, xAtomicSeqCst);
-  g->idle     = 0;
-  g->shutdown = false;
-
   return g;
 }
 
-void xTaskGroupDestroy(xTaskGroup g_) {
+void xTaskGroupStop(xTaskGroup g_) {
   struct xTaskGroup_ *g = grp(g_);
-  size_t              i;
-
   if (!g) return;
 
+  xList stopped;
+  xListInit(&stopped);
   xMutexLock(&g->qlock);
+  if (g->shutdown) {
+    xMutexUnlock(&g->qlock);
+    return;
+  }
   g->shutdown = true;
-  xCondBroadcast(&g->qcond); /* wake all idle workers */
+  xList *link, *next;
+  xListForEachSafe(link, next, &g->queue) {
+    struct xTask_ *task = xContainerOf(link, struct xTask_, link);
+    if (!task->on_stop) continue;
+    task->state = TASK_CANCELLED;
+    xListDel(link);
+    --g->qsize;
+    xListAddTail(&stopped, link);
+  }
+  g->stopping_jobs = !xListEmpty(&stopped);
+  xCondBroadcast(&g->qcond);
   xMutexUnlock(&g->qlock);
+  if (xListEmpty(&stopped)) return;
 
-  for (i = 0; i < g->nthreads; i++) {
-    xThreadJoin(g->workers[i]);
+  /* Callbacks may release other jobs or submit again. Keep them out of
+   * qlock and count them as pending until they release their arguments. */
+  while (!xListEmpty(&stopped)) {
+    struct xTask_ *task = xContainerOf(stopped.next, struct xTask_, link);
+    xListDel(&task->link);
+    task->on_stop(task->arg);
+    xSlabMtFree(g->task_pool, task);
+    task_finished(g);
   }
+  xMutexLock(&g->qlock);
+  g->stopping_jobs = false;
+  group_leave(g);
+}
 
-  /* Drain and free any remaining queued tasks */
-  while (g->qhead) {
-    struct xTask_ *t = g->qhead;
-    g->qhead         = t->next;
-    xSlabMtFree(g->task_pool, t);
-  }
-
-  /* Free completed tasks (both waited and not-waited) */
+static void group_free(struct xTaskGroup_ *g) {
   drain_done(g);
-
   free(g->workers);
   xMutexDestroy(&g->qlock);
   xCondDestroy(&g->qcond);
@@ -290,91 +282,90 @@ void xTaskGroupDestroy(xTaskGroup g_) {
   free(g);
 }
 
-static xTask task_submit(xTaskGroup g_, xTaskFunc fn, void *arg, bool detached) {
+void xTaskGroupDestroy(xTaskGroup g_) {
   struct xTaskGroup_ *g = grp(g_);
-  struct xTask_      *task;
+  if (!g) return;
+  xTaskGroupStop(g);
 
-  if (!g_ || !fn) return NULL;
+  /* Joining inside a callback can wait on that callback, even via a peer. */
+  xMutexLock(&g->qlock);
+  if (tl_task_group == g || g->stopping_jobs) {
+    for (size_t i = 0; i < g->nthreads; ++i)
+      xThreadDetach(g->workers[i]);
+    g->destroy_on_exit = true;
+    xMutexUnlock(&g->qlock);
+    return;
+  }
+  xMutexUnlock(&g->qlock);
 
-  task = task_alloc(g);
-  if (!task) return NULL;
+  for (size_t i = 0; i < g->nthreads; ++i)
+    xThreadJoin(g->workers[i]);
+  group_free(g);
+}
 
+/* qlock protects admission and worker reservations. A signalled worker
+ * stays in idle until it reacquires qlock, so consecutive submissions
+ * must use outstanding demand, not idle, to decide whether to spawn. */
+static xErrno task_admit(struct xTaskGroup_ *g) {
+  if (g->shutdown) return xErrno_InvalidState;
+  size_t pending = (size_t)xAtomicLoad(&g->pending, xAtomicAcquire);
+  if (pending == LONG_MAX) return xErrno_Busy;
+  if (g->qcap) {
+    /* With a finite worker limit reserve one job per worker even while
+     * the workers are starting up. An uncapped group limits its FIFO. */
+    size_t waiting = g->qsize;
+    if (g->max_threads != (size_t)-1)
+      waiting = pending > g->max_threads ? pending - g->max_threads : 0;
+    if (waiting >= g->qcap) return xErrno_Busy;
+  }
+  if (pending >= g->nthreads && g->nthreads < g->max_threads && !spawn_one_worker(g)) {
+    if (!g->nthreads || (g->qcap && pending - g->nthreads >= g->qcap)) return xErrno_SysError;
+  }
+  return xErrno_Ok;
+}
+
+static xErrno task_submit(xTaskGroup g_, xTaskFunc fn, xTaskStopFunc on_stop, void *arg,
+                          bool detached, xTask *out) {
+  struct xTaskGroup_ *g = grp(g_);
+  if (out) *out = NULL;
+  if (!g || !fn) return xErrno_InvalidArg;
+
+  struct xTask_ *task = xSlabMtAlloc(g->task_pool);
+  if (!task) return xErrno_NoMemory;
   task->fn       = fn;
   task->arg      = arg;
+  task->on_stop  = on_stop;
   task->note     = (xNote)X_NOTE_INIT;
   task->result   = NULL;
   task->group    = g;
   task->detached = detached;
-  task->next     = NULL;
-  xAtomicStore(&task->state, TASK_QUEUED, xAtomicRelaxed);
+  task->state    = TASK_QUEUED;
 
   xMutexLock(&g->qlock);
-
-  /* Check queue capacity */
-  if (g->shutdown || (g->qcap > 0 && g->qsize >= g->qcap)) {
+  xErrno err = task_admit(g);
+  if (err != xErrno_Ok) {
     xMutexUnlock(&g->qlock);
     xSlabMtFree(g->task_pool, task);
-    return NULL;
+    return err;
   }
-
-  /* Enqueue the task first */
-  if (g->qtail) {
-    g->qtail->next = task;
-  } else {
-    g->qhead = task;
-  }
-  g->qtail = task;
-  g->qsize++;
-
+  xListAddTail(&g->queue, &task->link);
+  ++g->qsize;
   xAtomicFetchAdd(&g->pending, 1, xAtomicRelaxed);
-
-  /* Try to dispatch to an idle worker first */
-  if (g->idle > 0) {
-    xCondSignal(&g->qcond);
-    xMutexUnlock(&g->qlock);
-    return task;
-  }
-
-  /* No idle worker — try to spawn a new one if under the cap */
-  if (spawn_one_worker(g)) {
-    xCondSignal(&g->qcond);
-  } else if (g->nthreads == 0) {
-    /* No worker exists and the first one could not be started. Leaving
-     * the task queued would hand out a handle that can never complete
-     * (and xWorkSubmit would borrow a slot that xTaskGroupDestroy later
-     * frees while xWork still references it). Roll the submission back. */
-    struct xTask_ *prev = NULL;
-    if (g->qhead == task) {
-      g->qhead = NULL;
-      g->qtail = NULL;
-    } else {
-      prev = g->qhead;
-      while (prev && prev->next != task)
-        prev = prev->next;
-      if (prev) {
-        prev->next = NULL;
-        g->qtail   = prev;
-      }
-    }
-    g->qsize--;
-    xAtomicFetchSub(&g->pending, 1, xAtomicRelaxed);
-    xMutexUnlock(&g->qlock);
-    task_free(g, task);
-    return NULL;
-  }
-  /* If at cap with existing workers, leave the task in the queue;
-   * they will pick it up. */
-
+  if (out) *out = task;
+  if (g->idle) xCondSignal(&g->qcond);
   xMutexUnlock(&g->qlock);
-  return task;
+  return xErrno_Ok;
 }
 
 xTask xTaskSubmit(xTaskGroup g, xTaskFunc fn, void *arg) {
-  return task_submit(g, fn, arg, false);
+  xTask task;
+  task_submit(g, fn, NULL, arg, false, &task);
+  return task;
 }
 
-xTask task_submit_detached(xTaskGroup g, xTaskFunc fn, void *arg) {
-  return task_submit(g, fn, arg, true);
+xErrno xTaskSubmitDetached(xTaskGroup g, xTaskFunc fn, xTaskStopFunc on_stop, void *arg,
+                           xTask *out) {
+  return task_submit(g, fn, on_stop, arg, true, out);
 }
 
 xErrno xTaskWait(xTask t_, void **result) {
@@ -385,40 +376,28 @@ xErrno xTaskWait(xTask t_, void **result) {
   /* The fast path for an already signalled note is a single atomic load. */
   xNoteWait(&t->note);
 
-  long s = xAtomicLoad(&t->state, xAtomicAcquire);
-  if (s == TASK_CANCELLED) {
-    return xErrno_Cancelled;
-  }
-
+  if (t->state == TASK_CANCELLED) return xErrno_Cancelled;
   if (result) *result = t->result;
   return xErrno_Ok;
 }
 
 xErrno xTaskCancel(xTask t_) {
   struct xTask_ *t = tsk(t_);
-
   if (!t) return xErrno_InvalidArg;
 
-  /* Try to transition QUEUED → CANCELLED.
-   * If the CAS succeeds the task was still queued — the worker will
-   * see CANCELLED when it dequeues and skip fn().  The caller may
-   * safely release the arg.
-   *
-   * If the CAS fails the task is already RUNNING or DONE — we
-   * return xErrno_InProgress so the caller knows fn() is (or was) in
-   * flight and must xTaskWait() before releasing the arg. */
-  /* Detached slots may be recycled as soon as the worker observes
-   * CANCELLED. Read everything that path needs before the CAS. */
-  struct xTaskGroup_ *g        = t->group;
-  bool                detached = t->detached;
-  long                expected = TASK_QUEUED;
-  if (xAtomicCasStrong(&t->state, &expected, TASK_CANCELLED, xAtomicAcqRel)) {
-    if (!detached) xNoteSignal(&t->note);
-    task_finished(g);
-    return xErrno_Ok;
+  struct xTaskGroup_ *g = t->group;
+  xMutexLock(&g->qlock);
+  if (t->state != TASK_QUEUED) {
+    xMutexUnlock(&g->qlock);
+    return xErrno_InProgress;
   }
-
-  return xErrno_InProgress;
+  t->state = TASK_CANCELLED;
+  xListDel(&t->link);
+  --g->qsize;
+  task_retire(g, t);
+  if (xAtomicFetchSub(&g->pending, 1, xAtomicAcqRel) == 1) xCondBroadcast(&g->wcond);
+  xMutexUnlock(&g->qlock);
+  return xErrno_Ok;
 }
 
 xErrno xTaskGroupWait(xTaskGroup g_) {

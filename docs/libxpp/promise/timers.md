@@ -60,6 +60,80 @@ int main() {
 
 The second timer starts when the first continuation runs. To start two timers together, create both before waiting and pass them to `xpp::all`. For periodic callbacks, [`xpp::Timer`](../timer.md) accepts a move-only callable and invokes the stored object on each tick.
 
+## Test with a paused clock
+
+`xpp::test::Runtime` binds its loop to the creating thread until shutdown or destruction. Its clock starts at zero. Drive and destroy nested runtimes in stack order, innermost first. Other threads can read `rt.now_ns()` or `rt.now_ms()` and submit work through `rt.executor()`.
+
+`rt.run_until_idle()` drains ready work and due timers at the current time. `rt.advance(ms)` moves forward by the given duration, running continuations at each intermediate deadline. Here the first timer fires at 2 ms, so the next delay ends at 5 ms.
+
+```cpp
+#include <cassert>
+
+#include <xpp/promise.h>
+#include <xpp/test/runtime.h>
+
+int main() {
+    xpp::test::Runtime rt;
+    auto job = rt.spawn([&] {
+        return xpp::after(2)
+            .then([] { return xpp::after(3); })
+            .then([&] { return rt.now_ms(); });
+    });
+    rt.run_until_idle();
+    assert(rt.now_ns() == 0 && !job.is_finished());
+    rt.advance(8);
+    assert(job.is_finished());
+    auto finished_at = job.join().await();
+    assert(finished_at == 5 && rt.now_ms() == 8);
+
+    xpp::after(1).await();
+    rt.block_on([] { return xpp::after(2); });
+    assert(rt.now_ms() == 11);
+}
+```
+
+Blocking `.await()` and `rt.block_on()` automatically skip to the next timer when the loop is idle. I/O and external producers run in real time. With no timer pending, a wait can block until an I/O event or a wake arrives.
+
+The loop's timers, scope deadlines, service cleanup and `rt.shutdown(grace_ms)` use the same clock. A scoped `JoinSet` rejects a child on an executor with a different clock by throwing `std::logic_error`. Use independent roots when testing across different runtimes.
+
+Call `run_until_idle()` and `advance()` outside dispatch. Both accept a final `max_turns` argument (default `100000`) and throw `std::runtime_error` if the loop exhausts that budget.
+
+Use `rt.elapse(ms)` or `rt.elapse_ns(ns)` to simulate time spent inside a task or callback. Only the clock moves. Dispatch resumes on the next turn.
+
+The first [scope](structured.md#deadlines-and-grace-periods) reaches its deadline while the child is queued. Even with 50 ms of grace, the child factory never runs, so `pending.first` is still available. In the second scope the child takes the promise and suspends. With zero grace, expiry drops the promise.
+
+```cpp
+#include <cassert>
+#include <utility>
+
+#include <xpp/task.h>
+#include <xpp/test/runtime.h>
+
+int main() {
+    xpp::test::Runtime rt;
+    auto pending = xpp::async<void>();
+    auto child = [&] { return std::move(pending.first); };
+
+    auto queued = xpp::task::scope_for(2, [&](xpp::task::Scope group) {
+        group.spawn(child);
+        rt.elapse(2);
+    }, 50).await();
+    assert(!queued && pending.first);
+
+    auto job = rt.spawn([&] {
+        return xpp::task::scope_for(2, [&](xpp::task::Scope group) {
+            group.spawn(child);
+        });
+    });
+    rt.run_until_idle();
+    assert(!pending.first && pending.second.is_pending());
+    rt.advance(2);
+    assert(job.is_finished() && !pending.second.is_pending());
+    auto result = job.join().await();
+    assert(!result);
+}
+```
+
 ## Timer lifetime
 
 `TimerAdapter` gives each `xTimerStartManaged` registration its own resolver. The registration keeps that resolver alive until the owner dispatches the timer or cancels it.

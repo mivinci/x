@@ -11,6 +11,7 @@
 #ifndef XPP_OPTION_H
 #define XPP_OPTION_H
 
+#include <memory>
 #include <new> // IWYU pragma: keep  (placement new: `new (ptr) T(...)`)
 #include <type_traits>
 #include <utility>
@@ -369,7 +370,7 @@ public:
 
   constexpr Option() noexcept : m_ptr(nullptr) {}
   constexpr Option(None) noexcept : m_ptr(nullptr) {}
-  Option(T &ref) noexcept : m_ptr(&ref) {}
+  Option(T &ref) noexcept : m_ptr(std::addressof(ref)) {}
 
   /* Rebindable (unlike actual C++ references). */
   Option(const Option &) noexcept            = default;
@@ -445,6 +446,47 @@ private:
   T *m_ptr;
 };
 
+namespace _ {
+
+// For Option<T&>, even a const Option refers to the original T.
+template <class T> using IfPointer = typename std::add_pointer<T>::type;
+
+// Rvalues keep their payload in the condition variable for the whole branch.
+template <class T> struct IfValue {
+  Option<T> value;
+
+  explicit operator bool() const noexcept {
+    return value.is_some();
+  }
+  T &operator*() noexcept {
+    return value.unwrap_unchecked();
+  }
+  IfPointer<T> operator->() noexcept {
+    return std::addressof(**this);
+  }
+};
+
+template <class T> IfPointer<T> read_some(Option<T> &opt) noexcept {
+  return opt ? std::addressof(opt.unwrap_unchecked()) : nullptr;
+}
+
+template <class T> IfPointer<const T> read_some(const Option<T> &opt) noexcept {
+  return opt ? std::addressof(opt.unwrap_unchecked()) : nullptr;
+}
+
+template <class T> IfValue<T> read_some(Option<T> &&opt) {
+  return {std::move(opt)};
+}
+
+template <class T> IfValue<const T> read_some(const Option<T> &&opt) {
+  if (opt) return {opt.unwrap_unchecked()};
+  return {};
+}
+
+} // namespace _
 } // namespace xpp
+
+/** Bind *name to the Some value, borrowing lvalues and owning temporaries. */
+#define XPP_IF_SOME(name, ...) if (auto name = ::xpp::_::read_some((__VA_ARGS__)))
 
 #endif // XPP_OPTION_H

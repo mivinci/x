@@ -145,6 +145,8 @@
 
 #include <atomic>
 #include <cstddef>
+#include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -159,6 +161,8 @@ template <class T, class Allocator = GlobalAllocator> class Arc;
 template <class T, class Allocator = GlobalAllocator> class ArcWeak;
 
 namespace _ {
+
+struct ArcTail;
 
 /* ── ArcInner — control block + value, with EBO on empty Allocator ────── */
 /**
@@ -407,6 +411,7 @@ private:
   template <class, class> friend class Arc;
   template <class, class> friend class ArcWeak;
   friend class Option<Arc<T, Allocator>>;
+  friend struct _::ArcTail;
 
 public:
   /* ── factories ──────────────────────────────────────────────────── */
@@ -451,6 +456,29 @@ public:
     return Arc(Block::make(std::forward<AllocArg>(alloc), std::forward<Args>(args)...));
   }
 };
+
+namespace _ {
+
+// Attach raw storage to an ordinary Arc allocation. The caller manages
+// the lifetime of any objects placed there and holds a strong reference
+// through their destruction. GlobalAllocator uses unsized delete.
+struct ArcTail {
+  template <class T, class Tail, class... Args> static Arc<T> make(Tail *&tail, Args &&...args) {
+    using Inner = ArcInner<T, GlobalAllocator>;
+    static_assert(alignof(Inner) <= alignof(std::max_align_t), "Arc requires aligned allocation");
+    static_assert(std::is_trivial<Tail>::value, "tail must be raw storage");
+    const size_t padding = alignof(Tail) > alignof(Inner) ? alignof(Tail) - 1 : 0;
+    size_t       space   = sizeof(Tail) + padding;
+    Own<void>    block(::operator new(sizeof(Inner) + space));
+    auto        *inner = ::new (block.get()) Inner(GlobalAllocator{}, std::forward<Args>(args)...);
+    void        *ptr   = static_cast<char *>(block.release()) + sizeof(Inner);
+    if (padding) std::align(alignof(Tail), sizeof(Tail), ptr, space);
+    tail = ::new (ptr) Tail;
+    return Arc<T>(inner);
+  }
+};
+
+} // namespace _
 
 template <class T, class Allocator> void swap(Arc<T, Allocator> &a, Arc<T, Allocator> &b) noexcept {
   a.swap(b);

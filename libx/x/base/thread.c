@@ -89,6 +89,10 @@ void xThreadJoin(xThread t) {
   CloseHandle(t);
 }
 
+void xThreadDetach(xThread t) {
+  CloseHandle(t);
+}
+
 static BOOL CALLBACK _xonce_trampoline(PINIT_ONCE o, PVOID param, PVOID *ctx) {
   (void)o;
   (void)ctx;
@@ -168,6 +172,10 @@ int xThreadCreate(xThread *t, void *(*fn)(void *), void *arg) {
 
 void xThreadJoin(xThread t) {
   pthread_join(t, NULL);
+}
+
+void xThreadDetach(xThread t) {
+  pthread_detach(t);
 }
 
 void xOnceCall(xOnce *o, void (*fn)(void)) {

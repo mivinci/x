@@ -1,8 +1,157 @@
 /* event_timer_precision_test.cpp — Precision and load tests */
+#include "event_private.h"
 #include "event_timer_test_helpers.h"
 
+#include <climits>
 #include <cmath>
 #include <vector>
+
+TEST(BuiltinTimerPrecision, RelativeDelayNeverFiresEarly) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  auto *impl = static_cast<struct xEventLoop_ *>(loop);
+
+  for (auto start : {xTimerStart, xTimerStartManaged}) {
+    for (uint64_t delay_ms : {1u, 5u}) {
+      uint64_t fired_ns  = 0;
+      auto     record    = [](void *arg) { *static_cast<uint64_t *>(arg) = xMonoNs(); };
+      uint64_t before_ns = xMonoNs();
+      xTimer   timer     = start(record, &fired_ns, nullptr, delay_ms, 0);
+      uint64_t after_ns  = xMonoNs();
+      ASSERT_NE(timer, nullptr);
+      auto *slot = static_cast<struct xTimer_ *>(xHeapPeek(impl->timer_heap));
+      ASSERT_NE(slot, nullptr);
+      uint64_t deadline_ns = slot->deadline_ns;
+      EXPECT_GE(deadline_ns, before_ns + delay_ms * 1000000u);
+      EXPECT_LE(deadline_ns, after_ns + delay_ms * 1000000u);
+
+      // A blocking poll can hide early expiry by sleeping past the deadline.
+      do {
+        xEventLoopRun(loop, X_RUN_NOWAIT);
+      } while (!fired_ns && xMonoNs() - after_ns < 1000000000u);
+      if (!fired_ns) xTimerStop(timer);
+      EXPECT_GE(fired_ns, deadline_ns);
+    }
+  }
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(BuiltinTimerPrecision, ImmediateRepeatKeepsRegistrationPhase) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  auto *impl = static_cast<struct xEventLoop_ *>(loop);
+
+  for (auto start : {xTimerStart, xTimerStartManaged}) {
+    int      fires     = 0;
+    auto     count     = [](void *arg) { ++*static_cast<int *>(arg); };
+    uint64_t before_ns = xMonoNs();
+    xTimer   timer     = start(count, &fires, nullptr, 0, 5);
+    uint64_t after_ns  = xMonoNs();
+    ASSERT_NE(timer, nullptr);
+    EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+
+    auto *slot = static_cast<struct xTimer_ *>(xHeapPeek(impl->timer_heap));
+    ASSERT_NE(slot, nullptr);
+    uint64_t first_ns = slot->deadline_ns;
+    EXPECT_GE(first_ns, before_ns);
+    EXPECT_LE(first_ns, after_ns);
+
+    // Dispatch the immediate callback one nanosecond before the second deadline.
+    const uint64_t second_ns = first_ns + 5000000u;
+    EXPECT_EQ(loop_run_timers(impl, second_ns - 1), 1);
+    EXPECT_EQ(slot->deadline_ns, first_ns + 5000000u);
+    EXPECT_EQ(loop_run_timers(impl, second_ns - 1), 0);
+    EXPECT_EQ(fires, 1);
+    EXPECT_EQ(loop_run_timers(impl, second_ns), 1);
+    EXPECT_EQ(fires, 2);
+    EXPECT_EQ(slot->deadline_ns, first_ns + 10000000u);
+    EXPECT_EQ(xTimerStop(timer), xErrno_Ok);
+  }
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(BuiltinTimerPrecision, PollTimeoutRoundsOnlyRemainingNanoseconds) {
+  EXPECT_EQ(timer_timeout_ms(0, UINT64_MAX), 0);
+  EXPECT_EQ(timer_timeout_ms(42, 42), 0);
+  EXPECT_EQ(timer_timeout_ms(UINT64_MAX, UINT64_MAX - 1), 1);
+  EXPECT_EQ(timer_timeout_ms(1000042, 42), 1);
+  EXPECT_EQ(timer_timeout_ms(1000043, 42), 2);
+  constexpr uint64_t max_wait_ns = static_cast<uint64_t>(INT_MAX) * 1000000u;
+  EXPECT_EQ(timer_timeout_ms(max_wait_ns - 1000000u, 0), INT_MAX - 1);
+  EXPECT_EQ(timer_timeout_ms(max_wait_ns + 1, 0), INT_MAX);
+  EXPECT_EQ(timer_timeout_ms(UINT64_MAX, 0), INT_MAX);
+}
+
+TEST(BuiltinTimerPrecision, PollUsesTimeAfterReadinessChecks) {
+  auto loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  auto *impl  = static_cast<struct xEventLoop_ *>(loop);
+  bool  fired = false;
+  auto  fire  = [](void *arg) { *static_cast<bool *>(arg) = true; };
+  ASSERT_NE(xTimerStart(fire, &fired, nullptr, 2, 0), nullptr);
+
+  // Simulate a slow readiness check. Inspect the requested timeout directly
+  // so preemption on an overloaded runner cannot cause a false failure.
+  auto *hook  = xEventLoopGetScheduler(loop);
+  hook->ready = [](void *) {
+    sleep_ms(3);
+    return false;
+  };
+  const auto *original = impl->backend;
+  auto        backend  = *original;
+  backend.poll         = [](struct xEventLoop_ *, struct xPollEvent_ *, int, int timeout_ms) {
+    EXPECT_EQ(timeout_ms, 0);
+    return 0;
+  };
+  impl->backend = &backend;
+  xEventLoopRun(loop, X_RUN_ONCE);
+  impl->backend = original;
+  EXPECT_TRUE(fired);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+
+TEST(BuiltinTimerPrecision, HugeDelaysStayPending) {
+  xEventLoop loop = xEventLoopCreate();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  auto *impl = static_cast<struct xEventLoop_ *>(loop);
+
+  for (auto start : {xTimerStart, xTimerStartManaged}) {
+    int  fires = 0;
+    auto count = [](void *arg) { ++*static_cast<int *>(arg); };
+    // The first delay whose conversion to nanoseconds would wrap.
+    xTimer far = start(count, &fires, nullptr, UINT64_MAX / 1000000u + 1, 0);
+    ASSERT_NE(far, nullptr);
+    auto *slot = static_cast<struct xTimer_ *>(xHeapPeek(impl->timer_heap));
+    ASSERT_NE(slot, nullptr);
+    EXPECT_EQ(slot->deadline_ns, UINT64_MAX);
+    EXPECT_EQ(xEventLoopNextTimeout(loop), INT_MAX);
+
+    xTimer repeat = start(count, &fires, nullptr, 0, UINT64_MAX);
+    ASSERT_NE(repeat, nullptr);
+    EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+    xEventLoopRun(loop, X_RUN_NOWAIT);
+    EXPECT_EQ(fires, 1);
+    EXPECT_EQ(xTimerStop(far), xErrno_Ok);
+    slot = static_cast<struct xTimer_ *>(xHeapPeek(impl->timer_heap));
+    ASSERT_NE(slot, nullptr);
+    EXPECT_EQ(slot->repeat_ns, UINT64_MAX);
+    EXPECT_EQ(slot->deadline_ns, UINT64_MAX);
+    EXPECT_EQ(xEventLoopNextTimeout(loop), INT_MAX);
+    EXPECT_EQ(xTimerStop(repeat), xErrno_Ok);
+  }
+
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
 
 /* ───────────────────── Done queue flood ───────────────────── */
 

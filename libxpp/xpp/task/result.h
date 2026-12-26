@@ -116,7 +116,9 @@ public:
     // take the terminal error once, after the producer's cleanup barrier.
     if (owner->stopping()) return false;
     auto *current = TaskContext::current_task();
-    if (!owner->is_current_loop() || (current && current->migratable()))
+    auto *root    = TaskContext::local_root();
+    if (!owner->is_current_loop() || (current && current->migratable()) ||
+        (root && !root->wake->loop))
       throw std::logic_error("local task result requires a pinned consumer on its owning loop");
     return true;
   }

@@ -112,6 +112,9 @@ XCAPI(int) xThreadCreate(xThread *t, void *(*fn)(void *), void *arg);
 /** Wait for @p t to exit. */
 XCAPI(void) xThreadJoin(xThread t);
 
+/** Release the thread handle. The running thread will clean up on exit. */
+XCAPI(void) xThreadDetach(xThread t);
+
 /* ── One-time init ─────────────────────────────────────────────────── */
 
 /**

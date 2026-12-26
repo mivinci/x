@@ -108,6 +108,7 @@ flowchart TD
 - [Utilities](utils.md) — `try_next()`, sequential fall-through
 - [Custom Adapters](adapter.md) — `adapt`, `work`, Adapter contract, `TimerAdapter`, `WorkAdapter`
 - [Internals](internals.md) — `PromiseNode` hierarchy, waker system, `ResolveState`
+- [Scheduler benchmarks](benchmarks.md) — task throughput, checkpoint costs, I/O latency and timer delays under load
 
 ## API Reference
 

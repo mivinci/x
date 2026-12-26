@@ -15,6 +15,7 @@
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
+#include <xpp/test/runtime.h>
 
 namespace xpp {
 namespace {
@@ -47,13 +48,12 @@ TEST(ServiceTest, DetachedServiceCanBeStoppedBeforeItsFirstPoll) {
 }
 
 TEST(ServiceTest, BodyReturnsBeforeOrdinarySubtreeAndServiceCleanup) {
-  EventLoop loop;
-  WaitScope wait(loop);
-  auto      work     = async<void>();
-  auto      stop     = async<void>();
-  int       serving  = 0;
-  int       stopping = 0;
-  auto      parent   = task::spawn([&] {
+  test::Runtime runtime;
+  auto          work     = async<void>();
+  auto          stop     = async<void>();
+  int           serving  = 0;
+  int           stopping = 0;
+  auto          parent   = runtime.spawn([&] {
     return task::scope(
       [&](task::Scope group) {
         // Submit services on both sides of the ordinary subtree. Both must
@@ -79,15 +79,18 @@ TEST(ServiceTest, BodyReturnsBeforeOrdinarySubtreeAndServiceCleanup) {
       },
       60000);
   });
-  loop.run(RunMode::NoWait);
+  runtime.run_until_idle();
   ASSERT_EQ(serving, 2);
   EXPECT_EQ(stopping, 0);
   EXPECT_FALSE(parent.is_finished());
   work.second.resolve();
-  loop.run(RunMode::NoWait);
+  // Both cancellation callbacks can span more than one scheduler batch.
+  runtime.run_until_idle();
   ASSERT_EQ(stopping, 2);
   EXPECT_FALSE(parent.is_finished());
   stop.second.resolve();
+  runtime.run_until_idle();
+  ASSERT_TRUE(parent.is_finished());
   EXPECT_EQ(parent.join().await(), 11);
 }
 
@@ -209,10 +212,10 @@ TEST(ServiceTest, CleanupFailureSupersedesSuccessfulBody) {
 }
 
 TEST(ServiceTest, DeadlineStillAppliesWhileServicesStop) {
-  Runtime runtime;
-  auto    started = async<void>();
-  auto    pending = async<void>();
-  auto    result  = runtime.block_on([&] {
+  test::Runtime runtime;
+  auto          started = async<void>();
+  auto          pending = async<void>();
+  auto          result  = runtime.block_on([&] {
     return task::scope_for(
       25,
       [&](task::Scope group) {
@@ -228,6 +231,8 @@ TEST(ServiceTest, DeadlineStillAppliesWhileServicesStop) {
   });
   EXPECT_FALSE(result);
   EXPECT_FALSE(pending.second.is_pending());
+  // The service's grace started when the body returned at t=0.
+  EXPECT_EQ(runtime.now_ms(), 75u);
 }
 
 TEST(ServiceTest, ForcedStopWaitsForAsynchronousCleanup) {
@@ -259,14 +264,12 @@ TEST(ServiceTest, FailureToArmGraceAbortsServicesAndKeepsTheBodyResult) {
   EventLoop      loop;
   WaitScope      wait(loop);
   _::TaskOptions options;
-  // A lazy local root would create its tree with the default clock.
+  // A lazy local root would create its tree with the default timer registration.
   options.scope       = true;
-  options.clock.start = [](xTimerFunc, void *, xTimerFunc, uint64_t, uint64_t) -> xTimer {
-    return nullptr;
-  };
-  auto started = async<void>();
-  auto pending = async<void>();
-  auto scope   = task::scope(
+  options.start_timer = [](xTimerFunc, void *, xTimerFunc, uint64_t) -> xTimer { return nullptr; };
+  auto started        = async<void>();
+  auto pending        = async<void>();
+  auto scope          = task::scope(
     [&](task::Scope group) {
       group
         .spawn_local_service([&] {
