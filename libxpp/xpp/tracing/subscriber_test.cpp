@@ -450,41 +450,52 @@ TEST(SubscriberTest, ReentrantEventDoesNotPolluteCallsiteCache) {
 
 TEST(SubscriberTest, ConcurrentConfigSwitchesUseCoherentMasks) {
   constexpr size_t layers     = 65;
-  auto             state      = std::make_shared<ProbeState>(layers, allowed_mask(layers, {}));
+  constexpr size_t readers    = 4;
+  constexpr size_t iterations = 200;
+  const auto       disabled   = allowed_mask(layers, {});
+  const auto       enabled    = allowed_mask(layers, {0, 63, 64});
+  auto             state      = std::make_shared<ProbeState>(layers, disabled);
   Subscriber       subscriber = build_indexed(state, layers);
   const Metadata   info(Level::Info, "concurrent");
   const Event      event(info, "message", Fields(), 0);
 
   std::atomic<bool> start{false};
+  std::atomic<bool> published{false};
   ThreadJoiner      workers;
-  for (size_t thread = 0; thread < 4; ++thread) {
+  for (size_t thread = 0; thread < readers; ++thread) {
     workers.start([&] {
       xpp::tracing::_::CallsiteCache cache;
       while (!start.load(std::memory_order_acquire))
         std::this_thread::yield();
-      for (size_t iteration = 0; iteration < 200; ++iteration)
+      for (size_t iteration = 1; iteration < iterations; ++iteration)
         subscriber.event(event, Context(), cache);
+      // All racing events can legitimately hit a disabled mask. Reserve
+      // the last event to check that each cache observes the final version.
+      while (!published.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      EXPECT_TRUE(subscriber.enabled(info, cache));
+      subscriber.event(event, Context(), cache);
     });
   }
   start.store(true, std::memory_order_release);
 
-  for (size_t iteration = 0; iteration < 200; ++iteration) {
-    const std::vector<size_t> selected =
-      iteration % 2 ? std::vector<size_t>{0, 63, 64} : std::vector<size_t>{};
-    { state->set_allowed(layers, allowed_mask(layers, selected)); }
+  for (size_t iteration = 0; iteration < iterations; ++iteration) {
+    state->set_allowed(layers, iteration % 2 ? enabled : disabled);
     if (iteration % 3 == 0) subscriber.reload();
     if (iteration % 4 == 1) subscriber.set_level(iteration % 8 == 1 ? Level::Warn : Level::Info);
   }
+  state->set_allowed(layers, enabled);
+  subscriber.set_level(Level::Info);
+  published.store(true, std::memory_order_release);
   workers.join();
-  EXPECT_EQ(state->count(1) + state->count(62), 0u);
-  uint64_t callbacks = 0;
-  for (size_t index = 0; index < layers; ++index)
-    callbacks += state->count(index);
-  EXPECT_LE(callbacks, 2400u);
-  EXPECT_LE(state->count(0), 800u);
-  EXPECT_LE(state->count(63), 800u);
-  EXPECT_LE(state->count(64), 800u);
-  EXPECT_GT(callbacks, 0u);
+  for (size_t index = 0; index < layers; ++index) {
+    if (enabled[index]) {
+      EXPECT_GE(state->count(index), readers) << index;
+      EXPECT_LE(state->count(index), readers * iterations) << index;
+    } else {
+      EXPECT_EQ(state->count(index), 0u) << index;
+    }
+  }
 }
 
 struct OwnedCapture {
