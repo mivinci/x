@@ -127,7 +127,11 @@ At fixed rates, XPP background throughput changed by **−1.54%** and **+0.06%**
 
 ## Run the repository benchmark
 
-The probes behind the tables above live outside the repository. The repository's `scheduler_bench` is a separate Google Benchmark executable. With C++20 coroutines, `BM_RuntimePool` exercises the in-pool FIFO pattern with a total window of 64 outstanding joins. Its three arguments select workers, producers and compute rounds per task. `BM_RuntimeSubmit` submits batches of 256 tasks from outside the runtime. `BM_RuntimeChildren` runs eight producers on one loop with one child outstanding per producer.
+The probes behind the tables above live outside the repository. The Google Benchmark cases in `libxpp/xpp/bench/scheduler_bench.cpp` build into the `scheduler_bench` executable.
+
+The four immediate promise cases run without an event loop. Local cases bind the caller's loop before timing. Remote cases keep that loop bound and submit to a separate worker. `BM_RemoteExecutor` times the round trip. `BM_RemoteWake` and `BM_RemoteCoroutineWake` time only the interval from resolving the promise to entering the continuation on the worker.
+
+With C++20 coroutines, `BM_RuntimePool` exercises the in-pool FIFO pattern with a total window of 64 outstanding joins. Its three arguments select workers, producers and compute rounds per task. `BM_RuntimeSubmit` submits batches of 256 tasks from outside the runtime. `BM_RuntimeChildren` runs eight producers on one loop with one child outstanding per producer.
 
 With Google Benchmark installed, run these commands from the repository root.
 

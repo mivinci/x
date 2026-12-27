@@ -47,9 +47,8 @@ void sleep_ms(unsigned ms) {
 #endif
 }
 
+// These promises complete on the first poll. Run them without a bound loop.
 void BM_ReadyAwait(benchmark::State &state) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
   for (auto _ : state) {
     int result = xpp::resolve(42).await();
     benchmark::DoNotOptimize(result);
@@ -58,8 +57,6 @@ void BM_ReadyAwait(benchmark::State &state) {
 BENCHMARK(BM_ReadyAwait)->UseRealTime();
 
 void BM_LazyAwait(benchmark::State &state) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
   for (auto _ : state) {
     int result = xpp::lazy([] { return 42; }).await();
     benchmark::DoNotOptimize(result);
@@ -68,8 +65,6 @@ void BM_LazyAwait(benchmark::State &state) {
 BENCHMARK(BM_LazyAwait)->UseRealTime();
 
 void BM_ThenPromise(benchmark::State &state) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
   for (auto _ : state) {
     int result = xpp::resolve(41).then([](int value) { return xpp::resolve(value + 1); }).await();
     benchmark::DoNotOptimize(result);
@@ -84,8 +79,6 @@ xpp::Promise<int> compose_coroutine() {
 }
 
 void BM_CoroutinePromise(benchmark::State &state) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
   for (auto _ : state) {
     int result = compose_coroutine().await();
     benchmark::DoNotOptimize(result);
@@ -94,6 +87,8 @@ void BM_CoroutinePromise(benchmark::State &state) {
 BENCHMARK(BM_CoroutinePromise)->UseRealTime();
 #endif
 
+// Local cases bind the caller's loop once before timing. Calling Runtime::block_on()
+// per iteration would also measure submission and completion of a root task.
 void BM_LocalSpawn(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
@@ -186,6 +181,8 @@ void BM_LocalExecutor(benchmark::State &state) {
 }
 BENCHMARK(BM_LocalExecutor)->UseRealTime();
 
+// Remote cases submit to a separate worker. Keep a loop bound on the calling
+// thread so a pending join exercises the loop's wakeup path.
 void BM_RemoteExecutor(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);

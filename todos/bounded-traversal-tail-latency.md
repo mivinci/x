@@ -20,7 +20,7 @@ Apple Clang、C++20、`-O2 -fno-elide-constructors` 测量。每轮打乱用例�
 
 ## 复现与定位
 
-1. 在[调度基准](../libxpp/xpp/scheduler_bench.cpp)中补入两种提交方式。先用
+1. 在[调度基准](../libxpp/xpp/bench/scheduler_bench.cpp)中补入两种提交方式。先用
    `xpp::work([] {})` 预热线程池，再提交 100,000 个空任务。两组共用相同的
    `Semaphore(8)` 配置。对照组先 `spawn` 全部任务再逐个 `join_next()`，实验组
    直接等待并发上限为 8 的 `for_each_concurrent`。在 `with_permit` 后的第一个

@@ -234,12 +234,12 @@ endif()
 
 # ── Benchmarks ────────────────────────────────────────────────────────
 
-option(XPP_BUILD_BENCHMARKS "Build libxpp benchmarks" OFF)
+option(XPP_BUILD_BENCHMARKS "Build libxpp microbenchmarks with Google Benchmark" OFF)
 
 if(XPP_BUILD_BENCHMARKS)
   find_package(benchmark REQUIRED)
 
-  file(GLOB_RECURSE bench_files CONFIGURE_DEPENDS "*_bench.cpp")
+  file(GLOB bench_files CONFIGURE_DEPENDS "bench/*_bench.cpp")
   foreach(bench_file ${bench_files})
     get_filename_component(bench_name ${bench_file} NAME_WE)
     # xbase also provides mpsc_bench. Keep the existing standalone names.
