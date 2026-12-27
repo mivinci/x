@@ -4,6 +4,8 @@
 
 On XPP `5ba7ac5`, four busy workers kept a task waiting 102.37 ms for a 5 ms timer. Yielding every 16,384 iterations brought that wait down to 5.01 ms. The interval between yields also affected how quickly a busy server could reply to a request.
 
+For XPP `294e16d9`, see [XPP, Go and Tokio at equal parallelism](#xpp-go-and-tokio-at-equal-parallelism).
+
 ## Measurement setup
 
 External probes compared XPP `68cb4e9` (baseline) with `5ba7ac5` on one Apple M4 with four performance cores, six efficiency cores and 16 GiB of memory. The probes ran one at a time on macOS 27.0.1 arm64, with no CPU affinity set.
@@ -218,3 +220,32 @@ A separate probe blocked the only worker of `Runtime(1)` and preallocated space 
 | Pinned (`executor.spawn`) | 2 → 1 | 568 → 560 | 608 → 640 |
 
 The [combined allocation](internals.md#ready-tasks-and-loop-ownership) saved 48 usable bytes per queued shared task. For pinned tasks, the allocator rounded the single block up to a size class that cost 32 extra bytes per task. A delayed join or stale waker can retain the block after the callable is destroyed. Each pool worker limits its cache of released blocks to 16 KiB in requested sizes.
+
+## XPP, Go and Tokio at equal parallelism
+
+On the [same Apple M4](#measurement-setup), the external probes ran XPP `294e16d9`, Go 1.27.3 and Tokio 1.54.1 with Rust 1.96.0. Each row sets XPP's pool size, Go's `GOMAXPROCS` and Tokio's worker count to the same value. macOS chose the cores. XPP used the [static Release configuration](#native-scheduling-and-task-storage).
+
+Producers and children shared the pool and the [FIFO window](#spawning-and-joining-children) held 64 children in total. Each child had its own task or goroutine. Go new allocated a buffered channel for each result. Go reuse allocated one per window slot. The probes ran one at a time in rotating order, with three warmup batches and 24 measured batches per configuration. They verified every result after timing.
+
+Rates are **millions of tasks per second**, using the median batch time from producer submission through the last join. Each batch ran 32,768 tasks at 0 or 64 rounds and 131,072 tasks at 512 rounds.
+
+| Workers | Producers | Rounds/task | XPP | Go new | Go reuse | Tokio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 13.18 | 7.07 | 8.29 | 10.20 |
+| 2 | 1 | 0 | 8.89 | 6.91 | 7.98 | 5.14 |
+| 4 | 1 | 0 | 7.58 | 6.66 | 7.63 | 4.37 |
+| 1 | 4 | 0 | 12.93 | 7.12 | 8.28 | 10.39 |
+| 2 | 4 | 0 | 24.15 | 9.55 | 10.32 | 6.25 |
+| 4 | 4 | 0 | 36.70 | 13.75 | 15.31 | 8.79 |
+| 4 | 1 | 64 | 7.27 | 6.72 | 7.53 | 4.69 |
+| 4 | 4 | 64 | 23.68 | 10.97 | 12.35 | 8.25 |
+| 4 | 1 | 512 | 4.07 | 3.57 | 3.65 | 3.57 |
+| 4 | 4 | 512 | 4.73 | 4.09 | 4.23 | 4.03 |
+
+With one producer on four workers, XPP and Go reuse came within 1% of each other on empty tasks. A second run with a different order and 40 measured batches reversed their ranking. At 64 rounds, Go reuse led both runs. XPP used 540 ns of process CPU time per task in the first run, compared with 428 ns for Go reuse.
+
+With four producers on four workers, XPP had the shortest batch time at 64 rounds in all 24 trials and all 40 repeats. Separate batches timed the delay from submission to the start of each child. Median batch P99 was 2.33 µs for XPP, 9.46 µs for Go new, 9.08 µs for Go reuse and 13.96 µs for Tokio.
+
+At 1,048,576 rounds per task with 128 tasks per batch and four producers, all runtimes reached about 700 tasks/s on one worker and 2,496–2,497 tasks/s on four. A control split the same work into one contiguous range per worker, with 12 measured batches. XPP's speedup from one to four workers was 3.57× with both submission patterns.
+
+The [5 ms timer test](#a-5-ms-timer-on-busy-workers) used 30 samples per case. With four workers each computing 67,108,864 rounds continuously, the waiting task resumed after a median of 102.37 ms in XPP, 21.81 ms in Go and 102.35 ms in Tokio. Yielding every 16,384 rounds brought those times to 5.01, 5.02 and 5.45 ms respectively.
