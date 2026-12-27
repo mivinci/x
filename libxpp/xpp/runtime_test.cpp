@@ -16,7 +16,9 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
+#include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/core.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sys/internal.h>
@@ -604,6 +606,106 @@ TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
     }
   }
 }
+
+TEST_F(RuntimeTest, StaleWakerDoesNotRetainAnUnconsumedResult) {
+  for (bool shared : {false, true}) {
+    Probe   probe;
+    auto    value  = Arc<int>::make(42);
+    auto    marker = Arc<int>::downgrade(value);
+    Runtime runtime(1);
+    auto    body = [&probe](Arc<int> result) {
+      return probe.promise(1).then([result](int) { return result; });
+    };
+    auto job = shared ? runtime.spawn(body, std::move(value))
+                      : runtime.executor().spawn(body, std::move(value));
+    ASSERT_TRUE(probe.started.wait());
+    // Wait through the current poll on the only worker without taking the result.
+    runtime.block_on([] {});
+    ASSERT_TRUE(job.is_finished());
+    runtime.shutdown();
+    EXPECT_EQ(marker.strong_count(), 1u);
+    job.detach();
+    EXPECT_TRUE(marker.is_expired());
+    probe.wake_repeatedly();
+    probe.check(1);
+  }
+}
+
+TEST_F(RuntimeTest, PromiseStorageCanBeReleasedByALateThreadDestructor) {
+  struct LateDrop {
+    Probe       *last;
+    Promise<int> pending;
+
+    ~LateDrop() {
+      // The cache has already drained. Allocate and drop another node
+      // before the pending member returns its own storage.
+      last->promise();
+    }
+  };
+  Probe warmup, pending, last;
+  std::thread([&] {
+    static thread_local LateDrop late{&last, {}};
+    warmup.promise();
+    late.pending = pending.promise();
+    resolve(42);
+  }).join();
+  warmup.check(0);
+  pending.check(0);
+  last.check(0);
+}
+
+TEST_F(RuntimeTest, ReusedPromiseNodeOutlivesItsWorker) {
+  Probe        dropped, saved;
+  Promise<int> late;
+  {
+    Runtime runtime(1);
+    runtime.block_on([&] {
+      auto value = Arc<int>::make(17);
+      for (int i = 0; i < 2; ++i) {
+        resolve(value);
+        EXPECT_EQ(value.strong_count(), 1u);
+      }
+      // Reuse the larger probe node and cycle the small size again while it is live.
+      dropped.promise();
+      dropped.check(0);
+      late = saved.promise(1);
+      resolve(value);
+      EXPECT_EQ(value.strong_count(), 1u);
+    });
+  }
+  EXPECT_EQ(saved.drops.load(), 0);
+  EXPECT_EQ(late.await(), 42);
+  saved.check(1);
+  EXPECT_EQ(saved.destroyed_on, std::this_thread::get_id());
+}
+
+#if XPP_HAS_COROUTINES
+static Promise<int> deferred_value(Arc<int> value) {
+  co_await task::yield_now();
+  co_return *value;
+}
+
+TEST_F(RuntimeTest, ReusedCoroutineFramesOutliveTheirWorker) {
+  auto              value = Arc<int>::make(42);
+  Vec<Promise<int>> pending;
+  {
+    Runtime runtime(1);
+    runtime.block_on([&] {
+      // Overflow the small-block cache, then reuse it for another batch.
+      for (int i = 0; i < 256; ++i)
+        pending.push(deferred_value(value));
+      pending.clear();
+      EXPECT_EQ(value.strong_count(), 1u);
+      for (int i = 0; i < 32; ++i)
+        pending.push(deferred_value(value));
+    });
+  }
+  EXPECT_EQ(value.strong_count(), 33u);
+  EXPECT_EQ(pending[0].await(), 42);
+  pending.clear();
+  EXPECT_EQ(value.strong_count(), 1u);
+}
+#endif
 
 TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
   struct alignas(64) Aligned {

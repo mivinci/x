@@ -174,10 +174,27 @@ bash scripts/test-linux.sh -B build-tsan -t mbedtls -j 4 --tsan
 - The code workflow skips documentation-only changes. Changes confined to xpp
   and its checker select the xpp test target and label. C changes, build scripts
   and mixed changes get full coverage. The checker has a separate job.
+
+## Benchmarks and reporting
+
 - For benchmarks use a Release build with Google Benchmark and
   `XPP_BUILD_BENCHMARKS=ON` or `X_BUILD_BENCHMARKS=ON`. Record hardware, compiler
   flags, worker counts, workload, units and repeated measurements. Compare the
   same amount of work. See `docs/libxpp/promise/benchmarks.md`.
+- Show benchmark comparisons inline as an interactive chart with selectors for
+  scenario, worker count and metric. Include every measured scenario and metric.
+  For scheduler comparisons, default to 64 rounds, four workers and throughput
+  when available. Omit win counts.
+- Give each runtime a column (XPP, Go, Tokio) and each workload variant a row
+  (e.g. JoinSet or FIFO with one or four producers). Show measured values and
+  horizontal bars on a common scale across the view. Label the unit. For metrics
+  with a preferred direction, indicate whether higher or lower is better and
+  highlight the best value in each row.
+- Below the Go and Tokio values, show XPP's signed percentage difference as
+  `100 × (XPP / reference − 1)`. Use the metric's direction to color gains and
+  regressions. Skip deltas for context-only metrics and zero or missing references.
+- Show the window, batch size and repetitions alongside the results. Label any
+  measurements carried over from an earlier revision in the affected view.
 
 ## Documentation and investigations
 

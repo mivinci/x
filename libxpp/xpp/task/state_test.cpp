@@ -21,6 +21,8 @@
 #include <xpp/task/spawn.h>
 #include <xpp/task/state.h>
 
+#include <x/base/event.h>
+
 namespace xpp {
 namespace {
 
@@ -188,6 +190,31 @@ TEST(TaskTest, DroppedHandlesKeepTheSubtreeAndCleanupInTheJoin) {
 }
 
 #if XPP_FIBER
+TEST(TaskTest, ShutdownUnwindsParkedFiberAfterSharedRunnableHasFinished) {
+  Runtime runtime(1);
+  bool    unwound = false;
+  auto    job     = runtime.spawn([&] {
+    fiber([&] {
+      auto never = async<void>();
+      try {
+        never.first.await();
+      } catch (const TaskCancelled &) {
+        // The deferred body still owns a worker use. The loop must be
+        // available for cleanup until the parked stack has returned.
+        EXPECT_NE(xEventLoopGetScheduler(xEventLoopCurrent()), nullptr);
+        unwound = true;
+      }
+    });
+    return 42;
+  });
+  // With one worker the next shared poll runs after the first finish.
+  runtime.spawn([] {}).join().await();
+  EXPECT_FALSE(job.is_finished());
+  runtime.shutdown();
+  EXPECT_TRUE(unwound);
+  EXPECT_THROW(job.join().await(), TaskCancelled);
+}
+
 TEST(TaskTest, FactoryOutlivesASeparatelyParkedFiberOnReturnAndAbort) {
   EventLoop loop;
   WaitScope wait(loop);

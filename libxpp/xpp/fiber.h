@@ -41,6 +41,7 @@
 #include <xpp/promise.h>
 #include <xpp/promise/allocator.h>
 #include <xpp/promise/error.h>
+#include <xpp/promise/waker.h>
 #include <xpp/task/state.h>
 
 #if XPP_FIBER
@@ -66,7 +67,7 @@ namespace fiber {
 
 struct Context : LoopTask {
   explicit Context(const LoopRef &loop)
-      : waker(Arc<WakeState>::make(loop, &on_wake, this)), bindings(TaskContext::snapshot())
+      : waker(WakeRef::make(loop, &on_wake, this)), bindings(TaskContext::snapshot())
 #if X_TRACING
         ,
         trace(tracing::_::snapshot()), task_id(xTraceCurrent().task_id)
@@ -140,7 +141,7 @@ struct Context : LoopTask {
   }
 
   void (*destroy)(Context *);
-  Arc<WakeState> waker;
+  WakeRef        waker;
   Bindings       bindings;
 #if X_TRACING
   tracing::_::Snapshot         trace;

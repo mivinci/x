@@ -12,6 +12,10 @@
 #include <x/base/atomic.h>
 #include <x/base/mpsc.h>
 
+static inline bool mpsc_empty(xMpsc **head) {
+  return xAtomicLoad(head, xAtomicAcquire) == NULL;
+}
+
 /* Publish a prelinked range in one tail exchange. Until the release store,
  * the producer owns the entire range. The consumer acquires it via head or
  * the previous tail's next link, including every interior link. */

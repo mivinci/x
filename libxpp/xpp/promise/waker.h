@@ -26,6 +26,7 @@
 #if XPP_FIBER
 #include <x/base/fiber.h>
 #endif
+#include <x/base/scheduler.h>
 
 namespace xpp {
 
@@ -45,6 +46,27 @@ namespace _ {
 template <class T, class Output> struct SpawnState;
 class TaskState;
 struct WaitRelay;
+struct LocalRoot;
+
+// Arc releases a control block by its static layout. A task can have
+// variable-sized storage after that block, so remember the actual size.
+struct WakeAllocator {
+  Result<Span<uint8_t>, AllocError> allocate(Layout layout) {
+    bytes = layout.size;
+    return PoolWorker::allocate(layout);
+  }
+
+  void deallocate(void *ptr, Layout layout) const noexcept {
+    layout.size = bytes;
+    PoolWorker::deallocate(ptr, layout);
+  }
+
+  size_t bytes = 0;
+};
+
+struct WakeState;
+using WakeRef     = Arc<WakeState, WakeAllocator>;
+using WeakWakeRef = ArcWeak<WakeState, WakeAllocator>;
 
 // Allocated only for a wait on a thread without an event loop.
 struct ThreadWait {
@@ -62,43 +84,28 @@ struct WakeState : ReadyTask {
     Armed,
     Notified
   };
-  std::atomic<Notification> notification{Idle};
 
   // A single embedded queue entry holds a strong reference from publication
   // until pop. Only the owner reads or clears target after publication.
-  void (*resume)(void *)        = nullptr;
-  void                  *target = nullptr;
-  std::atomic<bool>      queued{false};
-  Option<Arc<WakeState>> queued_ref;
-  std::atomic<bool>      aborted{false};
+  void (*resume)(void *)           = nullptr;
+  void                     *target = nullptr;
+  Option<WakeRef>           queued_ref;
+  std::atomic<Notification> notification{Idle};
+  std::atomic<bool>         queued{false};
+  std::atomic<bool>         aborted{false};
 
   // A shared root can move between loops. Synchronize promotion with
   // cancellation on the stable waker. Hold this only for the pointer
   // handoff or to acquire a strong reference, never to send a wake.
-  struct RootGate {
-    std::atomic<bool> held{false};
-
-    void lock() noexcept {
-      while (held.exchange(true, std::memory_order_acquire)) {
-        while (held.load(std::memory_order_relaxed))
-          sys::_::yield_thread();
-      }
-    }
-    void unlock() noexcept {
-      held.store(false, std::memory_order_release);
-    }
-  };
-  using RootLock = sys::_::BasicLock<RootGate>;
-
   std::atomic<bool>      stop_requested{false};
   bool                   local_abort = false;
-  RootGate               root_gate;
+  sys::_::SpinMutex      root_gate;
   TaskState             *local_root = nullptr;
   std::atomic<xRunnable> runnable{nullptr};
 
   WakeState() = default;
 
-  // The owned reference from xSchedulerSubmit belongs to this waker.
+  // The owned reference from xSchedulerSubmitInPlace belongs to this waker.
   // The first poll may run before Submit returns. Both sides publish the
   // same pointer and the submitter keeps this state alive through bind.
   void bind(xRunnable task) {
@@ -159,7 +166,7 @@ struct WakeState : ReadyTask {
 };
 
 struct CallbackTask : ReadyTask {
-  explicit CallbackTask(Option<Arc<WakeState>> state) : waker(std::move(state).unwrap()) {
+  explicit CallbackTask(Option<WakeRef> state) : waker(std::move(state).unwrap()) {
     dispatch = &invoke;
     if (waker->wake_retain) waker->wake_retain(waker->wake_arg);
   }
@@ -179,14 +186,14 @@ struct CallbackTask : ReadyTask {
     }
   }
 
-  Arc<WakeState> waker;
+  WakeRef waker;
 };
 
 #if XPP_FIBER
 namespace fiber {
 // Never interpret the opaque proc argument of a foreign C fiber.
-inline Arc<WakeState> *&current_waker() {
-  static thread_local Arc<WakeState> *current = nullptr;
+inline WakeRef *&current_waker() {
+  static thread_local WakeRef *current = nullptr;
   return current;
 }
 } // namespace fiber
@@ -199,7 +206,7 @@ inline Arc<WakeState> *&current_waker() {
  * ═══════════════════════════════════════════════════════════════════════ */
 
 /**
- * @brief Cloneable wake handle. Wraps Arc<_::WakeState>.
+ * @brief Cloneable wake handle. Wraps _::WakeRef.
  *
  * Copies share the same inner state via atomic refcount (one fetch_add
  * per clone).  PromiseWaker is what resolvers store and fire;
@@ -263,7 +270,7 @@ public:
 
 private:
   PromiseWaker() = default;
-  explicit PromiseWaker(Arc<_::WakeState> state) : m_state(std::move(state)) {}
+  explicit PromiseWaker(_::WakeRef state) : m_state(std::move(state)) {}
   _::WakeState *state() const noexcept {
     return m_state.as_deref();
   }
@@ -279,11 +286,12 @@ private:
 
   // Option retains Arc's one-word layout and supports copying a reset handle.
   // A const wake handle can still notify the shared state.
-  mutable Option<Arc<_::WakeState>> m_state;
+  mutable Option<_::WakeRef> m_state;
 
   template <class T, class Output> friend struct _::SpawnState;
   friend class _::TaskState;
   friend struct _::WaitRelay;
+  friend struct _::LocalRoot;
   template <class T> friend class task::JoinHandle;
   template <class T> friend class task::JoinSet;
 
@@ -296,7 +304,7 @@ private:
  * ═══════════════════════════════════════════════════════════════════════ */
 
 inline PromiseWaker PromiseWaker::create_with_wake_cb(void (*cb)(void *), void *arg) {
-  auto s      = Arc<_::WakeState>::make(xEventLoopCurrent());
+  auto s      = _::WakeRef::make(xEventLoopCurrent());
   s->wake_cb  = cb;
   s->wake_arg = arg;
   return PromiseWaker(std::move(s));
@@ -307,7 +315,7 @@ inline PromiseWaker PromiseWaker::create() {
   auto *current = _::fiber::current_waker();
   if (current && (*current)->fiber == xFiberCurrent()) return PromiseWaker(*current);
 #endif
-  return PromiseWaker(Arc<_::WakeState>::make(xEventLoopCurrent()));
+  return PromiseWaker(_::WakeRef::make(xEventLoopCurrent()));
 }
 
 inline void PromiseWaker::wake() const {

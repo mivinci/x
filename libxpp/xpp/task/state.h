@@ -18,11 +18,13 @@
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
+#include <xpp/scheduler.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task/local.h>
 
 #include <x/base/event.h>
+#include <x/base/scheduler.h>
 
 namespace xpp {
 namespace _ {
@@ -56,32 +58,27 @@ inline uint64_t deadline_after(uint64_t now, uint64_t ms) {
   return ms > (UINT64_MAX - now) / 1000000 ? UINT64_MAX : now + ms * 1000000;
 }
 
-// The runtime gate serializes shutdown controls. A task shard serializes
-// registration with retirement and shutdown for one slot. The tree lock
-// serializes membership, fault selection and the last exit confirmation.
-// Lock order is gate, shard, then tree. Release all three before invoking
-// a waker, destructor or result sink.
+// The runtime gate serializes cancellation registration with shutdown.
+// Take it before the tree lock and release both before invoking a waker,
+// destructor or result sink. The entry can outlive its native runnable.
 struct RuntimeEntry : xList {
-  // The shard keeps every admitted body alive. A linked entry additionally
-  // keeps the runtime alive through publication, even after the workers exit.
-  RuntimeState::Shard *shard = nullptr;
   Option<RuntimeRef>   pool;
   TaskState           *task = nullptr;
   const PromiseWaker  *wake = nullptr;
 
-  bool admit(const RuntimeRef *runtime, TaskState *state, const PromiseWaker &waker, bool defer);
-  void track_root(const PromiseWaker &waker);
+  bool admit(const RuntimeRef *runtime, TaskState *state, const PromiseWaker &waker, bool pinned);
+  void track_root(const RuntimeState *runtime, const PromiseWaker &waker);
 
   void retire() {
     if (!pool) return;
-    sys::_::Lock lock(shard->mutex);
+    sys::_::Lock lock(pool.as_deref()->gate);
     if (wake) xListDel(this);
   }
 };
 
 #if XPP_FIBER
 struct FiberEntry : xList {
-  Arc<WakeState> *wake;
+  WakeRef        *wake;
   bool            linked = false;
 };
 #endif
@@ -209,7 +206,7 @@ public:
 
   static TaskState *scope_owner(const PromiseWaker &wake) {
     if (auto *root = TaskContext::local_root())
-      return root->wake == wake.state() ? TaskContext::task() : nullptr;
+      return root->wake_state() == wake.state() ? TaskContext::task() : nullptr;
     auto *current = TaskContext::current_task();
     if (!current || current->m_scope != current || current->m_waker.state() != wake.state())
       return nullptr;
@@ -224,7 +221,7 @@ public:
   // before promotion is picked up by link_local().
   static void request_local(const PromiseWaker &wake, bool abort) {
     auto               *state = wake.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     if (state->local_root) {
       auto task = state->local_root->ref();
       lock.unlock();
@@ -239,7 +236,7 @@ public:
 
   void link_local() {
     auto               *state = m_waker.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     state->local_root = this;
     bool stop         = state->stop_requested.load(std::memory_order_relaxed);
     bool abort        = state->local_abort;
@@ -249,7 +246,7 @@ public:
 
   void unlink_local() {
     auto               *state = m_waker.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     state->local_root = nullptr;
   }
 
@@ -351,7 +348,7 @@ public:
 #if XPP_FIBER
   // A fiber is an independently parked stack on this task's loop.
   // Its closure has to be destroyed before the task can publish a join.
-  bool track_fiber(FiberEntry &entry, Arc<WakeState> &wake) {
+  bool track_fiber(FiberEntry &entry, WakeRef &wake) {
     sys::_::Lock lock(m_tree->gate);
     if (!m_accepting) return false;
     m_had_fibers = true;
@@ -364,10 +361,13 @@ public:
 
   // Called after closing admission. A fiber can be unwinding on another
   // worker and still borrow the factory which returned its promise.
-  bool defer_body_drop(void (*drop)(void *)) {
+  bool defer_body_drop(void (*drop)(void *), RuntimeState *shared) {
     if (!m_had_fibers) return false;
     sys::_::Lock lock(m_tree->gate);
     if (!m_active_fibers) return false;
+    // The scheduler can finish this runnable as soon as we return. Take
+    // the worker use before the last fiber can pick up the drop callback.
+    if (shared) shared->worker_uses.fetch_add(1, std::memory_order_relaxed);
     m_drop_body = drop;
     return true;
   }
@@ -398,16 +398,6 @@ private:
   }
 #endif
   friend struct RuntimeEntry;
-
-  // A pinned producer gets a bounded head start even when the submitted
-  // work is an independent shared root with no parent or task tree.
-  static void producer_linked(RuntimeState *pool, const PromiseWaker &wake) {
-    if (!pool || wake.state()->loop) return;
-    auto *root    = TaskContext::local_root();
-    auto *current = root ? nullptr : TaskContext::current_task();
-    auto *state   = root ? root->wake : (current ? current->m_waker.state() : nullptr);
-    if (state && state->loop) state->loop.as_deref()->submitted_child(pool);
-  }
 
   bool link_parent() {
     if (auto *parent = m_parent.as_deref()) {
@@ -710,36 +700,23 @@ private:
 };
 
 inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
-                                const PromiseWaker &waker, bool defer) {
-  auto *target = runtime ? runtime->get() : nullptr;
-  auto *slot   = target ? &target->shards[PoolWorker::next_shard()] : nullptr;
-  if (defer && slot && slot->try_admit()) {
-    // Reserve before checking closure. If shutdown has released the shard
-    // ticket, the acquiring CAS also observes its preceding closed store.
-    if (target->closed.load(std::memory_order_acquire)) {
-      slot->release_body();
-      return false;
-    }
-    shard = slot;
-  } else {
-    sys::_::Lock shard_lock;
-    if (slot) {
-      shard_lock = sys::_::Lock(slot->mutex);
+                                const PromiseWaker &waker, bool pinned) {
+  {
+    auto        *target = runtime ? runtime->get() : nullptr;
+    sys::_::Lock lock;
+    if (target) {
+      lock = sys::_::Lock(target->gate);
       if (target->closed.load(std::memory_order_acquire)) return false;
     }
     if (state && !state->link_parent()) return false;
-    if (slot) {
-      shard = slot;
-      shard->admit(*runtime);
-      if (!defer) {
-        pool = *runtime;
-        task = state;
-        wake = &waker;
-        xListAddTail(&shard->tasks, this);
-      }
+    if (target) {
+      pool = *runtime;
+      task = state;
+      wake = &waker;
+      if (pinned) target->worker_uses.fetch_add(1, std::memory_order_relaxed);
+      xListAddTail(&target->tasks, this);
     }
   }
-  TaskState::producer_linked(target, waker);
   if (state && state->m_deadline_owner == state) state->arm(state->m_deadline);
   return true;
 }
@@ -747,16 +724,19 @@ inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
 // An independent shared root observes cooperative shutdown directly and
 // libx aborts its runnable on forced stop. Only a cancellation tree or a
 // cleanup outliving that runnable needs a separate C++ cancellation entry.
-inline void RuntimeEntry::track_root(const PromiseWaker &waker) {
-  if (!shard || pool) return;
-  pool                = shard->owner;
+inline void RuntimeEntry::track_root(const RuntimeState *runtime, const PromiseWaker &waker) {
+  if (!runtime || pool) return;
+  // The submitting caller or the worker owns the runtime through finish.
+  // Hold our own reference only when cancellation can outlast that call.
+  pool = runtime->self.upgrade();
+  XPP_ASSERT(pool, "shared task lost its runtime during promotion");
   auto        *target = pool.as_deref();
-  sys::_::Lock lock(shard->mutex);
+  sys::_::Lock lock(target->gate);
   bool         stopping = target->closed.load(std::memory_order_acquire);
   bool         force    = stopping && target->aborting.load(std::memory_order_acquire);
   if (!force) {
     wake = &waker;
-    xListAddTail(stopping ? &shard->cancelling : &shard->tasks, this);
+    xListAddTail(stopping ? &target->cancelling : &target->tasks, this);
   }
   lock.unlock();
   if (stopping) TaskState::request_local(waker, force);
@@ -792,14 +772,6 @@ inline void RuntimeState::request_stop(uint64_t grace_ms) {
   sys::_::Lock lock(gate);
   if (aborting) return;
   const bool first = !closed.exchange(true, std::memory_order_acq_rel);
-  // Synchronize with linked admissions under the mutex. Releasing the
-  // initial ticket also closes the lock-free path for independent roots.
-  if (first) {
-    for (auto &shard : shards) {
-      sys::_::Lock barrier(shard.mutex);
-      if (shard.owner) shard.release_body();
-    }
-  }
   if (force) {
     aborting = true;
   } else {
@@ -821,41 +793,41 @@ inline void RuntimeState::request_stop(uint64_t grace_ms) {
   }
 
   // A cooperative stop retains every entry for possible escalation.
-  // Retiring an entry unlinks it from whichever list owns it. Never run
-  // cancellation callbacks, or release the last task ref, under a shard
-  // or the runtime gate.
-  for (auto &shard : shards) {
-    while (force || !aborting) {
-      sys::_::Lock shard_lock(shard.mutex);
-      xList       *list = force && xListEmpty(&shard.tasks) ? &shard.cancelling : &shard.tasks;
-      if (xListEmpty(list)) break;
-      auto *entry = static_cast<RuntimeEntry *>(list->next);
-      xListDel(entry);
-      const auto *root = entry->wake;
+  // Retiring an entry unlinks it from whichever list owns it. Release the
+  // gate before sending notices and dropping the last task reference.
+  while (force || !aborting) {
+    xList *list = force && xListEmpty(&tasks) ? &cancelling : &tasks;
+    if (xListEmpty(list)) break;
+    auto *entry = static_cast<RuntimeEntry *>(list->next);
+    xListDel(entry);
+    const auto *root = entry->wake;
+    if (force)
+      entry->wake = nullptr;
+    else
+      xListAddTail(&cancelling, entry);
+    if (!entry->task) {
+      auto wake = *root;
+      lock.unlock();
+      TaskState::request_local(wake, force);
+    } else {
+      auto task = entry->task->ref();
+      lock.unlock();
       if (force)
-        entry->wake = nullptr;
+        task->request_abort();
       else
-        xListAddTail(&shard.cancelling, entry);
-      if (!entry->task) {
-        auto wake = *root;
-        shard_lock.unlock();
-        lock.unlock();
-        TaskState::request_local(wake, force);
-      } else {
-        auto task = entry->task->ref();
-        shard_lock.unlock();
-        lock.unlock();
-        if (force)
-          task->request_abort();
-        else
-          task->request_cancel();
-      }
-      lock.lock();
+        task->request_cancel();
     }
+    lock.lock();
   }
   lock.unlock();
   if (force) xSchedulerStop(scheduler);
-  if (first) release_worker_use();
+  if (!first) return;
+  if (!scheduler) return release_worker_use();
+  // Each attached worker owns a RuntimeRef until it leaves its loop. The
+  // callback can run inline, including when a worker initiates shutdown.
+  auto rc = xSchedulerClose(
+    scheduler, [](void *arg) { static_cast<RuntimeState *>(arg)->release_worker_use(); }, this);
+  XPP_ASSERT(rc == xErrno_Ok, "runtime scheduler already closed");
 }
 
 // A cleanup posted to an owning reactor must acknowledge completion before
@@ -902,7 +874,7 @@ namespace task {
 
 inline bool is_cancelled() {
   if (auto *root = _::TaskContext::local_root())
-    return root->wake->stop_requested.load(std::memory_order_acquire) ||
+    return root->wake_state()->stop_requested.load(std::memory_order_acquire) ||
            (root->runtime && root->runtime->closed.load(std::memory_order_acquire));
   auto *current = _::TaskContext::task();
   return current && current->is_cancelled();

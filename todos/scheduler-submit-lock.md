@@ -387,7 +387,7 @@ ctest --test-dir build-scheduler-release --no-tests=error --output-on-failure \
 每组轮流交换版本顺序，汇总各版本的原始迭代数据后取中位数。
 
 ```bash
-bench=./build-scheduler-release/libxpp/xpp/scheduler_bench
+bench=./build-scheduler-release/libxpp/bench/scheduler_bench
 "$bench" --benchmark_enable_random_interleaving=true --benchmark_report_aggregates_only=true \
   --benchmark_filter='^BM_RuntimePool/' --benchmark_repetitions=12
 "$bench" --benchmark_enable_random_interleaving=true --benchmark_report_aggregates_only=true \

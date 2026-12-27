@@ -17,6 +17,7 @@
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/promise.h>
+#include <xpp/promise/waker.h>
 #include <xpp/string.h>
 
 namespace xpp {
@@ -27,9 +28,15 @@ class TaskState;
 // cleanup ticket in its driver so even a destructor can defer publication
 // to a different loop without allocating. The driver owns the first count.
 struct LocalRoot {
+  explicit LocalRoot(const PromiseWaker &initial) : waker(initial) {}
+
+  WakeState *wake_state() const noexcept {
+    return waker.state();
+  }
+
   TaskState *(*lookup)(LocalRoot *, bool create) = nullptr;
   void (*last)(LocalRoot *)                      = nullptr;
-  WakeState          *wake                       = nullptr;
+  PromiseWaker        waker;
   const RuntimeState *runtime                    = nullptr;
   std::atomic<size_t> outstanding{1};
   bool                waiting = false;

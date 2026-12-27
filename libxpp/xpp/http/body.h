@@ -102,7 +102,7 @@ struct BodyProducer : xpp::_::ReadyTask {
 
   BodyProducer(xpp::_::LoopRef owner, void (*cancel)(void *), void *arg)
       : owner(std::move(owner)), cancel(cancel), arg(arg) {
-    dispatch = [](ReadyTask *task, bool closing) {
+    dispatch = [](xpp::_::ReadyTask *task, bool closing) {
       auto *self       = static_cast<BodyProducer *>(task);
       auto  keep_alive = self->queued.take();
       if (!closing && self->state.load(std::memory_order_acquire) == Cancelled)

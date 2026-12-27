@@ -163,7 +163,7 @@ private:
   friend class test::Runtime;
 
   Runtime(EventLoop loop, const tracing::Subscriber &subscriber)
-      : m_state(_::RuntimeRef::make(false, xEventLoopTestClock(loop.handle()))),
+      : m_state(_::RuntimeState::create(false, xEventLoopTestClock(loop.handle()))),
         m_loop(std::move(loop)) {
     initialize_local();
     install_trace(subscriber);
@@ -211,7 +211,7 @@ private:
   // the handoff on its stack and publish the executor under the same lock
   // as the notification, so the waiter can safely destroy the condition.
   struct Startup {
-    Startup(const _::RuntimeRef &runtime, size_t index) : runtime(runtime), index(index) {}
+    explicit Startup(const _::RuntimeRef &runtime) : runtime(runtime) {}
 
     void publish() {
       sys::_::Lock lock(waiter.mutex);
@@ -230,7 +230,6 @@ private:
     }
 
     const _::RuntimeRef &runtime;
-    size_t               index;
     _::ThreadWait        waiter;
     bool                 ready = false;
     Option<Executor>     executor;
@@ -251,7 +250,7 @@ private:
           m_state->workers.try_reserve(threads).is_err())
         XPP_THROW(std::bad_alloc(), "xpp out of memory");
       for (size_t i = 0; i < threads; ++i) {
-        Startup startup(m_state, i);
+        Startup startup(m_state);
         xThread thread;
         if (xThreadCreate(&thread, &Runtime::worker, &startup) != 0)
           XPP_THROW(
@@ -272,7 +271,7 @@ private:
   static void *worker(void *arg) {
     auto         &startup = *static_cast<Startup *>(arg);
     auto          runtime = startup.runtime;
-    _::PoolWorker worker(startup.index);
+    _::PoolWorker worker;
     EventLoop     loop;
     if (!loop) {
       startup.publish();
@@ -310,7 +309,7 @@ private:
     m_state->trace.reset(_::new_object<TraceHandle>(selected));
   }
 
-  _::RuntimeRef                m_state = _::RuntimeRef::make();
+  _::RuntimeRef                m_state = _::RuntimeState::create();
   Option<EventLoop>            m_loop;
   sys::Mutex<Vec<xThread>>     m_workers;
   Vec<Executor>                m_executors;

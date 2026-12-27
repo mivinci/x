@@ -386,6 +386,8 @@ struct UpgradeSession final : xpp::_::PromiseNode<void> {
 // The last child or cleanup ticket may finish on another worker. Publish
 // just one ready entry, never dereference the HTTP context on that thread.
 struct RequestOutput {
+  struct ResultSlot {};
+
   xpp::_::LoopRef owner;
   Arc<ReqState>   request;
 
@@ -399,7 +401,7 @@ struct RequestOutput {
     auto driver       = Driver::make(&owner, std::move(body), RequestOutput{owner, conn}, options);
     conn->group       = driver->waker;
     ++conn->server->sessions;
-    driver.release()->schedule(owner);
+    driver.schedule(owner);
   }
 
   void operator()(Option<Void> &&, xpp::_::Failure failure, bool) {

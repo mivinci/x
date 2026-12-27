@@ -50,6 +50,12 @@ static inline unsigned queue_tail(unsigned state) {
   return ((state & QUEUE_MASK) + queue_count(state)) & QUEUE_MASK;
 }
 
+/* A thief can reserve the last item. Until it releases the slots the
+ * owner cannot put a prefetched item here without risking a FIFO reorder. */
+static inline bool queue_idle(struct SchedulerQueue *queue) {
+  return (queue_snapshot(queue) & ~(unsigned)QUEUE_MASK) == 0;
+}
+
 static inline bool queue_stealable(struct SchedulerQueue *queue) {
   unsigned state = queue_snapshot(queue);
   return !(state & QUEUE_TRANSFERRING) && queue_count(state) != 0;

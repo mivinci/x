@@ -12,6 +12,7 @@
 
 #include <xpp/allocator.h>
 #include <xpp/promise/context.h>
+#include <xpp/promise/waker.h>
 
 namespace xpp {
 namespace _ {
@@ -26,7 +27,7 @@ struct WaitRelay {
   PromiseWaker wake;
 
   static PromiseWaker make_waker() {
-    auto state      = Arc<WakeState>::make();
+    auto state      = WakeRef::make();
     state->wake_arg = new_object<Signal>();
     state->wake_cb  = [](void *arg) {
       auto *signal = static_cast<Signal *>(arg);

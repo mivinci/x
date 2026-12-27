@@ -231,28 +231,3 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
 elseif(XPP_BUILD_TESTS)
   message(STATUS "xpp: standalone tests only (GoogleTest unavailable)")
 endif()
-
-# ── Benchmarks ────────────────────────────────────────────────────────
-
-option(XPP_BUILD_BENCHMARKS "Build libxpp benchmarks" OFF)
-
-if(XPP_BUILD_BENCHMARKS)
-  find_package(benchmark REQUIRED)
-
-  file(GLOB_RECURSE bench_files CONFIGURE_DEPENDS "*_bench.cpp")
-  foreach(bench_file ${bench_files})
-    get_filename_component(bench_name ${bench_file} NAME_WE)
-    # xbase also provides mpsc_bench. Keep the existing standalone names.
-    if(TARGET ${bench_name})
-      set(bench_name "xpp_${bench_name}")
-    endif()
-    x_add_benchmark(${bench_name}
-      SOURCES ${bench_file}
-      LIBS    xpp
-    )
-    target_compile_features(${bench_name} PRIVATE cxx_std_20)
-    if(NOT XPP_ENABLE_EXCEPTIONS)
-      xpp_disable_exceptions(${bench_name})
-    endif()
-  endforeach()
-endif()

@@ -9,6 +9,7 @@
 #endif
 
 #include "event_private.h"
+#include "scheduler_queue.h"
 
 #include <atomic>
 #include <chrono>
@@ -136,7 +137,120 @@ TEST_F(SchedulerTest, StandardHookPreservesExternalPollingAndDetachesCleanly) {
   EXPECT_EQ(hook->external_poll, fd >= 0);
 }
 
+TEST_F(SchedulerTest, PinnedQueueStaysOnItsLoopAndReturnsUndeliveredEntries) {
+  struct Entry : xPinnedTask {
+    explicit Entry(xEventLoop owner) : loop(owner) {
+      dispatch = [](xPinnedTask *task, bool closing) {
+        auto *entry = static_cast<Entry *>(task);
+        EXPECT_EQ(xEventLoopCurrent(), entry->loop);
+        EXPECT_EQ(closing, entry->destroyed);
+        ++entry->calls;
+        if (entry->calls == 1) {
+          EXPECT_EQ(xSchedulerPostPinned(entry->loop, entry), xErrno_Ok);
+          xEventLoopRun(entry->loop, X_RUN_NOWAIT);
+          EXPECT_EQ(entry->calls, 2);
+        }
+      };
+    }
+    xEventLoop loop;
+    int        calls     = 0;
+    bool       destroyed = false;
+  };
+  auto loop = xEventLoopCreate();
+  xEventLoopEnter(loop);
+  Entry entry(loop);
+  auto  destroy = [](void *context) { static_cast<Entry *>(context)->destroyed = true; };
+  EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_InvalidState);
+  ASSERT_EQ(xSchedulerInstallPinned(loop, &entry, destroy), xErrno_Ok);
+  EXPECT_EQ(xSchedulerPinnedContext(loop, destroy), &entry);
+  EXPECT_EQ(xSchedulerPinnedContext(loop, [](void *) {}), nullptr);
+  xSchedulerWorker worker = nullptr;
+  ASSERT_EQ(xSchedulerAttach(scheduler, loop, &worker), xErrno_Ok);
+  EXPECT_EQ(xSchedulerInstall(worker), xErrno_Busy);
+  std::thread producer([&] { EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_Ok); });
+  producer.join();
+  {
+    Worker peer(scheduler);
+    EXPECT_FALSE(xSchedulerReady(peer.handle));
+    EXPECT_EQ(xSchedulerRunOne(peer.handle, 1), 0);
+  }
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+  ASSERT_EQ(xSchedulerDetach(worker), xErrno_Ok);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(entry.calls, 2);
+  EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_Ok);
+  xSchedulerClosePinned(loop);
+  Entry rejected(loop);
+  EXPECT_EQ(xSchedulerPostPinned(loop, &rejected), xErrno_InvalidState);
+  // Closing the pinned FIFO must not strand work from an attached pool.
+  ASSERT_EQ(xSchedulerAttach(scheduler, loop, &worker), xErrno_Ok);
+  Task shared;
+  ASSERT_EQ(shared.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  shared.check(1);
+  EXPECT_EQ(entry.calls, 2);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  EXPECT_TRUE(entry.destroyed);
+  EXPECT_EQ(entry.calls, 3);
+  EXPECT_EQ(rejected.calls, 0);
+}
+
+TEST_F(SchedulerTest, PinnedDriverStopsOnCloseAndLeavesTheWorkerAttached) {
+  Task   first, next;
+  Worker owner(scheduler);
+  EXPECT_EQ(xSchedulerRunPinned(nullptr), xErrno_InvalidArg);
+  EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_InvalidState);
+  ASSERT_EQ(xSchedulerInstallPinned(owner.loop, &owner, [](void *) {}), xErrno_Ok);
+  std::thread([&] { EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_InvalidContext); }).join();
+  first.on_poll = [&](xRunnable, int) {
+    EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_Busy);
+    xSchedulerClosePinned(owner.loop);
+    return xPoll_Ready;
+  };
+  ASSERT_EQ(first.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_Ok);
+  first.check(1);
+  ASSERT_EQ(next.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_Ok);
+  EXPECT_EQ(next.polls.load(), 0);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  next.check(1);
+}
+
 #ifndef _WIN32
+TEST_F(SchedulerTest, ExternalPollerDrainsAnEmptyWakeAfterAPeerClaimsTheLastTask) {
+  Worker observer(scheduler);
+  ASSERT_EQ(xSchedulerInstall(observer.handle), xErrno_Ok);
+  int fd = xEventLoopFd(observer.loop);
+  if (fd < 0) GTEST_SKIP() << "Backend has no pollable descriptor";
+  pollfd backend = {fd, POLLIN, 0};
+  for (int mode : {X_RUN_ONCE, X_RUN_NOWAIT}) {
+    SCOPED_TRACE(mode);
+    Task first, next;
+    {
+      Worker active(scheduler);
+      ASSERT_EQ(first.submit(scheduler), xErrno_Ok);
+      ASSERT_EQ(poll(&backend, 1, 0), 1);
+      ASSERT_EQ(xSchedulerRunOne(active.handle, 1), 1);
+      first.check(1);
+    }
+    // An empty notification must leave the fd ready for a new edge.
+    EXPECT_EQ(xEventLoopRun(observer.loop, mode), 0);
+    EXPECT_EQ(poll(&backend, 1, 0), 0);
+    ASSERT_EQ(next.submit(scheduler), xErrno_Ok);
+    ASSERT_EQ(poll(&backend, 1, 0), 1);
+    xEventLoopRun(observer.loop, mode);
+    next.check(1);
+
+    xEventLoopStop(observer.loop);
+    EXPECT_EQ(xEventLoopRun(observer.loop, mode), 0);
+    EXPECT_EQ(xEventLoopRun(observer.loop, mode), 0);
+    EXPECT_EQ(poll(&backend, 1, 0), 0);
+  }
+}
+
 TEST_F(SchedulerTest, ClaimRelaysOutstandingWorkToAnExternalPollerBeforeDispatch) {
   Task   first, second;
   Worker observer(scheduler);
@@ -450,6 +564,25 @@ TEST_F(SchedulerTest, DueTimerWithPeerHonorsTheSmallerAdaptiveLimit) {
   task.check(4);
 }
 
+TEST_F(SchedulerTest, RecentSlowBatchLimitsSharedWorkNearATimer) {
+  Task   task;
+  Worker peer(scheduler), owner(scheduler);
+  ASSERT_EQ(xSchedulerInstall(owner.handle), xErrno_Ok);
+  auto *loop = static_cast<xEventLoop_ *>(owner.loop);
+  loop_sample_ready_batch(loop, 16, 100000);
+  ASSERT_EQ(loop->ready_batch, 16);
+  task.on_poll = [](xRunnable, int count) { return count == 1 ? xPoll_Yield : xPoll_Ready; };
+  ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
+  bool fired = false;
+  auto fire  = [](void *arg) { *static_cast<bool *>(arg) = true; };
+  ASSERT_NE(xTimerStartManaged(fire, &fired, nullptr, 0, 0), nullptr);
+  xEventLoopRun(owner.loop, X_RUN_NOWAIT);
+  EXPECT_TRUE(fired);
+  EXPECT_EQ(task.polls.load(), 1);
+  xEventLoopRun(owner.loop, X_RUN_NOWAIT);
+  task.check(2);
+}
+
 TEST_F(SchedulerTest, NestedWaitRotatesBeforePollAndCannotReenterTheRunningTask) {
   Task   outer, local, global;
   Worker owner(scheduler);
@@ -582,6 +715,123 @@ TEST_F(SchedulerTest, ThiefStartsWithOldestChildOfAnActiveProducerAcrossWraparou
     children[i].check(1);
   }
   EXPECT_FALSE(xSchedulerReady(owner.handle));
+}
+
+TEST(SchedulerQueueTest, PrefetchWaitsUntilTheLastStolenSlotIsReleased) {
+  SchedulerQueue   queue{};
+  xRunnableStorage storage{};
+  xRunnable        task = &storage;
+  // Pause the thief just after reserving the last item across wraparound.
+  queue.state = QUEUE_MASK;
+  ASSERT_TRUE(queue_push(&queue, &task, 1));
+  EXPECT_FALSE(queue_idle(&queue));
+  queue.state = queue_drop_front(queue.state, 1) | QUEUE_TRANSFERRING;
+  EXPECT_EQ(queue_count(queue.state), 0u);
+  EXPECT_FALSE(queue_idle(&queue));
+  EXPECT_FALSE(queue_push(&queue, &task, 1));
+  queue.state &= ~QUEUE_TRANSFERRING;
+  EXPECT_TRUE(queue_idle(&queue));
+  ASSERT_TRUE(queue_push(&queue, &task, 1));
+  EXPECT_EQ(queue_pop(&queue), task);
+  EXPECT_TRUE(queue_idle(&queue));
+}
+
+TEST_F(SchedulerTest, OnlyProducersSeeingBothFastAndRepeatedSlowBatchesGetShortPolls) {
+  enum Case {
+    Mixed,
+    SingleWorker,
+    Uniform,
+    OneSlow,
+    OneCheapStep,
+    Stale,
+    NoChildren
+  };
+  for (Case mode : {Mixed, SingleWorker, Uniform, OneSlow, OneCheapStep, Stale, NoChildren}) {
+    SCOPED_TRACE(mode);
+    std::unique_ptr<Worker> peer;
+    if (mode != SingleWorker) peer.reset(new Worker(scheduler));
+    Worker owner(scheduler);
+    auto  *loop = static_cast<xEventLoop_ *>(owner.loop);
+    if (mode != Uniform) loop_sample_ready_batch(loop, mode == OneCheapStep ? 1 : 16, 1000);
+    loop_sample_ready_batch(loop, 16, 100000);
+    if (mode != OneSlow) loop_sample_ready_batch(loop, 16, 100000);
+    if (mode == Stale) {
+      for (int i = 0; i < 8; ++i)
+        loop_sample_ready_batch(loop, 16, 1000);
+    }
+
+    Task producer, children[4];
+    producer.on_poll = [&](xRunnable self, int poll) {
+      EXPECT_EQ(xRunnablePrefersShortPoll(self), mode == Mixed && poll == 2);
+      if (poll == 1 && mode != NoChildren) {
+        for (auto &child : children)
+          EXPECT_EQ(child.submit(scheduler), xErrno_Ok);
+      }
+      return poll == 3 ? xPoll_Ready : xPoll_Yield;
+    };
+    ASSERT_EQ(producer.submit(scheduler), xErrno_Ok);
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    // The hint travels with the producer. Its children retain FIFO order.
+    if (mode != NoChildren) {
+      for (auto &child : children) {
+        ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+        child.check(1);
+      }
+    }
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    producer.check(3);
+    EXPECT_FALSE(xSchedulerReady(owner.handle));
+  }
+}
+
+TEST_F(SchedulerTest, ASubmissionBelongsToItsPollEvenAcrossNestedDispatchAndRetry) {
+  Worker peer(scheduler);
+  Worker owner(scheduler);
+  auto  *loop = static_cast<xEventLoop_ *>(owner.loop);
+  loop_sample_ready_batch(loop, 16, 1000);
+  loop_sample_ready_batch(loop, 16, 100000);
+  loop_sample_ready_batch(loop, 16, 100000);
+
+  Task outer, inner, child;
+  inner.on_poll = [&](xRunnable, int) {
+    EXPECT_EQ(child.submit(scheduler), xErrno_Ok);
+    return xPoll_Ready;
+  };
+  outer.on_poll = [&](xRunnable self, int poll) {
+    EXPECT_FALSE(xRunnablePrefersShortPoll(self));
+    if (poll == 2) return xPoll_Ready;
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    return xPoll_Yield;
+  };
+  ASSERT_EQ(outer.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(inner.submit(scheduler), xErrno_Ok);
+  for (int i = 0; i < 3; ++i)
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  inner.check(1);
+  child.check(1);
+  outer.check(2);
+
+  Task producer, work;
+  producer.on_poll = [&](xRunnable self, int poll) {
+    if (poll == 1) {
+      EXPECT_EQ(work.submit(scheduler), xErrno_Ok);
+      EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+      xRunnableWake(self);
+      return xPoll_Pending;
+    }
+    if (poll == 2) {
+      EXPECT_TRUE(xRunnableIsRepoll(self));
+      return xPoll_Yield;
+    }
+    EXPECT_FALSE(xRunnablePrefersShortPoll(self));
+    return xPoll_Ready;
+  };
+  ASSERT_EQ(producer.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(xSchedulerRunOne(owner.handle, 2), 2);
+  ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  work.check(1);
+  producer.check(3);
 }
 
 TEST_F(SchedulerTest, StolenBatchIsAvailableToPeersBeforeItsFirstPollReturns) {
@@ -787,6 +1037,132 @@ TEST_F(SchedulerTest, SharedProducerCanRunItsChildWhilePeerIsWaking) {
   peer.join();
 }
 
+#ifndef X_BUILD_SHARED // The scheduler wait helpers have hidden visibility.
+TEST_F(SchedulerTest, DedicatedWorkerClaimsASingleInjectionWithoutWakingAPeer) {
+  Task   task;
+  Worker peer(scheduler), owner(scheduler);
+  ASSERT_EQ(xSchedulerInstallPinned(owner.loop, &owner, [](void *) {}), xErrno_Ok);
+  ASSERT_TRUE(scheduler_prepare_wait(peer.handle, false));
+  auto    *loop   = static_cast<xEventLoop_ *>(owner.loop);
+  auto    *system = loop->backend;
+  HeldPoll held(owner.loop, 1);
+  loop->backend = &held;
+  task.on_poll  = [&](xRunnable, int) {
+    loop->backend = system;
+    EXPECT_EQ(static_cast<xEventLoop_ *>(peer.loop)->wake_pending, 0);
+    xSchedulerClosePinned(owner.loop);
+    return xPoll_Ready;
+  };
+  std::thread submitter([&] {
+    EXPECT_TRUE(held.entered.wait());
+    auto rc = task.submit(scheduler);
+    EXPECT_EQ(rc, xErrno_Ok);
+    if (rc != xErrno_Ok) xSchedulerClosePinned(owner.loop);
+    held.resume.arrive();
+  });
+  EXPECT_EQ(xSchedulerRunPinned(owner.loop), xErrno_Ok);
+  submitter.join();
+  loop->backend = system;
+  scheduler_end_wait(peer.handle);
+  task.check(1);
+}
+
+TEST_F(SchedulerTest, StandaloneWaitRelaysEvenASingleExternalTask) {
+  Task   task;
+  Worker peer(scheduler), owner(scheduler);
+  ASSERT_TRUE(scheduler_prepare_wait(peer.handle, false));
+  ASSERT_TRUE(scheduler_prepare_wait(owner.handle, false));
+  std::thread([&] { EXPECT_EQ(task.submit(scheduler), xErrno_Ok); }).join();
+  // The last sleeper receives the wake, then its host pauses between steps.
+  EXPECT_NE(static_cast<xEventLoop_ *>(owner.loop)->wake_pending, 0);
+  EXPECT_EQ(static_cast<xEventLoop_ *>(peer.loop)->wake_pending, 0);
+  scheduler_end_wait(owner.handle);
+  EXPECT_NE(static_cast<xEventLoop_ *>(peer.loop)->wake_pending, 0);
+  scheduler_end_wait(peer.handle);
+  xEventLoopEnter(peer.loop);
+  EXPECT_EQ(xSchedulerRunOne(peer.handle, 1), 1);
+  xEventLoopLeave();
+  task.check(1);
+}
+
+TEST_F(SchedulerTest, ReturningFromWaitRelaysEvenIfTheOwnerAlreadyClaimedAChild) {
+  for (bool claim_first : {false, true}) {
+    SCOPED_TRACE(claim_first);
+    Task   producer, first, second;
+    Worker peer(scheduler), other(scheduler), owner(scheduler);
+    producer.on_poll = [&](xRunnable, int) {
+      EXPECT_TRUE(scheduler_prepare_wait(peer.handle, false));
+      EXPECT_TRUE(scheduler_prepare_wait(other.handle, false));
+      EXPECT_EQ(first.submit(scheduler), xErrno_Ok);
+      EXPECT_EQ(second.submit(scheduler), xErrno_Ok);
+      return xPoll_Ready;
+    };
+    ASSERT_EQ(producer.submit(scheduler), xErrno_Ok);
+    ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+
+    // X_RUN_WAIT can return to its caller after clearing the only notice.
+    auto woke = [](const Worker &worker) {
+      return static_cast<xEventLoop_ *>(worker.loop)->wake_pending != 0;
+    };
+    Worker &paused = woke(peer) ? peer : other;
+    Worker &waiter = woke(peer) ? other : peer;
+    EXPECT_TRUE(woke(paused));
+    if (!claim_first) scheduler_end_wait(paused.handle);
+    first.on_poll = [&](xRunnable, int) {
+      if (claim_first) scheduler_end_wait(paused.handle);
+      EXPECT_TRUE(woke(waiter));
+      return xPoll_Ready;
+    };
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    first.check(1);
+
+    scheduler_end_wait(waiter.handle);
+    xEventLoopEnter(waiter.loop);
+    EXPECT_EQ(xSchedulerRunOne(waiter.handle, 1), 1);
+    xEventLoopLeave();
+    second.check(1);
+  }
+}
+
+TEST_F(SchedulerTest, RelayingAnExternalBurstLeavesTheFirstItemStealable) {
+  for (bool driving : {false, true}) {
+    SCOPED_TRACE(driving);
+    Task   first, second;
+    Worker peer(scheduler), owner(scheduler);
+    ASSERT_TRUE(scheduler_prepare_wait(peer.handle, false));
+    ASSERT_TRUE(scheduler_prepare_wait(owner.handle, false));
+    std::thread([&] {
+      EXPECT_EQ(first.submit(scheduler), xErrno_Ok);
+      EXPECT_EQ(second.submit(scheduler), xErrno_Ok);
+    }).join();
+    auto woke = [](const Worker &worker) {
+      return static_cast<xEventLoop_ *>(worker.loop)->wake_pending != 0;
+    };
+    Worker &paused = woke(peer) ? peer : owner;
+    Worker &active = woke(peer) ? owner : peer;
+    EXPECT_TRUE(woke(paused));
+    // Model the backend return at the outermost wait of each driver.
+    auto *loop           = static_cast<xEventLoop_ *>(paused.loop);
+    loop->pinned.driving = driving;
+    loop->run_depth      = 1;
+    scheduler_end_wait(paused.handle);
+    loop->run_depth      = 0;
+    loop->pinned.driving = false;
+    EXPECT_TRUE(woke(active));
+    scheduler_end_wait(active.handle);
+    xEventLoopEnter(active.loop);
+    // The active worker claims the remaining global job and steals the
+    // prefetched job from the worker paused just outside its wait step.
+    EXPECT_EQ(xSchedulerRunOne(active.handle, 1), 1);
+    second.check(1);
+    EXPECT_EQ(xSchedulerRunOne(active.handle, 1), 1);
+    first.check(1);
+    EXPECT_FALSE(xSchedulerReady(active.handle));
+    xEventLoopLeave();
+  }
+}
+#endif
+
 TEST_F(SchedulerTest, PinnedProducerHandsOneChildToEachSleeperBeforeStop) {
   // The first notice is still in flight at the second submit.
   Task        child, sibling, next;
@@ -850,6 +1226,57 @@ TEST_F(SchedulerTest, IdleWorkersRelayBeforeTheFirstPollCanReturn) {
     task.check(1);
 }
 
+TEST_F(SchedulerTest, RepeatedBurstsDrainWithUnboundedWorkerWaits) {
+  constexpr int     waves = 128, width = 64;
+  Latch             started(4), finished;
+  std::atomic<bool> stop{false};
+  std::atomic<int>  remaining{0};
+  Task              producer;
+  std::vector<Task> children(waves * width);
+  for (auto &child : children) {
+    child.on_finish = [&] {
+      if (--remaining == 0) xRunnableWake(producer.handle);
+    };
+  }
+  producer.on_poll = [&](xRunnable, int poll) {
+    if (poll > waves) return xPoll_Ready;
+    remaining = width;
+    for (int i = (poll - 1) * width; i < poll * width; ++i)
+      EXPECT_EQ(children[i].submit(scheduler), xErrno_Ok);
+    return xPoll_Pending;
+  };
+  producer.on_finish = [&] { finished.arrive(); };
+  std::thread workers[4];
+  for (auto &thread : workers) {
+    thread = std::thread([&] {
+      Worker worker(scheduler);
+      EXPECT_EQ(xSchedulerInstall(worker.handle), xErrno_Ok);
+      started.arrive();
+      // A timer on the loop would force the non-spinning wait path.
+      while (!stop)
+        xEventLoopRun(worker.loop, X_RUN_WAIT);
+    });
+  }
+  EXPECT_TRUE(started.wait());
+  EXPECT_EQ(producer.submit(scheduler), xErrno_Ok);
+  EXPECT_TRUE(finished.wait());
+  stop = true;
+  xSchedulerStop(scheduler);
+  for (auto &thread : workers)
+    thread.join();
+  producer.check(waves + 1);
+  for (auto &child : children)
+    child.check(1);
+}
+
+// Own the scheduler and both promises so a lost notification has a bounded test failure.
+void drain_scheduler(xScheduler scheduler, std::promise<void> start, std::promise<xErrno> finish) {
+  start.set_value();
+  xErrno status = xSchedulerDrain(scheduler);
+  xSchedulerRelease(scheduler);
+  finish.set_value(status);
+}
+
 TEST_F(SchedulerTest, ExternalDrainIncludesTheFinishCallback) {
   std::promise<void>   started;
   std::promise<xErrno> result;
@@ -868,15 +1295,8 @@ TEST_F(SchedulerTest, ExternalDrainIncludesTheFinishCallback) {
   };
   ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
   xSchedulerStop(scheduler);
-  // Give the waiter its own reference and promises so even a lost drain signal is bounded.
   xSchedulerRetain(scheduler);
-  auto drain = [](xScheduler scheduler, std::promise<void> start, std::promise<xErrno> finish) {
-    start.set_value();
-    xErrno status = xSchedulerDrain(scheduler);
-    xSchedulerRelease(scheduler);
-    finish.set_value(status);
-  };
-  std::thread waiter(drain, scheduler, std::move(started), std::move(result));
+  std::thread waiter(drain_scheduler, scheduler, std::move(started), std::move(result));
   EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
   if (drained.wait_for(timeout) != std::future_status::ready) {
     waiter.detach();
@@ -885,6 +1305,135 @@ TEST_F(SchedulerTest, ExternalDrainIncludesTheFinishCallback) {
   waiter.join();
   EXPECT_EQ(drained.get(), xErrno_Ok);
   task.check(0, true);
+}
+
+TEST_F(SchedulerTest, OpenDrainSurvivesBusyLastDetachAndAnotherChildOnTheSameShard) {
+  Task   producer, child, sibling, later;
+  Worker owner(scheduler);
+  producer.on_poll = [&](xRunnable, int) {
+    EXPECT_EQ(child.submit(scheduler), xErrno_Ok);
+    return xPoll_Ready;
+  };
+  child.on_poll = [&](xRunnable, int) {
+    EXPECT_EQ(sibling.submit(scheduler), xErrno_Ok);
+    EXPECT_EQ(child.handle->shard, sibling.handle->shard);
+    return xPoll_Ready;
+  };
+  ASSERT_EQ(producer.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+
+  std::promise<void>   started;
+  std::promise<xErrno> result;
+  auto                 draining = started.get_future();
+  auto                 drained  = result.get_future();
+  xSchedulerRetain(scheduler);
+  std::thread waiter(drain_scheduler, scheduler, std::move(started), std::move(result));
+  EXPECT_EQ(draining.wait_for(timeout), std::future_status::ready);
+  EXPECT_EQ(xSchedulerDetach(owner.handle), xErrno_Busy);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  child.check(1);
+  EXPECT_EQ(drained.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  sibling.check(1);
+  if (drained.wait_for(timeout) != std::future_status::ready) {
+    waiter.detach();
+    FAIL() << "Open drain missed the last child";
+  }
+  waiter.join();
+  EXPECT_EQ(drained.get(), xErrno_Ok);
+  ASSERT_EQ(later.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  later.check(1);
+}
+
+TEST_F(SchedulerTest, InPlaceStorageBelongsToTheCallerUntilAcceptedAndAfterLastRelease) {
+  struct Node : xRunnableStorage {
+    int reclaimed = 0;
+  } node;
+  auto reclaim = [](xRunnable task) { ++static_cast<Node *>(task)->reclaimed; };
+  Task first, second;
+  auto submit = [&](Task &task) {
+    return xSchedulerSubmitInPlace(scheduler, &node, Task::poll, Task::finish, &task, reclaim);
+  };
+  EXPECT_EQ(submit(first), xErrno_InvalidState);
+  EXPECT_EQ(node.reclaimed, 0);
+  {
+    Worker owner(scheduler);
+    first.on_poll = [&](xRunnable self, int poll) {
+      EXPECT_EQ(self, &node);
+      EXPECT_EQ(xRunnableIsRepoll(self), poll == 2);
+      if (poll == 2) return xPoll_Ready;
+      xRunnableWake(self);
+      return xPoll_Pending;
+    };
+    first.on_finish = [&] { EXPECT_EQ(node.reclaimed, 0); };
+    ASSERT_EQ(submit(first), xErrno_Ok);
+    xRunnableRelease(&node);
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 2), 2);
+    first.check(2);
+    EXPECT_EQ(node.reclaimed, 1);
+
+    ASSERT_EQ(submit(second), xErrno_Ok);
+    xRunnableRetain(&node);
+    xRunnableAbort(&node);
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    second.check(0, true);
+    xRunnableRelease(&node);
+    EXPECT_EQ(node.reclaimed, 1);
+  }
+  xRunnableWake(&node);
+  xRunnableAbort(&node);
+  xRunnableRelease(&node);
+  EXPECT_EQ(node.reclaimed, 2);
+}
+
+TEST_F(SchedulerTest, CloseWaitsForFinishAcrossShardsAndAllowsWakeAfterClose) {
+  Worker owner(scheduler);
+  Task   first, sleeping, rejected;
+  int    calls       = 0;
+  auto   drained     = [](void *context) { ++*static_cast<int *>(context); };
+  sleeping.on_poll   = [](xRunnable, int poll) { return poll == 1 ? xPoll_Pending : xPoll_Ready; };
+  sleeping.on_finish = [&] { EXPECT_EQ(calls, 0); };
+  ASSERT_EQ(first.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(sleeping.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Ok);
+  EXPECT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Busy);
+  EXPECT_EQ(rejected.submit(scheduler), xErrno_InvalidState);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  EXPECT_EQ(calls, 0);
+  xRunnableWake(sleeping.handle);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  first.check(1);
+  sleeping.check(2);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(xSchedulerDetach(owner.handle), xErrno_Ok);
+  EXPECT_EQ(xSchedulerAttach(scheduler, owner.loop, &owner.handle), xErrno_InvalidState);
+  EXPECT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Busy);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(SchedulerTest, CloseFromFinishAfterStopRunsCallbackOutsideLocks) {
+  Worker owner(scheduler);
+  Task   task;
+  struct State {
+    xScheduler scheduler;
+    int        calls;
+  } state{scheduler, 0};
+  auto drained = [](void *arg) {
+    auto *state = static_cast<State *>(arg);
+    ++state->calls;
+    xSchedulerStop(state->scheduler);
+  };
+  task.on_finish = [&] {
+    EXPECT_EQ(xSchedulerClose(scheduler, drained, &state), xErrno_Ok);
+    EXPECT_EQ(state.calls, 0);
+  };
+  ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
+  xSchedulerStop(scheduler);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  task.check(0, true);
+  EXPECT_EQ(state.calls, 1);
 }
 
 TEST_F(SchedulerTest, MultipleExternalDrainsWaitForTheLastStolenTaskToFinish) {
@@ -920,11 +1469,15 @@ TEST_F(SchedulerTest, MultipleExternalDrainsWaitForTheLastStolenTaskToFinish) {
   EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
   first.check(1);
 
-  std::thread peer([shared] {
+  int         calls = 0;
+  std::thread peer([shared, &calls] {
     Worker worker(shared);
+    EXPECT_EQ(
+      xSchedulerClose(shared, [](void *arg) { ++*static_cast<int *>(arg); }, &calls), xErrno_Ok);
     EXPECT_EQ(xSchedulerRunOne(worker.handle, 1), 1);
   });
   peer.join();
+  EXPECT_EQ(calls, 1);
 
   auto deadline = std::chrono::steady_clock::now() + timeout;
   for (int i = 0; i < waiters; ++i) {

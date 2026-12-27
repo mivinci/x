@@ -410,15 +410,18 @@ int xEventLoopNextTimeout(xEventLoop loop_) {
 
 static int loop_ready_budget(struct xEventLoop_ *loop) {
   int batch = loop->ready_batch;
-  if (!loop->worker || batch <= EVENT_READY_BATCH_NEAR_TIMER_PEERS) return batch;
+  if (!loop->worker || batch <= 1) return batch;
   /* Limit the batch when a timer is due or within one millisecond. */
   struct xTimer_ *top = xHeapPeek(loop->timer_heap);
   if (!xListEmpty(&loop->ready_timers) ||
       (top && top->deadline_ns <= timer_add_ns(loop_now_ns(loop), TIMER_NS_PER_MS))) {
     /* A peer can run shared tasks while this loop checks its timers.
      * Keep longer batches when this loop must do all the work itself. */
-    if (scheduler_has_peers(loop->worker) && xSchedulerReady(loop->worker))
-      return EVENT_READY_BATCH_NEAR_TIMER_PEERS;
+    if (scheduler_has_peers(loop->worker) && xSchedulerReady(loop->worker)) {
+      /* Two expensive polls can straddle the deadline. Recheck after
+       * each one while the last eight samples include a slow batch. */
+      return loop->slow_batches ? 1 : EVENT_READY_BATCH_NEAR_TIMER_PEERS;
+    }
     if (batch > EVENT_READY_BATCH_NEAR_TIMER) return EVENT_READY_BATCH_NEAR_TIMER;
   }
   return batch;
@@ -479,6 +482,12 @@ static int loop_run(xEventLoop loop_, int mode, bool *progress) {
     loop_check_timers(loop);
   int alive = loop_alive(loop);
 
+  /* A peer can take the last task after the backend signalled its host.
+   * Drain that wake even on an idle loop so the next post gets a new edge. */
+  bool idle_wake = !alive && loop->scheduler.external_poll &&
+                   (mode == X_RUN_NOWAIT || mode == X_RUN_ONCE) &&
+                   xAtomicLoad(&loop->wake_pending, xAtomicAcquire);
+
   /* X_RUN_WAIT always runs exactly one iteration — even when the loop is
    * not alive (its caller waits for a wake another thread will post) and
    * even when a stop is pending: it is a waiter's single step, not a run
@@ -486,7 +495,7 @@ static int loop_run(xEventLoop loop_, int mode, bool *progress) {
    * stop stays pending for the enclosing (or next) run. */
   int force = (mode == X_RUN_WAIT);
 
-  while (force || (alive && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
+  while (force || ((alive || idle_wake) && !xAtomicLoad(&loop->stopped, xAtomicAcquire))) {
     int dispatched = loop_run_done(loop, EVENT_DONE_BATCH_MAX);
     int steps      = wait_steps;
     if (mode != X_RUN_WAIT && loop_has_ready_tasks(loop)) steps = loop_run_ready(loop);

@@ -206,6 +206,8 @@ TEST(SpawnTest, AlignsSmallAndLargeFactoriesAndUnwindsFailedConstruction) {
   EXPECT_THROW(runtime.spawn(factory), std::range_error);
   EXPECT_THROW(runtime.executor().spawn(factory), std::range_error);
   EXPECT_EQ(runtime.spawn(Factory{}).join().await(), 42);
+  EXPECT_EQ(runtime.spawn(LargeFactory{}).join().await(), 42);
+  EXPECT_EQ(runtime.executor().spawn(Factory{}).join().await(), 42);
   EXPECT_EQ(runtime.executor().spawn(LargeFactory{}).join().await(), 42);
 }
 
