@@ -46,6 +46,7 @@ struct xRunnable_ {
   xFinishFunc             finish;
   void                   *body;
   bool                    linked;
+  bool                    repoll;
 #if X_TRACING
   xTraceContext trace;
 #endif
@@ -308,6 +309,107 @@ xErrno xSchedulerInstall(xSchedulerWorker w) {
   hook->ready   = hook_ready;
   hook->run     = hook_run;
   return xErrno_Ok;
+}
+
+/* The loop owns the pinned queue even when there is no worker or the
+ * worker detaches. Reload the worker across calls into user code. */
+static bool pinned_ready(void *arg) {
+  struct xEventLoop_ *loop = arg;
+  return !xAtomicLoad(&loop->pinned.closed, xAtomicAcquire) &&
+         (!xMpscEmpty(&loop->pinned.head) || (loop->worker && xSchedulerReady(loop->worker)));
+}
+
+static xPinnedTask *pop_pinned(struct xEventLoop_ *loop) {
+  xMpsc *node = xMpscPop(&loop->pinned.head, &loop->pinned.tail);
+  return node ? xContainerOf(node, xPinnedTask, link) : NULL;
+}
+
+static int pinned_run(void *arg, int budget) {
+  struct xEventLoop_ *loop = arg;
+  if (loop->pinned.owner != loop_thread_id()) return 0;
+  int count = 0;
+  while (count < budget && !xAtomicLoad(&loop->pinned.closed, xAtomicAcquire)) {
+    xSchedulerWorker w = loop->worker;
+    if (w && (loop->pinned.prefer_shared || xMpscEmpty(&loop->pinned.head))) {
+      loop->pinned.turns         = 0;
+      loop->pinned.prefer_shared = false;
+      int used                   = xSchedulerRunOne(w, budget - count);
+      if (used) {
+        count += used;
+        continue;
+      }
+    }
+    xPinnedTask *task = pop_pinned(loop);
+    if (!task) break;
+    /* The node is detached before dispatch, including for nested runs. */
+    if (!w) {
+      task->dispatch(task, false);
+    } else {
+      ++loop->pinned.turns;
+      loop->pinned.prefer_shared = true;
+      xSchedulerRelay(w);
+      /* A pinned callback can nest a shared poll and vice versa. Only
+       * submissions by the pinned producer itself earn another turn. */
+      unsigned previous           = loop->pinned.dispatch_depth;
+      loop->pinned.dispatch_depth = w->active + 1;
+      task->dispatch(task, false);
+      loop->pinned.dispatch_depth = previous;
+    }
+    ++count;
+  }
+  return count;
+}
+
+static void pinned_destroy(void *arg) {
+  struct xEventLoop_ *loop = arg;
+  xAtomicStore(&loop->pinned.closed, 1, xAtomicRelease);
+  /* Let the owner fence remote publishers and cancel suspended operations
+   * before we release the queue's references to their wake nodes. */
+  loop->pinned.destroy(loop->pinned.context);
+  xPinnedTask *task;
+  while ((task = pop_pinned(loop)))
+    task->dispatch(task, true);
+}
+
+xErrno xSchedulerInstallPinned(xEventLoop handle, void *context, void (*destroy)(void *)) {
+  struct xEventLoop_ *loop = handle;
+  if (!loop || !context || !destroy) return xErrno_InvalidArg;
+  if (handle != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (loop_closing(loop)) return xErrno_InvalidState;
+  xEventLoopScheduler *hook = &loop->scheduler;
+  if (hook->context || hook->run || hook->ready || hook->destroy) return xErrno_Busy;
+  loop->pinned.context = context;
+  loop->pinned.destroy = destroy;
+  loop->pinned.owner   = loop_thread_id();
+  hook->context        = loop;
+  hook->ready          = pinned_ready;
+  hook->run            = pinned_run;
+  hook->destroy        = pinned_destroy;
+  return xErrno_Ok;
+}
+
+void *xSchedulerPinnedContext(xEventLoop handle, void (*destroy)(void *)) {
+  struct xEventLoop_ *loop = handle;
+  if (!loop || loop_closing(loop) || loop->pinned.destroy != destroy) return NULL;
+  return loop->pinned.context;
+}
+
+xErrno xSchedulerPostPinned(xEventLoop handle, xPinnedTask *task) {
+  struct xEventLoop_ *loop = handle;
+  if (!loop || !task || !task->dispatch) return xErrno_InvalidArg;
+  if (!loop->pinned.destroy || xAtomicLoad(&loop->pinned.closed, xAtomicAcquire) ||
+      loop_closing(loop))
+    return xErrno_InvalidState;
+  mpsc_push_range(&loop->pinned.head, &loop->pinned.tail, &task->link, &task->link);
+  if (loop->pinned.owner != loop_thread_id() || loop->scheduler.external_poll) xEventLoopWake(loop);
+  return xErrno_Ok;
+}
+
+void xSchedulerClosePinned(xEventLoop handle) {
+  struct xEventLoop_ *loop = handle;
+  if (!loop || !loop->pinned.destroy) return;
+  xAtomicStore(&loop->pinned.closed, 1, xAtomicRelease);
+  xEventLoopWake(loop);
 }
 
 void scheduler_external_poll(xSchedulerWorker w) {
@@ -648,6 +750,11 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
     return xErrno_InvalidState;
   }
   *out = task;
+  /* A pinned producer can feed waiting peers before it claims its own
+   * children. Only a successful submission earns another pinned turn. */
+  if (w && w->loop->pinned.dispatch_depth == w->active + 1 && w->loop->pinned.turns < 8 &&
+      scheduler_has_peers(w))
+    w->loop->pinned.prefer_shared = false;
   if (w && w->active && !xAtomicLoad(&w->producing, xAtomicRelaxed))
     xAtomicStore(&w->producing, 1, xAtomicRelaxed);
   /* Keep a shared producer's children stealable while a notified peer
@@ -719,6 +826,10 @@ void xRunnableWake(xRunnable task) {
 
 void xRunnableAbort(xRunnable task) {
   reschedule(task, true);
+}
+
+bool xRunnableIsRepoll(xRunnable task) {
+  return task->repoll;
 }
 
 void xSchedulerStop(xScheduler s) {
@@ -974,6 +1085,7 @@ static int run_task(xSchedulerWorker w, xRunnable task, int budget) {
     xTraceContext previous = xTraceSwap(task->trace);
     task_trace(task, xTraceKind_TaskPollBegin, 0);
 #endif
+    task->repoll = used > 1;
     xPoll result = task->poll(task->body, task);
 #if X_TRACING
     task_trace(task, xTraceKind_TaskPollEnd, (uint64_t)result);

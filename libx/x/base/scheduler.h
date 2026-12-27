@@ -10,10 +10,18 @@
 #define XBASE_SCHEDULER_H
 
 #include <x/base/event.h>
+#include <x/base/mpsc.h>
 
 typedef struct xScheduler_       *xScheduler;
 typedef struct xSchedulerWorker_ *xSchedulerWorker;
 typedef struct xRunnable_        *xRunnable;
+
+/** Intrusive, single-use while queued. The owner may reuse or free the node
+ * in dispatch. A closing dispatch releases the entry without running work. */
+XDEF_STRUCT(xPinnedTask) {
+  xMpsc link;
+  void (*dispatch)(xPinnedTask *task, bool closing);
+};
 
 XDEF_ENUM(xPoll){
   xPoll_Pending, /**< Sleep until notified. A wake during poll is retained. */
@@ -43,6 +51,23 @@ XCAPI(void)       xSchedulerRelease(xScheduler scheduler);
 XCAPI(xErrno) xSchedulerAttach(xScheduler scheduler, xEventLoop loop, xSchedulerWorker *out);
 /** Install the standard hook in an empty slot. Returns Busy if occupied. */
 XCAPI(xErrno) xSchedulerInstall(xSchedulerWorker worker);
+
+/**
+ * Install the loop's pinned FIFO in an empty hook. An attached worker also
+ * runs shared work. When peers can steal, pinned producers may run up to
+ * eight times before a shared turn. The queue survives worker detach.
+ * Install on the current loop. The loop calls destroy(context)
+ * before returning undispatched entries with closing=true.
+ */
+XCAPI(xErrno) xSchedulerInstallPinned(xEventLoop loop, void *context, void (*destroy)(void *));
+/** Loop thread only. A different destroy callback or a closing loop returns NULL. */
+XCAPI(void *) xSchedulerPinnedContext(xEventLoop loop, void (*destroy)(void *));
+/** Any thread. Keep the loop alive through the call. Success transfers the
+ * entry to its owner thread. On failure the caller keeps the entry. */
+XCAPI(xErrno) xSchedulerPostPinned(xEventLoop loop, xPinnedTask *task);
+/** Stop dispatch and reject new entries. The loop returns pending entries
+ * during destruction. Synchronize external producers with loop destruction. */
+XCAPI(void) xSchedulerClosePinned(xEventLoop loop);
 /**
  * Detach outside a task callback. Remaining local tasks transfer to peers.
  * Returns Busy if this is the last worker and unfinished tasks remain.
@@ -74,6 +99,8 @@ XCAPI(void) xRunnableRetain(xRunnable task);
 XCAPI(void) xRunnableRelease(xRunnable task);
 XCAPI(void) xRunnableWake(xRunnable task);
 XCAPI(void) xRunnableAbort(xRunnable task);
+/** Inside poll only. True for an immediate retry within the same claim. */
+XCAPI(bool) xRunnableIsRepoll(xRunnable task);
 
 /** Reject future submissions and request abort of all accepted tasks. */
 XCAPI(void) xSchedulerStop(xScheduler scheduler);

@@ -347,16 +347,17 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   static xPoll shared_poll(void *arg, xRunnable handle) {
-    auto *self  = static_cast<SpawnState *>(arg);
-    auto &owner = *LoopState::get(xEventLoopCurrent());
-    // A Pending poll can spend its last credit without asking for a wake.
-    // Yield only if the scheduler actually gets a notification and retries.
-    if (!owner.remaining) return xPoll_Yield;
+    auto *self = static_cast<SpawnState *>(arg);
     self->waker.state()->bind(handle);
     PromiseContext cx(self->waker);
-    cx.m_remaining  = owner.remaining;
+    // A new claim gets fresh credit. An immediate retry shares the previous
+    // poll's credit, even when that poll ran a nested event loop.
+    if (self->remaining != cx.m_remaining && xRunnableIsRepoll(handle)) {
+      if (!self->remaining) return xPoll_Yield;
+      cx.m_remaining = self->remaining;
+    }
     xPoll result    = self->poll_body(cx);
-    owner.remaining = cx.m_remaining;
+    self->remaining = cx.m_remaining;
     return result;
   }
 
@@ -494,6 +495,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   bool         watch_abort  = false;
   bool         polling      = false;
   bool         repoll       = false;
+  uint8_t      remaining    = PromiseContext::kPollBudget;
 };
 
 // Build the handle before publishing a runnable. Another worker may finish

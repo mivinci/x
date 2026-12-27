@@ -19,6 +19,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
+#include <xpp/test/runtime.h>
 
 namespace xpp {
 namespace {
@@ -156,8 +157,7 @@ TEST(JoinSetTest, AbortBeforeStartAndAfterSuspensionRetainsCompletions) {
 }
 
 TEST(JoinSetTest, DroppingParentCancelsChildrenAndReturnsPermits) {
-  EventLoop       loop;
-  WaitScope       scope(loop);
+  test::Runtime   runtime;
   sync::Semaphore limit(1);
   auto            pending = async<void>();
   auto            parent  = Executor::current().spawn([&] {
@@ -166,11 +166,13 @@ TEST(JoinSetTest, DroppingParentCancelsChildrenAndReturnsPermits) {
     jobs->spawn([&] { return limit.with_permit([] { return after(60000); }); });
     return jobs->join_next().then([jobs](Option<Void>) {});
   });
-  loop.run(RunMode::NoWait);
+  runtime.run_until_idle();
   EXPECT_FALSE(limit.try_acquire());
   parent.abort();
   EXPECT_THROW(parent.join().await(), TaskCancelled);
-  loop.run(RunMode::NoWait);
+  // The first cancellation can hand the permit to the queued waiter.
+  // Drain both children before observing the semaphore.
+  runtime.run_until_idle();
   EXPECT_FALSE(pending.second.is_pending());
   EXPECT_EQ(limit.available_permits(), 1u);
 }

@@ -72,7 +72,7 @@ struct ClientPool : xpp::_::LoopTask, xpp::_::ReadyTask {
       : owner(owner), loop(xEventLoopCurrent()), table(table), identity(state.get()), state(state) {
     xListInit(&pending);
     cancel   = [](LoopTask *task) { static_cast<ClientPool *>(task)->close(); };
-    dispatch = [](ReadyTask *task, bool closing) {
+    dispatch = [](xpp::_::ReadyTask *task, bool closing) {
       auto    *pool = static_cast<ClientPool *>(task);
       auto     keep = pool->queued.take();
       unsigned work = pool->signals.exchange(0, std::memory_order_acq_rel);

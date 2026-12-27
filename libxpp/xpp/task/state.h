@@ -399,16 +399,6 @@ private:
 #endif
   friend struct RuntimeEntry;
 
-  // A pinned producer gets a bounded head start even when the submitted
-  // work is an independent shared root with no parent or task tree.
-  static void producer_linked(RuntimeState *pool, const PromiseWaker &wake) {
-    if (!pool || wake.state()->loop) return;
-    auto *root    = TaskContext::local_root();
-    auto *current = root ? nullptr : TaskContext::current_task();
-    auto *state   = root ? root->wake : (current ? current->m_waker.state() : nullptr);
-    if (state && state->loop) state->loop.as_deref()->submitted_child(pool);
-  }
-
   bool link_parent() {
     if (auto *parent = m_parent.as_deref()) {
       sys::_::Lock lock(m_tree->gate);
@@ -739,7 +729,6 @@ inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
       }
     }
   }
-  TaskState::producer_linked(target, waker);
   if (state && state->m_deadline_owner == state) state->arm(state->m_deadline);
   return true;
 }

@@ -282,7 +282,8 @@ private:
 #if !XPP_HAS_EXCEPTIONS
   mutable _::Failure m_failure;
 #endif
-  mutable unsigned m_remaining = 128;
+  static constexpr uint8_t kPollBudget = 128;
+  mutable unsigned         m_remaining = kPollBudget;
 
   // Only a blocking await checks this flag. A task can yield to a caller
   // that drives several loops. A race needs just one runnable branch.
@@ -305,7 +306,7 @@ private:
 
 inline bool PromiseContext::park_waiter() const {
   m_stream_turn = 0;
-  m_remaining   = 128;
+  m_remaining   = kPollBudget;
   using State   = _::WakeState;
   auto *s       = waker().state();
 #if XPP_FIBER

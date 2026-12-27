@@ -1049,7 +1049,7 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
     resume = [](RouteWait *wait, bool closing) {
       static_cast<PendingRequest *>(wait)->run(closing);
     };
-    dispatch = [](ReadyTask *task, bool closing) {
+    dispatch = [](xpp::_::ReadyTask *task, bool closing) {
       static_cast<PendingRequest *>(task)->run(closing);
     };
   }

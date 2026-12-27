@@ -24,7 +24,6 @@
 
 #include <x/base/list.h>
 #include <x/base/memory.h>
-#include <x/base/mpsc.h>
 #include <x/base/scheduler.h>
 #include <x/base/time.h>
 
@@ -67,11 +66,7 @@ private:
   std::atomic<size_t> active_workers{0};
 };
 
-// The queue owns each entry until dispatch. Detach it before calling user
-// code so a reentrant run can safely consume the next entry.
-struct ReadyTask : xMpsc {
-  void (*dispatch)(ReadyTask *, bool closing);
-};
+using ReadyTask = xPinnedTask;
 
 // A task remains linked even while it is suspended with no queued wake.
 // Only the loop thread links, unlinks, or cancels these entries.
@@ -250,18 +245,16 @@ public:
   // Created lazily on first use, including for loops entered via the C API.
   // The loop owns one reference. Wakers can outlive the loop itself.
   static const LoopRef &get(xEventLoop loop) {
-    auto *scheduler = xEventLoopGetScheduler(loop);
-    if (!scheduler) XPP_THROW(ExecutorClosed(), "xpp executor closed");
-    if (!scheduler->context) {
-      scheduler->context = new_object<LoopRef>(LoopRef::make(loop));
-      scheduler->ready   = &ready;
-      scheduler->run     = &run;
-      scheduler->destroy = &destroy;
+    auto *ref = static_cast<LoopRef *>(xSchedulerPinnedContext(loop, &destroy));
+    if (!ref) {
+      if (!xEventLoopGetScheduler(loop)) XPP_THROW(ExecutorClosed(), "xpp executor closed");
+      Own<LoopRef> owner(new_object<LoopRef>(LoopRef::make(loop)));
+      auto         rc = xSchedulerInstallPinned(loop, owner.get(), &destroy);
+      XPP_ASSERT(rc == xErrno_Ok, "event loop already has a scheduler or is not current");
+      ref = owner.release();
     }
-    XPP_ASSERT(scheduler->run == &run, "event loop already has a scheduler");
-    auto &ref = *static_cast<LoopRef *>(scheduler->context);
-    XPP_ASSERT(ref->is_owner(), "event loop is owned by another thread");
-    return ref;
+    XPP_ASSERT((*ref)->is_owner(), "event loop is owned by another thread");
+    return *ref;
   }
 
   bool is_owner() const {
@@ -272,8 +265,8 @@ public:
     auto *scheduler = xEventLoopGetScheduler(xEventLoopCurrent());
     if (!scheduler) return false;
     if (!scheduler->context) return true;
-    return scheduler->run == &run &&
-           (*static_cast<LoopRef *>(scheduler->context))->is_current_loop();
+    auto *ref = static_cast<LoopRef *>(xSchedulerPinnedContext(xEventLoopCurrent(), &destroy));
+    return ref && (*ref)->is_current_loop();
   }
 
   bool is_current_loop() const {
@@ -313,10 +306,6 @@ public:
       xEventLoopRun(m_loop, m_worker && xSchedulerReady(m_worker) ? X_RUN_NOWAIT : X_RUN_WAIT);
   }
 
-  // One budget per claimed task, including immediate re-polls. A nested
-  // event-loop run saves and restores the enclosing turn's counter.
-  unsigned remaining = 0;
-
   void track(LoopTask *task) {
     xListAddTail(&m_tasks, task);
   }
@@ -348,17 +337,9 @@ public:
   // remote thread can never hold a live raw loop across close(). The loop
   // thread itself is serialized with close and can skip the mutex.
   bool enqueue(ReadyTask *task) {
-    if (is_owner()) {
-      if (stopping()) return false;
-      xMpscPush(&m_head, &m_tail, task);
-      if (xEventLoopGetScheduler(m_loop)->external_poll) xEventLoopWake(m_loop);
-      return true;
-    }
-    sys::_::Lock lock(m_gate);
-    if (stopping()) return false;
-    xMpscPush(&m_head, &m_tail, task);
-    xEventLoopWake(m_loop);
-    return true;
+    sys::_::Lock lock;
+    if (!is_owner()) lock = sys::_::Lock(m_gate);
+    return xSchedulerPostPinned(m_loop, task) == xErrno_Ok;
   }
 
   void wake() {
@@ -370,7 +351,7 @@ public:
   void request_stop() {
     sys::_::Lock lock(m_gate);
     m_stopping.store(true, std::memory_order_release);
-    if (m_loop) xEventLoopWake(m_loop);
+    if (m_loop) xSchedulerClosePinned(m_loop);
   }
 
 private:
@@ -385,64 +366,6 @@ private:
     explicit LocalValue(const void *key) : Local(key) {}
     T value{};
   };
-
-  static bool ready(void *arg) {
-    auto &state = **static_cast<LoopRef *>(arg);
-    return !state.stopping() &&
-           (!xMpscEmpty(&state.m_head) || (state.m_worker && xSchedulerReady(state.m_worker)));
-  }
-
-  // A pinned producer waiting for its own child can otherwise claim it
-  // immediately, before its siblings have had a turn to feed idle peers.
-  // Only a new child earns another pinned turn. Nested runs count too.
-  void submitted_child(RuntimeState *pool) {
-    if (is_current_loop() && m_runtime.as_deref() == pool && pool->workers.len() > 1 &&
-        m_pinned_turns < 8)
-      m_prefer_shared = false;
-  }
-
-  int run_shared(int budget) {
-    unsigned previous = remaining;
-    remaining         = 128;
-    m_pinned_turns    = 0;
-    m_prefer_shared   = false;
-    int used          = xSchedulerRunOne(m_worker, budget);
-    remaining         = previous;
-    return used;
-  }
-
-  static int run(void *arg, int budget) {
-    auto &state = **static_cast<LoopRef *>(arg);
-    XPP_ASSERT(state.is_owner(), "running a scheduler on another thread");
-    int count = 0;
-    while (count < budget && !state.stopping()) {
-      bool shared_first = state.m_worker && state.m_prefer_shared;
-      if (shared_first) {
-        int used = state.run_shared(budget - count);
-        if (used) {
-          count += used;
-          continue;
-        }
-        state.m_prefer_shared = true;
-      }
-      auto *task = static_cast<ReadyTask *>(xMpscPop(&state.m_head, &state.m_tail));
-      if (task) {
-        if (state.m_worker) {
-          ++state.m_pinned_turns;
-          state.m_prefer_shared = true;
-          xSchedulerRelay(state.m_worker);
-        }
-        task->dispatch(task, false);
-        ++count;
-      } else {
-        if (!state.m_worker || shared_first) break;
-        int used = state.run_shared(budget - count);
-        if (!used) break;
-        count += used;
-      }
-    }
-    return count;
-  }
 
   static void destroy(void *arg) {
     auto *ref   = static_cast<LoopRef *>(arg);
@@ -464,24 +387,15 @@ private:
       state.m_locals = entry->next;
       delete entry;
     }
-    while (auto *node = xMpscPop(&state.m_head, &state.m_tail)) {
-      auto *task = static_cast<ReadyTask *>(node);
-      task->dispatch(task, true);
-    }
     delete ref;
   }
 
-  friend class TaskState;
   Option<RuntimeRef>    m_runtime;
-  xSchedulerWorker      m_worker        = nullptr;
-  unsigned              m_pinned_turns  = 0;
-  bool                  m_prefer_shared = false;
+  xSchedulerWorker       m_worker = nullptr;
   xEventLoop            m_loop;
   const sys::_::ThreadId m_owner;
   sys::_::Mutex         m_gate;
-  std::atomic<bool>     m_stopping{false};
-  xMpsc                *m_head = nullptr;
-  xMpsc                *m_tail = nullptr;
+  std::atomic<bool>      m_stopping{false};
   xList                 m_tasks;
   Local                *m_locals = nullptr;
 };

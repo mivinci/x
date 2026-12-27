@@ -284,6 +284,17 @@ struct xEventLoop_ {
 
   xEventLoopScheduler scheduler;
   xSchedulerWorker    worker;        /* optional shared scheduler, separate from the public hook */
+  struct {
+    xMpsc *head;
+    xMpsc *tail;
+    void  *context;
+    void (*destroy)(void *);
+    uintptr_t owner;
+    int       closed;
+    unsigned  turns;
+    unsigned  dispatch_depth;
+    bool      prefer_shared;
+  } pinned;
   int                 ready_steps;   /* consecutive fast waits since the last I/O poll */
   int                 ready_batch;   /* adaptive limit before the per-turn timer cap */
   bool                ready_growing; /* previous batch had room to grow */

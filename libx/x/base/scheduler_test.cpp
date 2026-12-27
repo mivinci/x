@@ -136,6 +136,60 @@ TEST_F(SchedulerTest, StandardHookPreservesExternalPollingAndDetachesCleanly) {
   EXPECT_EQ(hook->external_poll, fd >= 0);
 }
 
+TEST_F(SchedulerTest, PinnedQueueStaysOnItsLoopAndReturnsUndeliveredEntries) {
+  struct Entry : xPinnedTask {
+    explicit Entry(xEventLoop owner) : loop(owner) {
+      dispatch = [](xPinnedTask *task, bool closing) {
+        auto *entry = static_cast<Entry *>(task);
+        EXPECT_EQ(xEventLoopCurrent(), entry->loop);
+        EXPECT_EQ(closing, entry->destroyed);
+        ++entry->calls;
+        if (entry->calls == 1) {
+          EXPECT_EQ(xSchedulerPostPinned(entry->loop, entry), xErrno_Ok);
+          xEventLoopRun(entry->loop, X_RUN_NOWAIT);
+          EXPECT_EQ(entry->calls, 2);
+        }
+      };
+    }
+    xEventLoop loop;
+    int        calls     = 0;
+    bool       destroyed = false;
+  };
+  auto loop = xEventLoopCreate();
+  xEventLoopEnter(loop);
+  Entry entry(loop);
+  auto  destroy = [](void *context) { static_cast<Entry *>(context)->destroyed = true; };
+  EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_InvalidState);
+  ASSERT_EQ(xSchedulerInstallPinned(loop, &entry, destroy), xErrno_Ok);
+  EXPECT_EQ(xSchedulerPinnedContext(loop, destroy), &entry);
+  EXPECT_EQ(xSchedulerPinnedContext(loop, [](void *) {}), nullptr);
+  xSchedulerWorker worker = nullptr;
+  ASSERT_EQ(xSchedulerAttach(scheduler, loop, &worker), xErrno_Ok);
+  EXPECT_EQ(xSchedulerInstall(worker), xErrno_Busy);
+  std::thread producer([&] { EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_Ok); });
+  producer.join();
+  {
+    Worker peer(scheduler);
+    EXPECT_FALSE(xSchedulerReady(peer.handle));
+    EXPECT_EQ(xSchedulerRunOne(peer.handle, 1), 0);
+  }
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
+  ASSERT_EQ(xSchedulerDetach(worker), xErrno_Ok);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(entry.calls, 2);
+  EXPECT_EQ(xSchedulerPostPinned(loop, &entry), xErrno_Ok);
+  xSchedulerClosePinned(loop);
+  Entry rejected(loop);
+  EXPECT_EQ(xSchedulerPostPinned(loop, &rejected), xErrno_InvalidState);
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(entry.calls, 2);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  EXPECT_TRUE(entry.destroyed);
+  EXPECT_EQ(entry.calls, 3);
+  EXPECT_EQ(rejected.calls, 0);
+}
+
 #ifndef _WIN32
 TEST_F(SchedulerTest, ClaimRelaysOutstandingWorkToAnExternalPollerBeforeDispatch) {
   Task   first, second;

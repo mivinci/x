@@ -61,7 +61,7 @@ public:
         owner(xpp::_::LoopState::get(loop)) {
     if (conn && xTcpConnTransport(conn)->handshake) tls.reset(xpp::_::new_object<TlsIo>());
     cancel   = [](LoopTask *task) { static_cast<SocketState *>(task)->close(true); };
-    dispatch = [](ReadyTask *entry, bool stopping) {
+    dispatch = [](xpp::_::ReadyTask *entry, bool stopping) {
       auto *state = static_cast<SocketState *>(entry);
       state->update(0, true, stopping);
     };

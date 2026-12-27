@@ -347,7 +347,10 @@ One worker at a time polls a given task. Later polls and the `finish` callback m
 Each loop has one [scheduler hook](#scheduler-hook). Attaching a worker preserves any existing hook.
 
 - **With an empty slot**, call `xSchedulerInstall(worker)` to let `xEventLoopRun()` drive shared work. Installation preserves `external_poll` and returns `xErrno_Busy` for an occupied slot. Detaching removes the standard hook.
+- **For loop-bound work**, call `xSchedulerInstallPinned(loop, context, destroy)` on the current loop. It installs a FIFO that survives worker detach and alternates with shared work while attached. Use `xSchedulerPinnedContext(loop, destroy)` to retrieve the matching context on the owner thread.
 - **With a custom hook**, include `xSchedulerReady(worker)` in `ready()`. In `run()`, subtract the return value of `xSchedulerRunOne(worker, remaining)` from the remaining budget. Each poll costs one unit, as does an abort before polling. A peer may claim the task first, so handle a return of zero. Call `xSchedulerRelay(worker)` before dispatching loop-local work. Clear the custom hook's worker pointer when detaching.
+
+Embed an `xPinnedTask` in an operation and set its `dispatch` callback. A successful `xSchedulerPostPinned()` hands the node to its loop. The loop removes it before calling `dispatch(task, false)`, so the callback can immediately reuse the node. Keep the loop alive through cross-thread posts. `xSchedulerClosePinned()` stops dispatch and closes admission. At loop destruction, `destroy(context)` runs first and each queued node receives `dispatch(task, true)` for cleanup.
 
 In this C99 example, the main thread polls once directly, wakes the suspended task and lets a second loop run one nonblocking turn through the standard hook. The main thread joins the peer before reading the result. If the peer fails to start, the main worker can still finish the aborted task. Link the program against `xbase`.
 

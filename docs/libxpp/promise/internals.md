@@ -80,7 +80,7 @@ The single poller installs a copy of `cx.waker()`. A producer takes the registra
 
 ## Ready tasks and loop ownership
 
-The first scheduled operation on an entered loop installs a scheduler in `xEventLoopGetScheduler()` and records the owner thread. A thread-local loop binding alone gives no authority to poll that scheduler. Each executor holds a reference to the shared loop state. A cross-thread submission locks the admission gate through queue publication and the last backend wake. The owner can enqueue directly. If a host poller uses `xEventLoopFd()`, local submissions also signal the backend.
+The first scheduled operation on an entered loop installs the [native pinned queue](../../libx/base/event.md#sharing-tasks-across-event-loops) with `xSchedulerInstallPinned()`. libx dispatches this queue and any attached shared worker under one event-loop budget. Each executor holds a reference to the shared loop state. A cross-thread submission locks the admission gate through `xSchedulerPostPinned()` and its backend wake. The owner can enqueue directly. If a host poller uses `xEventLoopFd()`, local submissions also signal the backend.
 
 A task submitted to an explicit executor stays on that loop. The initial queue entry owns it until the loop starts tracking it. Its waker owns a separate notification state with an embedded queue entry. Multiple wakes coalesce until dequeue. The queue holds a strong reference across that interval. Before dispatch the owner removes the entry and reopens the slot, so a wake during a poll can schedule another turn. If a nested run reaches an already active poll, the driver defers that poll until the outer call returns pending.
 
