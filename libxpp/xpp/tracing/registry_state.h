@@ -20,6 +20,7 @@
 #include <xpp/tracing/layer.h>
 #include <xpp/vec.h>
 
+#include <x/trace/flight_recorder.h>
 #include <x/trace/tracer.h>
 
 namespace xpp {
@@ -31,6 +32,9 @@ private:
   Arc<LayerSet>         m_set;
   Arc<BarrierBatch>     m_close;
   xTracer               m_tracer;
+#if X_TRACING
+  xFlightRecorder m_recorder = nullptr;
+#endif
   std::atomic<uint64_t> m_gate;
   double                m_native_rate;
 
@@ -77,30 +81,39 @@ public:
 
   ~RegistryState() {
 #if X_TRACING
+    if (m_recorder) xFlightRecorderDestroy(m_recorder);
     if (m_tracer != nullptr) xTracerDestroy(m_tracer);
 #endif
   }
 
   io::Result<void> open(size_t shards, size_t per_shard) {
+#if X_TRACING
+    Layer *recorder = nullptr;
+#endif
+    // Reject an unsupported configuration before opening any file outputs.
     for (size_t index = 0; index < layers.len(); ++index) {
-      io::Result<void> opened = layers[index].open();
-      if (opened.is_err()) return opened;
+      if (!layers[index].recorder()) continue;
+#if X_TRACING
+      if (recorder) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::InvalidInput));
+      recorder = &layers[index];
+#else
+      return io::Result<void>(xpp::err, io::Error::from_xerrno(xErrno_NotSupported));
+#endif
     }
 
-    bool   has_runtime      = false;
     double max_runtime_rate = 0.0;
     for (size_t index = 0; index < layers.len(); ++index) {
       Layer &layer = layers[index];
+      io::Result<void> opened = layer.open();
+      if (opened.is_err()) return opened;
       if (!layer.runtime()) continue;
-      has_runtime             = true;
       const double layer_rate = layer.sample_rate();
       if (layer_rate > max_runtime_rate) max_runtime_rate = layer_rate;
     }
-    m_native_rate =
-      has_runtime ? (max_runtime_rate < m_set->rate ? max_runtime_rate : m_set->rate) : 0.0;
+    m_native_rate = max_runtime_rate < m_set->rate ? max_runtime_rate : m_set->rate;
 
 #if X_TRACING
-    if (has_runtime && m_native_rate > 0.0) {
+    if (m_native_rate > 0.0) {
       Arc<LayerSet> *callback_arg = new (std::nothrow) Arc<LayerSet>(m_set);
       if (!callback_arg) return io::Result<void>(xpp::err, io::Error(io::ErrorKind::OutOfMemory));
 
@@ -112,6 +125,15 @@ public:
         return io::Result<void>(xpp::err, io::Error::from_errno(error));
       }
       m_tracer = opened_tracer;
+    }
+    if (recorder) {
+      const auto   bind      = recorder->recorder();
+      const double requested = recorder->sample_rate();
+      const double rate      = requested < m_set->rate ? requested : m_set->rate;
+      const int    error =
+        bind(recorder->identity(), shards, rate, xTracerContext(m_tracer), &m_recorder);
+      if (error) return io::Result<void>(xpp::err, io::Error::from_errno(error));
+      if (rate > m_native_rate) m_native_rate = rate;
     }
 #else
     (void)shards;
@@ -127,8 +149,8 @@ public:
   xTraceContext native_context() const {
     xTraceContext context = xTraceContext();
 #if X_TRACING
-    if (!closed() && m_tracer != nullptr && m_native_rate > 0.0) {
-      context = xTracerContext(m_tracer);
+    if (!closed() && m_native_rate > 0.0) {
+      context = m_recorder ? xFlightRecorderContext(m_recorder) : xTracerContext(m_tracer);
     }
 #endif
     return context;

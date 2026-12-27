@@ -110,6 +110,7 @@ The network examples parse [command-line arguments](cli.md) before starting the 
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 - [`xpp_process -- PROGRAM [ARG ...]`](process.md#run-the-example) runs a command with a deadline and a combined output limit, then forwards both output streams and the exit code.
 - [`xpp_tracing [--log FILE] [--trace FILE] [--sample RATE]`](tracing.md#run-the-example) emits typed events and spans on a two-worker Runtime. Console and JSON file filters are independent; optional Perfetto output records complete spans and native scheduler events when full native tracing is enabled.
+- [`xpp_flight_recorder OUTPUT.json`](tracing.md#flight-recorder) captures a four-worker task group for inspection in Perfetto or the offline task report. Build with `X_TRACING=ON`.
 
 With the optional protocol backends enabled, build [`xpp_quic_echo`](quic.md) for bidirectional QUIC streams or [`xpp_http3`](http/server.md#http3) for a router serving HTTPS over TCP and QUIC on the same port.
 

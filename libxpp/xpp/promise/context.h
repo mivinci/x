@@ -37,6 +37,7 @@
 #include <x/base/fiber.h>
 #endif
 #include <x/base/task.h>
+#include <x/base/trace.h>
 
 namespace xpp {
 
@@ -199,6 +200,12 @@ public:
   bool has_budget() const {
     if (failed()) return false;
     if (m_remaining) return true;
+#if X_TRACING
+    if (!m_reschedule) {
+      const auto trace = xTraceCurrent();
+      X_TRACE_AT(trace, xTraceKind_TaskBudgetExhausted, trace.task_id, 0);
+    }
+#endif
     reschedule();
     return false;
   }

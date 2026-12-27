@@ -24,6 +24,7 @@
 #include <xpp/tracing/event.h>
 
 #include <x/base/trace.h>
+#include <x/trace/flight_recorder.h>
 
 namespace xpp {
 namespace tracing {
@@ -66,6 +67,13 @@ using SampleHook  = double (*)(void *);
 using StatsHook   = Stats (*)(void *);
 using BarrierHook = Barrier (*)(void *);
 using ReleaseHook = void (*)(void *);
+
+// A recorder consumes records at the native sink, before the lossy delivery
+// queue. The hook is supplied only by the built-in FlightRecorder.
+using RecorderHook = int (*)(void *, size_t, double, xTraceContext, xFlightRecorder *);
+template <class T> struct RecorderBinding {
+  static constexpr RecorderHook hook = nullptr;
+};
 
 class ActiveLayer {
 public:
@@ -356,7 +364,8 @@ template <class L> inline constexpr BarrierHook close_barrier_hook(...) {
 template <class L> inline constexpr bool has_consumer() {
   return event_hook<L>(0) != nullptr || owned_hook<L>(0) != nullptr || span_hook<L>(0) != nullptr ||
          record_hook<L>(0) != nullptr || enter_hook<L>(0) != nullptr ||
-         exit_hook<L>(0) != nullptr || close_hook<L>(0) != nullptr || runtime_hook<L>(0) != nullptr;
+         exit_hook<L>(0) != nullptr || close_hook<L>(0) != nullptr ||
+         runtime_hook<L>(0) != nullptr || RecorderBinding<L>::hook != nullptr;
 }
 
 struct Table {
@@ -373,6 +382,7 @@ struct Table {
   IdHook      exit;
   IdHook      close_span;
   RuntimeHook runtime_record;
+  RecorderHook recorder;
   OpenHook    open;
   SampleHook  sample;
   StatsHook   stats;
@@ -397,6 +407,7 @@ template <class L> inline const Table *table() noexcept {
     exit_hook<L>(0),
     close_hook<L>(0),
     runtime_hook<L>(0),
+    RecorderBinding<L>::hook,
     open_hook<L>(0),
     sample_hook<L>(0),
     stats_hook<L>(0),
@@ -475,6 +486,10 @@ public:
 
   bool runtime() const noexcept {
     return m_table && m_table->runtime;
+  }
+
+  RecorderHook recorder() const noexcept {
+    return m_table ? m_table->recorder : nullptr;
   }
 
   bool enabled(const Metadata &metadata) noexcept {

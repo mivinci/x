@@ -39,6 +39,7 @@ struct Record {
   xTraceKind kind    = xTraceKind_TaskSubmit;
   uint64_t   task_id = 0;
   uint64_t   subject = 0;
+  uint64_t   value   = 0;
 };
 
 struct TraceState {
@@ -68,6 +69,7 @@ struct TraceLayer {
     saved.kind    = record.kind;
     saved.task_id = record.task_id;
     saved.subject = record.subject;
+    saved.value   = record.value;
     std::lock_guard<std::mutex> lock(state->mutex);
     state->records.push_back(saved);
   }
@@ -490,6 +492,33 @@ TEST(TracingRuntimeTaskTest, NativeTaskLifecycleUsesOneStableId) {
     EXPECT_GE(lifecycle.tasks.size(), 5u) << "workers=" << workers;
     EXPECT_TRUE(lifecycle.coherent()) << "workers=" << workers;
   }
+}
+
+TEST(TracingRuntimeTaskTest, SubmitReportsParentForPinnedAndSharedChildren) {
+  auto       state      = std::make_shared<TraceState>();
+  Subscriber subscriber = make_subscriber(state);
+  ASSERT_TRUE(subscriber);
+  Runtime  runtime(2, subscriber);
+  uint64_t parent = 0, local = 0, shared = 0;
+  runtime.block_on([&] {
+    return task::scope([&](task::Scope group) {
+      parent = xTraceCurrent().task_id;
+      group.spawn_local([&] { local = xTraceCurrent().task_id; }).detach();
+      group.spawn([&] { shared = xTraceCurrent().task_id; }).detach();
+    });
+  });
+  runtime.shutdown();
+  expect_shutdown_flush(state);
+  ASSERT_NE(parent, 0u);
+  ASSERT_NE(local, 0u);
+  ASSERT_NE(shared, 0u);
+  ASSERT_NE(local, shared);
+  std::map<uint64_t, uint64_t> parents;
+  for (const auto &record : records(state)) {
+    if (record.kind == xTraceKind_TaskSubmit) parents[record.task_id] = record.value;
+  }
+  EXPECT_EQ(parents[local], parent);
+  EXPECT_EQ(parents[shared], parent);
 }
 #else
 TEST(TracingRuntimeTaskTest, DisabledTracingStillDeliversStructuredLogs) {

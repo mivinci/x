@@ -171,6 +171,148 @@ Inspect `subscriber.stats()`, including `accepted`, `dropped`, `errors`,
 `callback_errors`, `runtime_dropped`, `pending_records`, and `pending_bytes`.
 Dropped output records do not generate recursive logging.
 
+## Flight Recorder
+
+Use a recorder to investigate a slow request after it finishes. With
+`X_TRACING=ON`, a recorder keeps recent native events in memory. The same
+subscriber can drive multiple runtimes. Each snapshot covers all of them.
+The recorder keeps numeric runtime records and trace, span and task IDs.
+Use the file or Perfetto Layer alongside it for messages and named span fields.
+
+Run the four-worker example from the repository root. It submits 64 children
+that yield or wait on timers. The Python 3.9+ report uses the standard library
+and opens offline. Perfetto can open the JSON file directly.
+
+```sh
+cmake -S . -B build-flight -G Ninja -DX_TRACING=ON -DCMAKE_CXX_STANDARD=20
+cmake --build build-flight --target xpp_flight_recorder
+build-flight/libxpp/xpp_flight_recorder batch.json
+python3 tools/flight-recorder/report.py batch.json -o batch.html
+```
+
+### Request a snapshot
+
+Configure one recorder on a single thread before registration. Copies share
+the same configuration and binding. Keep a copy for taking snapshots.
+Registering another recorder with the same subscriber or binding one handle
+twice returns a build error. With `X_TRACING=OFF`, registration and snapshot
+requests return `xErrno_NotSupported`.
+
+```cpp
+#include <cstdio>
+#include <utility>
+
+#include <xpp/runtime.h>
+#include <xpp/tracing.h>
+
+int main() {
+    auto recorder = xpp::tracing::flight_recorder()
+        .capacity_bytes(32 * 1024 * 1024)
+        .history_ms(5000);
+    auto built = xpp::tracing::registry().with(recorder).build();
+    if (!built) return 1;
+    auto subscriber = std::move(built).unwrap();
+    xpp::Runtime runtime(4, subscriber);
+    runtime.block_on([] { return 42; });
+
+    auto writing = recorder.snapshot("recent.json");
+    auto saved = writing.await();
+    if (!saved) {
+        std::fprintf(stderr, "%s\n", saved.unwrap_err().message());
+        return 1;
+    }
+    return subscriber.close().await() ? 0 : 1;
+}
+```
+
+`snapshot(path)` copies the native path and freezes the history during the
+call. The returned `Promise<io::Result<SnapshotInfo>>` waits for publication.
+Inside a C++20 task use `co_await recorder.snapshot(path)`. A dropped wait
+leaves the export running. Each recorder accepts one snapshot at a time.
+Concurrent attempts report `EBUSY` through `raw_os_error()`.
+
+The exporter merges events by monotonic timestamp and writes a temporary file
+in the destination directory. A successful manual export atomically replaces
+the requested file. Capturing preserves retained history for the next snapshot.
+Use a distinct path for each live log, live Perfetto output and manual snapshot.
+
+### Automatic capture
+
+Set one or more thresholds before registering the recorder. This configuration
+captures up to five seconds of history and collects 100 ms of follow-up events.
+
+```cpp
+auto recorder = xpp::tracing::flight_recorder()
+    .history_ms(5000)
+    .on_slow_poll_us(1000)
+    .on_slow_request_ms(200)
+    .on_late_timer_us(500)
+    .post_trigger_ms(100)
+    .cooldown_ms(30000)
+    .max_files(8)
+    .directory("traces");
+```
+
+- A threshold of zero disables that trigger. Poll and HTTP durations are
+  measured when the matching end arrives. HTTP covers both client requests
+  and server responses. Timer lateness uses the firing loop's clock.
+- The first sampled event meeting a threshold pins the history. A second
+  trigger during capture or cooldown increments `suppressed`. Cooldown starts
+  at the trigger and defaults to 30 seconds. Manual snapshots bypass cooldown.
+- Automatic captures require a directory. Registration can create its last
+  component. The recorder keeps its most recent eight automatic files by
+  default. Rotation remembers the paths and identities it published during
+  this registration. Manual snapshots and previous runs have independent lifetimes.
+- `recorder.flush()` waits for the current export. `recorder.close()` stops
+  capture, shortens any remaining post-trigger interval and waits for publication.
+  Subscriber barriers include the recorder. Await a barrier or snapshot to
+  observe I/O errors before process exit. A successful retry clears the
+  recorder's last export error.
+
+### Capacity and interpretation
+
+The default block budget is 16 MiB. Each shard needs at least four 4 KiB
+blocks. The first argument of `registry().runtime_buffer(shards, per_shard)`
+sets the shard count, eight by default. A quarter of each shard, rounded up,
+is reserved for writes while history is pinned. A full rolling shard evicts
+the least recently written block. A pinned shard drops incoming records when
+its reserve fills.
+The capture duration can therefore be shorter than `history_ms`. Set the
+history window to zero to include all retained records.
+
+The native sink writes compact binary events directly into preallocated blocks.
+Each block carries the producer thread and a base time. A common task event
+takes 16 bytes plus optional value and context words. The exporter uses
+additional cursor storage proportional to the frozen block count. Manual-only
+recording starts its exporter on the first snapshot. Automatic triggers start
+it at registration so producers can signal it from inside runtime callbacks.
+
+`recorder.sample(rate)` uses the registry's sampling ceiling. Only sampled
+events can trigger captures. The recorder keeps worker queue samples, steals,
+spin intervals, park and wake boundaries, exhausted poll budgets, backend
+polls and timer firings in its own history. These details bypass the live
+delivery queue. A task submission carries its submitting task ID when available.
+
+`SnapshotInfo` and the JSON `flightRecorder` object include the retained
+interval, trigger time, subject, duration, effective sample rate, event count
+and compact byte count. `overwritten` and `dropped` are cumulative.
+`recorder.counters()` also reports accepted records, successful snapshots,
+export errors, suppressed triggers and unmatched timing ends. Timed triggers
+share a bounded table of start times. A collision that evicts a start can
+leave its matching end unpaired.
+
+The offline report separates ready time, polling, suspension and finalization.
+Finalization covers cleanup through the last observed finish or result
+publication, including time waiting for children. A cancellation during a
+poll takes effect after that poll returns. A second enqueue during a steal
+preserves the original queue wait. A wake during a poll makes a pending
+task immediately ready. Poll share measures observed
+poll intervals as a fraction of the window. Asterisks identify partial
+intervals. The report selects the triggering task when its ID is available.
+By default it embeds up to 4,096 tasks, keeping that task and the longest
+lifetimes, with up to 96 timeline intervals each. Use `--limit 0` for all
+tasks. Worker totals and per-task durations use all observed intervals.
+
 ## Metrics
 
 `Metrics metrics = xpp::tracing::metrics()` returns a copyable, thread-safe Layer

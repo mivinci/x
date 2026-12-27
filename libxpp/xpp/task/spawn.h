@@ -335,7 +335,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
       return;
     }
 #if X_TRACING
-    emit(xTraceKind_TaskSubmit);
+    emit(xTraceKind_TaskSubmit, xTraceCurrent().task_id);
     emit(xTraceKind_TaskEnqueue);
 #endif
     auto *entry = ::new (storage) PinnedRunnable(this);
@@ -349,12 +349,12 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     if (!admit(&runtime)) return;
     auto *handle = ::new (storage) SharedRunnable(keep);
 #if X_TRACING
-    const auto previous = xTraceSwap(native);
-#endif
+    const auto rc =
+      xSchedulerSubmitInPlaceTraced(runtime->scheduler, handle, &shared_poll, &shared_finish, this,
+                                    &SharedRunnable::release, native);
+#else
     const auto rc = xSchedulerSubmitInPlace(runtime->scheduler, handle, &shared_poll,
                                             &shared_finish, this, &SharedRunnable::release);
-#if X_TRACING
-    xTraceSwap(previous);
 #endif
     if (rc != xErrno_Ok) {
       handle->~SharedRunnable();
@@ -397,7 +397,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
 
   xPoll poll_body(PromiseContext &cx) {
 #if X_TRACING
-    tracing::_::TaskActivation activation(trace, native.task_id);
+    tracing::_::TaskActivation activation(&trace, native);
 #endif
     TaskContext context(task.as_deref(), this, bindings);
     XPP_TRY {
@@ -449,7 +449,12 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     // A new claim gets fresh credit. An immediate retry shares the previous
     // poll's credit, even when that poll ran a nested event loop.
     if (self->remaining != cx.m_remaining && xRunnableIsRepoll(handle)) {
-      if (!self->remaining) return xPoll_Yield;
+      if (!self->remaining) {
+#if X_TRACING
+        self->emit(xTraceKind_TaskBudgetExhausted);
+#endif
+        return xPoll_Yield;
+      }
       cx.m_remaining = self->remaining;
     }
     if (xRunnablePrefersShortPoll(handle) && !xRunnableIsRepoll(handle))
@@ -567,7 +572,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     auto             *self = static_cast<SpawnState *>(arg);
     OwnedHandle<Drop> owner(self);
 #if X_TRACING
-    tracing::_::TaskActivation activation(self->trace, self->native.task_id);
+    tracing::_::TaskActivation activation(&self->trace, self->native);
 #endif
     self->registration.retire();
     if (self->lazy_root && self->task) self->task.as_deref()->unlink_local();
