@@ -318,8 +318,8 @@ xErrno xSchedulerInstall(xSchedulerWorker w) {
  * worker detaches. Reload the worker across calls into user code. */
 static bool pinned_ready(void *arg) {
   struct xEventLoop_ *loop = arg;
-  return !xAtomicLoad(&loop->pinned.closed, xAtomicAcquire) &&
-         (!xMpscEmpty(&loop->pinned.head) || (loop->worker && xSchedulerReady(loop->worker)));
+  return (!xAtomicLoad(&loop->pinned.closed, xAtomicAcquire) && !xMpscEmpty(&loop->pinned.head)) ||
+         (loop->worker && xSchedulerReady(loop->worker));
 }
 
 static xPinnedTask *pop_pinned(struct xEventLoop_ *loop) {
@@ -331,8 +331,10 @@ static int pinned_run(void *arg, int budget) {
   struct xEventLoop_ *loop = arg;
   if (loop->pinned.owner != loop_thread_id()) return 0;
   int count = 0;
-  while (count < budget && !xAtomicLoad(&loop->pinned.closed, xAtomicAcquire)) {
+  while (count < budget) {
     xSchedulerWorker w = loop->worker;
+    if (xAtomicLoad(&loop->pinned.closed, xAtomicAcquire))
+      return w ? count + hook_run(w, budget - count) : count;
     if (w && (loop->pinned.prefer_shared || xMpscEmpty(&loop->pinned.head))) {
       loop->pinned.turns         = 0;
       loop->pinned.prefer_shared = false;

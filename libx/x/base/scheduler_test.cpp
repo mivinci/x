@@ -181,7 +181,13 @@ TEST_F(SchedulerTest, PinnedQueueStaysOnItsLoopAndReturnsUndeliveredEntries) {
   xSchedulerClosePinned(loop);
   Entry rejected(loop);
   EXPECT_EQ(xSchedulerPostPinned(loop, &rejected), xErrno_InvalidState);
+  // Closing the pinned FIFO must not strand work from an attached pool.
+  ASSERT_EQ(xSchedulerAttach(scheduler, loop, &worker), xErrno_Ok);
+  Task shared;
+  ASSERT_EQ(shared.submit(scheduler), xErrno_Ok);
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 0);
   xEventLoopRun(loop, X_RUN_NOWAIT);
+  shared.check(1);
   EXPECT_EQ(entry.calls, 2);
   xEventLoopLeave();
   xEventLoopDestroy(loop);

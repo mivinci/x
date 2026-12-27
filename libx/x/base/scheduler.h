@@ -65,8 +65,9 @@ XCAPI(void *) xSchedulerPinnedContext(xEventLoop loop, void (*destroy)(void *));
 /** Any thread. Keep the loop alive through the call. Success transfers the
  * entry to its owner thread. On failure the caller keeps the entry. */
 XCAPI(xErrno) xSchedulerPostPinned(xEventLoop loop, xPinnedTask *task);
-/** Stop dispatch and reject new entries. The loop returns pending entries
- * during destruction. Synchronize external producers with loop destruction. */
+/** Stop pinned dispatch and reject new entries. An attached worker continues
+ * to poll shared tasks. The loop returns pending entries during destruction.
+ * Synchronize external producers with loop destruction. */
 XCAPI(void) xSchedulerClosePinned(xEventLoop loop);
 /**
  * Detach outside a task callback. Remaining local tasks transfer to peers.
