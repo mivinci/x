@@ -139,6 +139,14 @@ XCAPI(xErrno) xSchedulerSubmitInPlace(xScheduler scheduler, xRunnableStorage *st
                                       xPollFunc poll, xFinishFunc finish, void *body,
                                       xRunnableReclaimFunc reclaim);
 
+#if X_TRACING
+/** Like xSchedulerSubmitInPlace, with an explicit child binding. The
+ * submitting context supplies the parent task ID and is never replaced. */
+XCAPI(xErrno) xSchedulerSubmitInPlaceTraced(xScheduler scheduler, xRunnableStorage *storage,
+                                            xPollFunc poll, xFinishFunc finish, void *body,
+                                            xRunnableReclaimFunc reclaim, xTraceContext child);
+#endif
+
 /** All four operations are thread safe. Late wake and abort are harmless. */
 XCAPI(void) xRunnableRetain(xRunnable task);
 XCAPI(void) xRunnableRelease(xRunnable task);

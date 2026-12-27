@@ -28,7 +28,7 @@ typedef struct xTraceContext {
 } xTraceContext;
 
 XDEF_ENUM(xTraceKind){
-  xTraceKind_TaskSubmit        = 0,
+  xTraceKind_TaskSubmit        = 0, /**< value: submitting task ID or zero. */
   xTraceKind_TaskEnqueue       = 1,
   xTraceKind_TaskPollBegin     = 2,
   xTraceKind_TaskPollEnd       = 3,
@@ -56,7 +56,20 @@ XDEF_ENUM(xTraceKind){
   xTraceKind_HttpRequestEnd    = 25,
   xTraceKind_HttpResponseBegin = 26,
   xTraceKind_HttpResponseEnd   = 27,
-  xTraceKind_Count             = 28,
+
+  /* Flight recorder detail events. Worker subject is the worker thread
+   * except for a steal, which names its source. Timer lateness is in ns. */
+  xTraceKind_WorkerPark          = 28,
+  xTraceKind_WorkerUnpark        = 29,
+  xTraceKind_WorkerSpinBegin     = 30,
+  xTraceKind_WorkerSpinEnd       = 31,
+  xTraceKind_WorkerSteal         = 32,
+  xTraceKind_WorkerQueue         = 33,
+  xTraceKind_TaskBudgetExhausted = 34,
+  xTraceKind_TimerFire           = 35,
+  xTraceKind_IoPollBegin         = 36,
+  xTraceKind_IoPollEnd           = 37,
+  xTraceKind_Count               = 38,
 };
 
 typedef struct xTraceRecord {

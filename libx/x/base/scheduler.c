@@ -15,6 +15,7 @@
 #include <stdlib.h>
 
 #include <x/base/trace.h>
+#include <x/base/trace_private.h>
 
 /* Admission owns the completion reference through finish. A queued
  * pointer, a stolen batch and an executing worker successively borrow that
@@ -111,6 +112,9 @@ struct xSchedulerWorker_ {
   xScheduler          scheduler;
   struct xEventLoop_ *loop;
   uintptr_t           owner;
+#if X_TRACING
+  uint64_t trace_thread_id;
+#endif
   xSchedulerWorker    previous;
   xRunnable           handoff; /* protected by scheduler->lock until the backend returns */
   bool                sleeping;
@@ -268,6 +272,9 @@ xErrno xSchedulerAttach(xScheduler s, xEventLoop handle, xSchedulerWorker *out) 
   w->owner     = loop_thread_id();
   w->scheduler = s;
   w->external  = loop->scheduler.external_poll;
+#if X_TRACING
+  w->trace_thread_id = xTraceThreadId();
+#endif
 
   xMutexLock(&s->lock);
   if (s->closed || xAtomicLoad(&s->stopping, xAtomicRelaxed)) {
@@ -598,10 +605,12 @@ bool scheduler_prepare_wait(xSchedulerWorker w, bool may_spin) {
       !has_work_locked(s)) {
     xAtomicAdd(&s->waiters, SPIN_UNIT, xAtomicAcqRel);
     xMutexUnlock(&s->lock);
+    X_TRACE_DETAIL(xTraceKind_WorkerSpinBegin, w->trace_thread_id, budget);
     uint64_t start = xMonoNs();
     while (!(xAtomicLoad(&s->waiters, xAtomicAcquire) & SPIN_PENDING) &&
            !xAtomicLoad(&w->loop->wake_pending, xAtomicAcquire) && xMonoNs() - start < budget)
       spin_pause();
+    X_TRACE_DETAIL(xTraceKind_WorkerSpinEnd, w->trace_thread_id, 0);
     xMutexLock(&s->lock);
     /* The first returning spinner owns the relay. Retire its slot before
      * clearing the bit so a racing publisher always has a recipient. */
@@ -622,6 +631,9 @@ bool scheduler_prepare_wait(xSchedulerWorker w, bool may_spin) {
     notify_locked(s, false);
   }
   xMutexUnlock(&s->lock);
+#if X_TRACING
+  if (wait) X_TRACE_DETAIL(xTraceKind_WorkerPark, w->trace_thread_id, 0);
+#endif
   return wait;
 }
 
@@ -675,6 +687,7 @@ void scheduler_end_wait(xSchedulerWorker w) {
       (!driving || xAtomicLoad(&s->injected, xAtomicRelaxed) != 1 || has_local_work_locked(s)))
     notify_locked(s, false);
   xMutexUnlock(&s->lock);
+  X_TRACE_DETAIL(xTraceKind_WorkerUnpark, w->trace_thread_id, w->received);
 }
 
 xErrno xSchedulerDetach(xSchedulerWorker w) {
@@ -758,6 +771,8 @@ static void enqueue_global(xScheduler s, xRunnable task, xSchedulerWorker w) {
 static void enqueue(xScheduler s, xRunnable task, xSchedulerWorker w) {
   task_trace(task, xTraceKind_TaskEnqueue, 0);
   if (w && queue_push(&w->local, &task, 1)) {
+    X_TRACE_DETAIL(xTraceKind_WorkerQueue, w->trace_thread_id,
+                   queue_count(queue_snapshot(&w->local)));
     if (w->external) xEventLoopWake(w->loop);
     if (needs_notice(s)) notify_waiter(s, true);
     return;
@@ -770,13 +785,19 @@ static void link_task(xRunnable task) {
   task->linked = true;
 }
 
-static bool admit_task(xRunnable task) {
+static bool admit_task(xRunnable task, const xTraceContext *child) {
   struct xSchedulerShard_ *shard  = task->shard;
   unsigned                active = xAtomicLoad(&shard->active, xAtomicRelaxed);
 #if X_TRACING
   /* A traced task must be reachable for a cancellation event even before
    * its first poll. */
-  if (task->trace.sink) active = SHARD_GATED;
+  task->trace = child ? *child : xTraceCurrent();
+  if (task->trace.sink) {
+    xTraceRetain(task->trace);
+    active = SHARD_GATED;
+  }
+#else
+  (void)child;
 #endif
   if (!(active & SHARD_GATED) &&
       xAtomicCasStrong(&shard->active, &active, active + ACTIVE_UNIT, xAtomicRelaxed))
@@ -791,7 +812,7 @@ static bool admit_task(xRunnable task) {
       if (!task->trace.task_id || task->trace.task_id == tl_active_task_id)
         task->trace.task_id = xTraceNextId();
       link_task(task);
-      task_trace(task, xTraceKind_TaskSubmit, 0);
+      task_trace(task, xTraceKind_TaskSubmit, child ? xTraceCurrent().task_id : tl_active_task_id);
     }
 #endif
   }
@@ -809,7 +830,7 @@ static void refill_cache(xSchedulerWorker w) {
 }
 
 static xErrno submit(xScheduler s, xRunnable task, xPollFunc poll, xFinishFunc finish, void *body,
-                     xRunnableReclaimFunc reclaim, xRunnable *out) {
+                     xRunnableReclaimFunc reclaim, xRunnable *out, const xTraceContext *child) {
   task->linked      = false;
   task->short_polls = 0;
   task->refs        = 2;
@@ -825,12 +846,7 @@ static xErrno submit(xScheduler s, xRunnable task, xPollFunc poll, xFinishFunc f
                              ? w->shard_base + (w->submitted++ / STEAL_BATCH) % SHARDS_PER_WORKER
                              : tl_shard++ % SCHEDULER_SHARDS;
   task->shard            = &s->shards[index];
-#if X_TRACING
-  xTraceContext trace = xTraceCurrent();
-  if (trace.sink) xTraceRetain(trace);
-  task->trace = trace;
-#endif
-  if (!admit_task(task)) {
+  if (!admit_task(task, child)) {
 #if X_TRACING
     xTraceRelease(task->trace);
 #endif
@@ -885,7 +901,7 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   xRunnable task = attached && attached->spare_count ? attached->spare[--attached->spare_count]
                                                      : malloc(sizeof(*task));
   if (!task) return xErrno_NoMemory;
-  xErrno rc = submit(s, task, poll, finish, body, NULL, out);
+  xErrno rc = submit(s, task, poll, finish, body, NULL, out, NULL);
   if (rc != xErrno_Ok) free(task);
   return rc;
 }
@@ -893,8 +909,17 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
 xErrno xSchedulerSubmitInPlace(xScheduler s, xRunnableStorage *storage, xPollFunc poll,
                                xFinishFunc finish, void *body, xRunnableReclaimFunc reclaim) {
   if (!s || !storage || !poll || !finish || !reclaim) return xErrno_InvalidArg;
-  return submit(s, storage, poll, finish, body, reclaim, NULL);
+  return submit(s, storage, poll, finish, body, reclaim, NULL, NULL);
 }
+
+#if X_TRACING
+xErrno xSchedulerSubmitInPlaceTraced(xScheduler s, xRunnableStorage *storage, xPollFunc poll,
+                                     xFinishFunc finish, void *body, xRunnableReclaimFunc reclaim,
+                                     xTraceContext child) {
+  if (!s || !storage || !poll || !finish || !reclaim) return xErrno_InvalidArg;
+  return submit(s, storage, poll, finish, body, reclaim, NULL, &child);
+}
+#endif
 
 /* A successful Idle transition transfers the enqueue obligation to the
  * caller. Even coalesced wakes publish their writes to the next poll. */
@@ -1091,8 +1116,10 @@ static void coalesce_steal(xSchedulerWorker w, xSchedulerWorker peer) {
   unsigned before = queue_snapshot(&peer->local);
   if (!queue_count(before) || queue_count(before) >= STEAL_BACKLOG) return;
 
+  X_TRACE_DETAIL(xTraceKind_WorkerSpinBegin, w->trace_thread_id, STEAL_SAMPLE_NS);
   while (xMonoNs() - start < STEAL_SAMPLE_NS)
     spin_pause();
+  X_TRACE_DETAIL(xTraceKind_WorkerSpinEnd, w->trace_thread_id, 0);
   unsigned after = queue_snapshot(&peer->local);
   unsigned count = queue_count(after);
   if (before == after || !count || count >= STEAL_BACKLOG || (after & QUEUE_TRANSFERRING)) return;
@@ -1105,8 +1132,10 @@ static void coalesce_steal(xSchedulerWorker w, xSchedulerWorker peer) {
    * shorter bound whenever this loop also services I/O or a timer. */
   unsigned limit = 2 * STEAL_SAMPLE_NS;
   if (small && !loop_has_io(w->loop) && !xHeapSize(w->loop->timer_heap)) limit *= 2;
+  X_TRACE_DETAIL(xTraceKind_WorkerSpinBegin, w->trace_thread_id, limit);
   while (xMonoNs() - start < limit)
     spin_pause();
+  X_TRACE_DETAIL(xTraceKind_WorkerSpinEnd, w->trace_thread_id, 0);
 }
 
 /* Send spare blocks back to the producer when taking another batch of its
@@ -1134,6 +1163,9 @@ static xRunnable steal(xSchedulerWorker w) {
   xRunnable batch[STEAL_BATCH];
   unsigned  count = queue_transfer(&peer->local, batch, producing ? StealFromProducer : Steal);
   if (producing && count) return_spares(w, peer);
+#if X_TRACING
+  if (count) X_TRACE_DETAIL(xTraceKind_WorkerSteal, peer->trace_thread_id, count);
+#endif
   worker_release(peer);
   if (!count) return NULL;
   w->batch_until = xMonoNs() + count * SHORT_TASK_NS;
@@ -1152,6 +1184,8 @@ static xRunnable steal(xSchedulerWorker w) {
   } else if (needs_notice(s)) {
     notify_waiter(s, count > 1);
   }
+  X_TRACE_DETAIL(xTraceKind_WorkerQueue, w->trace_thread_id,
+                 queue_count(queue_snapshot(&w->local)));
   return batch[0];
 }
 

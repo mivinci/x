@@ -58,7 +58,17 @@ TEST(TraceTest, KindValuesAreStable) {
   EXPECT_EQ(xTraceKind_HttpRequestEnd, 25);
   EXPECT_EQ(xTraceKind_HttpResponseBegin, 26);
   EXPECT_EQ(xTraceKind_HttpResponseEnd, 27);
-  EXPECT_EQ(xTraceKind_Count, 28);
+  EXPECT_EQ(xTraceKind_WorkerPark, 28);
+  EXPECT_EQ(xTraceKind_WorkerUnpark, 29);
+  EXPECT_EQ(xTraceKind_WorkerSpinBegin, 30);
+  EXPECT_EQ(xTraceKind_WorkerSpinEnd, 31);
+  EXPECT_EQ(xTraceKind_WorkerSteal, 32);
+  EXPECT_EQ(xTraceKind_WorkerQueue, 33);
+  EXPECT_EQ(xTraceKind_TaskBudgetExhausted, 34);
+  EXPECT_EQ(xTraceKind_TimerFire, 35);
+  EXPECT_EQ(xTraceKind_IoPollBegin, 36);
+  EXPECT_EQ(xTraceKind_IoPollEnd, 37);
+  EXPECT_EQ(xTraceKind_Count, 38);
 }
 
 TEST(TraceTest, DisabledMacroDoesNotEvaluateArguments) {
@@ -106,7 +116,7 @@ struct TraceCaptureState {
 };
 
 struct TraceFakeSink {
-  struct xTraceSink_ vtable;
+  struct xTraceSink_ vtable = {};
   TraceCaptureState *state;
 };
 
@@ -139,6 +149,16 @@ TEST(TraceTest, KindNamesAreLowerDottedAndSafe) {
   EXPECT_STREQ(xTraceKindName(xTraceKind_WorkPublish), "work.publish");
   EXPECT_STREQ(xTraceKindName(xTraceKind_TlsHandshakeEnd), "tls.handshake.end");
   EXPECT_STREQ(xTraceKindName(xTraceKind_HttpResponseEnd), "http.response.end");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerPark), "worker.park");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerUnpark), "worker.unpark");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerSpinBegin), "worker.spin.begin");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerSpinEnd), "worker.spin.end");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerSteal), "worker.steal");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_WorkerQueue), "worker.queue");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_TaskBudgetExhausted), "task.budget.exhausted");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_TimerFire), "timer.fire");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_IoPollBegin), "io.poll.begin");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_IoPollEnd), "io.poll.end");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(-1)), "unknown");
   EXPECT_STREQ(xTraceKindName(xTraceKind_Count), "unknown");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(xTraceKind_Count + 100)), "unknown");

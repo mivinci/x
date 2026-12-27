@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <x/base/memory.h>
+#include <x/base/trace_private.h>
 
 /* ───────────────── Backend selection ───────────────── */
 
@@ -330,7 +331,9 @@ static bool loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int
       waiting = scheduler_prepare_wait(loop->worker, may_spin);
       if (!waiting) timeout_ms = 0;
     }
+    X_TRACE_DETAIL(xTraceKind_IoPollBegin, xTraceThreadId(), (uint64_t)(int64_t)timeout_ms);
     int count = loop->backend->poll(loop, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
+    X_TRACE_DETAIL(xTraceKind_IoPollEnd, xTraceThreadId(), count > 0 ? (uint64_t)count : 0);
     if (waiting) scheduler_end_wait(loop->worker);
     if (count < 0) return true;
     activity          = count || loop->wake_received;

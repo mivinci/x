@@ -8,6 +8,8 @@
 
 #include "event_private.h"
 
+#include <x/base/trace_private.h>
+
 /* ───────────────────── Source array ───────────────────── */
 
 void source_array_free(struct xEventSourceArray_ *s) {
@@ -75,6 +77,16 @@ int loop_run_timers(struct xEventLoop_ *loop, uint64_t now_ns) {
   while (!xListEmpty(&loop->ready_timers)) {
     struct xTimer_ *timer = xContainerOf(loop->ready_timers.next, struct xTimer_, ready_node);
     xListDel(&timer->ready_node);
+#if X_TRACING
+    /* A preceding timer can advance the clock. Measure at dispatch, not
+     * when the ready list was collected, and use the loop's test clock. */
+    xTraceContext trace = xTraceCurrent();
+    if (trace.sink && trace.sink->details) {
+      uint64_t now = loop_now_ns(loop);
+      xTraceRecordAt(trace, xTraceKind_TimerFire, timer->handle_id,
+                     now > timer->deadline_ns ? now - timer->deadline_ns : 0);
+    }
+#endif
     xTimerFunc fn  = timer->fn;
     void      *arg = timer->arg;
     if (timer->repeat_ns && now_ns == UINT64_MAX) {

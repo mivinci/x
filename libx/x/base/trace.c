@@ -36,6 +36,9 @@ static const char *const kTraceKindNames[xTraceKind_Count] = {
   "sync.cancel",        "tcp.connect",      "tcp.accept",          "tcp.read",
   "tcp.write",          "tcp.close",        "tls.handshake.begin", "tls.handshake.end",
   "http.request.begin", "http.request.end", "http.response.begin", "http.response.end",
+  "worker.park",        "worker.unpark",    "worker.spin.begin",   "worker.spin.end",
+  "worker.steal",       "worker.queue",     "task.budget.exhausted", "timer.fire",
+  "io.poll.begin",      "io.poll.end",
 };
 
 static uint64_t gTraceNextId;
@@ -95,7 +98,8 @@ void xTraceRelease(xTraceContext context) {
 
 void xTraceRecordAt(xTraceContext context, xTraceKind kind, uint64_t subject, uint64_t value) {
   int saved_errno = errno;
-  if (kind >= 0 && kind < xTraceKind_Count && context.sink && context.sink->record) {
+  if (kind >= 0 && kind < xTraceKind_Count && xTraceSinkAccepts(context.sink, kind) &&
+      context.sink->record) {
     xTraceRecord record;
     record.timestamp_ns = xMonoNs();
     record.thread_id    = xTraceThreadId();
