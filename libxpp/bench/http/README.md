@@ -22,6 +22,35 @@ cmake --build build-bench --target xpp_http_echo_server
 
 对比 1、2、4、8 个 worker 时，固定客户端线程数、总连接数与请求大小。测握手时每个请求新建连接并关闭会话恢复，记录实际完成的握手数。测长连接时先预热，分别观察吞吐和 P99。HTTP/2 的多个流共享同一条连接，要让多个 worker 同时处理协议工作，需要建立多条 TCP 连接。
 
+## Flight Recorder 开销
+
+以相同的 Release 构建和 worker 数对照未注册、采样 1% 和全量记录三种模式。
+每轮只启动其中一个进程，轮换顺序。指定 `XPP_BENCH_FLIGHT_SAMPLE` 时需要显式传入
+worker 数，正常退出后会报告累计记录数和丢失数。
+
+```sh
+cmake -S . -B build-flight -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 \
+  -DX_BUILD_STATIC=ON -DX_TRACING=ON -DX_BUILD_BENCHMARKS=ON -DXPP_BUILD_BENCHMARKS=ON
+cmake --build build-flight --target xpp_http_echo_server flight_recorder_bench
+build-flight/libxpp/bench/xpp_http_echo_server 8080 4
+XPP_BENCH_FLIGHT_SAMPLE=0.01 build-flight/libxpp/bench/xpp_http_echo_server 8080 4
+XPP_BENCH_FLIGHT_SAMPLE=1 build-flight/libxpp/bench/xpp_http_echo_server 8080 4
+```
+
+在另一终端先预热，再测 131,072 次请求。每组使用独立的日志路径，逐项检查状态码，
+按每轮日志第三列的微秒数计算延迟分位数。服务端与客户端同机时，两端共享 CPU。
+
+```sh
+h2load --h1 -t4 -c64 -m1 -n16384 'http://127.0.0.1:8080/echo?size=1024'
+h2load --h1 -t4 -c64 -m1 -n131072 --log-file=trial.tsv 'http://127.0.0.1:8080/echo?size=1024'
+```
+
+另用 `build-flight/libxpp/bench/flight_recorder_bench --benchmark_repetitions=9`
+测量直接写入和四 worker 的外部提交。每批各完成 4,096 项，后者的总窗口为 64，
+每项计算 64 轮并校验整批结果。基准在计时区间外建池和预热。
+并行写入用例由 1、4、8 个线程共享同一个录制器，每线程先预热 5 万条事件，
+再计时写入 200 万条，并检查实际记录总数。
+
 ## M4 单事件循环测量方法
 
 2026-12-20 在 Apple M4、macOS 27.0.1 上，用 Apple Clang 21 编译 C++20 Release
