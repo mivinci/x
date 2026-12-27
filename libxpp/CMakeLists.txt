@@ -56,10 +56,9 @@ if(TARGET xquic)
   endif()
 endif()
 
-# ── End-to-end benchmark servers/clients (wrk/ab/hey) ────────────────
-# Controlled by libx's X_BUILD_BENCHMARKS (defined in libx/CMakeLists.txt,
-# added before this subdirectory).
-if(X_BUILD_BENCHMARKS)
+# ── Benchmarks ────────────────────────────────────────────────────────
+option(XPP_BUILD_BENCHMARKS "Build libxpp microbenchmarks with Google Benchmark" OFF)
+if(XPP_BUILD_BENCHMARKS OR X_BUILD_BENCHMARKS)
   add_subdirectory(bench)
 endif()
 

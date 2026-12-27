@@ -1,11 +1,27 @@
-# bench/CMakeLists.txt - xpp end-to-end benchmark suite
-#
-# External load tools (wrk, hey, ab) drive these standalone programs.
-# XPP_BUILD_BENCHMARKS builds the Google Benchmark cases in ../xpp/bench/.
+if(XPP_BUILD_BENCHMARKS)
+  find_package(benchmark REQUIRED)
 
-add_executable(xpp_http_echo_server http/echo_server.cpp)
-target_link_libraries(xpp_http_echo_server PRIVATE xpp)
-if(NOT XPP_ENABLE_EXCEPTIONS)
-  xpp_disable_exceptions(xpp_http_echo_server)
+  file(GLOB bench_files CONFIGURE_DEPENDS "*_bench.cpp")
+  foreach(bench_file IN LISTS bench_files)
+    get_filename_component(bench_name "${bench_file}" NAME_WE)
+    # xbase also provides mpsc_bench. Keep the standalone name when available.
+    if(TARGET ${bench_name})
+      set(bench_name "xpp_${bench_name}")
+    endif()
+    x_add_benchmark(${bench_name} SOURCES "${bench_file}" LIBS xpp)
+    target_compile_features(${bench_name} PRIVATE cxx_std_20)
+    if(NOT XPP_ENABLE_EXCEPTIONS)
+      xpp_disable_exceptions(${bench_name})
+    endif()
+  endforeach()
 endif()
-target_compile_options(xpp_http_echo_server PRIVATE -Wno-error)
+
+# External load tools drive the standalone HTTP server.
+if(X_BUILD_BENCHMARKS)
+  add_executable(xpp_http_echo_server http/echo_server.cpp)
+  target_link_libraries(xpp_http_echo_server PRIVATE xpp)
+  if(NOT XPP_ENABLE_EXCEPTIONS)
+    xpp_disable_exceptions(xpp_http_echo_server)
+  endif()
+  target_compile_options(xpp_http_echo_server PRIVATE -Wno-error)
+endif()

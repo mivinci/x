@@ -1870,7 +1870,7 @@ C 调度器，确认新提交被拒绝，已挂起的任务仍能完成撤销，
   的重试、关停和错误交付，再验证 QUIC、HTTP/2 和 HTTP/3 多流竞争下的容量上限。
 - 在 macOS 与 Linux 上验证 C++11、C++20、ASan 和 TSan。Windows 单独检查队列原子操作、
   WSAPoll 的唤醒和关闭行为。所有平台都要保留固定任务和独立事件循环的回归覆盖。
-- 在[调度基准](../libxpp/xpp/bench/scheduler_bench.cpp)中覆盖均匀提交、长短任务混合、
+- 在[调度基准](../libxpp/bench/scheduler_bench.cpp)中覆盖均匀提交、长短任务混合、
   成批唤醒和空闲唤醒。记录吞吐、排队 P99、定时器偏差、空闲 CPU 及单循环开销。
   再用[多核网络服务](multicore-network-services.md)检验线程绑定资源与共享任务能否协作。
 
@@ -1927,7 +1927,7 @@ C 调度器，确认新提交被拒绝，已挂起的任务仍能完成撤销，
 
 #### 一线程和四线程的调度对照
 
-同机用 C++20 Release 跑完[调度基准](../libxpp/xpp/bench/scheduler_bench.cpp)的 30 个配置。
+同机用 C++20 Release 跑完[调度基准](../libxpp/bench/scheduler_bench.cpp)的 30 个配置。
 每个配置重复三次，分别取中位数。由系统分配 CPU 核。表中排队时间从提交或唤醒算到
 任务开始或恢复。
 
@@ -1984,7 +1984,7 @@ GoogleTest 用例单独统计。
 ### 调度基准
 
 在同一台 Apple M4 上用 Apple Clang、C++20、Release 构建。两版使用相同的
-[基准源码](../libxpp/xpp/bench/scheduler_bench.cpp)，交替运行四轮，取各轮结果的中位数。
+[基准源码](../libxpp/bench/scheduler_bench.cpp)，交替运行四轮，取各轮结果的中位数。
 下表均为四个 worker，箭头左侧是 `3a2cb79`，右侧是当前实现。系统自行安排线程所在的核。
 
 | 负载 | 吞吐（任务/秒） | 排队 P99（µs） | 1 ms 定时器迟到 P99（µs） |
@@ -2028,7 +2028,7 @@ CPU 的比例从 0.0194% 变为 0.0178%。
 ### worker 内部派生计算的复测
 
 2026-12-23 在 Apple M4 上用相同的 Apple Clang、C++20 和 Release 配置对照
-`3a2cb79`、初版可迁移调度器和本轮实现。[BM_RuntimeChildren](../libxpp/xpp/bench/scheduler_bench.cpp)
+`3a2cb79`、初版可迁移调度器和本轮实现。[BM_RuntimeChildren](../libxpp/bench/scheduler_bench.cpp)
 把 8 个父任务放在同一个执行器上。每个父任务连续执行 32 次
 `runtime.spawn(job).join()`，等待子任务完成后才发起下一次计算。
 以下是 4 个 worker、5 轮交替运行的中位数。
@@ -2055,7 +2055,7 @@ CPU 的比例从 0.0194% 变为 0.0178%。
 
 ### 轻量任务与唤醒的复测
 
-同一套 5 轮测量还覆盖了 [Executor 和 Runtime 的唤醒](../libxpp/xpp/bench/scheduler_bench.cpp)。
+同一套 5 轮测量还覆盖了 [Executor 和 Runtime 的唤醒](../libxpp/bench/scheduler_bench.cpp)。
 固定执行器的单次唤醒从调用 `resolve` 计到进入后续回调。批量测量等 64 项任务都
 登记好等待后依次唤醒，空闲测量在登记后等待 1 ms 再唤醒一项。
 

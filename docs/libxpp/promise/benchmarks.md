@@ -127,7 +127,7 @@ At fixed rates, XPP background throughput changed by **−1.54%** and **+0.06%**
 
 ## Run the repository benchmark
 
-The probes behind the tables above live outside the repository. The Google Benchmark cases in `libxpp/xpp/bench/scheduler_bench.cpp` build into the `scheduler_bench` executable.
+The probes behind the tables above live outside the repository. The Google Benchmark cases in `libxpp/bench/scheduler_bench.cpp` build into the `scheduler_bench` executable.
 
 The four immediate promise cases run without an event loop. Local cases bind the caller's loop before timing. Remote cases keep that loop bound and submit to a separate worker. `BM_RemoteExecutor` times the round trip. `BM_RemoteWake` and `BM_RemoteCoroutineWake` time only the interval from resolving the promise to entering the continuation on the worker.
 
@@ -140,7 +140,7 @@ cmake -S . -B build-bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_STANDARD=20 -DX_BUILD_STATIC=ON -DX_TLS_BACKEND=none \
   -DX_BUILD_TESTS=OFF -DXPP_BUILD_BENCHMARKS=ON
 cmake --build build-bench --target scheduler_bench
-./build-bench/libxpp/xpp/scheduler_bench \
+./build-bench/libxpp/bench/scheduler_bench \
   --benchmark_filter='^BM_Runtime(Submit|Children|Pool)/' --benchmark_min_time=0.05s
 ```
 
