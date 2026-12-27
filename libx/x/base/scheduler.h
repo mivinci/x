@@ -102,6 +102,14 @@ XCAPI(void) xRunnableAbort(xRunnable task);
 /** Inside poll only. True for an immediate retry within the same claim. */
 XCAPI(bool) xRunnableIsRepoll(xRunnable task);
 
+/**
+ * Close admission without interrupting accepted tasks. Call drained(arg)
+ * once after their finish callbacks return, on the closing thread if already
+ * empty or on a worker otherwise. The callback runs outside scheduler locks.
+ * Keep arg alive until delivery. May be used before or after Stop. Returns
+ * Busy on a second registration, including after delivery.
+ */
+XCAPI(xErrno) xSchedulerClose(xScheduler scheduler, void (*drained)(void *), void *arg);
 /** Reject future submissions and request abort of all accepted tasks. */
 XCAPI(void) xSchedulerStop(xScheduler scheduler);
 /** Wait until all finish callbacks return. Returns Busy on a worker thread. */

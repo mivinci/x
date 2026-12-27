@@ -941,6 +941,55 @@ TEST_F(SchedulerTest, ExternalDrainIncludesTheFinishCallback) {
   task.check(0, true);
 }
 
+TEST_F(SchedulerTest, CloseWaitsForFinishAcrossShardsAndAllowsWakeAfterClose) {
+  Worker owner(scheduler);
+  Task   first, sleeping, rejected;
+  int    calls       = 0;
+  auto   drained     = [](void *context) { ++*static_cast<int *>(context); };
+  sleeping.on_poll   = [](xRunnable, int poll) { return poll == 1 ? xPoll_Pending : xPoll_Ready; };
+  sleeping.on_finish = [&] { EXPECT_EQ(calls, 0); };
+  ASSERT_EQ(first.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(sleeping.submit(scheduler), xErrno_Ok);
+  ASSERT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Ok);
+  EXPECT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Busy);
+  EXPECT_EQ(rejected.submit(scheduler), xErrno_InvalidState);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  EXPECT_EQ(calls, 0);
+  xRunnableWake(sleeping.handle);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  first.check(1);
+  sleeping.check(2);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(xSchedulerDetach(owner.handle), xErrno_Ok);
+  EXPECT_EQ(xSchedulerAttach(scheduler, owner.loop, &owner.handle), xErrno_InvalidState);
+  EXPECT_EQ(xSchedulerClose(scheduler, drained, &calls), xErrno_Busy);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(SchedulerTest, CloseFromFinishAfterStopRunsCallbackOutsideLocks) {
+  Worker owner(scheduler);
+  Task   task;
+  struct State {
+    xScheduler scheduler;
+    int        calls;
+  } state{scheduler, 0};
+  auto drained = [](void *arg) {
+    auto *state = static_cast<State *>(arg);
+    ++state->calls;
+    xSchedulerStop(state->scheduler);
+  };
+  task.on_finish = [&] {
+    EXPECT_EQ(xSchedulerClose(scheduler, drained, &state), xErrno_Ok);
+    EXPECT_EQ(state.calls, 0);
+  };
+  ASSERT_EQ(task.submit(scheduler), xErrno_Ok);
+  xSchedulerStop(scheduler);
+  EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+  task.check(0, true);
+  EXPECT_EQ(state.calls, 1);
+}
+
 TEST_F(SchedulerTest, MultipleExternalDrainsWaitForTheLastStolenTaskToFinish) {
   const int           waiters = 4;
   std::future<xErrno> outcomes[waiters];
@@ -974,11 +1023,15 @@ TEST_F(SchedulerTest, MultipleExternalDrainsWaitForTheLastStolenTaskToFinish) {
   EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
   first.check(1);
 
-  std::thread peer([shared] {
+  int         calls = 0;
+  std::thread peer([shared, &calls] {
     Worker worker(shared);
+    EXPECT_EQ(
+      xSchedulerClose(shared, [](void *arg) { ++*static_cast<int *>(arg); }, &calls), xErrno_Ok);
     EXPECT_EQ(xSchedulerRunOne(worker.handle, 1), 1);
   });
   peer.join();
+  EXPECT_EQ(calls, 1);
 
   auto deadline = std::chrono::steady_clock::now() + timeout;
   for (int i = 0; i < waiters; ++i) {

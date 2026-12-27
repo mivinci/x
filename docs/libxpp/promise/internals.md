@@ -90,6 +90,8 @@ A shared producer queues its children locally and notifies an idle peer. The own
 
 A shared task's waker points to its runnable. The runnable records a wake during a poll and publishes the next turn only after that poll returns. One task can therefore change workers while keeping exclusive access to its promise chain.
 
+The native scheduler counts admitted shared tasks through their final `finish` callbacks. An independent root reads the runtime's shutdown flags directly. It joins the C++ cancellation list only when it needs a task tree or cleanup that can outlive its runnable. On shutdown, `xSchedulerClose()` releases the pool's initial worker use after the native count drains. Pinned bodies, deferred fiber unwinds and process drivers hold separate worker uses. A join can still await cleanup on an outside loop after the workers have stopped.
+
 A join stores its result and waker in the same publication state. A separate atomic flag grants one poller the wait, releases it when that pending wait is dropped, and records consumption on delivery. For thread-bound values only, the loop registers an owning slot. The completion carries a ticket that can request disposal from another thread. Loop teardown invalidates any outstanding tickets.
 
 On completion the driver disconnects the target before destroying the promise chain. A stale waker can no longer invoke a freed task. Destruction closes the admission gate, detaches the backend, resumes parked fibers for [cancellation](await.md#suspend-a-fiber), cancels remaining tasks and releases queued references. Wakers and executor handles may survive closure.

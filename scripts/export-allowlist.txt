@@ -459,6 +459,7 @@ xRunnableRelease
 xRunnableRetain
 xRunnableWake
 xSchedulerAttach
+xSchedulerClose
 xSchedulerClosePinned
 xSchedulerCreate
 xSchedulerDetach

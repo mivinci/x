@@ -100,13 +100,17 @@ public:
 // Admission and final teardown are separate. Tasks that were already
 // accepted can still enqueue wakes and owner-thread cleanup while closing.
 struct RuntimeState {
+  static Arc<RuntimeState> create(bool pooled = true, xTestClock clock = nullptr) {
+    auto state  = Arc<RuntimeState>::make(pooled, clock);
+    state->self = ArcWeak<RuntimeState>(state);
+    return state;
+  }
+
   explicit RuntimeState(bool pooled = true, xTestClock test_clock = nullptr)
       : scheduler(pooled ? xSchedulerCreate() : nullptr), clock(test_clock) {
     if (pooled && !scheduler) XPP_THROW(std::bad_alloc(), "xpp out of memory");
-    for (auto &shard : shards) {
-      xListInit(&shard.tasks);
-      xListInit(&shard.cancelling);
-    }
+    xListInit(&tasks);
+    xListInit(&cancelling);
   }
 
   ~RuntimeState() {
@@ -117,61 +121,29 @@ struct RuntimeState {
   void request_stop(uint64_t grace_ms = 0);
   void release_worker_use();
 
-  static constexpr unsigned shard_count = 16;
-
-  struct Shard {
-    sys::_::Mutex mutex;
-    xList         tasks;
-    xList         cancelling;
-
-    // One runtime reference and worker use cover the entire shard. The
-    // first admission publishes an extra ticket, held until request_stop.
-    Option<Arc<RuntimeState>> owner;
-    std::atomic<size_t>       bodies{0};
-
-    // Zero can only become nonzero under the mutex. Acquire the published
-    // owner, or fall back to the locked path on first use or contention.
-    bool try_admit() {
-      auto n = bodies.load(std::memory_order_relaxed);
-      return n && bodies.compare_exchange_strong(n, n + 1, std::memory_order_acquire,
-                                                 std::memory_order_relaxed);
-    }
-
-    void admit(const Arc<RuntimeState> &runtime) {
-      if (!owner) {
-        owner = runtime;
-        runtime->worker_uses.fetch_add(1, std::memory_order_relaxed);
-        bodies.store(2, std::memory_order_release);
-        return;
-      }
-      bodies.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void release_body() {
-      if (bodies.fetch_sub(1, std::memory_order_acq_rel) == 1) owner.take()->release_worker_use();
-    }
-  };
-
   const xScheduler              scheduler;
   const TimerClock              clock;
   Own<RuntimeTrace>             trace;
+  ArcWeak<RuntimeState>         self;
   sys::_::Mutex                 gate;
   std::atomic<bool>             closed{false};
   std::atomic<bool>             aborting{false};
   uint64_t                      abort_at = UINT64_MAX;
-  Shard                         shards[shard_count];
-  // Admission holds one use until stop is issued. Active task shards and
-  // process drivers hold the others. Joins can outlive the worker pool.
+  // Only tasks needing C++ cancellation participate in these lists.
+  // Independent shared tasks use the scheduler's existing admission count.
+  xList tasks;
+  xList cancelling;
+  // The initial use covers every native finish. Pinned bodies, deferred
+  // fiber unwinds and process drivers keep the loops alive independently.
   std::atomic<size_t>     worker_uses{1};
   Vec<ArcWeak<LoopState>> workers;
 };
 
 using RuntimeRef = Arc<RuntimeState>;
 
-// A pool thread can execute tasks from several loops. Keep its submission
-// cursor and spare result storage on the thread, independent of any one task.
+// Spare result storage belongs to the worker, independent of any one task.
 struct PoolWorker {
-  explicit PoolWorker(size_t index) : base(index * shards_per_worker % RuntimeState::shard_count) {
+  PoolWorker() {
     current() = this;
   }
   PoolWorker(const PoolWorker &)            = delete;
@@ -192,13 +164,6 @@ struct PoolWorker {
     return worker;
   }
 
-  static unsigned next_shard() {
-    static thread_local unsigned external = 0;
-    auto                        *worker   = current();
-    if (!worker) return external++ % RuntimeState::shard_count;
-    return worker->base + (worker->submitted++ / batch) % shards_per_worker;
-  }
-
   // Each worker keeps at most 12 KiB of raw join storage. Check only the
   // last slot, evicting a mismatch so a change of result type cannot pin
   // an entire cache of unusable blocks.
@@ -217,13 +182,6 @@ struct PoolWorker {
   }
 
 private:
-  // Match the steal batch in libx. Keep successive batches on different
-  // shards so a remote completion rarely writes the current producer's shard.
-  static constexpr unsigned shards_per_worker = 4;
-  static constexpr unsigned batch             = 16;
-  unsigned                  base;
-  unsigned                  submitted = 0;
-
   struct Block {
     void  *ptr;
     Layout layout;

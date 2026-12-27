@@ -73,12 +73,12 @@ enum {
 };
 
 enum {
-  SHARD_STOPPED = 1,
+  SHARD_CLOSED  = 1,
   ACTIVE_UNIT   = 2
 };
 
 /* Active counts queued tasks and callbacks in progress, with the low bit
- * reserved for Stop. Only the locked path can start an empty shard, so a
+ * closing admission. Only the locked path can start an empty shard, so a
  * last detach or drain can still check for zero under all shard locks. */
 struct SchedulerShard_ {
   xScheduler scheduler;
@@ -106,6 +106,9 @@ struct xScheduler_ {
 
   xMutex           lock;
   xCond            drained;
+  bool             closed;
+  void (*on_drained)(void *);
+  void            *drain_arg;
   xList            workers;
   xList            sleepers;
   xSchedulerWorker spinner;
@@ -262,7 +265,7 @@ xErrno xSchedulerAttach(xScheduler s, xEventLoop handle, xSchedulerWorker *out) 
   w->external  = loop->scheduler.external_poll;
 
   xMutexLock(&s->lock);
-  if (xAtomicLoad(&s->stopping, xAtomicRelaxed)) {
+  if (s->closed || xAtomicLoad(&s->stopping, xAtomicRelaxed)) {
     xMutexUnlock(&s->lock);
     free(w);
     return xErrno_InvalidState;
@@ -687,7 +690,7 @@ static bool admit_task(xRunnable task) {
    * its first poll. */
   if (task->trace.sink) active = 0;
 #endif
-  if (active && !(active & SHARD_STOPPED) &&
+  if (active && !(active & SHARD_CLOSED) &&
       xAtomicCasStrong(&shard->active, &active, active + ACTIVE_UNIT, xAtomicRelaxed))
     return true;
 
@@ -832,16 +835,51 @@ bool xRunnableIsRepoll(xRunnable task) {
   return task->repoll;
 }
 
+/* The scheduler and all shard locks are held. Seal the CAS path as well
+ * as locked admission. The abort flag is independent of graceful close. */
+static void close_admission_locked(xScheduler s) {
+  if (!s->accepting) return;
+  s->accepting = false;
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i)
+    xAtomicOr(&s->shards[i].active, SHARD_CLOSED, xAtomicRelaxed);
+}
+
+/* Watch one nonempty shard at a time. Its last finish wakes blocking
+ * drains and advances the asynchronous drain to the next live shard. */
+static bool drained_locked(xScheduler s) {
+  struct SchedulerShard_ *nonempty = first_nonempty_shard_locked(s);
+  if (nonempty) nonempty->notify_on_empty = true;
+  return !nonempty;
+}
+
+xErrno xSchedulerClose(xScheduler s, void (*drained)(void *), void *arg) {
+  if (!s || !drained) return xErrno_InvalidArg;
+  xMutexLock(&s->lock);
+  if (s->closed) {
+    xMutexUnlock(&s->lock);
+    return xErrno_Busy;
+  }
+  s->closed = true;
+  lock_all_shards(s);
+  close_admission_locked(s);
+  bool empty = drained_locked(s);
+  if (!empty) {
+    s->on_drained = drained;
+    s->drain_arg  = arg;
+  }
+  unlock_all_shards(s);
+  xMutexUnlock(&s->lock);
+  if (empty) drained(arg);
+  return xErrno_Ok;
+}
+
 void xSchedulerStop(xScheduler s) {
   if (!s) return;
   xMutexLock(&s->lock);
   if (!xAtomicLoad(&s->stopping, xAtomicRelaxed)) {
     lock_all_shards(s);
-    /* Close the CAS path before queued first polls can observe Stop. */
-    for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i)
-      xAtomicOr(&s->shards[i].active, SHARD_STOPPED, xAtomicRelaxed);
+    close_admission_locked(s);
     xAtomicStore(&s->stopping, 1, xAtomicRelease);
-    s->accepting = false;
     for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i) {
       xList *link;
       xListForEach(link, &s->shards[i].live) {
@@ -869,10 +907,9 @@ xErrno xSchedulerDrain(xScheduler s) {
   xMutexLock(&s->lock);
   for (;;) {
     lock_all_shards(s);
-    struct SchedulerShard_ *nonempty = first_nonempty_shard_locked(s);
-    if (nonempty) nonempty->notify_on_empty = true;
+    bool empty = drained_locked(s);
     unlock_all_shards(s);
-    if (!nonempty) break;
+    if (empty) break;
     xCondWait(&s->drained, &s->lock);
   }
   xMutexUnlock(&s->lock);
@@ -1034,6 +1071,24 @@ static xRunnable claim(xSchedulerWorker w) {
   return task;
 }
 
+static void notify_drains(xScheduler s) {
+  void (*callback)(void *) = NULL;
+  void *arg                = NULL;
+  xMutexLock(&s->lock);
+  if (s->on_drained) {
+    lock_all_shards(s);
+    if (drained_locked(s)) {
+      callback      = s->on_drained;
+      arg           = s->drain_arg;
+      s->on_drained = NULL;
+    }
+    unlock_all_shards(s);
+  }
+  xCondBroadcast(&s->drained);
+  xMutexUnlock(&s->lock);
+  if (callback) callback(arg);
+}
+
 static void finish_task(xRunnable task, bool aborted) {
   xScheduler s = task->shard->scheduler;
   xAtomicXchg(&task->phase, Closed, xAtomicAcqRel);
@@ -1059,11 +1114,7 @@ static void finish_task(xRunnable task, bool aborted) {
     bool notify            = shard->notify_on_empty;
     shard->notify_on_empty = false;
     xMutexUnlock(&shard->lock);
-    if (notify) {
-      xMutexLock(&s->lock);
-      xCondBroadcast(&s->drained);
-      xMutexUnlock(&s->lock);
-    }
+    if (notify) notify_drains(s);
   }
   xRunnableRelease(task);
 }

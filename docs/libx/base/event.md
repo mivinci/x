@@ -429,7 +429,9 @@ The program exits with status 0 after two polls and one successful finish. The s
 
 Release the returned `xRunnable` reference after its last use. A poll borrows `self`. If a wake source saves it, call `xRunnableRetain(self)` first and `xRunnableRelease()` when the source is done. `xPoll_Pending` waits for a wake, including one received during the poll. Use `xPoll_Yield` to requeue without a wake. Returning `xPoll_Ready` completes the task successfully even if `xRunnableAbort()` raced with that poll.
 
-`xSchedulerStop()` rejects new submissions, requests aborts and wakes the workers. Keep driving them through cleanup. `xSchedulerDrain()` waits for all `finish` callbacks to return. It returns `xErrno_Busy` on a thread still attached to this scheduler, as does `xSchedulerDetach()` on the last worker while tasks remain.
+`xSchedulerClose(scheduler, drained, arg)` closes admission and leaves accepted tasks free to finish. Continue driving the workers and keep `arg` alive. The callback runs once outside the scheduler locks after the last `finish` returns. It can run inside `xSchedulerClose()` if the scheduler is already empty. A second registration returns `xErrno_Busy`.
+
+`xSchedulerStop()` rejects new submissions, requests aborts and wakes the workers. It can escalate a graceful close. Keep driving the workers through cleanup. `xSchedulerDrain()` waits for all `finish` callbacks to return. It returns `xErrno_Busy` on a thread still attached to this scheduler, as does `xSchedulerDetach()` on the last worker while tasks remain.
 
 `X_RUN_DEFAULT` can return when only suspended tasks remain. For long-lived workers, check a synchronized exit flag between `X_RUN_WAIT` steps. Once cleanup finishes, set the flag and call `xEventLoopWake()` on each waiting loop. `xEventLoopStop()` ends a default run, while a wait step leaves that stop pending.
 

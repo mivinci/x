@@ -66,7 +66,7 @@ TEST(TaskBudgetTest, RuntimeSharesCreditAcrossImmediatePollsAndResetsItOnYield) 
 
   EventLoop loop;
   WaitScope wait(loop);
-  auto      runtime = _::RuntimeRef::make();
+  auto      runtime = _::RuntimeState::create();
   _::LoopState::get(loop.handle())->attach(runtime);
   auto job = _::submit_shared(runtime, _::make_pending<unsigned, Repeating>(nullptr));
 

@@ -194,7 +194,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   TaskState *track_root() {
     if (!task) {
       task = TaskState::create(waker, TaskOptions{}, this, &publish);
-      registration.track_root(waker);
+      registration.track_root(runtime, waker);
       auto *state = task.as_deref();
       state->link_local();
       if (closing_body) state->closing(error, cancelled);
@@ -211,9 +211,13 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #if X_TRACING
     bind(target);
 #endif
-    bool defer = lazy_root && !waker.state()->loop;
-    if (registration.admit(owner, task.as_deref(), waker, defer)) {
-      if (defer) runtime = target;
+    const bool pinned = waker.state()->loop.is_some();
+    if (lazy_root && !pinned) {
+      // Native admission owns the worker until shared_finish returns.
+      // The root needs a strong runtime reference only upon promotion.
+      runtime = target;
+      if (!target->closed.load(std::memory_order_acquire)) return true;
+    } else if (registration.admit(owner, task.as_deref(), waker, pinned)) {
       return true;
     }
 #if X_TRACING
@@ -379,8 +383,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     if (task) {
       task.as_deref()->closing(std::move(failure), aborted);
 #if XPP_FIBER
+      auto *shared = waker.state()->loop ? nullptr : registration.pool.as_deref();
       if (task.as_deref()->defer_body_drop(
-            [](void *arg) { static_cast<SpawnState *>(arg)->drop_body(); }))
+            [](void *arg) { static_cast<SpawnState *>(arg)->drop_body(true); }, shared))
         return;
 #endif
     } else {
@@ -391,7 +396,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     drop_body();
   }
 
-  void drop_body() {
+  void drop_body(bool deferred = false) {
     closing_body = true;
     {
       TaskContext context(task.as_deref(), this, bindings);
@@ -404,9 +409,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // The task stays cancellable until publication. Release the worker
     // when the body ends, as cleanup may need an outside loop whose
     // owner is waiting in shutdown(). finish_drop can destroy this driver.
-    auto *shard = registration.shard;
+    auto worker = deferred || waker.state()->loop ? registration.pool : Option<RuntimeRef>();
     finish_drop();
-    if (shard) shard->release_body();
+    if (worker) worker.as_deref()->release_worker_use();
   }
 
   static void discard_result(void *arg) {
@@ -422,7 +427,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     auto discard =
       result && !std::is_trivially_destructible<Value>::value ? &discard_result : nullptr;
     if (waiting) {
-      registration.track_root(waker);
+      registration.track_root(runtime, waker);
       // A child can join the root after the first cleanup was registered.
       // Transfer all earlier acknowledgements to one ticket on the tree.
       if (task) {
