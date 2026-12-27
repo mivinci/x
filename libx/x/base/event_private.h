@@ -294,10 +294,13 @@ struct xEventLoop_ {
     unsigned  turns;
     unsigned  dispatch_depth;
     bool      prefer_shared;
+    bool      driving; /* outermost wait belongs to xSchedulerRunPinned */
   } pinned;
   int                 ready_steps;   /* consecutive fast waits since the last I/O poll */
   int                 ready_batch;   /* adaptive limit before the per-turn timer cap */
   bool                ready_growing; /* previous batch had room to grow */
+  uint8_t             fast_batches;  /* last eight samples, newest in the low bit */
+  uint8_t             slow_batches;
   uint64_t            wait_start_ns; /* first fast wait since the last I/O poll */
 
   /* Signal watches (indexed by signal number) */
@@ -436,6 +439,16 @@ static inline unsigned loop_ready_interval(const struct xEventLoop_ *loop) {
 static inline void loop_sample_ready_batch(struct xEventLoop_ *loop, int steps,
                                            uint64_t elapsed_ns) {
   if (steps <= 0) return;
+  /* Reuse the I/O fairness samples. A quick batch can process two full
+   * batches' worth of steps in one I/O interval. Ignore isolated cheap
+   * callbacks between long computations. */
+  bool fast =
+    steps >= EVENT_READY_BATCH_MAX / 4 &&
+    elapsed_ns <= (uint64_t)steps * EVENT_READY_IO_TARGET_NS / (2 * EVENT_READY_BATCH_MAX);
+  bool slow          = elapsed_ns >= EVENT_READY_IO_TARGET_NS;
+  loop->fast_batches = (uint8_t)((loop->fast_batches << 1) | fast);
+  loop->slow_batches = (uint8_t)((loop->slow_batches << 1) | slow);
+
   int      current = loop->ready_batch;
   uint64_t target  = (uint64_t)steps * loop_ready_interval(loop);
 

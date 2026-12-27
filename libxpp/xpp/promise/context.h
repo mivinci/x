@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/panic.h>
@@ -61,7 +62,9 @@ struct BlockingAwaitError : std::logic_error {
 namespace _ {
 
 template <class Node> class LoopBoundNode;
+template <class T, class Outer> class ChainPromiseNode;
 template <class T> class CheckedNode;
+template <class T> class CoroutinePromiseNode;
 template <class T> class JoinWait;
 class RacePoll;
 class StreamBudget;
@@ -120,7 +123,7 @@ private:
  * ═══════════════════════════════════════════════════════════════════════ */
 
 /**
- * @brief Non-cloneable poll context. Owns a PromiseWaker.
+ * @brief Non-cloneable poll context. Provides the wake handle for this poll.
  *
  * Passed by const reference to PromiseNode::poll().  Callers who need
  * a storable wake handle must extract it explicitly:
@@ -176,7 +179,8 @@ public:
 
   /** @brief The wake handle for this poll. Clone to store. */
   const PromiseWaker &waker() const {
-    if (!m_waker) m_waker = m_route ? m_route->install() : PromiseWaker::create();
+    if (auto *ready = available_waker()) return *ready;
+    m_waker = m_route ? m_route->install() : PromiseWaker::create();
     return m_waker;
   }
 
@@ -184,6 +188,9 @@ public:
   /// returning Pending when a run of immediately ready work uses its budget.
   void reschedule() const {
     m_reschedule = true;
+    // A shared poll returns xPoll_Yield, which already requeues the task.
+    // A nested relay still needs the wake to mark its branch runnable.
+    if (m_route && m_route->target) return;
     if (!m_blocking || !xEventLoopCurrent()) waker().wake();
   }
 
@@ -261,7 +268,9 @@ private:
   template <class T> friend class PromiseAwaiter;
   template <class T> friend class task::JoinSet;
   template <class Node> friend class _::LoopBoundNode;
+  template <class T, class Outer> friend class _::ChainPromiseNode;
   template <class T> friend class _::CheckedNode;
+  template <class T> friend class _::CoroutinePromiseNode;
   template <class T> friend class _::JoinWait;
   friend class _::RacePoll;
   friend class _::StreamBudget;
@@ -277,8 +286,28 @@ private:
 
   struct Route {
     virtual PromiseWaker install() = 0;
+    const PromiseWaker  *target    = nullptr;
   };
-  mutable Route   *m_route     = nullptr;
+  // A shared driver holds its wake reference through the whole poll.
+  // Only a registration that outlives the poll needs a copy.
+  struct TaskRoute final : Route {
+    explicit TaskRoute(const PromiseWaker &waker) {
+      target = &waker;
+    }
+    PromiseWaker install() override {
+      return *target;
+    }
+  };
+
+  const PromiseWaker *available_waker() const {
+    if (m_route && m_route->target) return m_route->target;
+    return m_waker ? &m_waker : nullptr;
+  }
+
+  mutable Route *m_route = nullptr;
+  // A C++11 driver can poll a promise created in a coroutine-enabled
+  // translation unit. Keep the producer identity in their common context.
+  mutable const void *m_producer = nullptr;
 #if !XPP_HAS_EXCEPTIONS
   mutable _::Failure m_failure;
 #endif

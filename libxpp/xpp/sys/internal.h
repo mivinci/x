@@ -120,7 +120,24 @@ private:
 #endif
 };
 
-// The task root's short spin gate uses the same ownership rules as Mutex.
+// For bounded pointer handoffs only. Never wait, allocate or call user
+// code while holding the gate.
+class SpinMutex {
+public:
+  void lock() noexcept {
+    while (m_held.exchange(true, std::memory_order_acquire)) {
+      while (m_held.load(std::memory_order_relaxed))
+        yield_thread();
+    }
+  }
+  void unlock() noexcept {
+    m_held.store(false, std::memory_order_release);
+  }
+
+private:
+  std::atomic<bool> m_held{false};
+};
+
 template <class M> class BasicLock {
 public:
   BasicLock() noexcept = default;
@@ -182,7 +199,8 @@ private:
   bool m_owns  = false;
 };
 
-using Lock = BasicLock<Mutex>;
+using Lock     = BasicLock<Mutex>;
+using SpinLock = BasicLock<SpinMutex>;
 
 class Condvar {
 public:

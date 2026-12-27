@@ -472,6 +472,7 @@ xSchedulerRelay
 xSchedulerRelease
 xSchedulerRetain
 xSchedulerRunOne
+xSchedulerRunPinned
 xSchedulerStop
 xSchedulerSubmit
 xSchedulerSubmitInPlace

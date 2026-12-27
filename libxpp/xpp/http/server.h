@@ -386,6 +386,8 @@ struct UpgradeSession final : xpp::_::PromiseNode<void> {
 // The last child or cleanup ticket may finish on another worker. Publish
 // just one ready entry, never dereference the HTTP context on that thread.
 struct RequestOutput {
+  struct ResultSlot {};
+
   xpp::_::LoopRef owner;
   Arc<ReqState>   request;
 

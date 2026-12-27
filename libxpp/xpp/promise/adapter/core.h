@@ -67,10 +67,9 @@ template <class T> struct ResolveState {
   Option<T>          value;
   AtomicPromiseWaker waker;
   std::atomic<State> state{Waiting};
-  bool               report_unobserved = false;
 
-  ~ResolveState() {
-    if (report_unobserved) LoopDispatch::log_exception("task", exception);
+  bool ready() const {
+    return state.load(std::memory_order_acquire) == Ready;
   }
 
   bool claim() {
@@ -86,16 +85,18 @@ template <class T> struct ResolveState {
 
 /* ── poll_state helper (shared by all node types) ────────────────── */
 
+// A concurrent publisher either sees the registration or leaves a result
+// this poll can take directly. Remove the now redundant wake in that case.
+template <class State> inline bool ready_after_register(State &s, const PromiseContext &cx) {
+  s.waker.register_by_ref(cx.waker());
+  if (!s.ready()) return false;
+  s.waker.take_waker();
+  return true;
+}
+
 template <class T> inline Option<T> poll_state(ResolveState<T> &s, const PromiseContext &cx) {
-  if (s.state.load(std::memory_order_acquire) != ResolveState<T>::Ready) {
-    s.waker.register_by_ref(cx.waker());
-    if (s.state.load(std::memory_order_acquire) != ResolveState<T>::Ready) return none;
-    s.waker.take_waker();
-  }
-  if (s.exception) {
-    s.report_unobserved = false;
-    return cx.fail(std::move(s.exception));
-  }
+  if (!s.ready() && !ready_after_register(s, cx)) return none;
+  if (s.exception) return cx.fail(std::move(s.exception));
   return std::move(s.value);
 }
 
@@ -208,8 +209,7 @@ public:
   bool is_pending() const {
     auto  owner = m_weak.upgrade();
     auto *state = owner.as_deref();
-    return state &&
-           state->state.load(std::memory_order_acquire) != _::ResolveState<ValueType>::Ready;
+    return state && !state->ready();
   }
 
 private:

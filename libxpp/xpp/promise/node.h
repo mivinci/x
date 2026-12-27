@@ -334,6 +334,8 @@ public:
       if (outer.is_none()) return none;
       m_inner = _extract_node(std::move(outer).unwrap(), "continuation returned an empty promise");
     }
+    // A submitted callable returning a promise flattens into that promise.
+    if (cx.m_producer == this) cx.m_producer = m_inner.get();
     return m_inner->poll(cx);
   }
 

@@ -18,6 +18,8 @@
 #include <xpp/arc.h>
 #include <xpp/compiler.h>
 #include <xpp/panic.h>
+#include <xpp/promise/adapter/core.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
 #include <xpp/scheduler.h>
@@ -53,72 +55,107 @@ using JoinAlloc =
 template <class T> using JoinRef     = Arc<JoinState<T>, JoinAlloc<T>>;
 template <class T> using WeakJoinRef = ArcWeak<JoinState<T>, JoinAlloc<T>>;
 
-template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stored> {
-  enum Access : unsigned char {
-    Free,
-    Busy,
-    Taken
-  };
+// Bound the storage retained by a stale waker or an uncollected result.
+constexpr size_t kMaxInlineJoinBytes = 192;
 
-  explicit JoinState(const LoopRef *owner) {
-    if (owner) loop = *owner;
+// JoinHandle and JoinSet each have one active consumer. Issuing a promise
+// only reserves storage. Concurrent unpolled waits get their own slot.
+// Keep the owner alive through destruction and the allocator's header lookup.
+template <class Ref, class Node> struct JoinWaitSlot : PromiseNodeHeader::SharedStorage {
+  Option<Ref>         owner;
+  promise::Slot<Node> node;
+
+  static void reuse(SharedStorage *storage) noexcept {
+    auto keep = static_cast<JoinWaitSlot *>(storage)->owner.take();
+    keep->occupied.store(false, std::memory_order_release);
   }
 
-  bool ready() const {
-    return this->state.load(std::memory_order_acquire) == this->Ready;
+  static void destroy(SharedStorage *storage) noexcept {
+    delete static_cast<JoinWaitSlot *>(storage);
   }
 
-  Option<LoopRef>     loop;
-  std::atomic<Access> access{Free};
-  std::atomic<bool>   occupied{false};
-
-  // The wait can be the last owner. Keep the reference outside the node
-  // until its destructor and the allocator's header lookup have finished.
-  struct WaitSlot : PromiseNodeHeader::SharedStorage {
-    Option<JoinRef<T>>         owner;
-    promise::Slot<JoinWait<T>> node;
-
-    static void reuse(SharedStorage *storage) noexcept {
-      auto keep = static_cast<WaitSlot *>(storage)->owner.take();
-      keep->occupied.store(false, std::memory_order_release);
-    }
-
-    static void destroy(SharedStorage *storage) noexcept {
-      delete static_cast<WaitSlot *>(storage);
-    }
-  } slot;
-
-  static Promise<T> wait(Option<JoinRef<T>> result) {
-    // Issuing a wait only claims storage. The first poll reserves the result.
+  static Node *make(Option<Ref> result) {
     auto *state  = result.as_deref();
     auto *waiter = &state->slot;
     // Pair with reuse() before overwriting the previous wait's storage.
     if (state->occupied.exchange(true, std::memory_order_acquire)) {
-      waiter          = new_object<WaitSlot>();
-      waiter->release = &WaitSlot::destroy;
+      waiter          = new_object<JoinWaitSlot>();
+      waiter->release = &JoinWaitSlot::destroy;
     } else {
-      waiter->release = &WaitSlot::reuse;
+      waiter->release = &JoinWaitSlot::reuse;
     }
     waiter->owner = std::move(result);
-    return Promise<T>(OwnPromiseNode<T>(waiter->node.emplace(waiter, state)));
+    return waiter->node.emplace(waiter, state);
+  }
+};
+
+template <class T> struct JoinState {
+  using WaitSlot = JoinWaitSlot<JoinRef<T>, JoinWait<T>>;
+
+  // First poll and publication modify the same byte. Either the publisher
+  // sees Busy and checks the waker, or the consumer acquires Ready directly.
+  enum : unsigned char {
+    Busy  = 1,
+    Ready = 2,
+    Taken = 4
+  };
+
+  explicit JoinState(const Option<LoopRef> &owner) : loop(owner) {}
+
+  ~JoinState() {
+    if (report_unobserved) LoopDispatch::log_exception("task", exception);
+  }
+
+  bool ready() const {
+    return (flags.load(std::memory_order_acquire) & Ready) != 0;
+  }
+
+  bool reserve() {
+    auto previous = flags.fetch_or(Busy, std::memory_order_acquire);
+    if (previous & (Busy | Taken))
+      XPP_THROW_AS(std::logic_error,
+                   previous & Taken ? "task result already consumed" : "another join is pending");
+    return (previous & Ready) != 0;
+  }
+
+  void publish() {
+    if (flags.fetch_or(Ready, std::memory_order_acq_rel) & Busy) waker.wake();
+  }
+
+  Failure                                 exception;
+  Option<typename TaskStorage<T>::Stored> value;
+  AtomicPromiseWaker                      waker;
+  std::atomic<unsigned char>              flags{0};
+  bool                                    report_unobserved = false;
+  std::atomic<bool>                       occupied{false};
+  Option<LoopRef>                         loop;
+  WaitSlot slot;
+
+  static Promise<T> wait(Option<JoinRef<T>> result) {
+    return Promise<T>(OwnPromiseNode<T>(WaitSlot::make(std::move(result))));
   }
 };
 
 template <class T, bool Embed> struct JoinSlot {
-  JoinRef<T> make_result(const LoopRef *loop, const WakeRef &) {
-    return JoinRef<T>::make(loop);
+  JoinRef<T> make_result(const WakeRef &owner) {
+    return JoinRef<T>::make(owner->loop);
   }
 };
 
 template <class T> struct JoinSlot<T, true> {
   ArcTail::Slot<JoinState<T>, JoinAllocator> result;
 
-  JoinRef<T> make_result(const LoopRef *loop, const WakeRef &owner) {
-    return result.emplace(JoinAllocator{WeakWakeRef(owner)}, loop);
+  JoinRef<T> make_result(const WakeRef &owner) {
+    return result.emplace(JoinAllocator{WeakWakeRef(owner)}, owner->loop);
   }
 };
 
 template <class T> struct JoinOutput {
+  static constexpr bool embed_result =
+    std::is_same<JoinAlloc<T>, JoinAllocator>::value &&
+    sizeof(ArcInner<JoinState<T>, JoinAllocator>) <= kMaxInlineJoinBytes;
+  using ResultSlot = JoinSlot<T, embed_result>;
+
   WeakJoinRef<T> destination;
 
   void operator()(Option<typename TaskStorage<T>::Stored> &&result, Failure error, bool secondary) {
@@ -128,7 +165,9 @@ template <class T> struct JoinOutput {
       if (secondary) LoopDispatch::log_exception("task", error);
       return;
     }
-    if (!state->claim()) return;
+    // The driver publishes once, even if moving the result fails. Unlike
+    // a shared resolver, it never races a second writer for this slot.
+    XPP_DEBUG_ASSERT(!state->ready(), "task result published twice");
     XPP_TRY {
       state->value             = std::move(result);
       state->exception         = std::move(error);
@@ -150,50 +189,36 @@ public:
 
   ~JoinWait() override {
     if (!m_active) return;
-    // A new waiter may register as soon as it sees Free.
+    // Clear the registration before releasing Busy. Keep Ready even if
+    // the task finishes while this wait is being dropped.
     m_state->waker.take_waker();
-    m_state->access.store(State::Free, std::memory_order_release);
+    m_state->flags.fetch_and(State::Ready, std::memory_order_release);
   }
 
   Option<typename Storage::Value> poll(const PromiseContext &cx) override {
-    if (!m_active) {
-      auto expected = State::Free;
-      if (!m_state->access.compare_exchange_strong(expected, State::Busy,
-                                                   std::memory_order_acquire))
-        XPP_THROW_AS(std::logic_error, expected == State::Busy ? "another join is pending"
-                                                               : "task result already consumed");
-      m_active = true;
-    }
+    const bool ready = m_active ? m_state->ready() : m_state->reserve();
+    m_active         = true;
     // A rejected consumer must not claim the value. A terminal failure
     // carries no local value and can be delivered after the loop has gone.
-    if (LocalResult<T>::value && (!m_state->ready() || !m_state->exception))
+    if (LocalResult<T>::value && (!ready || !m_state->exception))
       Storage::check(m_state->loop.as_deref());
-    XPP_TRY {
-      auto value = poll_state<typename Storage::Stored>(*m_state, cx);
-      if (cx.failed()) {
-        consume();
-        return none;
-      }
-      if (!value) {
-        auto *owner = m_state->loop.as_deref();
-        if (owner && !owner->stopping()) cx.pending_on(*owner);
-        return none;
-      }
-      consume();
-      return Storage::take(std::move(value), cx);
+    if (!ready && !ready_after_register(*m_state, cx)) {
+      auto *owner = m_state->loop.as_deref();
+      if (owner && !owner->stopping()) cx.pending_on(*owner);
+      return none;
     }
-    XPP_CATCH(...) {
-      consume();
-      XPP_RETHROW();
+    // A move or a failure handler can throw or reenter the handle.
+    m_active = false;
+    m_state->flags.store(State::Ready | State::Taken, std::memory_order_release);
+    if (m_state->exception) {
+      m_state->report_unobserved = false;
+      return cx.fail(std::move(m_state->exception));
     }
+    auto value = std::move(m_state->value);
+    return Storage::take(std::move(value), cx);
   }
 
 private:
-  void consume() {
-    m_active = false;
-    m_state->access.store(State::Taken, std::memory_order_release);
-  }
-
   State *m_state;
   bool   m_active = false;
 };
@@ -208,8 +233,19 @@ namespace task {
 /// rights. The task keeps its original runtime or scope membership.
 template <class T> class JoinHandle {
 public:
-  JoinHandle(JoinHandle &&) noexcept            = default;
-  JoinHandle &operator=(JoinHandle &&) noexcept = default;
+  JoinHandle(JoinHandle &&) noexcept = default;
+  JoinHandle &operator=(JoinHandle &&other) noexcept {
+    if (this != &other) {
+      JoinHandle previous(std::move(*this));
+      m_result = std::move(other.m_result);
+      m_task   = std::move(other.m_task);
+      m_local  = std::move(other.m_local);
+    }
+    return *this;
+  }
+  ~JoinHandle() {
+    detach();
+  }
 
   /// Only polling a wait reserves the result. Cancelling a pending wait
   /// releases that reservation. A value or failure can be taken once.
@@ -223,9 +259,11 @@ public:
   }
 
   void detach() noexcept {
+    // A result destructor can inspect the handle. Relinquish the result
+    // and both control paths before releasing the last reference.
+    auto previous = std::move(m_result);
     m_task = none;
     m_local.reset();
-    m_result = none;
   }
 
   void cancel() const {
@@ -239,9 +277,9 @@ public:
   }
 
 private:
-  JoinHandle(_::JoinRef<T> result, const Option<_::TaskRef> &task, const PromiseWaker &wake)
-      : m_result(std::move(result)), m_task(task) {
-    if (!task) m_local = wake;
+  JoinHandle(_::JoinRef<T> result, Option<_::TaskRef> task, PromiseWaker wake)
+      : m_result(std::move(result)), m_task(std::move(task)) {
+    if (!m_task) m_local = std::move(wake);
   }
 
   Option<_::JoinRef<T>>      m_result;

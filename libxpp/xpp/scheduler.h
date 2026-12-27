@@ -15,6 +15,7 @@
 
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
+#include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
@@ -275,11 +276,9 @@ public:
     return m_worker != nullptr;
   }
 
-  // A worker can spend a full dispatch batch while shared work is ready.
-  // Use a single blocking step when idle, including loops with no handles.
   void run_worker() {
-    while (!stopping())
-      xEventLoopRun(m_loop, m_worker && xSchedulerReady(m_worker) ? X_RUN_NOWAIT : X_RUN_WAIT);
+    auto rc = xSchedulerRunPinned(m_loop);
+    XPP_ASSERT(rc == xErrno_Ok, "runtime worker must drive its own loop outside dispatch");
   }
 
   void track(LoopTask *task) {

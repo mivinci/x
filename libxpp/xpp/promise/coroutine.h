@@ -21,11 +21,14 @@
 #endif
 
 #include <coroutine>
+#include <cstddef>
+#include <cstdlib>
 #include <type_traits>
 #include <utility>
 
 #include <xpp/option.h>
 #include <xpp/own.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/promise/core.h>
 #include <xpp/promise/node.h>
 #include <xpp/void.h>
@@ -42,7 +45,7 @@ namespace _ {
 
 struct AwaitState {
   virtual ~AwaitState()                       = default;
-  virtual bool poll(const PromiseContext &cx) = 0;
+  virtual bool poll(const PromiseContext &cx, unsigned floor) = 0;
 };
 
 /* ── CoroutinePromiseNode<T> ─────────────────────────────────────── */
@@ -65,8 +68,14 @@ public:
   const PromiseContext *m_context = nullptr;
 
   Option<ValueType> poll(const PromiseContext &cx) override {
+    // Only the producer itself yields between bursts of ready awaits.
+    // A nested operation can still use the entire shared poll budget.
+    constexpr unsigned kProducerSlice = 2;
+    unsigned           floor          = 0;
+    if (cx.m_producer == this && cx.remaining_budget() > kProducerSlice)
+      floor = cx.remaining_budget() - kProducerSlice;
     while (!m_done) {
-      if (m_await_state && !m_await_state->poll(cx)) return none;
+      if (m_await_state && !m_await_state->poll(cx, floor)) return none;
       m_await_state = nullptr;
       m_context     = &cx;
       m_handle.resume();
@@ -86,9 +95,22 @@ public:
   }
 };
 
+// The compiler supplies the frame size on both paths. Destruction can
+// run on another worker or after the originating runtime has shut down.
+struct CoroutineFrameAllocator {
+  static void *operator new(size_t bytes) noexcept {
+    void *frame = PromiseBlocks::take(PromiseBlocks::slot_for(bytes));
+    return frame ? frame : std::malloc(bytes);
+  }
+
+  static void operator delete(void *frame, size_t bytes) noexcept {
+    PromiseBlocks::release(frame, PromiseBlocks::slot_for(bytes));
+  }
+};
+
 /* ── CoroutinePromise<T> (promise_type for Promise<T>, T != void) ── */
 
-template <class T> class CoroutinePromise {
+template <class T> class CoroutinePromise : public CoroutineFrameAllocator {
 public:
   CoroutinePromiseNode<T> *m_node = nullptr;
 
@@ -127,7 +149,7 @@ public:
 
 /* ── CoroutinePromise<void> (promise_type for Promise<void>) ─────── */
 
-template <> class CoroutinePromise<void> {
+template <> class CoroutinePromise<void> : public CoroutineFrameAllocator {
 public:
   CoroutinePromiseNode<void> *m_node = nullptr;
 
@@ -199,20 +221,25 @@ public:
   }
 
 private:
-  bool poll(const PromiseContext &cx) override {
-    if (!cx.has_budget()) return false;
+  bool poll(const PromiseContext &cx, unsigned floor) override {
+    if (cx.failed()) return false;
     unsigned   before = cx.remaining_budget();
 #if XPP_HAS_EXCEPTIONS
     const bool outer = cx.m_undriven;
     try {
 #endif
       if constexpr (std::is_void_v<T>) {
-        if (m_promise.m_node.is(_::Checkpoint::Yield)) {
+        if (before && m_promise.m_node.is(_::Checkpoint::Yield)) {
           m_promise = Promise<void>(_::Checkpoint::Budget);
           cx.reschedule();
           return false;
         }
         if (m_promise.m_node.is(_::Checkpoint::Budget)) return cx.consume_budget();
+      }
+      // Explicit checkpoints above retain their own yield and charge rules.
+      if (before <= floor) {
+        cx.reschedule();
+        return false;
       }
       m_value = m_promise.m_node.get()->poll(cx);
       if (m_value) cx.completed(before);

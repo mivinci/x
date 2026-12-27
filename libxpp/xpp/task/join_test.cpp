@@ -5,6 +5,7 @@
  */
 
 #include <atomic>
+#include <initializer_list>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -13,8 +14,10 @@
 #include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 #include <xpp/task/join.h>
 #include <xpp/task/spawn.h>
 
@@ -99,6 +102,22 @@ TEST(SpawnTest, ReusesTheFirstWaitSlotWhileAnotherWaitIsPending) {
   EXPECT_EQ(next->poll(cx).unwrap(), 42);
 }
 
+TEST(SpawnTest, DroppingAWaitRacingPublicationPreservesTheResult) {
+  Runtime runtime(2);
+  for (int i = 0; i < 128; ++i) {
+    auto gate  = async<int>();
+    auto job   = runtime.spawn([](Promise<int> value) { return value; }, std::move(gate.first));
+    auto first = _::_extract_node(job.join());
+    PromiseContext cx;
+    ASSERT_FALSE(first->poll(cx));
+    // The worker can publish before, during or after the reservation is released.
+    gate.second.resolve(i);
+    first.reset();
+    ASSERT_EQ(job.join().await(), i);
+    EXPECT_THROW(job.join().await(), std::logic_error);
+  }
+}
+
 TEST(SpawnTest, TimeoutAndLosingRaceReleaseOnlyTheWait) {
   EventLoop loop;
   WaitScope scope(loop);
@@ -128,6 +147,37 @@ TEST(SpawnTest, IssuedWaitSurvivesMoveDetachAndHandleDestruction) {
   EXPECT_EQ(wait.await(), 42);
   auto lone = spawn(add, 5, 6).join();
   EXPECT_EQ(lone.await(), 11);
+}
+
+TEST(SpawnTest, UnreadValueSeesAConsistentHandleOnDropOrAssignment) {
+  struct Observer {
+    task::JoinHandle<Own<Observer>> &handle;
+    bool                             replacing;
+    int                             &drops;
+
+    ~Observer() {
+      if (replacing) {
+        handle.abort();
+      } else {
+        EXPECT_THROW(handle.join(), std::logic_error);
+      }
+      ++drops;
+    }
+  };
+  EventLoop loop;
+  WaitScope scope(loop);
+  int       drops = 0;
+  for (bool replacing : {false, true}) {
+    task::JoinHandle<Own<Observer>> *handle = nullptr;
+    auto job = spawn_local([&] { return Own<Observer>(new Observer{*handle, replacing, drops}); });
+    handle   = &job;
+    loop.run(RunMode::NoWait);
+    if (replacing) {
+      job = spawn_local([] { return Own<Observer>(); });
+      EXPECT_THROW(job.join().await(), TaskCancelled);
+    }
+  }
+  EXPECT_EQ(drops, 2);
 }
 
 TEST(SpawnTest, ConcurrentWaitsReleaseAnUnconsumedResultAfterDetach) {

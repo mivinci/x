@@ -221,7 +221,7 @@ public:
   // before promotion is picked up by link_local().
   static void request_local(const PromiseWaker &wake, bool abort) {
     auto               *state = wake.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     if (state->local_root) {
       auto task = state->local_root->ref();
       lock.unlock();
@@ -236,7 +236,7 @@ public:
 
   void link_local() {
     auto               *state = m_waker.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     state->local_root = this;
     bool stop         = state->stop_requested.load(std::memory_order_relaxed);
     bool abort        = state->local_abort;
@@ -246,7 +246,7 @@ public:
 
   void unlink_local() {
     auto               *state = m_waker.state();
-    WakeState::RootLock lock(state->root_gate);
+    sys::_::SpinLock    lock(state->root_gate);
     state->local_root = nullptr;
   }
 

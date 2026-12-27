@@ -52,5 +52,5 @@ xMpsc *xMpscPop(xMpsc **head, xMpsc **tail) {
 }
 
 bool xMpscEmpty(xMpsc **head) {
-  return xAtomicLoad(head, xAtomicAcquire) == NULL;
+  return mpsc_empty(head);
 }

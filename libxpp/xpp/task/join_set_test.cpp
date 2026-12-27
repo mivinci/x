@@ -15,10 +15,14 @@
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/context.h>
+#include <xpp/promise/core.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/join_set.h>
+#include <xpp/task/scope.h>
+#include <xpp/task/state.h>
 #include <xpp/test/runtime.h>
 
 namespace xpp {
@@ -41,6 +45,51 @@ TEST(JoinSetTest, PublishesInCompletionOrderAndAcceptsMoreWork) {
   EXPECT_EQ(jobs.join_next().await().unwrap(), 1);
   EXPECT_EQ(jobs.join_next().await().unwrap(), 3);
   EXPECT_TRUE(jobs.empty());
+}
+
+TEST(JoinSetTest, OlderBatchPrecedesNewCompletionsThroughAbort) {
+  test::Runtime      runtime;
+  task::JoinSet<int> jobs;
+  for (int i = 0; i < 3; ++i)
+    jobs.spawn_local([i] { return i; });
+  runtime.run_until_idle();
+  EXPECT_EQ(jobs.join_next().await().unwrap(), 0);
+
+  // Two entries are already on the consumer side when the next batch arrives.
+  jobs.spawn_local([] { return 3; });
+  jobs.spawn_local([] { return 4; });
+  runtime.run_until_idle();
+  jobs.spawn_local([] { return 5; });
+  jobs.abort_all();
+  runtime.run_until_idle();
+  for (int i = 1; i < 5; ++i)
+    EXPECT_EQ(jobs.join_next().await().unwrap(), i);
+  EXPECT_THROW(jobs.join_next().await(), TaskCancelled);
+  EXPECT_TRUE(jobs.empty());
+}
+
+TEST(JoinSetTest, SharedProducersPublishEachJobOnceWhileTheConsumerRefills) {
+  // Separate pools guarantee that two workers publish to the same set.
+  Runtime            first(1), second(1);
+  task::JoinSet<int> jobs;
+  const int          kCount       = 256;
+  const int          kWindow      = 16;
+  bool               seen[kCount] = {};
+  auto submit = [&](int id) { jobs.spawn_on(id % 2 ? first : second, [id] { return id; }); };
+  for (int i = 0; i < kWindow; ++i)
+    submit(i);
+  for (int i = 0; i < kCount; ++i) {
+    auto next = jobs.join_next().await();
+    ASSERT_TRUE(next);
+    int id = next.unwrap();
+    ASSERT_GE(id, 0);
+    ASSERT_LT(id, kCount);
+    EXPECT_FALSE(seen[id]) << id;
+    seen[id] = true;
+    if (i + kWindow < kCount) submit(i + kWindow);
+  }
+  ASSERT_TRUE(jobs.empty());
+  EXPECT_FALSE(jobs.join_next().await());
 }
 
 TEST(JoinSetTest, CancelledNextDoesNotLoseAResultOrAbortItsProducer) {
@@ -97,6 +146,27 @@ TEST(JoinSetTest, ASecondWaitCannotStealTheFirstOne) {
   EXPECT_FALSE(jobs.join_next().await());
 }
 
+TEST(JoinSetTest, AWaitDroppedAfterPublicationLeavesTheResultForTheNextWait) {
+  test::Runtime      runtime;
+  task::JoinSet<int> jobs;
+  jobs.spawn_local([] { return 17; });
+  // Reserve the inline slot. The other wait polls first using separate storage.
+  auto           first = _::_extract_node(jobs.join_next());
+  auto          *slot  = first.get();
+  auto           other = _::_extract_node(jobs.join_next());
+  PromiseContext cx;
+  EXPECT_NE(other.get(), slot);
+  ASSERT_FALSE(other->poll(cx));
+  first.reset();
+  auto next = _::_extract_node(jobs.join_next());
+  EXPECT_EQ(next.get(), slot);
+  runtime.run_until_idle();
+  EXPECT_THROW(next->poll(cx), std::logic_error);
+  other.reset();
+  EXPECT_EQ(next->poll(cx).unwrap().unwrap(), 17);
+  EXPECT_TRUE(jobs.empty());
+}
+
 TEST(JoinSetTest, AFailedTaskConsumesOnlyItsEntry) {
   EventLoop          loop;
   WaitScope          scope(loop);
@@ -107,6 +177,53 @@ TEST(JoinSetTest, AFailedTaskConsumesOnlyItsEntry) {
   EXPECT_THROW(jobs.join_next().await(), std::domain_error);
   EXPECT_THROW(jobs.join_next().await(), std::logic_error);
   EXPECT_EQ(jobs.join_next().then([](Option<int> n) { return n.unwrap(); }).await(), 7);
+  EXPECT_TRUE(jobs.empty());
+}
+
+TEST(JoinSetTest, FailedMoveAtPublicationCompletesExactlyOnce) {
+  struct Payload {
+    explicit Payload(bool &fail) : fail(fail) {}
+    Payload(Payload &&other) : fail(other.fail) {
+      if (fail) throw std::domain_error("publish");
+    }
+    bool &fail;
+  };
+
+  test::Runtime          runtime;
+  _::TaskCleanup         cleanup;
+  bool                   fail = false;
+  task::JoinSet<Payload> jobs;
+  jobs.spawn_local([&] {
+    cleanup.begin();
+    return Payload(fail);
+  });
+  runtime.run_until_idle();
+  fail = true;
+  cleanup.finish();
+  fail = false;
+  EXPECT_THROW(jobs.join_next().await(), std::domain_error);
+  EXPECT_FALSE(jobs.join_next().await());
+}
+
+TEST(JoinSetTest, ThrowingWakeCannotRepublishOrLoseAnEntry) {
+  EventLoop          loop;
+  WaitScope          scope(loop);
+  task::JoinSet<int> jobs;
+  jobs.spawn_local([] { return 42; });
+  bool posted = false;
+  auto wake   = PromiseWaker::create_with_wake_cb([](void *) {}, &posted);
+  wake.attach_wake_arg(
+    &posted,
+    [](void *arg) {
+      if (*static_cast<bool *>(arg)) throw std::domain_error("post");
+    },
+    [](void *) {});
+  auto           next = _::_extract_node(jobs.join_next());
+  PromiseContext cx(wake);
+  ASSERT_FALSE(next->poll(cx));
+  posted = true;
+  EXPECT_THROW(loop.run(RunMode::NoWait), std::domain_error);
+  EXPECT_EQ(next->poll(cx).unwrap().unwrap(), 42);
   EXPECT_TRUE(jobs.empty());
 }
 
@@ -156,6 +273,95 @@ TEST(JoinSetTest, AbortBeforeStartAndAfterSuspensionRetainsCompletions) {
   EXPECT_TRUE(jobs.join_next().await());
 }
 
+TEST(JoinSetTest, DroppingSharedJobsReleasesUnreadResultsAndAbortsPendingWork) {
+  Runtime         runtime(1);
+  sync::Semaphore limit(1);
+  auto            owner     = Arc<int>::make(42);
+  auto            returning = async<void>();
+  auto            started   = async<void>();
+  auto            pending   = async<Arc<int>>();
+  {
+    task::JoinSet<Arc<int>> jobs;
+    jobs.spawn_on(runtime, [&] {
+      returning.second.resolve();
+      return owner;
+    });
+    returning.first.await();
+    // The sole worker must publish the first result before starting this job.
+    jobs.spawn_on(runtime, [&] {
+      return limit.with_permit([&] {
+        started.second.resolve();
+        return std::move(pending.first);
+      });
+    });
+    started.first.await();
+    EXPECT_EQ(owner.strong_count(), 2u);
+    EXPECT_TRUE(pending.second.is_pending());
+  }
+  // The permit is returned after cancellation drops the pending operation.
+  limit.acquire().await();
+  EXPECT_FALSE(pending.second.is_pending());
+  runtime.shutdown();
+  EXPECT_EQ(owner.strong_count(), 1u);
+}
+
+TEST(JoinSetTest, LastWaitReleasesBothBatchesBeforeLateCleanupFinishes) {
+  test::Runtime  runtime;
+  _::TaskCleanup cleanup;
+  auto           ready = Arc<int>::make(7);
+  auto           late  = Arc<int>::make(8);
+  {
+    Promise<Option<Arc<int>>> wait;
+    {
+      task::JoinSet<Arc<int>> jobs;
+      jobs.spawn_local([&] { return ready; });
+      jobs.spawn_local([&] { return ready; });
+      runtime.run_until_idle();
+      EXPECT_TRUE(jobs.join_next().await());
+      jobs.spawn_local([&] { return ready; });
+      jobs.spawn_local([&] {
+        cleanup.begin();
+        return late;
+      });
+      runtime.run_until_idle();
+      wait = jobs.join_next();
+    }
+    EXPECT_EQ(ready.strong_count(), 3u);
+  }
+  EXPECT_EQ(ready.strong_count(), 1u);
+  EXPECT_EQ(late.strong_count(), 2u);
+  cleanup.finish();
+  EXPECT_EQ(late.strong_count(), 1u);
+}
+
+TEST(JoinSetTest, AbortingSharedSubtreeWaitsForCleanupRegisteredBeforeTheScope) {
+  Runtime            runtime(1);
+  _::TaskCleanup     cleanup;
+  auto               started = async<void>();
+  auto               child   = async<void>();
+  Promise<void>      child_exit;
+  task::JoinSet<int> jobs;
+  jobs.spawn_on(runtime, [&] {
+    cleanup.begin();
+    return task::scope([&](task::Scope group) {
+      auto handle = group.spawn([&] {
+        started.second.resolve();
+        return std::move(child.first);
+      });
+      child_exit  = handle.join();
+      return 7;
+    });
+  });
+  started.first.await();
+  jobs.abort_all();
+  EXPECT_THROW(child_exit.await(), TaskCancelled);
+  EXPECT_FALSE(child.second.is_pending());
+  EXPECT_FALSE(timeout(0, jobs.join_next()).await());
+  cleanup.finish();
+  EXPECT_THROW(jobs.join_next().await(), TaskCancelled);
+  EXPECT_TRUE(jobs.empty());
+}
+
 TEST(JoinSetTest, DroppingParentCancelsChildrenAndReturnsPermits) {
   test::Runtime   runtime;
   sync::Semaphore limit(1);
@@ -191,6 +397,38 @@ TEST(JoinSetTest, MoveAssignmentAbortsOldGroupAndTransfersNewGroup) {
   EXPECT_TRUE(replacement.empty());
   replacement.spawn([] { return 9; });
   EXPECT_EQ(replacement.join_next().await().unwrap(), 9);
+}
+
+TEST(JoinSetTest, UnreadResultCanInspectTheSetDuringReplacementAndDestruction) {
+  struct Observer {
+    task::JoinSet<Own<Observer>> &jobs;
+    int                          &drops;
+
+    ~Observer() {
+      EXPECT_TRUE(jobs.empty());
+      jobs.abort_all();
+      if (++drops == 2) {
+        jobs.spawn_local([] {
+          ADD_FAILURE() << "a job submitted during destruction escaped cancellation";
+          return Own<Observer>();
+        });
+      }
+    }
+  };
+  test::Runtime runtime;
+  int           drops = 0;
+  {
+    task::JoinSet<Own<Observer>> jobs;
+    auto                         make = [&] { return Own<Observer>(new Observer{jobs, drops}); };
+    jobs.spawn_local(make);
+    runtime.run_until_idle();
+    jobs = task::JoinSet<Own<Observer>>();
+    EXPECT_EQ(drops, 1);
+    jobs.spawn_local(make);
+    runtime.run_until_idle();
+  }
+  runtime.run_until_idle();
+  EXPECT_EQ(drops, 2);
 }
 
 TEST(JoinSetTest, QueuesOverAlignedMoveOnlyResults) {

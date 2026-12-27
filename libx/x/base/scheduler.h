@@ -58,6 +58,7 @@ typedef struct xRunnable_ {
   xRunnableReclaimFunc     reclaim;
   bool                     linked;
   bool                     repoll;
+  unsigned char            short_polls;
   xTraceContext            trace;
 } xRunnableStorage;
 
@@ -84,6 +85,13 @@ XCAPI(xErrno) xSchedulerInstall(xSchedulerWorker worker);
  * before returning undispatched entries with closing=true.
  */
 XCAPI(xErrno) xSchedulerInstallPinned(xEventLoop loop, void *context, void (*destroy)(void *));
+/**
+ * Drive an installed pinned queue and its shared worker until another
+ * thread or a callback calls xSchedulerClosePinned(). Call on the owner
+ * with the loop current, outside dispatch. An idle worker waits for a wake
+ * even when no handles are active. Closing leaves shared work attached.
+ */
+XCAPI(xErrno) xSchedulerRunPinned(xEventLoop loop);
 /** Loop thread only. A different destroy callback or a closing loop returns NULL. */
 XCAPI(void *) xSchedulerPinnedContext(xEventLoop loop, void (*destroy)(void *));
 /** Any thread. Keep the loop alive through the call. Success transfers the
@@ -139,6 +147,11 @@ XCAPI(void) xRunnableAbort(xRunnable task);
 /** Inside poll only. True for an immediate retry within the same claim. */
 XCAPI_INLINE(bool) xRunnableIsRepoll(xRunnable task) {
   return task->repoll;
+}
+/** Inside poll only. A producer sharing a worker with both slow and fast
+ * tasks can voluntarily yield between bursts of ready operations. */
+XCAPI_INLINE(bool) xRunnablePrefersShortPoll(xRunnable task) {
+  return task->short_polls != 0;
 }
 
 /**

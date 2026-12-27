@@ -133,7 +133,11 @@ The probes behind the tables above live outside the repository. The Google Bench
 
 The four immediate promise cases run without an event loop. Local cases bind the caller's loop before timing. Remote cases keep that loop bound and submit to a separate worker. `BM_RemoteExecutor` times the round trip. `BM_RemoteWake` and `BM_RemoteCoroutineWake` time only the interval from resolving the promise to entering the continuation on the worker.
 
-With C++20 coroutines, `BM_RuntimePool` exercises the in-pool FIFO pattern with a total window of 64 outstanding joins. Its three arguments select workers, producers and compute rounds per task. `BM_RuntimeSubmit` submits batches of 256 tasks from outside the runtime. `BM_RuntimeChildren` runs eight producers on one loop with one child outstanding per producer.
+With C++20 coroutines, `BM_RuntimePool` collects results in submission order and `BM_RuntimeJoinSet` collects them in completion order. Each producer replaces a child as it collects a result. `BM_RuntimeWave/FIFO` and `BM_RuntimeWave/Reverse` issue a full window, join the children in forward or reverse order, then refill the window. The arguments select workers, producers and compute rounds per task. Producers share the worker pool with their children and split a total window of 64 equally. Both wave cases and the [JoinSet benchmark](#joinset-throughput) submit 131,072 tasks per measurement.
+
+`BM_RuntimeMixedQueue` uses four workers and one FIFO producer with a rolling window of 64. Its argument is the interval between long tasks, starting with the first task. A long task computes 65,536 rounds and a short task computes 64. The benchmark records submission and first entry for each of 131,072 tasks and reports P50, P95 and P99 in microseconds for each class. Use the clock-free child tasks above to measure throughput.
+
+`BM_RuntimeSubmit` submits batches of 256 tasks from outside the runtime. `BM_RuntimeChildren` runs eight producers on one loop with one child outstanding per producer.
 
 With Google Benchmark installed, run these commands from the repository root.
 
@@ -144,6 +148,9 @@ cmake -S . -B build-bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-bench --target scheduler_bench
 ./build-bench/libxpp/bench/scheduler_bench \
   --benchmark_filter='^BM_Runtime(Submit|Children|Pool)/' --benchmark_min_time=0.05s
+./build-bench/libxpp/bench/scheduler_bench \
+  --benchmark_filter='^BM_Runtime(JoinSet|Wave|MixedQueue)/' --benchmark_repetitions=24 \
+  --benchmark_report_aggregates_only=true
 ```
 
 ## Native scheduling and task storage
@@ -219,15 +226,15 @@ A separate probe blocked the only worker of `Runtime(1)` and preallocated space 
 | Shared (`runtime.spawn`) | 3 → 1 | 640 → 632 | 688 → 640 |
 | Pinned (`executor.spawn`) | 2 → 1 | 568 → 560 | 608 → 640 |
 
-The [combined allocation](internals.md#ready-tasks-and-loop-ownership) saved 48 usable bytes per queued shared task. For pinned tasks, the allocator rounded the single block up to a size class that cost 32 extra bytes per task. A delayed join or stale waker can retain the block after the callable is destroyed. Each pool worker limits its cache of released blocks to 16 KiB in requested sizes.
+The [combined allocation](internals.md#ready-tasks-and-loop-ownership) saved 48 usable bytes per queued shared task. For pinned tasks, the allocator rounded the single block up to a size class that cost 32 extra bytes per task. A delayed join or stale waker can retain the block after the callable is destroyed. Each pool worker limits its cache of released task blocks to 16 KiB in requested sizes.
 
 ## XPP, Go and Tokio at equal parallelism
 
 On the [same Apple M4](#measurement-setup), the external probes ran XPP `294e16d9`, Go 1.27.3 and Tokio 1.54.1 with Rust 1.96.0. Each row sets XPP's pool size, Go's `GOMAXPROCS` and Tokio's worker count to the same value. macOS chose the cores. XPP used the [static Release configuration](#native-scheduling-and-task-storage).
 
-Producers and children shared the pool and the [FIFO window](#spawning-and-joining-children) held 64 children in total. Each child had its own task or goroutine. Go new allocated a buffered channel for each result. Go reuse allocated one per window slot. The probes ran one at a time in rotating order, with three warmup batches and 24 measured batches per configuration. They verified every result after timing.
+Producers shared the worker pool with their children. Each producer waited for its oldest outstanding result before refilling a slot in the [FIFO window](#spawning-and-joining-children). The producers split 64 slots equally. Each child ran the same 64-bit xorshift loop without suspending. XPP spawned a synchronous callable and Tokio spawned an async block. Both returned individual join handles. Go started a goroutine per child. Go new allocated a buffered channel for each result. Go reuse allocated one per window slot.
 
-Rates are **millions of tasks per second**, using the median batch time from producer submission through the last join. Each batch ran 32,768 tasks at 0 or 64 rounds and 131,072 tasks at 512 rounds.
+Rates are **millions of tasks per second**, using the median time from submitting producers to collecting all results. This includes task creation, scheduling, computation and result delivery. The probes ran one at a time in rotating order, with three warmup batches and 24 measured batches per configuration. Each batch ran 32,768 tasks at 0 or 64 rounds and 131,072 tasks at 512 rounds. The probes verified every result after timing.
 
 | Workers | Producers | Rounds/task | XPP | Go new | Go reuse | Tokio |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -244,8 +251,121 @@ Rates are **millions of tasks per second**, using the median batch time from pro
 
 With one producer on four workers, XPP and Go reuse came within 1% of each other on empty tasks. A second run with a different order and 40 measured batches reversed their ranking. At 64 rounds, Go reuse led both runs. XPP used 540 ns of process CPU time per task in the first run, compared with 428 ns for Go reuse.
 
-With four producers on four workers, XPP had the shortest batch time at 64 rounds in all 24 trials and all 40 repeats. Separate batches timed the delay from submission to the start of each child. Median batch P99 was 2.33 µs for XPP, 9.46 µs for Go new, 9.08 µs for Go reuse and 13.96 µs for Tokio.
+With four producers on four workers, XPP had the shortest batch time at 64 rounds in all 24 trials and all 40 repeats. Separate batches measured **submission to first execution**, starting before task creation (including any result channel allocation) and ending on entry to the child. Median batch P99 was 2.33 µs for XPP, 9.46 µs for Go new, 9.08 µs for Go reuse and 13.96 µs for Tokio.
 
-At 1,048,576 rounds per task with 128 tasks per batch and four producers, all runtimes reached about 700 tasks/s on one worker and 2,496–2,497 tasks/s on four. A control split the same work into one contiguous range per worker, with 12 measured batches. XPP's speedup from one to four workers was 3.57× with both submission patterns.
+The window limits submissions as results slow down, so each runtime sees a different arrival rate. Recording a timestamp and returning a delay with each result also adds work. In the first run the instrumented batches took 19.1% longer for XPP, 7.5% longer for Go new, 11.3% longer for Go reuse and 5.7% longer for Tokio, comparing median times for the same task count.
 
-The [5 ms timer test](#a-5-ms-timer-on-busy-workers) used 30 samples per case. With four workers each computing 67,108,864 rounds continuously, the waiting task resumed after a median of 102.37 ms in XPP, 21.81 ms in Go and 102.35 ms in Tokio. Yielding every 16,384 rounds brought those times to 5.01, 5.02 and 5.45 ms respectively.
+At 1,048,576 rounds per task with 128 tasks per batch and four producers, all runtimes reached about 700 tasks/s on one worker and 2,496–2,497 tasks/s on four. A control split the single-producer inputs into as many contiguous ranges as workers, with one task per range and 12 measured batches. XPP's speedup from one to four workers was 3.57× with both submission patterns.
+
+The [5 ms timer test](#a-5-ms-timer-on-busy-workers) measured registration through resumption, with 30 samples per case. XPP pinned the waiter to an executor, Go waited in the main goroutine and Tokio spawned a pool task. With four workers each computing 67,108,864 rounds continuously, the waiting task resumed after a median of 102.37 ms in XPP, 21.81 ms in Go and 102.35 ms in Tokio. Yielding every 16,384 rounds brought those times to 5.01, 5.02 and 5.45 ms respectively. A repeat using a shared XPP task and a separate Go timer goroutine measured 102.36, 20.20 and 102.35 ms under continuous load.
+
+### How result collection affects throughput
+
+This comparison predates the [JoinSet optimization](#joinset-throughput). It kept the same runtime code, four workers, 64 total slots and 64 rounds per task. Each case ran four warmups and 24 timed batches of 131,072 tasks. Rates are in **millions of tasks per second**. The FIFO rows use the individual joins and reused Go channels above. The completion-order rows return an index with each value so the producer can store it in its original position.
+
+| Producers | Collection method | XPP | Go | Tokio |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | FIFO | 7.03 | 7.67 | 4.58 |
+| 1 | One shared channel per producer | 4.00 | 3.72 | 3.64 |
+| 1 | JoinSet in XPP and Tokio, shared channel in Go | 1.59 | 3.73 | 1.92 |
+| 4 | FIFO | 24.02 | 12.30 | 8.46 |
+| 4 | One shared channel per producer | 20.67 | 10.19 | 8.15 |
+| 4 | JoinSet in XPP and Tokio, shared channel in Go | 2.93 | 10.16 | 7.12 |
+
+Both completion-order methods refill one slot as soon as the producer receives a result. Go runs the same channel code in both rows, measured separately. With four producers, XPP led with shared channels and trailed with `JoinSet`. A repeat with 65,536 tasks per batch and windows of 16, 64 and 256 reproduced both rankings in all 24 trials per window.
+
+Keeping four producers and 64 slots, XPP's `JoinSet` processed 4.24, 3.08 and 2.93 million tasks/s on one, two and four workers respectively. The one- and two-worker runs used 12 timed batches each. On four workers, `JoinSet` consumed 1,178 ns of process CPU time per task, compared with 193 ns for the shared channel.
+
+In a separate 30-batch FIFO run with four producers, making each XPP child a C++20 coroutine that immediately returned the result reduced throughput from 24.03 to 18.17 million tasks/s. Using a reusable `WaitGroup` and result per slot in Go raised throughput from 12.20 to 12.38 million tasks/s.
+
+### JoinSet throughput
+
+The external probes compared `6d69434b` with the first round of JoinSet optimizations on the same M4, using the [Release settings](#native-scheduling-and-task-storage) and toolchains above. XPP and Tokio 1.54.1 each used one independent `JoinSet` per producer. Go 1.27.3 used one buffered channel per producer. Each producer collected the next completed index and value, stored the value and refilled the slot. The 64 slots were divided equally among the producers. Each child ran 64 xorshift rounds. XPP used a callable and Tokio used an async block without a suspension point.
+
+The probes ran serially in rotating order, with four warmups and 24 measured batches of 131,072 tasks per configuration. The rates below are **millions of tasks per second**, computed from the median batch time. Timing included spawning producers through collecting their final results. Each probe checked every output after timing. A separate serial implementation verified the batch checksums.
+
+| Workers | Producers | XPP `6d69434b` | XPP optimized | Tokio | Go channel | XPP / Tokio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 4.39 | 7.65 | 5.09 | 4.86 | 1.50× |
+| 2 | 1 | 2.46 | 4.16 | 3.00 | 5.46 | 1.39× |
+| 4 | 1 | 1.60 | 3.76 | 1.92 | 3.79 | 1.96× |
+| 1 | 4 | 4.42 | 7.54 | 5.01 | 4.82 | 1.50× |
+| 2 | 4 | 3.39 | 14.46 | 4.94 | 6.09 | 2.93× |
+| 4 | 4 | 2.93 | 25.32 | 6.78 | 10.07 | 3.73× |
+
+With four producers, moving from one to four workers increased optimized throughput by 3.36×. With one producer, throughput fell as workers were added. On four workers with four producers the optimization reduced process CPU time from 1,174 to 158 ns per task. Tokio used 564 ns and Go used 397 ns. At 512 rounds per child in the same configuration, optimized XPP reached 4.77 million tasks/s and Tokio reached 3.71 million.
+
+A separate run interleaved six successive XPP builds, with six warmups and 36 measured batches each. With four workers, four producers and 64 rounds, deferring cancellation-tree creation for independent jobs raised throughput from 2.81 to 15.60 million tasks/s. Publishing through the intrusive multi-producer queue brought it to 22.20 million. Embedding small entries, reusing the wait slot and changing how the consumer registers for notifications brought it to 25.35 million. Each step includes the preceding changes.
+
+Two controls tested the effect of task shape and window size.
+
+- With four workers, four producers and 64 rounds, C++20 coroutine children that returned immediately reached 16.97 million tasks/s in XPP, compared with 7.03 million for Tokio async blocks. When both children called `yield_now()` once before computing, XPP reached 15.17 million and Tokio reached 3.63 million.
+- A fresh run on four workers used 65,536 tasks per batch, windows of 4, 16, 64 and 256, one or four producers, and 0, 64 or 512 rounds per task. XPP callables finished first in all 576 paired batches against Tokio async blocks. These tests measure closed-loop throughput. Network I/O, deadlines and cancellation have separate costs.
+
+A separate allocation probe submitted 16,384 independent tasks with 16-byte results from an outside thread while the sole worker was occupied. It counted `GlobalAllocator` and promise heap requests during submission and creation of each successive `join_next()` wait. The count fell from five requests (984 bytes) to one (568 bytes) per task. The probe excluded runtime and set construction and the blocking wait itself. Large or over-aligned entries, overlapping waits and scoped tasks can allocate separately.
+
+### Single-producer results
+
+The next run compared that first implementation with [batched completion delivery](internals.md#ready-tasks-and-loop-ownership) and the revised join and wake paths. Both XPP builds ran in the same rotation as Go and Tokio, with the same M4, toolchains, 64 slots and 131,072 tasks per batch. The probes started fresh pools three times, with two warmups and eight timed batches per pool. The OS chose the cores. Each row uses 64 rounds per task. Completion order uses the JoinSet workload above. FIFO waits for the oldest outstanding result and reuses one Go channel per slot.
+
+Throughput is in **millions of tasks per second**. The last two columns report XPP process CPU time in **nanoseconds per task**, summed across threads. Each cell uses the median batch time.
+
+| Workers | Producers | Order | XPP before | XPP after | Go | Tokio | CPU before | CPU after |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | Completion | 7.33 | 7.74 | 4.64 | 4.89 | 136 | 129 |
+| 2 | 1 | Completion | 4.04 | 6.44 | 5.29 | 2.80 | 494 | 310 |
+| 4 | 1 | Completion | 3.74 | 5.87 | 3.76 | 1.93 | 1,064 | 674 |
+| 4 | 4 | Completion | 25.54 | 27.26 | 10.09 | 6.98 | 156 | 146 |
+| 1 | 1 | FIFO | 7.18 | 7.74 | 5.25 | 6.21 | 139 | 129 |
+| 2 | 1 | FIFO | 7.06 | 7.47 | 7.45 | 5.83 | 283 | 267 |
+| 4 | 1 | FIFO | 7.09 | 7.19 | 7.47 | 4.63 | 554 | 546 |
+| 4 | 4 | FIFO | 24.32 | 25.68 | 12.20 | 8.38 | 164 | 156 |
+
+With four workers and one producer, completion-order throughput rose 57% and CPU time per task fell 37%. A separate 40-batch run measured 3.80 million tasks/s before and 6.08 million after, with Go at 3.74 million and Tokio at 1.93 million. XPP led Go in all 40 pairs. FIFO reached 7.51 million for XPP and 7.76 million for Go. On two workers, the small FIFO lead over Go reversed in that repeat. A single producer still has to collect every result and refill every slot.
+
+At 0, 64 and 512 rounds, the new build improved throughput and reduced CPU time per task in all 36 configurations across both orders. It led Go in 35 and Tokio in 36. Each comparison uses the median of 24 batches. Individual batches varied, especially on workloads with very short tasks.
+
+With 64 rounds and windows of 4, 16 and 256, throughput increased in all 24 combinations of order, window, two or four workers and one or four producers. Each used 24 measured batches of 65,536 tasks. Another run used eight fresh pools per configuration and ten measured batches per pool. Each child ran as a C++20 coroutine and yielded once before computing. Throughput rose by 1.5–14.0% for FIFO and 16.3–64.7% for completion order.
+
+For a mixed workload, one producer on four workers submitted a 65,536-round task every 17th submission, starting with the first, and 64-round tasks otherwise. Each of 12 measured pairs used 131,072 tasks. Separate runs measured throughput, time from submission to the start of computation, and lateness of a 1 ms timer on each worker. Values below are medians of per-batch P99s in microseconds.
+
+| Order | Short task before | Short task after | Long task before | Long task after | Timer before | Timer after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Completion | 185.69 | 186.79 | 108.56 | 106.73 | 100.19 | 99.98 |
+| FIFO | 105.33 | 105.44 | 5.46 | 5.50 | 99.63 | 99.67 |
+
+A second run measured queueing alone for 40 pairs. With completion order, short-task P99 moved from 185.25 to 185.67 µs and long-task P99 from 108.56 to 106.79 µs. Long tasks started sooner in 36 pairs at P99. FIFO short-task P99 moved from 105.42 to 105.40 µs and long-task P99 from 5.50 to 5.63 µs. The median changes were small compared with the variation between pairs for both FIFO classes and for short tasks in completion order.
+
+### Batch completion and mixed workloads
+
+Both XPP builds started at `6d69434b`. The baseline included the [single-producer changes](#single-producer-results) above. The new build revised worker wakeups and stealing, shortened producer turns under mixed load and added [small-block reuse](internals.md#ready-tasks-and-loop-ownership). The probes used the same [M4 and toolchains](#measurement-setup) and [Release settings](#native-scheduling-and-task-storage). They rotated execution order and checked results after timing. Each runtime had four workers unless noted. macOS chose the cores.
+
+Each producer filled its share of 64 slots, joined all its children in forward or reverse submission order and then started its next wave. Each child ran 64 xorshift rounds. Each batch timed 65,536 tasks from producer submission through the last result. Four fresh pools each ran two warmups and eight measured batches. Throughput uses the median batch duration, in **millions of tasks per second**. The last two columns show XPP process CPU time in **nanoseconds per task**.
+
+| Producers | Order | XPP before | XPP after | Go | Tokio | CPU before | CPU after |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Forward | 3.92 | 6.82 | 6.44 | 4.53 | 645 | 532 |
+| 1 | Reverse | 3.78 | 6.89 | 6.66 | 4.73 | 635 | 506 |
+| 4 | Forward | 27.58 | 33.78 | 10.12 | 7.87 | 143 | 118 |
+| 4 | Reverse | 27.92 | 34.35 | 14.97 | 8.23 | 141 | 116 |
+
+With one producer, XPP beat the baseline in all 32 pairs for each order. It beat Go in 32 forward and 30 reverse pairs. Go reused one buffered channel per slot and spent 409 and 383 CPU ns per task respectively. Tokio spent 375 and 365 ns. A separate XPP comparison doubled the batch to 131,072 tasks and used eight fresh pools per build. The new build finished first in all 64 pairs for each order.
+
+The mixed workload used one producer with a rolling window of 64, replacing one child per result. Starting with the first task, every 17th task ran 65,536 rounds. The others ran 64. Two fresh pools each ran two warmups and eight measured batches of 131,072 tasks. One run measured the time from submission to the start of each child's computation. A separate throughput run omitted per-task timestamps. The table reports medians of batch percentiles in **microseconds** and throughput in **tasks per second**.
+
+| Order | Short P50 | Short P95 | Short P99 | Long P99 | Throughput |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FIFO before | 101.83 | 102.52 | 106.13 | 6.27 | 658,007 |
+| FIFO after | 0.17 | 0.29 | 7.69 | 0.38 | 657,364 |
+| Completion before | 75.85 | 108.58 | 184.35 | 107.25 | 648,399 |
+| Completion after | 0.21 | 0.29 | 8.52 | 0.44 | 654,480 |
+
+[Shorter producer turns](internals.md#wait-steps-and-fairness) let workers start queued children sooner. Short-task P99 fell 92.8% in FIFO order and 95.4% in completion order. FIFO throughput fell 0.10% and CPU time per task rose from 6,076 to 6,082 ns. Completion-order throughput rose 0.94% and CPU time fell from 6,166 to 6,109 ns. With shorter batches of 32,768 tasks, FIFO short-task P99 fell from 105.58 to 40.40 µs and completion-order P99 fell from 181.38 to 30.02 µs.
+
+The spacing of long tasks affects the tail. In four separate pairs per spacing with [`BM_RuntimeMixedQueue`](#run-the-repository-benchmark), FIFO short-task P99 rose from 105.54 to 120.73 µs with one long task every 16 submissions. It fell from 105.69 to 26.31 µs every 17 and from 105.58 to 60.73 µs every 18. At spacing 16 the new build ranged from 63.21 to 142.46 µs and beat the baseline in one pair.
+
+With uniform tasks and a rolling window of 64, throughput rose and CPU time per task fell in 35 of 36 combinations of worker count (1, 2 or 4), producer count (1 or 4), rounds (0, 64 or 512) and order (FIFO or completion). Each used 16 batches of 65,536 tasks. With one producer and four workers at 64 rounds, FIFO reached 7.70 million tasks/s against 7.40 for Go and 4.52 for Tokio. JoinSet throughput fell 0.11%. At 131,072 tasks per batch the JoinSet drop was 7.2% over 16 pairs, 0.54% over 64 pairs and 0.59% over 128 pairs.
+
+Across windows of 4, 16 and 256, throughput rose in 22 of 24 configurations. Both drops occurred with two workers, one producer and 256 slots. FIFO fell 3.3% and JoinSet fell 0.6%. In a separate 128-pair FIFO run, throughput rose 4.6%.
+
+For uniform short tasks, queueing P99 fell in 21 of 24 configurations and held steady in three. A separate 64-pair run with four workers, four producers and 256 slots showed sensitivity to batch size. At 32,768 tasks, JoinSet P99 rose from 8.04 to 8.33 µs. At 131,072 tasks it fell from 7.42 to 7.25 µs. FIFO P99 dropped by about 2% at both sizes.

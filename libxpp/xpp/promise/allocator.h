@@ -5,9 +5,9 @@
  *
  * promise/allocator.h — Internal: arena-aware allocation for PromiseNode.
  *
- * KJ-style: arena ownership lives in the node (via header), not in
- * Promise<T>. No thread-local, no guard. All PromiseNode allocations
- * use _::promise::allocate(), _::promise::append() or an embedded slot.
+ * The node header tracks arena ownership. Each thread can reuse small blocks
+ * after destroying their nodes. All PromiseNode allocations use
+ * _::promise::allocate(), _::promise::append() or an embedded slot.
  *
  * A header immediately precedes each node. It identifies the heap block,
  * chain arena or enclosing slot. Only the tail owns a chain's arena.
@@ -21,6 +21,7 @@
 #define XPP_PROMISE_ALLOC_H
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -36,6 +37,77 @@ namespace _ {
 /* ── PromiseArena: the arena size used for PromiseNode chains ─────── */
 using PromiseArena = Arena<256>;
 
+// Recycle only raw malloc storage on the thread that releases it. A node
+// may outlive its original loop and change threads between polls.
+class PromiseBlocks {
+public:
+  static constexpr uint8_t slot_for(size_t bytes) noexcept {
+    return bytes <= kMaxBytes && bytes % sizeof(void *) == 0
+             ? static_cast<uint8_t>(bytes / sizeof(void *))
+             : 0;
+  }
+
+  static void *take(uint8_t slot) noexcept {
+    if (!slot) return nullptr;
+    auto &cache = local();
+    auto &head  = cache.heads[slot - 1];
+    auto *block = head;
+    if (block) {
+      head = block->next;
+      cache.bytes -= slot * sizeof(void *);
+    }
+    return block;
+  }
+
+  static XPP_NOINLINE void release(void *ptr, uint8_t slot) noexcept {
+    if (!slot) {
+      std::free(ptr);
+      return;
+    }
+    auto        &cache = local();
+    const size_t size  = slot * sizeof(void *);
+    if (cache.bytes > kBudget - size) {
+      std::free(ptr);
+      return;
+    }
+    static thread_local Cleanup cleanup;
+    auto                       &head = cache.heads[slot - 1];
+    head                             = ::new (ptr) Block{head};
+    cache.bytes += size;
+  }
+
+private:
+  static constexpr size_t kMaxBytes = 128;
+  static constexpr size_t kBudget   = 8 * 1024;
+  struct Block {
+    Block *next;
+  };
+  Block *heads[kMaxBytes / sizeof(void *)];
+  size_t bytes;
+
+  // Keep the list heads trivially destructible. Later TLS destructors
+  // can still create and drop promises, but cannot refill a retired cache.
+  static PromiseBlocks &local() noexcept {
+    static thread_local PromiseBlocks cache = {};
+    return cache;
+  }
+
+  struct Cleanup {
+    ~Cleanup() {
+      auto &cache = local();
+      // A full cache with empty lists cannot accept another release.
+      cache.bytes = kBudget;
+      for (auto &head : cache.heads) {
+        while (head) {
+          auto *block = head;
+          head        = block->next;
+          std::free(block);
+        }
+      }
+    }
+  };
+};
+
 /* ── Header layout ────────────────────────────────────────────────── */
 struct alignas(std::max_align_t) PromiseNodeHeader {
   // A shared slot returns its storage after the node's destructor runs.
@@ -44,12 +116,13 @@ struct alignas(std::max_align_t) PromiseNodeHeader {
   };
 
   void *storage;
-  enum Kind {
+  enum Kind : uint8_t {
     Heap,
     Embedded,
     ArenaOwner,
     Shared
   } kind;
+  uint8_t slot; // Heap only. A size class, never a pointer to the submitting worker.
 };
 
 inline PromiseNodeHeader *node_header(void *ptr) {
@@ -69,7 +142,7 @@ public:
     if (!ptr) return;
     auto *hdr = node_header(ptr);
     if (hdr->kind == PromiseNodeHeader::Heap)
-      std::free(hdr->storage);
+      PromiseBlocks::release(hdr->storage, hdr->slot);
     else if (hdr->kind == PromiseNodeHeader::ArenaOwner)
       delete static_cast<PromiseArena *>(hdr->storage);
     else if (hdr->kind == PromiseNodeHeader::Shared) {
@@ -95,7 +168,7 @@ template <class Node> struct Slot {
   template <class... Args> Node *emplace(PromiseNodeHeader::SharedStorage *owner, Args &&...args) {
     auto *node = bytes + offset;
     ::new (node_header(node))
-      PromiseNodeHeader{owner, owner ? PromiseNodeHeader::Shared : PromiseNodeHeader::Embedded};
+      PromiseNodeHeader{owner, owner ? PromiseNodeHeader::Shared : PromiseNodeHeader::Embedded, 0};
     return ::new (node) Node(std::forward<Args>(args)...);
   }
 };
@@ -106,12 +179,15 @@ template <class Node> struct Slot {
 template <class T, class... Args> T *allocate(PromiseArena * /*arena*/, Args &&...args) {
   // The header owns a raw block. malloc reports failure directly and
   // guarantees fundamental alignment. Leave extra room for over-aligned nodes.
-  const size_t extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
-  size_t       space = sizeof(T) + extra;
-  void        *block = require_allocation(std::malloc(sizeof(PromiseNodeHeader) + space));
+  constexpr size_t  extra = alignof(T) > alignof(PromiseNodeHeader) ? alignof(T) - 1 : 0;
+  constexpr uint8_t slot =
+    extra ? 0 : PromiseBlocks::slot_for(sizeof(PromiseNodeHeader) + sizeof(T));
+  size_t space = sizeof(T) + extra;
+  void  *block = PromiseBlocks::take(slot);
+  if (!block) block = require_allocation(std::malloc(sizeof(PromiseNodeHeader) + space));
   void        *node  = static_cast<char *>(block) + sizeof(PromiseNodeHeader);
   if (extra) std::align(alignof(T), sizeof(T), node, space);
-  ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap};
+  ::new (node_header(node)) PromiseNodeHeader{block, PromiseNodeHeader::Heap, slot};
   XPP_TRY {
     return ::new (node) T(std::forward<Args>(args)...);
   }
@@ -145,7 +221,7 @@ template <class T, class... Args> T *append(void *pred_raw, Args &&...args) {
   // Appended nodes take ownership of the predecessor before constructing
   // the callable. A throwing move unwinds that predecessor first.
   if (extend) pred->kind = PromiseNodeHeader::Embedded;
-  ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner};
+  ::new (mem) PromiseNodeHeader{arena, PromiseNodeHeader::ArenaOwner, 0};
   XPP_TRY {
     return ::new (static_cast<char *>(mem) + sizeof(PromiseNodeHeader))
       T(std::forward<Args>(args)...);

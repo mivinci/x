@@ -97,24 +97,9 @@ struct WakeState : ReadyTask {
   // A shared root can move between loops. Synchronize promotion with
   // cancellation on the stable waker. Hold this only for the pointer
   // handoff or to acquire a strong reference, never to send a wake.
-  struct RootGate {
-    std::atomic<bool> held{false};
-
-    void lock() noexcept {
-      while (held.exchange(true, std::memory_order_acquire)) {
-        while (held.load(std::memory_order_relaxed))
-          sys::_::yield_thread();
-      }
-    }
-    void unlock() noexcept {
-      held.store(false, std::memory_order_release);
-    }
-  };
-  using RootLock = sys::_::BasicLock<RootGate>;
-
   std::atomic<bool>      stop_requested{false};
   bool                   local_abort = false;
-  RootGate               root_gate;
+  sys::_::SpinMutex      root_gate;
   TaskState             *local_root = nullptr;
   std::atomic<xRunnable> runnable{nullptr};
 

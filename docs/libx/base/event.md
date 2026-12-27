@@ -278,7 +278,7 @@ A compute-only loop can skip the zero-timeout system call when its wake flag is 
 
 Two consecutive samples must show room for more steps before the batch starts growing. Each increase can at most double the batch. This keeps a short I/O callback between two expensive computations from lengthening the next wait for I/O. A single callback runs to completion and can exceed the target.
 
-On a loop with an attached shared worker, a ready timer or a deadline within one millisecond caps that batch at four steps. The cap falls to two if peers can run shared work. A smaller adaptive budget always wins.
+On a loop with an attached shared worker, a ready timer or a deadline within one millisecond caps that batch at four steps. When a peer can run shared work, the cap falls to two steps. If any of the last eight batches took at least 50 µs, the loop checks the timer after one step instead. A smaller adaptive budget always wins.
 
 `destroy()` runs with the loop temporarily bound as current, so task destructors may cancel timers and work on that loop. `xEventLoopGetScheduler()` returns `NULL` throughout destruction. The loop closes admission before invoking any cleanup. New timer, work and I/O registrations return `NULL`, new posts return `xErrno_InvalidState` and a run on that loop returns `0`. Finish all external uses of the loop handle before destruction. Each `Enter` still requires a matching `Leave`. A binding to a destroyed loop on the owner thread reads as `NULL` until that `Leave` restores the outer scope. Consumers that watch the backend fd in an external poller must wake the loop (`xEventLoopWake()`) even for locally submitted work when `external_poll` is set, otherwise the external poller may not observe the new work until some unrelated event.
 
@@ -351,6 +351,8 @@ Each loop has one [scheduler hook](#scheduler-hook). Attaching a worker preserve
 - **With a custom hook**, include `xSchedulerReady(worker)` in `ready()`. In `run()`, subtract the return value of `xSchedulerRunOne(worker, remaining)` from the remaining budget. Each poll costs one unit, as does an abort before polling. A peer may claim the task first, so handle a return of zero. Call `xSchedulerRelay(worker)` before dispatching loop-local work. Clear the custom hook's worker pointer when detaching.
 
 Embed an `xPinnedTask` in an operation and set its `dispatch` callback. Keep the loop alive through cross-thread posts. A successful `xSchedulerPostPinned()` hands the node to its loop. On rejection the caller keeps it. Each node can have one outstanding post. The loop removes it before calling `dispatch(task, false)`, so the callback can immediately reuse the node.
+
+To dedicate the owner thread to this queue, call `xSchedulerRunPinned(loop)` with the loop current, outside dispatch. It drives pinned and shared tasks, timers and I/O, waiting for new work even when the loop has no active handles. A callback or another thread can call `xSchedulerClosePinned(loop)` to end the run. The owner must keep the loop alive until the run and any cross-thread calls return. A nested call on the same loop returns `xErrno_Busy`.
 
 `xSchedulerClosePinned()` stops pinned dispatch and rejects further posts. An attached worker continues to poll shared tasks. At loop destruction, `destroy(context)` runs first and each queued node receives `dispatch(task, true)` for cleanup. Keep the queued nodes alive through their cleanup callbacks.
 

@@ -19,6 +19,7 @@
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+#include <xpp/task/join_set.h>
 #include <xpp/timer.h>
 #include <xpp/tuple.h>
 #include <xpp/vec.h>
@@ -257,8 +258,8 @@ BENCHMARK(BM_RemoteCoroutineWake)->UseManualTime();
 using Samples = xpp::Vec<Nanoseconds>;
 
 // Nearest rank over the full run, not an average of per-batch percentiles.
-double p99_us(Samples &samples) {
-  auto rank = samples.end() - 1 - samples.len() / 100;
+double percentile_us(Samples &samples, size_t percentile) {
+  auto rank = samples.end() - 1 - samples.len() * (100 - percentile) / 100;
   std::nth_element(samples.begin(), rank, samples.end());
   return static_cast<double>(*rank) / 1000.0;
 }
@@ -323,9 +324,9 @@ void BM_RuntimeSubmit(benchmark::State &state, bool mixed) {
   // Stop on the same loop before reading the callback's samples.
   owner.spawn([&timer] { timer.stop(); }).join().await();
   state.SetItemsProcessed(state.iterations());
-  state.counters["queue_p99_us"]  = p99_us(queue);
+  state.counters["queue_p99_us"]  = percentile_us(queue, 99);
   state.counters["timer_samples"] = drift.len();
-  if (!drift.empty()) state.counters["timer_late_p99_us"] = p99_us(drift);
+  if (!drift.empty()) state.counters["timer_late_p99_us"] = percentile_us(drift, 99);
 }
 BENCHMARK_CAPTURE(BM_RuntimeSubmit, Uniform, false)->Arg(1)->Arg(4)->UseRealTime();
 BENCHMARK_CAPTURE(BM_RuntimeSubmit, Mixed, true)->Arg(1)->Arg(4)->UseRealTime();
@@ -369,7 +370,7 @@ void BM_RuntimeChildren(benchmark::State &state, int rounds) {
     tasks.clear();
   }
   state.SetItemsProcessed(state.iterations());
-  state.counters["queue_p99_us"] = p99_us(queue);
+  state.counters["queue_p99_us"] = percentile_us(queue, 99);
   state.counters["owner_pct"]    = 100.0 * local / queue.len();
 }
 BENCHMARK_CAPTURE(BM_RuntimeChildren, Short, 2048)->Arg(1)->Arg(4)->UseRealTime();
@@ -419,7 +420,7 @@ void BM_RuntimeWake(benchmark::State &state, int batch) {
     tasks.clear();
   }
   state.SetItemsProcessed(state.iterations());
-  state.counters["queue_p99_us"] = p99_us(queue);
+  state.counters["queue_p99_us"] = percentile_us(queue, 99);
 }
 BENCHMARK_CAPTURE(BM_RuntimeWake, Batch, 64)->Arg(1)->Arg(4)->UseManualTime();
 BENCHMARK_CAPTURE(BM_RuntimeWake, Idle, 1)->Arg(1)->Arg(4)->Iterations(512)->UseManualTime();
@@ -521,7 +522,7 @@ void BM_RuntimeScaling(benchmark::State &state) {
 
     state.SetIterationTime(wall);
     state.SetItemsProcessed(total_tasks);
-    state.counters["queue_p99_us"] = p99_us(queue);
+    state.counters["queue_p99_us"] = percentile_us(queue, 99);
 #if !defined(_WIN32)
     state.counters["cpu_cores"] = (cpu1 - cpu0) / wall;
 #endif
@@ -534,6 +535,12 @@ BENCHMARK(BM_RuntimeScaling)
   ->UseManualTime();
 
 #if XPP_HAS_COROUTINES
+xpp::Promise<uint64_t> submit_pool_task(xpp::Runtime &pool, size_t producer, size_t index,
+                                        int rounds) {
+  const uint64_t seed = producer * 1000003ULL + index + 1;
+  return pool.spawn([seed, rounds] { return xorshift_rounds(seed, rounds); }).join();
+}
+
 // A producer shares the worker budget with its children. Keep a FIFO window
 // of joins, with no per-task clock reads in the throughput measurement.
 xpp::Promise<void> pool_producer(xpp::Runtime &pool, size_t producer, size_t count, size_t window,
@@ -542,8 +549,7 @@ xpp::Promise<void> pool_producer(xpp::Runtime &pool, size_t producer, size_t cou
   size_t head    = 0;
   for (size_t i = 0; i < count; ++i) {
     if (i >= window) results[i - window] = co_await std::move(pending[head]);
-    const uint64_t seed = producer * 1000003ULL + i + 1;
-    pending[head] = pool.spawn([seed, rounds] { return xorshift_rounds(seed, rounds); }).join();
+    pending[head] = submit_pool_task(pool, producer, i, rounds);
     head          = (head + 1) % window;
   }
   for (size_t i = count - window; i < count; ++i) {
@@ -552,11 +558,47 @@ xpp::Promise<void> pool_producer(xpp::Runtime &pool, size_t producer, size_t cou
   }
 }
 
-void BM_RuntimePool(benchmark::State &state) {
+// Drain each wave before submitting the next. Keep results in submission order
+// for the checksum regardless of the order in which we join the children.
+template <bool Reverse>
+xpp::Promise<void> wave_producer(xpp::Runtime &pool, size_t producer, size_t count, size_t window,
+                                 int rounds, uint64_t *results) {
+  auto pending = promise_window<uint64_t>(window);
+  for (size_t start = 0; start < count; start += window) {
+    const size_t batch = std::min(window, count - start);
+    for (size_t i = 0; i < batch; ++i)
+      pending[i] = submit_pool_task(pool, producer, start + i, rounds);
+    for (size_t i = 0; i < batch; ++i) {
+      const size_t index     = Reverse ? batch - 1 - i : i;
+      results[start + index] = co_await std::move(pending[index]);
+    }
+  }
+}
+
+xpp::Promise<void> join_set_producer(xpp::Runtime &pool, size_t producer, size_t count,
+                                     size_t window, int rounds, uint64_t *results) {
+  struct Reply {
+    size_t   index;
+    uint64_t value;
+  };
+  xpp::task::JoinSet<Reply> jobs;
+  for (size_t i = 0; i < count + window; ++i) {
+    if (i >= window) {
+      auto next            = co_await jobs.join_next();
+      auto reply           = next.unwrap();
+      results[reply.index] = reply.value;
+    }
+    if (i < count) {
+      const uint64_t seed = producer * 1000003ULL + i + 1;
+      jobs.spawn_on(pool, [i, seed, rounds] { return Reply{i, xorshift_rounds(seed, rounds)}; });
+    }
+  }
+}
+
+void run_pool_batch(benchmark::State &state, decltype(&pool_producer) produce, size_t total_tasks) {
   const size_t workers      = static_cast<size_t>(state.range(0));
   const size_t producers    = static_cast<size_t>(state.range(1));
   const int    rounds       = static_cast<int>(state.range(2));
-  const size_t total_tasks  = rounds == 0 ? 32768 : 67108864 / rounds;
   const size_t per_producer = total_tasks / producers;
   const size_t window       = 64 / producers;
 
@@ -573,8 +615,8 @@ void BM_RuntimePool(benchmark::State &state) {
     for (size_t p = 0; p < producers; ++p) {
       tasks.push(runtime
                    .spawn([&, p] {
-                     return pool_producer(runtime, p, per_producer, window, rounds,
-                                          results.data() + p * per_producer);
+                     return produce(runtime, p, per_producer, window, rounds,
+                                    results.data() + p * per_producer);
                    })
                    .join());
     }
@@ -593,11 +635,73 @@ void BM_RuntimePool(benchmark::State &state) {
   }
   state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(total_tasks));
 }
+
+void BM_RuntimePool(benchmark::State &state) {
+  const auto rounds = state.range(2);
+  run_pool_batch(state, pool_producer, rounds == 0 ? 32768 : 67108864 / rounds);
+}
 // Args: workers, producers, rounds. Producers share the pool with their jobs.
 BENCHMARK(BM_RuntimePool)
   ->ArgsProduct({{1, 4}, {1, 4}, {0, 512, 2048, 8192}})
   ->Iterations(1)
   ->UseManualTime();
+
+// Match the fixed task count and window in the cross-runtime probes.
+constexpr size_t kFixedPoolTasks = 131072;
+
+const auto fixed_pool_args = [](auto *bench) {
+  bench->ArgsProduct({{1, 2, 4}, {1, 4}, {0, 64, 512}})->Iterations(1)->UseManualTime();
+};
+
+void BM_RuntimeWave(benchmark::State &state, decltype(&pool_producer) produce) {
+  run_pool_batch(state, produce, kFixedPoolTasks);
+}
+BENCHMARK_CAPTURE(BM_RuntimeWave, FIFO, wave_producer<false>)->Apply(fixed_pool_args);
+BENCHMARK_CAPTURE(BM_RuntimeWave, Reverse, wave_producer<true>)->Apply(fixed_pool_args);
+
+void BM_RuntimeJoinSet(benchmark::State &state) {
+  run_pool_batch(state, join_set_producer, kFixedPoolTasks);
+}
+BENCHMARK(BM_RuntimeJoinSet)->Apply(fixed_pool_args);
+
+// Measure time to first execution independently of the clock-free throughput
+// probes. The producer occupies a worker and awaits the oldest outstanding job.
+xpp::Promise<void> mixed_producer(xpp::Runtime &pool, size_t period, Samples &delays) {
+  constexpr size_t window  = 64;
+  auto             pending = promise_window<Nanoseconds>(window);
+  for (size_t i = 0; i < delays.len() + window; ++i) {
+    auto &slot = pending[i % window];
+    if (i >= window) delays[i - window] = co_await std::move(slot);
+    if (i < delays.len()) {
+      const int rounds = i % period == 0 ? 65536 : 64;
+      slot             = pool.spawn(ComputeTask{i + 1, rounds, now_ns()}).join();
+    }
+  }
+}
+
+void BM_RuntimeMixedQueue(benchmark::State &state) {
+  const auto   period = static_cast<size_t>(state.range(0));
+  xpp::Runtime pool(4);
+  pool.spawn([] {}).join().await();
+  Samples delays;
+  delays.resize(kFixedPoolTasks, Nanoseconds{});
+  for (auto _ : state) {
+    const auto start = now_ns();
+    pool.spawn([&] { return mixed_producer(pool, period, delays); }).join().await();
+    state.SetIterationTime(seconds(now_ns() - start));
+
+    Samples short_jobs, long_jobs;
+    for (size_t i = 0; i < delays.len(); ++i)
+      (i % period == 0 ? long_jobs : short_jobs).push(delays[i]);
+    state.counters["short_p50_us"] = percentile_us(short_jobs, 50);
+    state.counters["short_p95_us"] = percentile_us(short_jobs, 95);
+    state.counters["short_p99_us"] = percentile_us(short_jobs, 99);
+    state.counters["long_p50_us"]  = percentile_us(long_jobs, 50);
+    state.counters["long_p95_us"]  = percentile_us(long_jobs, 95);
+    state.counters["long_p99_us"]  = percentile_us(long_jobs, 99);
+  }
+}
+BENCHMARK(BM_RuntimeMixedQueue)->Arg(16)->Arg(17)->Arg(18)->Iterations(1)->UseManualTime();
 #endif
 
 } // namespace

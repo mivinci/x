@@ -10,10 +10,16 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/promise/core.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/spawn.h>
+#include <xpp/task/state.h>
+
+#if XPP_HAS_COROUTINES
+#include <x/base/event_private.h>
+#endif
 
 namespace xpp {
 namespace {
@@ -88,6 +94,7 @@ TEST(TaskBudgetTest, RaceResumesAtTheFirstUnpolledBranch) {
 struct ScanState {
   int                  polls = 0;
   bool                 ready = false;
+  bool                 yield_once = false;
   Option<PromiseWaker> wake;
 };
 
@@ -96,6 +103,11 @@ struct Sleeper : _::PromiseNode<int> {
   Option<int> poll(const PromiseContext &cx) override {
     ++state.polls;
     if (state.ready) return 1;
+    if (state.yield_once) {
+      state.ready = true;
+      cx.reschedule();
+      return none;
+    }
     state.wake = cx.waker();
     return none;
   }
@@ -136,6 +148,26 @@ TEST(TaskBudgetTest, SlicedScanRevisitsAnEarlyWakeAndSleepsAfterAnIdleSweep) {
   loop.run(RunMode::NoWait);
   EXPECT_GT(wakes, before);
   EXPECT_EQ(work->poll(PromiseContext(waker)).unwrap(), 1);
+}
+
+TEST(TaskBudgetTest, SharedYieldInsideASlicedRaceRevisitsTheYieldingBranch) {
+  EventLoop loop;
+  WaitScope wait(loop);
+  ScanState states[129];
+  states[0].yield_once = true;
+  auto runtime         = _::RuntimeState::create();
+  _::LoopState::get(loop.handle())->attach(runtime);
+  auto job = _::submit_shared(runtime, large_race(states, _::MakeIndexSequence<129>::Type{}));
+
+  // The first branch yields under the relay. After scanning the last
+  // branch the scheduler must revisit it without another external wake.
+  auto *hook = xEventLoopGetScheduler(loop.handle());
+  hook->run(hook->context, 8);
+  runtime->request_stop();
+  ASSERT_TRUE(job.is_finished());
+  EXPECT_EQ(job.join().await(), 1);
+  EXPECT_EQ(states[0].polls, 2);
+  EXPECT_EQ(states[128].polls, 1);
 }
 
 TEST(TaskBudgetTest, PendingAndGrantedLockOperationsChargeOnlyOnDelivery) {
@@ -190,6 +222,118 @@ TEST(TaskBudgetTest, MovedCheckpointsSupportThenAndBlockingAwait) {
 }
 
 #if XPP_HAS_COROUTINES
+struct MixedProducerTest : testing::Test {
+  struct Worker {
+    EventLoop loop;
+    WaitScope wait{loop};
+
+    explicit Worker(const _::RuntimeRef &runtime) {
+      _::LoopState::get(loop.handle())->attach(runtime);
+    }
+  };
+
+  _::RuntimeRef runtime = _::RuntimeState::create();
+  Worker        peer{runtime};
+  Worker        owner{runtime};
+
+  void SetUp() override {
+    // Supply the same samples as a busy loop, then drive one poll at a time.
+    auto *native = static_cast<xEventLoop_ *>(owner.loop.handle());
+    loop_sample_ready_batch(native, 16, 1000);
+    loop_sample_ready_batch(native, 16, 100000);
+    loop_sample_ready_batch(native, 16, 100000);
+  }
+
+  int run(int steps) {
+    auto *hook = xEventLoopGetScheduler(owner.loop.handle());
+    return hook->run(hook->context, steps);
+  }
+
+  void TearDown() override {
+    runtime->request_stop();
+  }
+};
+
+TEST_F(MixedProducerTest, ManualYieldAndOneReadyChildSpendTheShortTurn) {
+  int  completed = 0;
+  auto job       = _::submit_shared(runtime, [&]() -> Promise<void> {
+    _::submit_shared(runtime, [] {});
+    co_await task::yield_now();
+    for (int i = 0; i < 3; ++i)
+      co_await lazy([&] { ++completed; });
+  });
+
+  ASSERT_EQ(run(2), 2);
+  EXPECT_EQ(completed, 0);
+  ASSERT_EQ(run(1), 1);
+  EXPECT_EQ(completed, 1);
+  // The producer submitted no more children. Its next turn uses the full budget.
+  ASSERT_EQ(run(1), 1);
+  EXPECT_EQ(completed, 3);
+  job.join().await();
+}
+
+TEST_F(MixedProducerTest, YieldsBetweenAwaitsWithoutSplittingAReadyOperation) {
+  int  completed = 0;
+  auto ready     = [&] { return lazy([&] { ++completed; }); };
+  auto nested    = [&]() -> Promise<void> { co_await ready(); };
+  auto job       = _::submit_shared(runtime, [&]() -> Promise<void> {
+    _::submit_shared(runtime, [] {});
+    co_await task::yield_now();
+    auto result = co_await timeout(0, all(ready(), ready(), ready(), ready(), nested()));
+    EXPECT_TRUE(result);
+    co_await ready();
+  });
+
+  ASSERT_EQ(run(2), 2); // Producer and child.
+  EXPECT_EQ(completed, 0);
+  ASSERT_EQ(run(1), 1);
+  EXPECT_EQ(completed, 5);
+  ASSERT_EQ(run(1), 1);
+  EXPECT_EQ(completed, 6);
+  job.join().await();
+}
+
+TEST_F(MixedProducerTest, AReadyCancellationBranchStillRunsOnTheNextPoll) {
+  bool stopped = false;
+  auto pump    = [&]() -> Promise<void> {
+    for (int i = 0; i < 4; ++i) {
+      _::submit_shared(runtime, [] {});
+      for (int j = 0; j < 4; ++j)
+        co_await task::consume_budget();
+      co_await task::yield_now();
+    }
+  };
+  auto stop = [&]() -> Promise<void> {
+    co_await task::cancelled();
+    stopped = true;
+  };
+  auto job = _::submit_shared(runtime, race(pump(), stop()));
+  ASSERT_EQ(run(2), 2); // Arm the cancellation waiter and finish the first child.
+  EXPECT_FALSE(stopped);
+  job.cancel();
+  ASSERT_EQ(run(1), 1);
+  EXPECT_TRUE(stopped);
+  EXPECT_TRUE(job.is_finished());
+  run(10);
+  job.join().await();
+}
+
+TEST_F(MixedProducerTest, AContinuationKeepsTheFullBudgetInsideATimeout) {
+  auto child = []() -> Promise<int> {
+    for (int i = 0; i < 5; ++i)
+      co_await resolve();
+    co_return 42;
+  };
+  auto job = _::submit_shared(runtime, [&] {
+    _::submit_shared(runtime, [] {});
+    return task::yield_now().then([&] { return timeout(0, child()); });
+  });
+  ASSERT_EQ(run(2), 2);
+  ASSERT_EQ(run(1), 1);
+  EXPECT_EQ(job.join().await().unwrap_or(-1), 42);
+}
+
 TEST(TaskBudgetTest, ExhaustedCheckpointAndManualYieldChargeOnceOnEachResume) {
   EventLoop loop;
   WaitScope wait(loop);

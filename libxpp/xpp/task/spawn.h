@@ -88,7 +88,10 @@ using SubmissionResult = typename Submission<typename std::decay<Body>::type>::T
 // the driver and the last waker. The weak reference keeps the backing
 // memory alive until libx releases its completion reference.
 struct SharedRunnable final : xRunnableStorage {
-  explicit SharedRunnable(const WakeRef &wake) : block(wake) {}
+  explicit SharedRunnable(const WakeRef &wake) : block(wake) {
+    // Earlier shared libraries left this byte of in-place storage unused.
+    short_polls = 0;
+  }
 
   static void release(xRunnable task) {
     auto *self = static_cast<SharedRunnable *>(task);
@@ -106,12 +109,8 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   using Storage = TaskStorage<T>;
   using Value   = typename Storage::Stored;
 
-  // Bound what a stale waker or delayed join can retain. Large results
-  // and values requiring extended alignment keep their own allocation.
-  static constexpr bool embed_result = std::is_same<Output, JoinOutput<T>>::value &&
-                                       std::is_same<JoinAlloc<T>, JoinAllocator>::value &&
-                                       sizeof(ArcInner<JoinState<T>, JoinAllocator>) <= 192;
-  using ResultSlot = JoinSlot<T, embed_result>;
+  // The destination chooses what to embed in the waker allocation.
+  using ResultSlot = typename Output::ResultSlot;
 
   // Only pinned tasks need both an initial queue entry and a link on the
   // owner's cancellation list. The waker keeps this slot alive until detach.
@@ -127,10 +126,16 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     alignas(Runnable) unsigned char bytes[sizeof(Runnable)];
   };
 
+  enum class BodyStorage : uint8_t {
+    Separate,
+    Embedded,
+    Trivial
+  };
+
   struct Drop {
     void deallocate(void *ptr, Layout) const noexcept {
       auto *self = static_cast<SpawnState *>(ptr);
-      if (self->shares_waker_storage) {
+      if (self->storage != BodyStorage::Separate) {
         // The driver's own waker may hold the last reference to this block.
         auto keep = std::move(self->waker);
         self->~SpawnState();
@@ -152,19 +157,27 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
       return static_cast<SpawnState *>(m_state.get());
     }
 
-    task::JoinHandle<T> handle(const LoopRef *loop) {
-      auto *driver = operator->();
-      auto  state  = m_result->make_result(loop, m_keep);
+    ResultSlot &result_slot() const noexcept {
+      return *m_result;
+    }
 
+    template <class Target> task::JoinHandle<T> launch(const Target &target) {
+      auto *driver = operator->();
+      auto  state                = m_result->make_result(m_keep);
       driver->output.destination = WeakJoinRef<T>(state);
-      return task::JoinHandle<T>(std::move(state), driver->task, driver->waker);
+      auto task                  = driver->task;
+      // Submission can destroy the driver. Transfer the submitter's wake
+      // reference to the handle once the native runnable has been bound.
+      schedule(target);
+      return task::JoinHandle<T>(std::move(state), std::move(task),
+                                 PromiseWaker(std::move(m_keep)));
     }
 
     void schedule(const LoopRef &loop) {
       release()->schedule(loop, m_runnable);
     }
 
-    void schedule_shared(const RuntimeRef &runtime) {
+    void schedule(const RuntimeRef &runtime) {
       release()->schedule_shared(runtime, m_keep, m_runnable);
     }
 
@@ -180,7 +193,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   };
 
   SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options,
-             const PromiseWaker &initial, bool shares_waker_storage)
+             const PromiseWaker &initial, BodyStorage storage)
       : LocalRoot(initial), node(_extract_node(std::move(promise))),
         task(options.lazy_root
                ? Option<TaskRef>()
@@ -189,7 +202,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
 #if X_TRACING
         trace(options.parent || options.scope ? tracing::_::snapshot() : tracing::_::Snapshot()),
 #endif
-        output(std::move(out)), shares_waker_storage(shares_waker_storage) {
+        output(std::move(out)), storage(storage) {
     lazy_root = options.lazy_root;
     if (lazy_root) {
       lookup = [](LocalRoot *root, bool create) {
@@ -220,7 +233,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     RunnableSlot<Runnable> *slot;
     auto                    initial = make_waker(loop, slot);
     auto *driver = promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out),
-                                                 options, initial, false);
+                                                 options, initial, BodyStorage::Separate);
     return Owner(driver, initial.m_state.take(), slot);
   }
 
@@ -245,8 +258,14 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     InlineBlock *slot;
     auto         initial = make_waker(loop, slot);
     Promise<T> body(OwnPromiseNode<T>(slot->driver.body.emplace(nullptr, std::forward<Func>(fn))));
-    auto      *driver = ::new (slot->driver.state)
-      SpawnState(loop, std::move(body), std::move(out), options, initial, true);
+    // Only a direct lazy value has no continuation to tear down. A
+    // nontrivial capture can still observe its task during destruction.
+    using Call             = typename std::decay<Func>::type;
+    constexpr bool trivial = std::is_same<Node, LazyPromiseNode<T, Call>>::value &&
+                             std::is_trivially_destructible<Call>::value;
+    auto *driver =
+      ::new (slot->driver.state) SpawnState(loop, std::move(body), std::move(out), options, initial,
+                                            trivial ? BodyStorage::Trivial : BodyStorage::Embedded);
     return Owner(driver, initial.m_state.take(), slot);
   }
 
@@ -424,13 +443,17 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   static xPoll shared_poll(void *arg, xRunnable handle) {
     auto *self = static_cast<SpawnState *>(arg);
     self->wake_state()->bind(handle);
-    PromiseContext cx(self->waker);
+    PromiseContext::TaskRoute route(self->waker);
+    PromiseContext            cx;
+    cx.m_route = &route;
     // A new claim gets fresh credit. An immediate retry shares the previous
     // poll's credit, even when that poll ran a nested event loop.
     if (self->remaining != cx.m_remaining && xRunnableIsRepoll(handle)) {
       if (!self->remaining) return xPoll_Yield;
       cx.m_remaining = self->remaining;
     }
+    if (xRunnablePrefersShortPoll(handle) && !xRunnableIsRepoll(handle))
+      cx.m_producer = self->node.get();
     xPoll result    = self->poll_body(cx);
     self->remaining = cx.m_remaining;
     return result;
@@ -451,6 +474,14 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
       wake_state()->detach();
       xListDel(entry);
     }
+    // An unpromoted shared root with no cleanup tickets can publish a
+    // successful value immediately. Its inline callable cannot add a
+    // ticket from a destructor, and no loop needs to release a worker.
+    if (!task && storage == BodyStorage::Trivial && !waiting && !failure && !aborted &&
+        !wake_state()->loop) {
+      node.reset();
+      return publish(this, {});
+    }
     if (task) {
       task.as_deref()->closing(std::move(failure), aborted);
 #if XPP_FIBER
@@ -469,7 +500,9 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
 
   void drop_body(bool deferred = false) {
     closing_body = true;
-    {
+    if (storage == BodyStorage::Trivial) {
+      node.reset();
+    } else {
       TaskContext context(task.as_deref(), this, bindings);
 #if X_TRACING
       tracing::_::TaskActivation activation(trace, native.task_id);
@@ -538,14 +571,14 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
 #endif
     self->registration.retire();
     if (self->lazy_root && self->task) self->task.as_deref()->unlink_local();
-    // A move into a JoinSet entry can itself fail. In that case the
-    // consumer must still receive exactly one completed entry.
+    // Each output converts a failed value move into a failed completion.
+    // Once published, a throwing wake callback must never replay the output.
     XPP_TRY {
       bool secondary = self->task && self->task.as_deref()->secondary_failure();
       self->output(std::move(self->result), std::move(failure), secondary);
     }
     XPP_CATCH(...) {
-      self->output(none, current_failure(), false);
+      LoopDispatch::callback_failed();
     }
 #if X_TRACING
     self->emit(xTraceKind_TaskPublish);
@@ -564,7 +597,7 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   Option<Value> result;
   Failure       error;
 
-  const bool   shares_waker_storage;
+  const BodyStorage storage;
   bool         cancelled    = false;
   bool         lazy_root    = false;
   bool         closing_body = false;
@@ -574,17 +607,13 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   uint8_t      remaining    = PromiseContext::kPollBudget;
 };
 
-// Build the handle before publishing a runnable. Another worker may finish
-// and delete the driver before the scheduling call returns.
 template <class Body, class T = SubmissionResult<Body>>
 task::JoinHandle<T> submit(const LoopRef &loop, Body &&body, TaskOptions options = {}) {
   static_assert(!std::is_reference<T>::value, "tasks must return owned values");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope;
   auto driver       = Driver::make(&loop, std::forward<Body>(body), JoinOutput<T>{}, options);
-  auto handle       = driver.handle(&loop);
-  driver.schedule(loop);
-  return handle;
+  return driver.launch(loop);
 }
 
 template <class Body, class T = SubmissionResult<Body>>
@@ -595,9 +624,7 @@ task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Body &&body,
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope && !options.isolated && !options.service;
   auto driver       = Driver::make(nullptr, std::forward<Body>(body), JoinOutput<T>{}, options);
-  auto handle       = driver.handle(nullptr);
-  driver.schedule_shared(runtime);
-  return handle;
+  return driver.launch(runtime);
 }
 
 inline const LoopRef &current_loop() {
