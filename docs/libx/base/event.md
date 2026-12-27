@@ -427,6 +427,8 @@ int main(void) {
 
 The program exits with status 0 after two polls and one successful finish. The stack-allocated `job` lives through shutdown. Submission requires an attached worker. On failure the caller keeps the body. On success the scheduler owns it through exactly one `finish` call, which may run before `xSchedulerSubmit()` returns.
 
+To supply the scheduler node yourself, embed an `xRunnableStorage` in an object with a stable address and call `xSchedulerSubmitInPlace(scheduler, &job->storage, poll, finish, job, reclaim)`. On success, `&job->storage` is your owned runnable reference. Call `xRunnableRelease()` when you finish using it. The scheduler calls `reclaim` once on the thread that drops the last reference, after `finish` returns. Release the task's resources in `finish` and free or reuse the containing object in `reclaim`. On rejection you own both the storage and the body, and neither callback runs.
+
 Release the returned `xRunnable` reference after its last use. A poll borrows `self`. If a wake source saves it, call `xRunnableRetain(self)` first and `xRunnableRelease()` when the source is done. `xPoll_Pending` waits for a wake, including one received during the poll. Use `xPoll_Yield` to requeue without a wake. Returning `xPoll_Ready` completes the task successfully even if `xRunnableAbort()` raced with that poll.
 
 `xSchedulerClose(scheduler, drained, arg)` closes admission and leaves accepted tasks free to finish. Continue driving the workers and keep `arg` alive. The callback runs once outside the scheduler locks after the last `finish` returns. It can run inside `xSchedulerClose()` if the scheduler is already empty. A second registration returns `xErrno_Busy`.

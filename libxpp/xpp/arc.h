@@ -460,21 +460,39 @@ public:
 namespace _ {
 
 // Attach raw storage to an ordinary Arc allocation. The caller manages
-// the lifetime of any objects placed there and holds a strong reference
-// through their destruction. GlobalAllocator uses unsized delete.
+// the lifetime of objects placed there. A weak reference suffices for
+// objects that only need the backing memory. The allocator must remember
+// the full block size or support unsized deallocation.
 struct ArcTail {
-  template <class T, class Tail, class... Args> static Arc<T> make(Tail *&tail, Args &&...args) {
-    using Inner = ArcInner<T, GlobalAllocator>;
+  // An independent control block in the tail. Its allocator must keep the
+  // enclosing allocation alive and release it on the last weak drop.
+  template <class T, class Allocator> struct Slot {
+    using Inner = ArcInner<T, Allocator>;
+    alignas(Inner) unsigned char bytes[sizeof(Inner)];
+
+    template <class... Args> Arc<T, Allocator> emplace(Allocator alloc, Args &&...args) {
+      static_assert(!SharedBlock<Inner, Allocator>::needs_padding, "slot has no padding header");
+      return Arc<T, Allocator>(::new (bytes) Inner(std::move(alloc), std::forward<Args>(args)...));
+    }
+  };
+
+  template <class T, class Allocator = GlobalAllocator, class Tail, class... Args>
+  static Arc<T, Allocator> make(Tail *&tail, Args &&...args) {
+    using Inner = ArcInner<T, Allocator>;
     static_assert(alignof(Inner) <= alignof(std::max_align_t), "Arc requires aligned allocation");
     static_assert(std::is_trivial<Tail>::value, "tail must be raw storage");
     const size_t padding = alignof(Tail) > alignof(Inner) ? alignof(Tail) - 1 : 0;
     size_t       space   = sizeof(Tail) + padding;
-    Own<void>    block(require_allocation(::operator new(sizeof(Inner) + space, std::nothrow)));
-    auto        *inner = ::new (block.get()) Inner(GlobalAllocator{}, std::forward<Args>(args)...);
+    Allocator    alloc;
+    auto         layout = Layout::array(sizeof(Inner) + space, alignof(Inner));
+    auto         memory = alloc.allocate(layout);
+    if (memory.is_err()) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+    auto         block = own_block(alloc, memory.unwrap().data(), layout);
+    auto        *inner = ::new (block.get()) Inner(std::move(alloc), std::forward<Args>(args)...);
     void        *ptr   = static_cast<char *>(block.release()) + sizeof(Inner);
     if (padding) std::align(alignof(Tail), sizeof(Tail), ptr, space);
     tail = ::new (ptr) Tail;
-    return Arc<T>(inner);
+    return Arc<T, Allocator>(inner);
   }
 };
 

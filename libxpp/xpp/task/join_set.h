@@ -20,6 +20,7 @@
 #include <xpp/runtime/executor.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task/scope.h>
+#include <xpp/task/spawn.h>
 
 #include <x/base/list.h>
 
@@ -178,7 +179,7 @@ public:
     if (!runtime || !runtime.as_deref()->scheduler)
       return spawn_local(std::forward<Func>(fn), std::forward<Args>(args)...);
     prepare(nullptr, std::forward<Func>(fn), std::forward<Args>(args)...)
-      ->schedule_shared(runtime.take());
+      .schedule_shared(runtime.take());
   }
 
   template <class Func, class... Args> void spawn_local(Func &&fn, Args &&...args) {
@@ -189,7 +190,7 @@ public:
   template <class Func, class... Args>
   void spawn_on(const Executor &executor, Func &&fn, Args &&...args) {
     prepare(&executor.m_loop, std::forward<Func>(fn), std::forward<Args>(args)...)
-      ->schedule(executor.m_loop);
+      .schedule(executor.m_loop);
   }
 
   /// An isolated task may migrate when submitted to a runtime.
@@ -203,7 +204,7 @@ public:
     if (!runtime.m_state->scheduler)
       return spawn_on(runtime.executor(), std::forward<Func>(fn), std::forward<Args>(args)...);
     prepare(nullptr, std::forward<Func>(fn), std::forward<Args>(args)...)
-      ->schedule_shared(runtime.m_state);
+      .schedule_shared(runtime.m_state);
   }
 
   /// Some(value) for the next task, None for an empty set. A task error
@@ -246,7 +247,7 @@ private:
   using Driver = _::SpawnState<T, Output>;
 
   template <class Func, class... Args>
-  Driver *prepare(const _::LoopRef *loop, Func &&fn, Args &&...args) {
+  typename Driver::Owner prepare(const _::LoopRef *loop, Func &&fn, Args &&...args) {
     auto &group      = state();
     auto  options    = m_scope ? m_scope.unwrap().child() : _::TaskOptions{};
     options.isolated = true;
@@ -258,7 +259,7 @@ private:
     task->output.entry = entry.release();
     xListAddTail(&entries->running, task->output.entry);
     ++entries->count;
-    return task.release();
+    return task;
   }
 
   const Arc<State> &state() {

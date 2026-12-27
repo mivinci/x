@@ -86,9 +86,13 @@ A task submitted to an explicit executor stays on that loop. The initial queue e
 
 A caller-driven [Runtime](executor.md#start-a-runtime) uses just its local loop. Each pool worker also attaches to a shared C scheduler. The worker alternates between fixed entries and shared tasks when both queues have work. External submissions enter a global FIFO.
 
-A shared producer queues its children locally and notifies an idle peer. The owner can run the first child while the peer wakes. A pinned callback can hand children directly to distinct sleepers. Peers steal from the front while the producer is submitting or the queue is short, and from the tail of longer backlogs.
+A shared producer queues its children locally and notifies an idle peer. The owner can run the first child while the peer wakes. A pinned callback can hand children directly to distinct sleepers. With peers available, successful shared submissions can extend the pinned producer's turn to eight pinned callbacks before the next shared turn. Peers steal from the front while the producer is submitting or the queue is short, and from the tail of longer backlogs.
 
 A shared task's waker points to its runnable. The runnable records a wake during a poll and publishes the next turn only after that poll returns. One task can therefore change workers while keeping exclusive access to its promise chain.
+
+For a small callable, the driver and lazy node share the waker's allocation. A shared task also supplies its own `xRunnableStorage` to `xSchedulerSubmitInPlace()`. Both pinned and shared tasks can put a small join result in the same block. The driver and lazy node use separate storage when their combined layout exceeds 512 bytes. An over-aligned result or a result control block larger than 192 bytes uses its own allocation.
+
+Each object has its own lifetime. The driver drops the callable after its final poll and any required fiber unwind. A stale waker can keep the raw block alive while an abandoned result is destroyed. A pending join can likewise outlive the runtime. The native runnable and the result control block each hold a weak reference to the allocation until their own last release. A pool worker can recycle up to 16 KiB of released storage, checking the size and alignment before reuse. The last release on an outside thread returns the block directly to the allocator.
 
 The native scheduler counts admitted shared tasks through their final `finish` callbacks. An independent root reads the runtime's shutdown flags directly. It joins the C++ cancellation list only when it needs a task tree or cleanup that can outlive its runnable. On shutdown, `xSchedulerClose()` releases the pool's initial worker use after the native count drains. Pinned bodies, deferred fiber unwinds and process drivers hold separate worker uses. A join can still await cleanup on an outside loop after the workers have stopped.
 

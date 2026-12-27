@@ -947,6 +947,47 @@ TEST_F(SchedulerTest, ExternalDrainIncludesTheFinishCallback) {
   task.check(0, true);
 }
 
+TEST_F(SchedulerTest, InPlaceStorageBelongsToTheCallerUntilAcceptedAndAfterLastRelease) {
+  struct Node : xRunnableStorage {
+    int reclaimed = 0;
+  } node;
+  auto reclaim = [](xRunnable task) { ++static_cast<Node *>(task)->reclaimed; };
+  Task first, second;
+  auto submit = [&](Task &task) {
+    return xSchedulerSubmitInPlace(scheduler, &node, Task::poll, Task::finish, &task, reclaim);
+  };
+  EXPECT_EQ(submit(first), xErrno_InvalidState);
+  EXPECT_EQ(node.reclaimed, 0);
+  {
+    Worker owner(scheduler);
+    first.on_poll = [&](xRunnable self, int poll) {
+      EXPECT_EQ(self, &node);
+      EXPECT_EQ(xRunnableIsRepoll(self), poll == 2);
+      if (poll == 2) return xPoll_Ready;
+      xRunnableWake(self);
+      return xPoll_Pending;
+    };
+    first.on_finish = [&] { EXPECT_EQ(node.reclaimed, 0); };
+    ASSERT_EQ(submit(first), xErrno_Ok);
+    xRunnableRelease(&node);
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 2), 2);
+    first.check(2);
+    EXPECT_EQ(node.reclaimed, 1);
+
+    ASSERT_EQ(submit(second), xErrno_Ok);
+    xRunnableRetain(&node);
+    xRunnableAbort(&node);
+    EXPECT_EQ(xSchedulerRunOne(owner.handle, 1), 1);
+    second.check(0, true);
+    xRunnableRelease(&node);
+    EXPECT_EQ(node.reclaimed, 1);
+  }
+  xRunnableWake(&node);
+  xRunnableAbort(&node);
+  xRunnableRelease(&node);
+  EXPECT_EQ(node.reclaimed, 2);
+}
+
 TEST_F(SchedulerTest, CloseWaitsForFinishAcrossShardsAndAllowsWakeAfterClose) {
   Worker owner(scheduler);
   Task   first, sleeping, rejected;

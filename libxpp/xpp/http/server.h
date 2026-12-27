@@ -399,7 +399,7 @@ struct RequestOutput {
     auto driver       = Driver::make(&owner, std::move(body), RequestOutput{owner, conn}, options);
     conn->group       = driver->waker;
     ++conn->server->sessions;
-    driver.release()->schedule(owner);
+    driver.schedule(owner);
   }
 
   void operator()(Option<Void> &&, xpp::_::Failure failure, bool) {

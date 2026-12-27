@@ -605,6 +605,30 @@ TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
   }
 }
 
+TEST_F(RuntimeTest, StaleWakerDoesNotRetainAnUnconsumedResult) {
+  for (bool shared : {false, true}) {
+    Probe   probe;
+    auto    value  = Arc<int>::make(42);
+    auto    marker = Arc<int>::downgrade(value);
+    Runtime runtime(1);
+    auto    body = [&probe](Arc<int> result) {
+      return probe.promise(1).then([result](int) { return result; });
+    };
+    auto job = shared ? runtime.spawn(body, std::move(value))
+                      : runtime.executor().spawn(body, std::move(value));
+    ASSERT_TRUE(probe.started.wait());
+    // Wait through the current poll on the only worker without taking the result.
+    runtime.block_on([] {});
+    ASSERT_TRUE(job.is_finished());
+    runtime.shutdown();
+    EXPECT_EQ(marker.strong_count(), 1u);
+    job.detach();
+    EXPECT_TRUE(marker.is_expired());
+    probe.wake_repeatedly();
+    probe.check(1);
+  }
+}
+
 TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
   struct alignas(64) Aligned {
     explicit Aligned(int value) : value(value) {}

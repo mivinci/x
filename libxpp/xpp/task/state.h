@@ -18,11 +18,13 @@
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
 #include <xpp/promise/waker.h>
+#include <xpp/scheduler.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task/local.h>
 
 #include <x/base/event.h>
+#include <x/base/scheduler.h>
 
 namespace xpp {
 namespace _ {
@@ -76,7 +78,7 @@ struct RuntimeEntry : xList {
 
 #if XPP_FIBER
 struct FiberEntry : xList {
-  Arc<WakeState> *wake;
+  WakeRef        *wake;
   bool            linked = false;
 };
 #endif
@@ -346,7 +348,7 @@ public:
 #if XPP_FIBER
   // A fiber is an independently parked stack on this task's loop.
   // Its closure has to be destroyed before the task can publish a join.
-  bool track_fiber(FiberEntry &entry, Arc<WakeState> &wake) {
+  bool track_fiber(FiberEntry &entry, WakeRef &wake) {
     sys::_::Lock lock(m_tree->gate);
     if (!m_accepting) return false;
     m_had_fibers = true;

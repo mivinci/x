@@ -454,7 +454,6 @@ xRingBufferWrite
 xRingBufferWriteFd
 xRingBufferWriteIov
 xRunnableAbort
-xRunnableIsRepoll
 xRunnableRelease
 xRunnableRetain
 xRunnableWake
@@ -475,6 +474,7 @@ xSchedulerRetain
 xSchedulerRunOne
 xSchedulerStop
 xSchedulerSubmit
+xSchedulerSubmitInPlace
 xSctpTransportCloseStream
 xSctpTransportCreate
 xSctpTransportDestroy

@@ -15,9 +15,11 @@
 #include <utility>
 
 #include <xpp/allocator.h>
+#include <xpp/arc.h>
 #include <xpp/compiler.h>
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
+#include <xpp/promise/waker.h>
 #include <xpp/scheduler.h>
 #include <xpp/task/result.h>
 
@@ -28,18 +30,17 @@ namespace _ {
 // reference are gone. Reuse raw memory on that worker without tying the
 // result's lifetime to a worker, the task body or a possibly stale waker.
 struct JoinAllocator {
+  // An embedded result has its own reference counts. The allocator releases
+  // the surrounding storage after the last weak result reference is gone.
+  WeakWakeRef block;
+
   Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
-    auto *worker = PoolWorker::current();
-    auto *block  = worker ? worker->take_result(layout) : nullptr;
-    if (block)
-      return Result<Span<uint8_t>, AllocError>(
-        ok, Span<uint8_t>(static_cast<uint8_t *>(block), layout.size));
-    return GlobalAllocator{}.allocate(layout);
+    return PoolWorker::allocate(layout);
   }
 
   void deallocate(void *ptr, Layout layout) const noexcept {
-    auto *worker = PoolWorker::current();
-    if (!worker || !worker->recycle_result(ptr, layout)) GlobalAllocator{}.deallocate(ptr, layout);
+    if (block != WeakWakeRef()) return;
+    PoolWorker::deallocate(ptr, layout);
   }
 };
 
@@ -100,6 +101,20 @@ template <class T> struct JoinState : ResolveState<typename TaskStorage<T>::Stor
     }
     waiter->owner = std::move(result);
     return Promise<T>(OwnPromiseNode<T>(waiter->node.emplace(waiter, state)));
+  }
+};
+
+template <class T, bool Embed> struct JoinSlot {
+  JoinRef<T> make_result(const LoopRef *loop, const WakeRef &) {
+    return JoinRef<T>::make(loop);
+  }
+};
+
+template <class T> struct JoinSlot<T, true> {
+  ArcTail::Slot<JoinState<T>, JoinAllocator> result;
+
+  JoinRef<T> make_result(const LoopRef *loop, const WakeRef &owner) {
+    return result.emplace(JoinAllocator{WeakWakeRef(owner)}, loop);
   }
 };
 

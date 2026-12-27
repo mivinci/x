@@ -141,7 +141,8 @@ struct RuntimeState {
 
 using RuntimeRef = Arc<RuntimeState>;
 
-// Spare result storage belongs to the worker, independent of any one task.
+// Only raw storage is recycled, on whichever worker drops the last weak
+// reference. A late drop on an outside thread uses the global allocator.
 struct PoolWorker {
   PoolWorker() {
     current() = this;
@@ -164,32 +165,49 @@ struct PoolWorker {
     return worker;
   }
 
-  // Each worker keeps at most 12 KiB of raw join storage. Check only the
-  // last slot, evicting a mismatch so a change of result type cannot pin
-  // an entire cache of unusable blocks.
-  void *take_result(Layout layout) noexcept {
+  static Result<Span<uint8_t>, AllocError> allocate(Layout layout) {
+    auto *worker = current();
+    auto *ptr    = worker ? worker->take(layout) : nullptr;
+    if (ptr)
+      return Result<Span<uint8_t>, AllocError>(
+        ok, Span<uint8_t>(static_cast<uint8_t *>(ptr), layout.size));
+    return GlobalAllocator{}.allocate(layout);
+  }
+
+  static void deallocate(void *ptr, Layout layout) noexcept {
+    auto *worker = current();
+    if (!worker || !worker->recycle(ptr, layout)) GlobalAllocator{}.deallocate(ptr, layout);
+  }
+
+private:
+  // Limit total storage even when results share their block with a task.
+  // Check one slot and evict a mismatch on a change of workload.
+  void *take(Layout layout) noexcept {
     if (!count || layout.size > max_bytes) return nullptr;
     auto block = spares[--count];
+    bytes -= block.layout.size;
     if (block.layout == layout) return block.ptr;
     GlobalAllocator{}.deallocate(block.ptr, block.layout);
     return nullptr;
   }
 
-  bool recycle_result(void *ptr, Layout layout) noexcept {
-    if (layout.size > max_bytes || count == capacity) return false;
+  bool recycle(void *ptr, Layout layout) noexcept {
+    if (layout.size > max_bytes || count == capacity || bytes + layout.size > budget) return false;
+    bytes += layout.size;
     spares[count++] = {ptr, layout};
     return true;
   }
 
-private:
   struct Block {
     void  *ptr;
     Layout layout;
   };
   static constexpr size_t capacity  = 64;
-  static constexpr size_t max_bytes = 192;
+  static constexpr size_t max_bytes = 1024;
+  static constexpr size_t budget    = 16 * 1024;
   Block                   spares[capacity];
   size_t                  count = 0;
+  size_t                  bytes = 0;
 };
 
 class LoopState {

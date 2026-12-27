@@ -14,13 +14,7 @@
 
 #include <stdlib.h>
 
-#ifndef X_TRACING
-#define X_TRACING 0
-#endif
-
-#if X_TRACING
 #include <x/base/trace.h>
-#endif
 
 /* Admission owns the completion reference through finish. A queued
  * pointer, a stolen batch and an executing worker successively borrow that
@@ -34,22 +28,6 @@ enum Phase {
   RunningNotified,
   RunningAbort,
   Closed
-};
-
-struct xRunnable_ {
-  xList                   live;
-  xMpsc                   ready;
-  int                     refs;
-  int                     phase;
-  struct SchedulerShard_ *shard;
-  xPollFunc               poll;
-  xFinishFunc             finish;
-  void                   *body;
-  bool                    linked;
-  bool                    repoll;
-#if X_TRACING
-  xTraceContext trace;
-#endif
 };
 
 #if X_TRACING
@@ -80,7 +58,7 @@ enum {
 /* Active counts queued tasks and callbacks in progress, with the low bit
  * closing admission. Only the locked path can start an empty shard, so a
  * last detach or drain can still check for zero under all shard locks. */
-struct SchedulerShard_ {
+struct xSchedulerShard_ {
   xScheduler scheduler;
   xMutex     lock;
   xList      live;
@@ -114,7 +92,7 @@ struct xScheduler_ {
   xSchedulerWorker spinner;
   xSchedulerWorker notified;
 
-  struct SchedulerShard_ shards[SCHEDULER_SHARDS];
+  struct xSchedulerShard_ shards[SCHEDULER_SHARDS];
 };
 
 struct xSchedulerWorker_ {
@@ -194,7 +172,7 @@ static void unlock_all_shards(xScheduler s) {
     xMutexUnlock(&s->shards[i].lock);
 }
 
-static struct SchedulerShard_ *first_nonempty_shard_locked(xScheduler s) {
+static struct xSchedulerShard_ *first_nonempty_shard_locked(xScheduler s) {
   for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i) {
     if (xAtomicLoad(&s->shards[i].active, xAtomicAcquire) >= ACTIVE_UNIT) return &s->shards[i];
   }
@@ -241,6 +219,10 @@ void xRunnableRelease(xRunnable task) {
 #if X_TRACING
   xTraceRelease(task->trace);
 #endif
+  if (task->reclaim) {
+    task->reclaim(task);
+    return;
+  }
   /* Recycle raw storage on the releasing thread. A late wake handle
    * need not keep its original worker or scheduler alive. */
   if (attached && attached->spare_count < RUNNABLE_CACHE)
@@ -685,7 +667,7 @@ static void link_task(xRunnable task) {
 }
 
 static bool admit_task(xRunnable task) {
-  struct SchedulerShard_ *shard  = task->shard;
+  struct xSchedulerShard_ *shard  = task->shard;
   unsigned                active = xAtomicLoad(&shard->active, xAtomicRelaxed);
 #if X_TRACING
   /* A traced task must be reachable for a cancellation event even before
@@ -722,19 +704,15 @@ static void refill_cache(xSchedulerWorker w) {
   xAtomicStore(&w->returned, 0, xAtomicRelease);
 }
 
-xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *body,
-                        xRunnable *out) {
-  if (!s || !poll || !finish || !out) return xErrno_InvalidArg;
-  if (attached && !attached->spare_count) refill_cache(attached);
-  xRunnable task = attached && attached->spare_count ? attached->spare[--attached->spare_count]
-                                                     : malloc(sizeof(*task));
-  if (!task) return xErrno_NoMemory;
-  task->linked = false;
-  task->refs   = 2;
-  task->phase  = Scheduled;
-  task->poll   = poll;
-  task->finish = finish;
-  task->body   = body;
+static xErrno submit(xScheduler s, xRunnable task, xPollFunc poll, xFinishFunc finish, void *body,
+                     xRunnableReclaimFunc reclaim, xRunnable *out) {
+  task->linked  = false;
+  task->refs    = 2;
+  task->phase   = Scheduled;
+  task->poll    = poll;
+  task->finish  = finish;
+  task->body    = body;
+  task->reclaim = reclaim;
   /* A stolen batch usually completes together. Move the producer to
    * the next shard before peers start retiring that batch. */
   xSchedulerWorker w     = local_worker(s);
@@ -751,10 +729,9 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
 #if X_TRACING
     xTraceRelease(task->trace);
 #endif
-    free(task);
     return xErrno_InvalidState;
   }
-  *out = task;
+  if (out) *out = task;
   /* A pinned producer can feed waiting peers before it claims its own
    * children. Only a successful submission earns another pinned turn. */
   if (w && w->loop->pinned.dispatch_depth == w->active + 1 && w->loop->pinned.turns < 8 &&
@@ -785,6 +762,24 @@ xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *
   xMutexUnlock(&s->lock);
   enqueue(task, w);
   return xErrno_Ok;
+}
+
+xErrno xSchedulerSubmit(xScheduler s, xPollFunc poll, xFinishFunc finish, void *body,
+                        xRunnable *out) {
+  if (!s || !poll || !finish || !out) return xErrno_InvalidArg;
+  if (attached && !attached->spare_count) refill_cache(attached);
+  xRunnable task = attached && attached->spare_count ? attached->spare[--attached->spare_count]
+                                                     : malloc(sizeof(*task));
+  if (!task) return xErrno_NoMemory;
+  xErrno rc = submit(s, task, poll, finish, body, NULL, out);
+  if (rc != xErrno_Ok) free(task);
+  return rc;
+}
+
+xErrno xSchedulerSubmitInPlace(xScheduler s, xRunnableStorage *storage, xPollFunc poll,
+                               xFinishFunc finish, void *body, xRunnableReclaimFunc reclaim) {
+  if (!s || !storage || !poll || !finish || !reclaim) return xErrno_InvalidArg;
+  return submit(s, storage, poll, finish, body, reclaim, NULL);
 }
 
 /* A successful Idle transition transfers the enqueue obligation to the
@@ -833,10 +828,6 @@ void xRunnableAbort(xRunnable task) {
   reschedule(task, true);
 }
 
-bool xRunnableIsRepoll(xRunnable task) {
-  return task->repoll;
-}
-
 /* The scheduler and all shard locks are held. Seal the CAS path as well
  * as locked admission. The abort flag is independent of graceful close. */
 static void close_admission_locked(xScheduler s) {
@@ -849,7 +840,7 @@ static void close_admission_locked(xScheduler s) {
 /* Watch one nonempty shard at a time. Its last finish wakes blocking
  * drains and advances the asynchronous drain to the next live shard. */
 static bool drained_locked(xScheduler s) {
-  struct SchedulerShard_ *nonempty = first_nonempty_shard_locked(s);
+  struct xSchedulerShard_ *nonempty = first_nonempty_shard_locked(s);
   if (nonempty) nonempty->notify_on_empty = true;
   return !nonempty;
 }
@@ -1105,7 +1096,7 @@ static void finish_task(xRunnable task, bool aborted) {
   xTraceSwap(previous);
   tl_active_task_id = previous_task;
 #endif
-  struct SchedulerShard_ *shard = task->shard;
+  struct xSchedulerShard_ *shard = task->shard;
   if (task->linked) {
     xMutexLock(&shard->lock);
     xListDel(&task->live);
@@ -1154,7 +1145,7 @@ static int run_task(xSchedulerWorker w, xRunnable task, int budget) {
     /* A queued first poll observes stopping above. Before it can suspend,
      * either join the abort list or observe Stop under the same lock. */
     if (!task->linked) {
-      struct SchedulerShard_ *shard = task->shard;
+      struct xSchedulerShard_ *shard = task->shard;
       xMutexLock(&shard->lock);
       bool stopped = xAtomicLoad(&w->scheduler->stopping, xAtomicRelaxed);
       if (!stopped) link_task(task);

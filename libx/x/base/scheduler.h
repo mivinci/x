@@ -10,11 +10,14 @@
 #define XBASE_SCHEDULER_H
 
 #include <x/base/event.h>
+#include <x/base/list.h>
 #include <x/base/mpsc.h>
+#include <x/base/trace.h>
 
 typedef struct xScheduler_       *xScheduler;
 typedef struct xSchedulerWorker_ *xSchedulerWorker;
 typedef struct xRunnable_        *xRunnable;
+struct xSchedulerShard_;
 
 /** Intrusive, single-use while queued. The owner may reuse or free the node
  * in dispatch. A closing dispatch releases the entry without running work. */
@@ -36,6 +39,27 @@ XDEF_ENUM(xPoll){
  */
 typedef xPoll (*xPollFunc)(void *body, xRunnable self);
 typedef void (*xFinishFunc)(void *body, bool aborted);
+typedef void (*xRunnableReclaimFunc)(xRunnable storage);
+
+/**
+ * Storage for an embedded runnable. All fields are private to the scheduler.
+ * Keep the address stable until the reclaim callback. The layout is the
+ * same with tracing enabled or disabled.
+ */
+typedef struct xRunnable_ {
+  xList                    live;
+  xMpsc                    ready;
+  int                      refs;
+  int                      phase;
+  struct xSchedulerShard_ *shard;
+  xPollFunc                poll;
+  xFinishFunc              finish;
+  void                    *body;
+  xRunnableReclaimFunc     reclaim;
+  bool                     linked;
+  bool                     repoll;
+  xTraceContext            trace;
+} xRunnableStorage;
 
 /** Create a scheduler with one owned reference. The caller supplies the threads. */
 XCAPI(xScheduler) xSchedulerCreate(void);
@@ -95,13 +119,27 @@ XCAPI(void) xSchedulerRelay(xSchedulerWorker worker);
 XCAPI(xErrno) xSchedulerSubmit(xScheduler scheduler, xPollFunc poll, xFinishFunc finish, void *body,
                                xRunnable *out);
 
+/**
+ * Submit using caller-provided storage. The same body ownership and early
+ * completion rules as xSchedulerSubmit apply. On success storage is also
+ * the caller's owned xRunnable reference. Release it with xRunnableRelease.
+ * The last release calls reclaim(storage) once, on the releasing thread,
+ * after finish returns. Only then may the caller free or reuse storage.
+ * On failure the caller retains body and storage and no callback runs.
+ */
+XCAPI(xErrno) xSchedulerSubmitInPlace(xScheduler scheduler, xRunnableStorage *storage,
+                                      xPollFunc poll, xFinishFunc finish, void *body,
+                                      xRunnableReclaimFunc reclaim);
+
 /** All four operations are thread safe. Late wake and abort are harmless. */
 XCAPI(void) xRunnableRetain(xRunnable task);
 XCAPI(void) xRunnableRelease(xRunnable task);
 XCAPI(void) xRunnableWake(xRunnable task);
 XCAPI(void) xRunnableAbort(xRunnable task);
 /** Inside poll only. True for an immediate retry within the same claim. */
-XCAPI(bool) xRunnableIsRepoll(xRunnable task);
+XCAPI_INLINE(bool) xRunnableIsRepoll(xRunnable task) {
+  return task->repoll;
+}
 
 /**
  * Close admission without interrupting accepted tasks. Call drained(arg)
