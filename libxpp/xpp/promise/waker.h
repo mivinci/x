@@ -46,6 +46,7 @@ namespace _ {
 template <class T, class Output> struct SpawnState;
 class TaskState;
 struct WaitRelay;
+struct LocalRoot;
 
 // Arc releases a control block by its static layout. A task can have
 // variable-sized storage after that block, so remember the actual size.
@@ -305,6 +306,7 @@ private:
   template <class T, class Output> friend struct _::SpawnState;
   friend class _::TaskState;
   friend struct _::WaitRelay;
+  friend struct _::LocalRoot;
   template <class T> friend class task::JoinHandle;
   template <class T> friend class task::JoinSet;
 

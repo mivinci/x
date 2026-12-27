@@ -118,7 +118,7 @@ public:
     auto *current = TaskContext::current_task();
     auto *root    = TaskContext::local_root();
     if (!owner->is_current_loop() || (current && current->migratable()) ||
-        (root && !root->wake->loop))
+        (root && !root->wake_state()->loop))
       XPP_THROW_AS(std::logic_error,
                    "local task result requires a pinned consumer on its owning loop");
     return true;

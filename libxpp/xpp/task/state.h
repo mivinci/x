@@ -206,7 +206,7 @@ public:
 
   static TaskState *scope_owner(const PromiseWaker &wake) {
     if (auto *root = TaskContext::local_root())
-      return root->wake == wake.state() ? TaskContext::task() : nullptr;
+      return root->wake_state() == wake.state() ? TaskContext::task() : nullptr;
     auto *current = TaskContext::current_task();
     if (!current || current->m_scope != current || current->m_waker.state() != wake.state())
       return nullptr;
@@ -874,7 +874,7 @@ namespace task {
 
 inline bool is_cancelled() {
   if (auto *root = _::TaskContext::local_root())
-    return root->wake->stop_requested.load(std::memory_order_acquire) ||
+    return root->wake_state()->stop_requested.load(std::memory_order_acquire) ||
            (root->runtime && root->runtime->closed.load(std::memory_order_acquire));
   auto *current = _::TaskContext::task();
   return current && current->is_cancelled();

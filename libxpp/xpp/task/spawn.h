@@ -102,7 +102,7 @@ struct SharedRunnable final : xRunnableStorage {
 // The two scheduling paths share the body, context and exit barrier. Only
 // pinned tasks use the intrusive loop links. A shared task transfers poll
 // ownership to libx and can be destroyed by any worker after the last poll.
-template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, LocalRoot {
+template <class T, class Output> struct SpawnState final : LocalRoot {
   using Storage = TaskStorage<T>;
   using Value   = typename Storage::Stored;
 
@@ -112,8 +112,19 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
                                        std::is_same<JoinAlloc<T>, JoinAllocator>::value &&
                                        sizeof(ArcInner<JoinState<T>, JoinAllocator>) <= 192;
   using ResultSlot = JoinSlot<T, embed_result>;
-  struct RunnableSlot : ResultSlot {
-    alignas(SharedRunnable) unsigned char bytes[sizeof(SharedRunnable)];
+
+  // Only pinned tasks need both an initial queue entry and a link on the
+  // owner's cancellation list. The waker keeps this slot alive until detach.
+  struct PinnedRunnable final : ReadyTask, LoopTask {
+    explicit PinnedRunnable(SpawnState *driver) : driver(driver) {
+      dispatch = &start;
+      cancel   = &on_cancel;
+    }
+    SpawnState *driver;
+  };
+
+  template <class Runnable> struct RunnableSlot : ResultSlot {
+    alignas(Runnable) unsigned char bytes[sizeof(Runnable)];
   };
 
   struct Drop {
@@ -133,8 +144,9 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   // and the addresses of the unused slots on the submitting stack.
   class Owner {
   public:
-    Owner(SpawnState *state, WakeRef keep, ResultSlot *result, void *runnable)
-        : m_state(state), m_keep(std::move(keep)), m_result(result), m_runnable(runnable) {}
+    template <class Slot>
+    Owner(SpawnState *state, WakeRef keep, Slot *slot)
+        : m_state(state), m_keep(std::move(keep)), m_result(slot), m_runnable(slot->bytes) {}
 
     SpawnState *operator->() const noexcept {
       return static_cast<SpawnState *>(m_state.get());
@@ -142,13 +154,14 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
     task::JoinHandle<T> handle(const LoopRef *loop) {
       auto *driver = operator->();
-      auto  state  = m_result ? m_result->make_result(loop, m_keep) : JoinRef<T>::make(loop);
+      auto  state  = m_result->make_result(loop, m_keep);
+
       driver->output.destination = WeakJoinRef<T>(state);
       return task::JoinHandle<T>(std::move(state), driver->task, driver->waker);
     }
 
     void schedule(const LoopRef &loop) {
-      release()->schedule(loop);
+      release()->schedule(loop, m_runnable);
     }
 
     void schedule_shared(const RuntimeRef &runtime) {
@@ -168,7 +181,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   SpawnState(const LoopRef *loop, Promise<T> promise, Output out, const TaskOptions &options,
              const PromiseWaker &initial, bool shares_waker_storage)
-      : node(_extract_node(std::move(promise))),
+      : LocalRoot(initial), node(_extract_node(std::move(promise))),
         task(options.lazy_root
                ? Option<TaskRef>()
                : Option<TaskRef>(TaskState::create(initial, options, this, &publish))),
@@ -176,71 +189,65 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #if X_TRACING
         trace(options.parent || options.scope ? tracing::_::snapshot() : tracing::_::Snapshot()),
 #endif
-        output(std::move(out)), waker(initial), shares_waker_storage(shares_waker_storage) {
+        output(std::move(out)), shares_waker_storage(shares_waker_storage) {
     lazy_root = options.lazy_root;
     if (lazy_root) {
-      wake   = waker.state();
       lookup = [](LocalRoot *root, bool create) {
         auto *self = static_cast<SpawnState *>(root);
         return create ? self->track_root() : self->task.as_deref();
       };
       last = [](LocalRoot *root) { static_cast<SpawnState *>(root)->local_done(); };
     }
-    dispatch = &start;
-    cancel   = &on_cancel;
-    if (loop) waker.state()->queued.store(true, std::memory_order_relaxed);
+    if (loop) wake_state()->queued.store(true, std::memory_order_relaxed);
   }
 
-  static Owner make(const LoopRef *loop, Promise<T> promise, Output out,
-                    const TaskOptions &options) {
-    RunnableSlot *slot = nullptr;
-    PromiseWaker  initial(loop ? WakeRef::make(*loop, &on_wake, nullptr)
-                               : ArcTail::make<WakeState, WakeAllocator>(slot));
+  template <class Body>
+  static Owner make(const LoopRef *loop, Body &&body, Output out, const TaskOptions &options) {
+    if (loop)
+      return make_driver<PinnedRunnable>(loop, std::forward<Body>(body), std::move(out), options);
+    return make_driver<SharedRunnable>(loop, std::forward<Body>(body), std::move(out), options);
+  }
+
+  template <class Block> static PromiseWaker make_waker(const LoopRef *loop, Block *&block) {
+    if (loop)
+      return PromiseWaker(ArcTail::make<WakeState, WakeAllocator>(block, *loop, &on_wake, nullptr));
+    return PromiseWaker(ArcTail::make<WakeState, WakeAllocator>(block));
+  }
+
+  template <class Runnable>
+  static Owner make_driver(const LoopRef *loop, Promise<T> promise, Output &&out,
+                           const TaskOptions &options) {
+    RunnableSlot<Runnable> *slot;
+    auto                    initial = make_waker(loop, slot);
     auto *driver = promise::allocate<SpawnState>(nullptr, loop, std::move(promise), std::move(out),
                                                  options, initial, false);
-    return Owner(driver, initial.m_state.take(), slot, slot ? slot->bytes : nullptr);
+    return Owner(driver, initial.m_state.take(), slot);
   }
 
-  template <class Func>
-  static Owner make(const LoopRef *loop, Func &&fn, Output out, const TaskOptions &options) {
+  template <class Runnable, class Func>
+  static Owner make_driver(const LoopRef *loop, Func &&fn, Output &&out,
+                           const TaskOptions &options) {
     using Node = LazyNode<Func>;
     struct Block {
-      alignas(SpawnState) unsigned char driver[sizeof(SpawnState)];
+      alignas(SpawnState) unsigned char state[sizeof(SpawnState)];
       promise::Slot<Node> body;
     };
     // A stale waker may outlive publication. Bound the trailing storage
     // and keep large captures and results independently reclaimable.
     constexpr size_t max_inline_bytes = 512;
     if (sizeof(Block) > max_inline_bytes)
-      return make(loop, xpp::lazy(std::forward<Func>(fn)), std::move(out), options);
+      return make_driver<Runnable>(loop, xpp::lazy(std::forward<Func>(fn)), std::move(out),
+                                   options);
 
-    struct PinnedBlock : ResultSlot {
+    struct InlineBlock : RunnableSlot<Runnable> {
       Block driver;
     };
-    struct SharedBlock : RunnableSlot {
-      Block driver;
-    };
-    Block       *block;
-    ResultSlot  *slot;
-    void        *runnable = nullptr;
-    PromiseWaker initial;
-    if (loop) {
-      PinnedBlock *pinned;
-      initial =
-        PromiseWaker(ArcTail::make<WakeState, WakeAllocator>(pinned, *loop, &on_wake, nullptr));
-      slot  = pinned;
-      block = &pinned->driver;
-    } else {
-      SharedBlock *shared;
-      initial  = PromiseWaker(ArcTail::make<WakeState, WakeAllocator>(shared));
-      slot     = shared;
-      runnable = shared->bytes;
-      block    = &shared->driver;
-    }
-    Promise<T> body(OwnPromiseNode<T>(block->body.emplace(nullptr, std::forward<Func>(fn))));
-    auto      *driver = ::new (block->driver)
+    InlineBlock *slot;
+    auto         initial = make_waker(loop, slot);
+    Promise<T> body(OwnPromiseNode<T>(slot->driver.body.emplace(nullptr, std::forward<Func>(fn))));
+    auto      *driver = ::new (slot->driver.state)
       SpawnState(loop, std::move(body), std::move(out), options, initial, true);
-    return Owner(driver, initial.m_state.take(), slot, runnable);
+    return Owner(driver, initial.m_state.take(), slot);
   }
 
 #if X_TRACING
@@ -279,7 +286,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 #if X_TRACING
     bind(target);
 #endif
-    const bool pinned = waker.state()->loop.is_some();
+    const bool pinned = wake_state()->loop.is_some();
     if (lazy_root && !pinned) {
       // Native admission owns the worker until shared_finish returns.
       // The root needs a strong runtime reference only upon promotion.
@@ -300,7 +307,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     return false;
   }
 
-  void schedule(const LoopRef &loop) {
+  void schedule(const LoopRef &loop, void *storage) {
     auto owner = loop->runtime();
     if (owner) {
       auto ref = owner.take();
@@ -312,7 +319,8 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     emit(xTraceKind_TaskSubmit);
     emit(xTraceKind_TaskEnqueue);
 #endif
-    if (!loop->enqueue(this)) {
+    auto *entry = ::new (storage) PinnedRunnable(this);
+    if (!loop->enqueue(entry)) {
       finish(async_failure(AsyncError::ExecutorClosed), false);
       return;
     }
@@ -338,24 +346,25 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   }
 
   static void start(ReadyTask *entry, bool closing) {
-    auto *self = static_cast<SpawnState *>(entry);
+    auto *pinned = static_cast<PinnedRunnable *>(entry);
+    auto *self   = pinned->driver;
     if (closing) {
       self->finish(nullptr, true);
       return;
     }
-    auto &state  = *self->waker.state();
-    state.target = self;
-    state.loop.as_deref()->track(self);
+    auto &state  = *self->wake_state();
+    state.target = pinned;
+    state.loop.as_deref()->track(pinned);
     state.queued.exchange(false, std::memory_order_acq_rel);
     self->poll_local();
   }
 
   static void on_cancel(LoopTask *entry) {
-    static_cast<SpawnState *>(entry)->finish(nullptr, true);
+    static_cast<PinnedRunnable *>(entry)->driver->finish(nullptr, true);
   }
 
   static void on_wake(void *arg) {
-    auto *self = static_cast<SpawnState *>(arg);
+    auto *self = static_cast<PinnedRunnable *>(arg)->driver;
     // Nested event-loop runs may consume our ready entry during a poll.
     if (self->polling)
       self->repoll = true;
@@ -374,7 +383,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     TaskContext context(task.as_deref(), this, bindings);
     XPP_TRY {
       if (task ? !task.as_deref()->may_poll()
-               : waker.state()->aborted.load(std::memory_order_acquire) ||
+               : wake_state()->aborted.load(std::memory_order_acquire) ||
                    (runtime && runtime->aborting.load(std::memory_order_acquire))) {
         cancelled = true;
         return xPoll_Ready;
@@ -414,7 +423,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   static xPoll shared_poll(void *arg, xRunnable handle) {
     auto *self = static_cast<SpawnState *>(arg);
-    self->waker.state()->bind(handle);
+    self->wake_state()->bind(handle);
     PromiseContext cx(self->waker);
     // A new claim gets fresh credit. An immediate retry shares the previous
     // poll's credit, even when that poll ran a nested event loop.
@@ -434,18 +443,18 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   void finish(Failure failure, bool aborted) {
 #if X_TRACING
-    const bool pinned = waker.state()->loop.is_some();
+    const bool pinned = wake_state()->loop.is_some();
     if (pinned && aborted) emit(xTraceKind_TaskCancel);
     if (pinned) emit(xTraceKind_TaskFinish, aborted ? 1 : 0);
 #endif
-    if (waker.state()->target) {
-      waker.state()->detach();
-      xListDel(this);
+    if (auto *entry = static_cast<PinnedRunnable *>(wake_state()->target)) {
+      wake_state()->detach();
+      xListDel(entry);
     }
     if (task) {
       task.as_deref()->closing(std::move(failure), aborted);
 #if XPP_FIBER
-      auto *shared = waker.state()->loop ? nullptr : registration.pool.as_deref();
+      auto *shared = wake_state()->loop ? nullptr : registration.pool.as_deref();
       if (task.as_deref()->defer_body_drop(
             [](void *arg) { static_cast<SpawnState *>(arg)->drop_body(true); }, shared))
         return;
@@ -453,7 +462,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     } else {
       error     = std::move(failure);
       cancelled = aborted;
-      if (error || cancelled) wake->stop_requested.store(true, std::memory_order_release);
+      if (error || cancelled) wake_state()->stop_requested.store(true, std::memory_order_release);
     }
     drop_body();
   }
@@ -471,7 +480,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
     // The task stays cancellable until publication. Release the worker
     // when the body ends, as cleanup may need an outside loop whose
     // owner is waiting in shutdown(). finish_drop can destroy this driver.
-    auto worker = deferred || waker.state()->loop ? registration.pool : Option<RuntimeRef>();
+    auto worker = deferred || wake_state()->loop ? registration.pool : Option<RuntimeRef>();
     finish_drop();
     if (worker) worker.as_deref()->release_worker_use();
   }
@@ -498,7 +507,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
       } else {
         // An abort during the final poll preserves Ready. An abort that
         // arrives while the finished body is awaiting cleanup cancels it.
-        watch_abort = !wake->aborted.load(std::memory_order_acquire);
+        watch_abort = !wake_state()->aborted.load(std::memory_order_acquire);
       }
       return release();
     }
@@ -508,7 +517,7 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
 
   void local_done() {
     if (task) return task.as_deref()->cleanup_done();
-    if (watch_abort && wake->aborted.load(std::memory_order_acquire)) cancelled = true;
+    if (watch_abort && wake_state()->aborted.load(std::memory_order_acquire)) cancelled = true;
     if (cancelled && !error) error = cancelled_join();
     if (error && result) {
       // Restore the driver's ticket before the value's destructor can
@@ -551,10 +560,10 @@ template <class T, class Output> struct SpawnState final : ReadyTask, LoopTask, 
   tracing::_::Snapshot trace;
   xTraceContext        native = xTraceContext();
 #endif
-  Output             output;
-  Option<Value>      result;
-  Failure            error;
-  PromiseWaker waker;
+  Output        output;
+  Option<Value> result;
+  Failure       error;
+
   const bool   shares_waker_storage;
   bool         cancelled    = false;
   bool         lazy_root    = false;
