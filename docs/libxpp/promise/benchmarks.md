@@ -133,8 +133,84 @@ With Google Benchmark installed, run these commands from the repository root.
 
 ```sh
 cmake -S . -B build-bench -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=20 -DX_BUILD_STATIC=ON -DX_TLS_BACKEND=none \
   -DX_BUILD_TESTS=OFF -DXPP_BUILD_BENCHMARKS=ON
 cmake --build build-bench --target scheduler_bench
 ./build-bench/libxpp/xpp/scheduler_bench \
   --benchmark_filter='^BM_Runtime(Submit|Children|Pool)/' --benchmark_min_time=0.05s
 ```
+
+## Native scheduling and task storage
+
+This comparison used the repository benchmark on `3e829d3e` and `cc93a6d2`. Both builds ran on the Apple M4 described above with macOS 27.0.1, kqueue, Apple Clang 21.0.0 and Google Benchmark 1.8.5. The static builds used `-O3 -DNDEBUG -std=gnu++20 -fno-exceptions` with fibers on and tracing off. The OS chose the cores.
+
+Each group ran once per build to warm up, then 40 times per build, alternating which version ran first. The tables give medians across processes. Each P99 is the median of the 40 per-run percentiles. For each pass, run the binary once per row and quote the filter in the shell.
+
+| `--benchmark_filter` | `--benchmark_min_time` |
+| --- | ---: |
+| `^BM_Runtime(Pool/\|Scaling/4/4/(2048\|131072)/)` | `1x` |
+| `^BM_(Local(Spawn\|SpawnCoroutine\|SpawnPromise\|Executor\|Batch)\|RemoteExecutor)/` | `262144x` |
+| `^BM_Runtime(Submit/(Uniform\|Mixed)\|Wake/Batch\|Children/Short)/4/` | `131072x` |
+| `^BM_RuntimeChildren/Long/4/` | `2048x` |
+
+### In-pool throughput
+
+`BM_RuntimePool` times the entire batch, from spawning the producers to joining the last one. Each batch contains 32,768 empty tasks or 67,108,864 xorshift rounds divided evenly among the tasks. The total window stays at 64. Rates are in millions of tasks per second.
+
+| Workers | Producers | Rounds/task | `3e829d3e` | `cc93a6d2` | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 11.36 | 13.97 | +23.04% |
+| 1 | 4 | 0 | 11.62 | 13.79 | +18.64% |
+| 4 | 1 | 0 | 6.65 | 10.10 | +51.85% |
+| 4 | 4 | 0 | 28.59 | 36.12 | +26.31% |
+| 4 | 4 | 512 | 4.5956 | 4.7592 | +3.56% |
+| 4 | 4 | 2,048 | 1.2441 | 1.2549 | +0.87% |
+| 4 | 4 | 8,192 | 0.3176 | 0.3180 | +0.14% |
+
+Both four-worker configurations completed empty tasks faster in 39 of 40 paired runs. With one producer, four workers still reached only 72% of the single-worker rate for empty tasks. At 512 rounds per task that ratio rose to 3.08×. With four producers, four workers reached 2.62× the single-worker rate for empty tasks and 3.57× at 8,192 rounds per task.
+
+### Queue delay on four workers
+
+External submissions ran in batches of 256. Uniform tasks ran 2,048 rounds. Mixed batches used 65,536 rounds for every seventeenth task starting with the first. The eight pinned parents shared one loop and submitted children of 2,048 or 131,072 rounds. Queue delay measures submission to first entry. For wake batches of 64, delay measures each resolve to continuation entry and throughput spans the first resolve through the last join.
+
+| Workload | Before (M/s) | After (M/s) | Before P99 (µs) | After P99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| External, uniform | 0.9886 | 1.0128 | 211.67 | 213.40 |
+| External, mixed | 0.3645 | 0.3673 | 561.67 | 559.71 |
+| Pinned parents, short | 0.8989 | 0.9318 | 7.96 | 7.63 |
+| Pinned parents, long | 0.01962 | 0.01965 | 399.50 | 398.87 |
+| Wake batch | 2.1963 | 2.3060 | 20.40 | 19.00 |
+
+The pinned parents saw lower queue P99 for short children in all 40 pairs. Uniform external submissions split evenly, with lower queue P99 in 20 of 40 pairs.
+
+With four external producers sharing a window of 64, `BM_RuntimeScaling/4/4/2048` rose from 0.916 to 0.961 million tasks/s. Queue P99 fell from 73.65 to 71.04 µs. At 131,072 rounds per task, throughput changed by +0.17% and queue P99 by −0.34%.
+
+### Timer drift under load
+
+`BM_RuntimeSubmit` also samples a 1 ms timer on one worker. Each callback measures its delay from the original tick schedule. In the uniform case the median run captured 132 ticks before and 129 after. P99 lateness rose from 29.02 to 30.67 µs. Under mixed load it went from 116.04 to 115.58 µs.
+
+A second set of 40 pairs used `--benchmark_filter='^BM_RuntimeSubmit/Uniform/4/' --benchmark_min_time=1048576x` to collect more ticks. The median counts rose to 1,058 and 1,034. P99 lateness went from 31.94 to 31.40 µs, with a lower value in 18 of 40 pairs. The direction of the timer change varied between runs. Throughput rose in all 40 pairs, by 2.34% across medians, and queue P99 went from 209.42 to 206.88 µs.
+
+### Local and remote execution
+
+Each case waits for one result before submitting the next, except `LocalBatch`, which runs 64 tasks per loop drain. `RemoteExecutor` makes a round trip to the only worker of a separate runtime. Times are nanoseconds per task.
+
+| Benchmark | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `LocalSpawn` | 140.25 | 130.74 | −6.78% |
+| `LocalBatch` | 66.48 | 61.29 | −7.80% |
+| `LocalSpawnPromise` | 152.62 | 142.29 | −6.77% |
+| `LocalSpawnCoroutine` | 196.51 | 177.54 | −9.65% |
+| `LocalExecutor` | 133.39 | 122.47 | −8.19% |
+| `RemoteExecutor` | 2676.66 | 2675.58 | −0.04% |
+
+### Allocations at submission
+
+A separate probe blocked the only worker of `Runtime(1)` and preallocated space for 16,384 join handles. An outside thread submitted `[i] { return i + 1; }` with a `uint64_t` capture. The probe counted `operator new` and scheduler `malloc` calls on the submitting thread, adding up both the requested sizes and the usable sizes reported by macOS `malloc_size()`. After counting stopped, the probe released the worker and checked every result.
+
+| Submission | Calls/task | Requested bytes/task | Usable bytes/task |
+| --- | ---: | ---: | ---: |
+| Shared (`runtime.spawn`) | 3 → 1 | 640 → 632 | 688 → 640 |
+| Pinned (`executor.spawn`) | 2 → 1 | 568 → 560 | 608 → 640 |
+
+The [combined allocation](internals.md#ready-tasks-and-loop-ownership) saved 48 usable bytes per queued shared task. For pinned tasks, the allocator rounded the single block up to a size class that cost 32 extra bytes per task. A delayed join or stale waker can retain the block after the callable is destroyed. Each pool worker limits its cache of released blocks to 16 KiB in requested sizes.
