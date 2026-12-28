@@ -194,6 +194,7 @@ XDEF_STRUCT(xHttpConn_) {
   int      closed;         /**< Detached by close or protocol upgrade */
   unsigned dispatch_depth; /**< Parser and route callbacks still using the HTTP state */
   unsigned waiting_writers;
+  unsigned active_requests; /**< H2/H3 request streams, including paused uploads. */
 
   /* Linked list of active connections */
   struct xHttpConn_ *prev;

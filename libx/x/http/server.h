@@ -315,6 +315,10 @@ XCAPI(xErrno) xHttpCtxSetUser(xHttpCtx *ctx, void *user);
 /** @brief The per-request user data set by xHttpCtxSetUser, or NULL. */
 XCAPI(void *) xHttpCtxUser(xHttpCtx *ctx);
 
+/** Number of request streams currently held by this connection, including
+ * the caller. Read on the serving loop while the request is live. */
+XCAPI(size_t) xHttpCtxActiveRequests(const xHttpCtx *ctx);
+
 /* ── TLS ───────────────────────────────────────────────────────────────── */
 
 typedef xTlsConf xHttpTlsServerConf;

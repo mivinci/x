@@ -173,7 +173,8 @@ enum class Entry {
   None,
   Submission,
   Placed,
-  Predicate
+  Predicate,
+  HttpDispatch
 };
 
 bool runtimeEntry(llvm::StringRef name) {
@@ -196,6 +197,7 @@ Entry entryKind(const FunctionDecl *function) {
   // The executor comes before the task.
   if (name == "xpp::task::JoinSet::spawn_on") return Entry::Placed;
   if (name == "xpp::sync::Mutex::condvar") return Entry::Predicate;
+  if (name == "xpp::http::dispatch") return Entry::HttpDispatch;
   for (const auto *decl : function->redecls())
     for (const auto *attr : decl->specific_attrs<AnnotateAttr>())
       if (attr->getAnnotation() == "xpp::migratable_entry") return Entry::Submission;
@@ -214,7 +216,10 @@ bool isForwarder(const FunctionDecl *function) {
     if (runtimeEntry(name) || localEntry(name) || name == "xpp::task::JoinSet::spawn_on")
       return true;
     const llvm::StringRef qualified(name);
-    if (qualified.starts_with("xpp::_::") || qualified.starts_with("xpp::task::_::")) return true;
+    // Internal HTTP dispatch helpers pass on the caller's checked handler.
+    if (qualified.starts_with("xpp::_::") || qualified.starts_with("xpp::task::_::") ||
+        qualified == "xpp::http::_::DispatchHandler::operator()")
+      return true;
   }
   return false;
 }
@@ -278,8 +283,37 @@ protected:
 // Checks everything reachable from one submission.
 class Submission : Reporter {
 public:
-  Submission(ASTContext &context, SourceLocation site)
-      : Reporter(context, site, "submitted for migration here") {}
+  Submission(ASTContext &context, SourceLocation site, bool httpBoundary = false)
+      : Reporter(context, site, "submitted for migration here"), httpBoundary(httpBoundary) {}
+
+  // HTTP dispatch takes a handler first and an optional Dispatch mode. The
+  // handler is checked like a submitted task, with one owned Request by value.
+  void httpDispatch(llvm::ArrayRef<const Expr *> args) {
+    if (args.empty()) return error(site, "cannot verify an HTTP dispatch without a handler");
+    if (args.size() > 2) return error(site, "cannot verify extra arguments to HTTP dispatch");
+    if (args.size() == 2) {
+      argument(args[1]);
+      const auto *tag = args[1]->IgnoreImplicit()->getType()->getAsTagDecl();
+      if (!tag || plainName(tag) != "xpp::http::Dispatch" || !genuine(tag))
+        error(args[1]->getExprLoc(), "HTTP dispatch mode must be xpp::http::Dispatch");
+    }
+    const Expr *entry = args.front();
+    // DispatchOperation owns its closure until after the child promise.
+    const FunctionDecl *target = callable(entry, true);
+    if (!target) {
+      error(entry->getExprLoc(), "cannot verify the HTTP dispatch handler");
+      return;
+    }
+    if (target->isVariadic() || target->getNumParams() != 1)
+      return error(entry->getExprLoc(), "HTTP dispatch handler must accept one xpp::http::Request");
+    const auto *param = target->getParamDecl(0);
+    const auto  type  = param->getType();
+    if (type->isReferenceType())
+      error(param->getLocation(), "HTTP dispatch handler parameter is a borrowed reference");
+    else if (!libraryType(type.getCanonicalType().getUnqualifiedType(), "xpp::http::Request"))
+      error(param->getLocation(),
+            "HTTP dispatch handler requires one owned xpp::http::Request by value");
+  }
 
   void task(llvm::ArrayRef<const Expr *> args, bool retainsClosure) {
     if (args.empty()) return error(site, "cannot verify a submission without a task");
@@ -317,6 +351,9 @@ private:
     transferred(type, expr->getExprLoc(), "task argument");
   }
 
+  // Only HTTP dispatch entries rely on these owned HTTP boundary values.
+  // General task submissions stay conservative and reject their internals.
+  bool                            httpBoundary;
   std::set<const FunctionDecl *>  seen;
   std::set<const CXXRecordDecl *> membersSeen;
   std::set<const LambdaExpr *>    capturesSeen;
@@ -350,6 +387,15 @@ private:
       return false;
     const auto value = typeArgument(record, 0);
     return !value.isNull() && (value->isVoidType() || ctx.hasSameType(value, ctx.getSizeType()));
+  }
+
+  // HTTP boundary values are trusted only inside HTTP dispatch entries.
+  bool httpValue(const CXXRecordDecl *record) const {
+    if (!httpBoundary || !genuine(record)) return false;
+    const auto name = plainName(record);
+    return name == "xpp::http::Request" || name == "xpp::http::Response" ||
+           (name == "xpp::Result" && libraryType(typeArgument(record, 0), "xpp::http::Response") &&
+            libraryType(typeArgument(record, 1), "xpp::http::Error"));
   }
 
   // Empty when a value of this type may be moved to another thread. With
@@ -386,6 +432,7 @@ private:
     if (!bound.empty()) return "contains " + bound;
 
     if (genuine(record)) {
+      if (httpValue(record)) return {};
       if (ownedText(record) || name == "xpp::Void" || name == "xpp::task::Scope" ||
           ownedSocket(record) || ioResult(record))
         return {};
@@ -663,6 +710,17 @@ private:
   bool trusted(const FunctionDecl *decl) {
     if (!genuine(decl)) return false;
     const auto name = plainName(decl);
+    if (httpBoundary && name == "xpp::Ok::operator()" && decl->getNumParams() == 1)
+      return libraryType(decl->getParamDecl(0)->getType().getNonReferenceType(),
+                         "xpp::http::Response");
+    if (httpBoundary && name == "xpp::http::Response::ok") {
+      if (decl->getNumParams() == 0) return true;
+      if (decl->getNumParams() != 1) return false;
+      const auto param = decl->getParamDecl(0)->getType();
+      return (param->isPointerType() && param->getPointeeType()->isCharType() &&
+              param->getPointeeType().isConstQualified()) ||
+             libraryType(param, "xpp::String");
+    }
     if (name == "std::move" || name == "std::forward") return decl->getNumParams() == 1;
     if (name == "xpp::after" || name == "xpp::resolve" || name == "xpp::Promise::then" ||
         name == "xpp::priority" || name == "xpp::task::yield_now" ||
@@ -810,6 +868,8 @@ private:
         selectBranch(branch);
       return result(expr->getType(), expr->getExprLoc());
     }
+    // HTTP dispatch entries are checked on their own by Finder.
+    if (target && genuine(target) && plainName(target) == "xpp::http::dispatch") return;
     for (const auto *argument : expr->arguments())
       walk(argument);
     if (!target) return;
@@ -882,6 +942,12 @@ private:
     if (isLibrary(record)) {
       const auto name = plainName(record);
       if (genuine(record)) {
+        if (name == "xpp::Result" && httpValue(record) && ctor->getNumParams() == 1) {
+          const auto carrier = ctor->getParamDecl(0)->getType();
+          if (libraryType(carrier, "xpp::_::OkResult") &&
+              libraryType(typeArgument(carrier->getAsCXXRecordDecl(), 0), "xpp::http::Response"))
+            return;
+        }
         if ((name == "xpp::Promise" || name == "xpp::task::JoinHandle" || ioResult(record)) &&
             ctor->isMoveConstructor())
           return;
@@ -901,7 +967,7 @@ private:
         }
         // Handing an existing handle on, never creating or borrowing one.
         if ((ownedSocket(record) || ownedText(record) || name == "xpp::Arc" || name == "xpp::Vec" ||
-             name == "xpp::task::Local") &&
+             name == "xpp::task::Local" || httpValue(record)) &&
             (ctor->isDefaultConstructor() || ctor->isCopyOrMoveConstructor()) &&
             transferable(record))
           return;
@@ -1469,6 +1535,10 @@ public:
     if (kind == Entry::None) return true;
     directUses.insert(call->getCallee()->IgnoreParenImpCasts());
     if (forwarding()) return true;
+    if (kind == Entry::HttpDispatch && !genuine(target)) {
+      reject(call->getExprLoc(), "cannot verify a look-alike HTTP dispatch entry");
+      return true;
+    }
     // Each instantiation has its own call expression, even when two of them
     // name the same specialization of the entry.
     if (!checked.insert(call).second) return true;
@@ -1488,7 +1558,11 @@ public:
       return true;
     }
     ++submissionCount;
-    Submission submission(ctx, call->getExprLoc());
+    Submission submission(ctx, call->getExprLoc(), kind == Entry::HttpDispatch);
+    if (kind == Entry::HttpDispatch) {
+      submission.httpDispatch(arguments);
+      return true;
+    }
     submission.task(arguments,
                     (runtimeEntry(plainName(target)) || kind == Entry::Placed) && genuine(target));
     return true;

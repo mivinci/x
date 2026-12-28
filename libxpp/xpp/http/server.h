@@ -338,6 +338,8 @@ struct ServerHandler final : xpp::_::PromiseNode<void> {
       return Void{};
     if (!child) {
       request.m_owner = cx.waker();
+      request.m_contended =
+        !conn->closed && request.version() == Version::H2 && xHttpCtxActiveRequests(conn->ctx) > 1;
       request.body()  = conn->input.take_body();
       child           = xpp::_::_extract_node(endpoint(std::move(request)));
     }

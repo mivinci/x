@@ -1318,6 +1318,12 @@ xErrno xHttpCtxSetUser(xHttpCtx *ctx, void *user) {
   return xErrno_Ok;
 }
 
+size_t xHttpCtxActiveRequests(const xHttpCtx *ctx) {
+  if (!ctx || !ctx->internal_) return 0;
+  const struct xHttpStream_ *stream = ctx->internal_;
+  return ctx->http_version == xHttpVersion_H1 ? 1 : stream->conn->active_requests;
+}
+
 void *xHttpCtxUser(xHttpCtx *ctx) {
   if (!ctx || !ctx->internal_) return NULL;
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;

@@ -45,7 +45,6 @@ XDEF_STRUCT(xHttpProtoH2) {
   nghttp2_session *session;
   xH2StreamData   *streams;
   xH2StreamData  **tail;
-  size_t           active_requests;
   size_t           buffered; /* DATA waiting for stream or connection credit. */
   int              blocked;
   int              has_closed_streams;
@@ -83,7 +82,7 @@ static int h2_on_begin_headers_callback(nghttp2_session *session, const nghttp2_
   /* An early reply can close the nghttp2 stream while the application
    * still owns its paused upload. Keep that window charged until resume. */
   xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
-  if (h2->active_requests >= H2_REQUESTS) {
+  if (conn->active_requests >= H2_REQUESTS) {
     if (nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
                                   NGHTTP2_REFUSED_STREAM))
       return NGHTTP2_ERR_CALLBACK_FAILURE;
@@ -108,7 +107,7 @@ static int h2_on_begin_headers_callback(nghttp2_session *session, const nghttp2_
   sd->stream = stream;
   xIOBufferInit(&sd->stream_buf);
   stream->writer.pending = &sd->stream_buf;
-  ++h2->active_requests;
+  ++conn->active_requests;
   *h2->tail = sd;
   h2->tail  = &sd->next;
   return 0;
@@ -268,7 +267,7 @@ static int h2_flush_frames(struct xHttpConn_ *conn) {
         continue;
       }
       *link = sd->next;
-      --h2->active_requests;
+      --conn->active_requests;
       xHttpStreamNotifyClose(sd->stream);
       h2_free_stream(sd);
       if (conn->closed) return 0;

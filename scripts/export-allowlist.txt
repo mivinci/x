@@ -214,6 +214,7 @@ xHttpClientSupportsHttp3
 xHttpClientTrySession
 xHttpClientValidOrigin
 xHttpCtxAbortStream
+xHttpCtxActiveRequests
 xHttpCtxEndStream
 xHttpCtxPauseBody
 xHttpCtxResumeBody

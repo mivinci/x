@@ -113,7 +113,7 @@ private:
 namespace _ {
 
 // A service that owns a task driver may expose its lifetime to the handler.
-// Only the matching root can obtain this capability, and a pinned driver
+// Only the matching scope can obtain this capability, and a pinned driver
 // does not need to allocate the task tree until the handler asks for it.
 inline task::Scope root_scope(const PromiseWaker &wake) {
   auto *root = TaskState::scope_owner(wake);
