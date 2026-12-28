@@ -32,6 +32,9 @@
 #include <xpp/task/state.h>
 
 #include <x/base/list.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 namespace task {
@@ -376,7 +379,7 @@ public:
     static_assert(!_::LocalResult<T>::value, "thread-local results require spawn_local");
     if (!runtime.m_state->scheduler)
       return spawn_on(runtime.executor(), std::forward<Func>(fn), std::forward<Args>(args)...);
-    prepare(nullptr, std::forward<Func>(fn), std::forward<Args>(args)...).schedule(runtime.m_state);
+    prepare(runtime, std::forward<Func>(fn), std::forward<Args>(args)...).schedule(runtime.m_state);
   }
 
   /// Some(value) for the next task, None for an empty set. A task error
@@ -412,16 +415,32 @@ private:
       task.unwrap().abort();
   }
 
+  // A pinned destination supplies its clock through the loop. For shared
+  // work, validate the target runtime's clock before linking a scoped job.
+  struct Destination {
+    Destination(const _::LoopRef *loop) : loop(loop) {}
+    const _::LoopRef *loop;
+#if X_SIMULATION
+    Destination(const Runtime &runtime) : loop(nullptr), clock(runtime.m_state->clock.handle) {}
+    xTestClock clock = xSimClock(xSimCurrent());
+#else
+    Destination(const Runtime &) : loop(nullptr) {}
+#endif
+  };
+
   template <class Func, class... Args>
-  typename Driver::Owner prepare(const _::LoopRef *loop, Func &&fn, Args &&...args) {
+  typename Driver::Owner prepare(Destination target, Func &&fn, Args &&...args) {
     auto &group      = state();
     auto  options    = m_scope ? m_scope.unwrap().child() : _::TaskOptions{};
+#if X_SIMULATION
+    options.shared_clock = target.clock;
+#endif
     options.isolated = true;
     // Independent roots already isolate failures. Promote them to a task
     // tree on demand, just as spawn() does. Scoped jobs link immediately.
     options.lazy_root = !m_scope;
     auto task =
-      Driver::make(loop, _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
+      Driver::make(target.loop, _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
                    Output{nullptr}, options);
     task->output.entry = task.result_slot().make(Control{task->task, task->waker}, group->inbox);
     sys::_::Lock lock(group->gate);

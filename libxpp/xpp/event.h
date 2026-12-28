@@ -28,6 +28,9 @@
 
 #include <x/base/event.h>
 #include <x/base/log.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 
@@ -41,6 +44,18 @@ namespace _ {
 // owns its exception until the backend has finished cleaning up the batch.
 class LoopDispatch {
 public:
+#if X_SIMULATION
+  static bool step(xSim sim, uint64_t target_ns) {
+#if XPP_HAS_EXCEPTIONS
+    LoopDispatch dispatch(nullptr);
+    bool         progress = xSimStep(sim, target_ns);
+    if (dispatch.m_failure) std::rethrow_exception(dispatch.m_failure);
+    return progress;
+#else
+    return xSimStep(sim, target_ns);
+#endif
+  }
+#endif
 #if XPP_HAS_EXCEPTIONS
   static void run(xEventLoop loop, int mode) {
     LoopDispatch dispatch(mode == X_RUN_DEFAULT ? loop : nullptr);

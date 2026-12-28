@@ -97,6 +97,8 @@ int main() {
 
 Blocking `.await()` and `rt.block_on()` automatically skip to the next timer when the loop is idle. I/O and external producers run in real time. With no timer pending, a wait can block until an I/O event or a wake arrives.
 
+Use [deterministic simulation](simulation.md) to control worker scheduling, packet delivery and node failures alongside timers.
+
 The loop's timers, scope deadlines, service cleanup and `rt.shutdown(grace_ms)` use the same clock. Submitting a scoped `JoinSet` child to an executor with a different clock is fatal by default and throws `std::logic_error` with xpp exceptions enabled. Use independent roots when testing across different runtimes.
 
 Call `run_until_idle()` and `advance()` outside dispatch. Both accept a final `max_turns` argument (default `100000`). Exhausting that budget is fatal by default and throws `std::runtime_error` with xpp exceptions enabled.

@@ -21,6 +21,9 @@
 
 #include <x/base/atomic.h>
 #include <x/base/time.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 #if defined(_MSC_VER)
 #define X_TRACE_TLS __declspec(thread)
@@ -40,6 +43,9 @@ static const char *const kTraceKindNames[xTraceKind_Count] = {
   "worker.steal",       "worker.queue",     "task.budget.exhausted", "timer.fire",
   "io.poll.begin",      "io.poll.end",      "service.begin",     "service.queue",
   "service.admit",      "service.retry",    "service.end",
+#if X_SIMULATION
+  "sim.step",           "sim.packet",
+#endif
 };
 
 static uint64_t gTraceNextId;
@@ -75,6 +81,10 @@ uint64_t xTraceNextId(void) {
 }
 
 uint64_t xTraceThreadId(void) {
+#if X_SIMULATION
+  uint64_t worker = xSimWorkerId();
+  if (worker) return worker;
+#endif
   if (tlTraceThreadId == 0) tlTraceThreadId = trace_next_nonzero(&gTraceNextThreadId);
   return tlTraceThreadId;
 }

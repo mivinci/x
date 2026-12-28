@@ -9,8 +9,6 @@
 #ifndef XPP_NET_ACCEPT_QUEUE_H
 #define XPP_NET_ACCEPT_QUEUE_H
 
-#include <unistd.h>
-
 #include <cstddef>
 #include <utility>
 
@@ -19,6 +17,7 @@
 #include <xpp/sync/mpsc.h>
 #include <xpp/vec.h>
 
+#include <x/base/net_io.h>
 #include <x/net/tcp.h>
 
 namespace xpp {
@@ -39,7 +38,7 @@ public:
     return *this;
   }
   ~AcceptedFd() {
-    if (m_fd >= 0) ::close(m_fd);
+    if (m_fd >= 0) xNetClose(m_fd);
   }
   int release() noexcept {
     int fd = m_fd;

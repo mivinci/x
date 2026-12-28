@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * dns.h - Asynchronous DNS resolution via thread-pool offload
+ * dns.h - Asynchronous DNS resolution
  */
 
 #ifndef XNET_DNS_H
@@ -62,9 +62,10 @@ typedef void (*xDnsCancelFunc)(void *arg);
 /**
  * @brief Asynchronously resolve a hostname to one or more addresses.
  *
- * The actual getaddrinfo() call is offloaded to the event loop's thread
- * pool. When resolution completes, `callback` is invoked on the event
- * loop thread with the result.
+ * The loop runs getaddrinfo() on a worker and delivers the result on the
+ * loop thread. A simulated loop captures one address or error at submission
+ * and delivers it asynchronously after the configured DNS delay. Simulated
+ * services must be decimal ports in the range 0 to 65535 or NULL.
  *
  * Call with the owning event loop entered. Hostname and service are copied.
  *
@@ -84,7 +85,8 @@ XCAPI(xDnsQuery) xDnsResolve(const char *hostname, const char *service,
  *
  * After successful submission the loop invokes exactly one of callback
  * or on_cancel (when supplied). A NULL return leaves arg with the caller.
- * Cancellation cleanup can run later, after the worker finishes.
+ * Cancellation cleanup runs asynchronously on the owning loop, including
+ * during loop destruction.
  */
 XCAPI(xDnsQuery) xDnsResolveManaged(const char *hostname, const char *service,
                                     const struct addrinfo *hints, xDnsCallback callback,

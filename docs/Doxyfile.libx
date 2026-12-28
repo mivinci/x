@@ -2546,7 +2546,7 @@ INCLUDE_FILE_PATTERNS  =
 
 # Keep return types and inline helpers visible without platform-specific linkage attributes.
 PREDEFINED             = "XCAPI(T)=T" "XCAPI_LOCAL(T)=T" "XCAPI_INLINE(T)=inline T" \
-                         XHTTP_WS_DEFLATE=1
+                         XHTTP_WS_DEFLATE=1 X_SIMULATION=1
 
 # If the MACRO_EXPANSION and EXPAND_ONLY_PREDEF tags are set to YES then this
 # tag can be used to specify a list of macro names that should be expanded. The

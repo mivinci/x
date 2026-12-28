@@ -21,6 +21,9 @@
 
 #include <x/base/memory.h>
 #include <x/base/trace_private.h>
+#if X_SIMULATION
+#include <x/sim/simulation_private.h>
+#endif
 
 /* ───────────────── Backend selection ───────────────── */
 
@@ -146,6 +149,14 @@ static void loop_pop_binding(void) {
 
 void xEventLoopLeave(void) {
   if (!tl_loop_depth) return;
+#if X_SIMULATION
+  /* Virtual loops never set the thread name. Avoid a syscall for every
+   * worker considered by the simulation's readiness scan. */
+  if (tl_loop && ((struct xEventLoop_ *)tl_loop)->simulation) {
+    loop_pop_binding();
+    return;
+  }
+#endif
   loop_pop_binding();
   /* Restore thread name from the previous loop in the chain */
 #if defined(__linux__) || defined(__APPLE__)
@@ -213,6 +224,9 @@ xEventLoop xEventLoopCreatePaused(void) {
     return NULL;
   }
   loop->test_clock->now_ns = 0;
+#if X_SIMULATION
+  loop->test_clock->simulated = false;
+#endif
   return loop;
 }
 
@@ -448,9 +462,65 @@ unsigned xEventLoopRunDepth(void) {
   return tl_run_depth;
 }
 
+#if X_SIMULATION
+/* The world has already selected a single ready source. Keep the same
+ * callback boundaries, owner binding and deferred cleanup as a native turn. */
+bool sim_dispatch(SimLoop *worker, enum SimWork kind) {
+  struct xEventLoop_ *loop = &worker->base;
+  xEventLoopEnter(loop);
+  ++tl_run_depth;
+  ++loop->run_depth;
+#if X_TRACING
+  struct TraceLoopSaved trace_saved = trace_loop_enter();
+  X_TRACE_DETAIL(xTraceKind_SimStep, loop->simulation->steps,
+                 xSimJournalCount(loop->simulation->journal) - 1);
+#endif
+  bool progress = false;
+  switch (kind) {
+  case SimPost:
+    progress = loop_run_done(loop, 1) != 0;
+    break;
+  case SimTask:
+    progress = loop->scheduler.run(loop->scheduler.context, 1) != 0;
+    break;
+  case SimTimer:
+    progress = loop_check_timers(loop) != 0;
+    break;
+  case SimIo:
+    progress = loop_poll_and_dispatch(loop, 0, X_RUN_NOWAIT, 0);
+    break;
+  case SimExit:
+    progress = true;
+    break;
+  case SimPacket:
+    break;
+  }
+  loop_sweep(loop);
+#if X_TRACING
+  trace_loop_leave(trace_saved);
+#endif
+  --loop->run_depth;
+  --tl_run_depth;
+  xEventLoopLeave();
+  if (kind == SimExit) {
+    /* Retire the slot before cleanup callbacks can ask for this worker.
+     * The low word of the logical ID is its one-based worker index. */
+    worker->node->loops[(uint32_t)worker->id - 1] = NULL;
+    xEventLoopDestroy(loop);
+  }
+  return progress;
+}
+#endif
+
 static int loop_run(xEventLoop loop_, int mode, bool *progress) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)loop_;
   if (!loop || loop_closing(loop)) return 0;
+#if X_SIMULATION
+  if (loop->simulation) {
+    sim_fail(loop->simulation, xErrno_InvalidContext, "drive virtual workers through Simulation");
+    return 0;
+  }
+#endif
   if (++tl_run_depth > 1) ++tl_nested_runs;
 #if X_TRACING
   struct TraceLoopSaved trace_saved = trace_loop_enter();
@@ -543,6 +613,9 @@ int xEventLoopRun(xEventLoop loop, int mode) {
 bool xEventLoopStepUntil(xEventLoop loop_, uint64_t target_ns) {
   struct xEventLoop_ *loop = loop_;
   if (!loop || !loop->test_clock || loop->run_depth || loop_closing(loop)) return false;
+#if X_SIMULATION
+  if (loop->simulation) return false;
+#endif
   bool progress = false;
   loop_run(loop, X_RUN_NOWAIT, &progress);
   if (progress || xEventLoopNextTimeout(loop) == 0) return true;

@@ -58,6 +58,9 @@ struct xEventSource_ {
   int        deleted;         /* marked for deferred removal */
   int        level_triggered; /* 1 = LT mode, 0 = ET mode (default) */
   xEventMask rearm_mask;      /* poll/WSAPoll interests suspended during dispatch */
+#if X_SIMULATION
+  xEventMask delivered; /* virtual edge conditions already delivered */
+#endif
 #ifdef X_HAS_KQUEUE
   int process_id; /* EVFILT_PROC watches use the same deferred removal as fds. */
 #endif
@@ -120,6 +123,9 @@ struct xTimer_ {
   xList           ready_node;
   uint64_t        repeat_ns;
   uintptr_t       handle_id;
+#if X_SIMULATION
+  uint64_t ordinal;
+#endif
   xList           registry_node;
 };
 
@@ -151,6 +157,9 @@ static inline int timer_cmp(const void *a, const void *b) {
   const struct xTimer_ *tb = (const struct xTimer_ *)b;
   if (ta->deadline_ns < tb->deadline_ns) return -1;
   if (ta->deadline_ns > tb->deadline_ns) return 1;
+#if X_SIMULATION
+  if (ta->ordinal != tb->ordinal) return ta->ordinal < tb->ordinal ? -1 : 1;
+#endif
   return 0;
 }
 
@@ -227,10 +236,20 @@ struct xWork_ {
 
 struct xTestClock_ {
   uint64_t now_ns; /* Single writer. Cleanup can read it from another thread. */
+#if X_SIMULATION
+  bool     simulated;
+  uint64_t wake_order; /* Shared by the world's loops and late notifications. */
+#endif
 };
 
 struct xEventLoop_ {
   const struct xEventBackend_ *backend;
+#if X_SIMULATION
+  struct xSim_ *simulation;
+  uint64_t      timer_sequence;
+  uint64_t      post_sequence;
+  uint64_t      pinned_sequence;
+#endif
   int                          closing;        /* reject submissions during teardown */
   int                          active_handles; /* ref-count: fds + timers + pending work */
   char                         name[16];       /* thread name, from xEventLoopConf */

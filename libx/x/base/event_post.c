@@ -21,6 +21,9 @@ static xErrno post_impl(struct xEventLoop_ *l, xEventLoopPostFunc fn, void *arg,
   w->post_cancel = on_cancel;
   w->arg         = arg;
 
+#if X_SIMULATION
+  if (l->simulation) xAtomicAdd(&l->post_sequence, 1, xAtomicRelaxed);
+#endif
   /* Enqueue into the done queue (lock-free). */
   xMpscPush(&l->done_head, &l->done_tail, &w->mpsc);
 

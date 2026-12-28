@@ -29,6 +29,11 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <x/base/net_io.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 #endif
 
 /* ───────────────────── Types ───────────────────── */
@@ -70,7 +75,7 @@ struct request {
 
 struct xDnsClient_ {
   conn_t conns[8];    /* per-nameserver connections          */
-  int    sock_family; /* AF_INET or AF_INET6               */
+  int    sock_family; /* AF_UNSPEC selects each nameserver's family */
   xMap   queries;     /* id (void*) → query_t*              */
   xMap   cache;       /* NULL if disabled                   */
   xMap   hosts;       /* NULL if disabled                   */
@@ -118,15 +123,19 @@ static uint16_t alloc_id(struct xDnsClient_ *c) {
 
 /** Open a UDP socket for conn and register with the event loop. */
 static int conn_open(struct xDnsClient_ *c, conn_t *conn) {
-  xSocket s = xSocketCreate(c->sock_family, SOCK_DGRAM, 0, xEvent_Read, on_readable, c);
+  int family = c->sock_family;
+#if X_SIMULATION
+  if (family == AF_UNSPEC) family = conn->addr.ss_family;
+#endif
+  xSocket s = xSocketCreate(family, SOCK_DGRAM, 0, xEvent_Read, on_readable, c);
   if (!s) return -1;
-  int fd = xSocketFd(s);
   if (c->sock_family == AF_INET6) {
+    int fd     = xSocketFd(s);
     int v6only = 0;
 #ifdef _WIN32
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
 #else
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    xNetSetSockOpt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 #endif
   }
   conn->sock        = s;
@@ -159,6 +168,10 @@ static int conns_init(struct xDnsClient_ *c) {
       break;
     }
   c->sock_family = need_v6 ? AF_INET6 : AF_INET;
+#if X_SIMULATION
+  /* Virtual sockets cannot route IPv4-mapped IPv6 destinations. */
+  if (xSimCurrent()) c->sock_family = AF_UNSPEC;
+#endif
 
   for (int i = 0; i < c->ns_count; ++i) {
     memcpy(&c->conns[i].addr, &c->ns_addr[i], sizeof(c->ns_addr[i]));
@@ -378,7 +391,15 @@ xDnsClient xDnsClientCreate(const xDnsClientConf *conf) {
       ns_count   = i + 1;
     }
   }
-  if (ns_count == 0) {
+  bool use_system_config = true;
+#if X_SIMULATION
+  /* Virtual nodes use only configured nameservers, even after a hosts reload. */
+  if (xSimCurrent()) {
+    use_system_config = false;
+    c->enable_hosts   = 0;
+  }
+#endif
+  if (ns_count == 0 && use_system_config) {
     ns_count = dns_config_load_nameservers(nss, 8);
   }
 
@@ -439,6 +460,11 @@ xDnsClient xDnsClientCreate(const xDnsClientConf *conf) {
     }
   }
   if (c->ns_count == 0) {
+    if (!use_system_config) {
+      xMapDestroy(c->queries);
+      free(c);
+      return NULL;
+    }
     /* absolute fallback */
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));

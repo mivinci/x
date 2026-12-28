@@ -18,6 +18,9 @@
 #include <xpp/promise/combinators.h>
 
 #include <x/base/time.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 namespace _ {
@@ -116,7 +119,13 @@ public:
       // Incremental Fisher-Yates. A budget yield resumes the same pass.
       // Once all inputs have slept, later wakes reuse the permutation.
       if (i < m_ordered || i + 1 == N) return;
-      size_t pick = i + select_index(select_seed(), N - i);
+      size_t pick;
+#if X_SIMULATION
+      if (auto sim = xSimCurrent())
+        pick = i + xSimChoose(sim, xSimDomain_Select, i, N - i);
+      else
+#endif
+        pick = i + select_index(select_seed(), N - i);
       if (pick != i) std::swap(this->m_children[i], this->m_children[pick]);
       ++m_ordered;
     });

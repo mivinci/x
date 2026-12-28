@@ -275,7 +275,8 @@ jobs:
 
       - name: Build with X_BUILD_SHARED=ON
         run: |
-          cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TRACING=ON -DX_TLS_BACKEND=openssl
+          cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TRACING=ON \
+            -DX_SIMULATION=ON -DX_TLS_BACKEND=openssl
           cmake --build build-shared --target "$X_TEST_TARGET" -j $(nproc)
 
       - name: Run tests

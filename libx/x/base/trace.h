@@ -81,7 +81,15 @@ XDEF_ENUM(xTraceKind){
   xTraceKind_ServiceAdmit = 40,
   xTraceKind_ServiceRetry = 41,
   xTraceKind_ServiceEnd   = 42,
-  xTraceKind_Count        = 43,
+#if X_SIMULATION
+  /* Subject is the one-based simulation step, value is its zero-based
+   * decision index. Network delivery and worker execution have separate tracks. */
+  xTraceKind_SimStep   = 43,
+  xTraceKind_SimPacket = 44,
+  xTraceKind_Count     = 45,
+#else
+  xTraceKind_Count = 43,
+#endif
 };
 
 typedef struct xTraceRecord {

@@ -27,6 +27,9 @@
 #include <x/base/fiber.h>
 #endif
 #include <x/base/scheduler.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 
@@ -93,6 +96,9 @@ struct WakeState : ReadyTask {
   std::atomic<Notification> notification{Idle};
   std::atomic<bool>         queued{false};
   std::atomic<bool>         aborted{false};
+#if X_SIMULATION
+  uint64_t first_poll = 0;
+#endif
 
   // A shared root can move between loops. Synchronize promotion with
   // cancellation on the stable waker. Hold this only for the pointer
@@ -325,6 +331,10 @@ inline void PromiseWaker::wake() const {
   if (s->resume) {
     s->notification.store(_::WakeState::Notified, std::memory_order_release);
     if (s->queued.exchange(true, std::memory_order_acq_rel)) return;
+#if X_SIMULATION
+    if (s->first_poll)
+      xSimNoteWake(loop->clock.handle, s->first_poll, s->aborted.load(std::memory_order_relaxed));
+#endif
     s->queued_ref = m_state;
     if (!loop->enqueue(s)) {
       s->queued_ref = none;

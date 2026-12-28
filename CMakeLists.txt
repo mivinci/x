@@ -21,6 +21,10 @@ option(XPP_BUILD_TESTS    "Build libxpp tests"                      ${X_BUILD_TE
 option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
 option(X_HTTP3            "Enable HTTP/3 clients and servers over QUIC" OFF)
 option(X_TRACING          "Build native tracing via the xtrace module" OFF)
+option(X_SIMULATION       "Build deterministic runtime and network simulation" OFF)
+if(X_SIMULATION AND WIN32)
+  message(FATAL_ERROR "The simulated socket backend requires POSIX socket types.")
+endif()
 
 # X_BUILD_SHARED: When ON, enables symbol-visibility control (POSIX
 # -fvisibility=hidden) and Windows dllexport/dllimport machinery.

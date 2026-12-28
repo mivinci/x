@@ -75,6 +75,9 @@ int loop_run_timers(struct xEventLoop_ *loop, uint64_t now_ns) {
 
   int dispatched = 0;
   while (!xListEmpty(&loop->ready_timers)) {
+#if X_SIMULATION
+    if (loop->simulation && dispatched) break;
+#endif
     struct xTimer_ *timer = xContainerOf(loop->ready_timers.next, struct xTimer_, ready_node);
     xListDel(&timer->ready_node);
 #if X_TRACING

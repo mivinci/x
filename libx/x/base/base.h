@@ -9,6 +9,10 @@
 #ifndef XBASE_BASE_H
 #define XBASE_BASE_H
 
+#ifndef X_SIMULATION
+#define X_SIMULATION 0
+#endif
+
 /* ═══════════════════════════════════════════════════════════════════════════
  *  ABI & symbol-visibility macros
  *

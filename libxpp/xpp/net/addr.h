@@ -33,6 +33,8 @@
 #include <xpp/span.h>
 #include <xpp/string.h>
 
+#include <x/base/net_io.h>
+
 namespace xpp {
 namespace net {
 
@@ -1034,7 +1036,7 @@ inline void SocketAddr::to_sockaddr(struct sockaddr_storage *out, socklen_t *out
 inline Option<SocketAddr> sockname(int fd) noexcept {
   struct sockaddr_storage ss;
   socklen_t               len = sizeof(ss);
-  if (getsockname(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0) return none;
+  if (xNetGetSockName(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0) return none;
   return SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), len);
 }
 
@@ -1042,7 +1044,7 @@ inline Option<SocketAddr> sockname(int fd) noexcept {
 inline Option<SocketAddr> peername(int fd) noexcept {
   struct sockaddr_storage ss;
   socklen_t               len = sizeof(ss);
-  if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0) return none;
+  if (xNetGetPeerName(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0) return none;
   return SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), len);
 }
 

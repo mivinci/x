@@ -29,6 +29,9 @@
 #include <xpp/vec.h>
 
 #include <x/http/client_pool.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 namespace http {
@@ -61,9 +64,18 @@ struct ProxyPool {
     const size_t n = origins.len();
     if (n == 1) return 0;
     if (balance == Balance::LeastRequests) {
-      auto  &seed   = xpp::_::select_seed();
-      size_t first  = xpp::_::select_index(seed, n);
-      size_t second = xpp::_::select_index(seed, n - 1);
+      size_t first, second;
+#if X_SIMULATION
+      if (auto sim = xSimCurrent()) {
+        first  = xSimChoose(sim, xSimDomain_Balance, 0, n);
+        second = xSimChoose(sim, xSimDomain_Balance, 1, n - 1);
+      } else
+#endif
+      {
+        auto &seed = xpp::_::select_seed();
+        first      = xpp::_::select_index(seed, n);
+        second     = xpp::_::select_index(seed, n - 1);
+      }
       if (second >= first) ++second;
       // A load sample is only a hint. The immutable array owns both candidates.
       auto a = origins[first].active.load(std::memory_order_relaxed);

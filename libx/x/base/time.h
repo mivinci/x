@@ -17,7 +17,8 @@
  * @brief Return the current monotonic time in nanoseconds (CLOCK_MONOTONIC).
  *
  * High-resolution monotonic clock.  mach_continuous_time() on Apple,
- * clock_gettime(CLOCK_MONOTONIC) elsewhere.
+ * clock_gettime(CLOCK_MONOTONIC) elsewhere. A simulation worker reads its
+ * world's virtual clock, including while measuring a callback's duration.
  *
  * @return Current monotonic time in nanoseconds.
  */

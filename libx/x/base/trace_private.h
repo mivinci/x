@@ -34,6 +34,9 @@ struct xTraceSink_ {
 /* Extra scheduler probes must not compete for space in a live subscriber's
  * delivery queue when a recorder is installed in front of that subscriber. */
 XCAPI_INLINE(bool) xTraceSinkAccepts(xTraceSink sink, xTraceKind kind) {
+#if X_SIMULATION
+  if (kind == xTraceKind_SimStep || kind == xTraceKind_SimPacket) return sink && sink->details;
+#endif
   return sink && (kind < xTraceKind_WorkerPark || kind > xTraceKind_IoPollEnd || sink->details);
 }
 

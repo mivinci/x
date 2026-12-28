@@ -7,6 +7,24 @@
  */
 
 #include <x/base/time.h>
+#if X_SIMULATION
+#include <x/sim/simulation_private.h>
+
+static __thread struct xTestClock_ *controller_clock;
+
+xTestClock xSimSwapClock(xTestClock handle) {
+  struct xTestClock_ *clock    = handle;
+  xTestClock          previous = controller_clock;
+  controller_clock             = clock && clock->simulated ? clock : NULL;
+  return previous;
+}
+
+static xTestClock virtual_clock(void) {
+  if (controller_clock) return controller_clock;
+  xSim sim = xSimCurrent();
+  return sim ? sim->clock : NULL;
+}
+#endif
 
 #ifdef _WIN32
 
@@ -68,6 +86,10 @@ static void timebase_init(void) {
 }
 
 uint64_t xMonoNs(void) {
+#if X_SIMULATION
+  xTestClock clock = virtual_clock();
+  if (clock) return xTestClockNowNs(clock);
+#endif
   xOnceCall(&tb_init, timebase_init);
 
   /* mach_continuous_time() does not pause during system sleep,
@@ -83,6 +105,10 @@ uint64_t xMonoMs(void) {
 #else /* Linux / BSD */
 
 uint64_t xMonoNs(void) {
+#if X_SIMULATION
+  xTestClock clock = virtual_clock();
+  if (clock) return xTestClockNowNs(clock);
+#endif
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
