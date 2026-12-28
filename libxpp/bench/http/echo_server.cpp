@@ -12,6 +12,7 @@
  *   GET  /ping        → 200 "pong"           (minimal response — pure QPS)
  *   GET  /echo?size=N → 200 with N bytes of 'x' (payload throughput)
  *   POST /echo        → 200 echoing the request body
+ *   GET  /compute?seed=N → 131072 wrapping multiply-adds, decimal result
  *
  * Designed to be benchmarked with wrk:
  *   wrk -t4 -c100 -d10s http://127.0.0.1:8080/ping
@@ -24,18 +25,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 
 #include <examples/shutdown.h>
 #include <xpp/bytes.h>
-#include <xpp/event.h>
 #include <xpp/http/server.h>
+#include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
+#include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/string.h>
 #include <xpp/tracing.h>
@@ -61,29 +64,41 @@ template <typename T> static bool parse_number(const char *text, T &out) {
   return true;
 }
 
-static size_t parse_size(const xpp::String &url) {
-  size_t size = 64; // default
-  auto   q    = url.find("size=");
-  if (q.is_some()) {
-    auto   b = url.as_bytes();
-    size_t v = 0;
-    for (size_t i = q.unwrap() + 5; i < b.size(); ++i) {
-      uint8_t c = b.data()[i];
-      if (c < '0' || c > '9') break;
-      v = v * 10 + static_cast<size_t>(c - '0');
-    }
-    if (v > 0) size = v;
-    if (size > 1048576) size = 1048576; // cap at 1 MB
+static uint64_t parameter(const xpp::String &url, const char *name, uint64_t fallback) {
+  auto query = url.find(name);
+  if (!query) return fallback;
+  auto   bytes = url.as_bytes();
+  size_t start = query.unwrap() + std::strlen(name);
+  if (start == bytes.size()) return fallback;
+  uint64_t value = 0;
+  for (size_t i = start; i < bytes.size(); ++i) {
+    uint8_t c = bytes.data()[i];
+    if (c < '0' || c > '9') return fallback;
+    if (value > (UINT64_MAX - (c - '0')) / 10) return fallback;
+    value = value * 10 + (c - '0');
   }
-  return size;
+  return value;
+}
+
+static xpp::http::Response compute(xpp::http::Request req) {
+  uint64_t value = parameter(req.url(), "seed=", 1);
+  for (unsigned i = 0; i < 131072; ++i)
+    value = value * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+  char text[32];
+  std::snprintf(text, sizeof(text), "%" PRIu64, value);
+  return xpp::http::Response::ok(text);
 }
 
 static xpp::http::Router make_router() {
   xpp::http::Router router;
   router.route("GET /ping", [](xpp::http::Request) { return xpp::http::Response::ok("pong"); });
+  router.route("GET /compute", compute);
   router.route("GET /echo", [](xpp::http::Request req) -> xpp::http::Response {
     xpp::Vec<uint8_t> body;
-    if (body.try_resize(parse_size(req.url()), 'x').is_err()) {
+    auto              size = parameter(req.url(), "size=", 64);
+    if (!size) size = 64;
+    if (size > 1048576) size = 1048576;
+    if (body.try_resize(size, 'x').is_err()) {
       return xpp::http::Response::builder()
         .status(xpp::http::StatusCode::ServiceUnavailable)
         .body();
@@ -102,6 +117,7 @@ static void report_ready(uint16_t port) {
   fprintf(stdout, "  GET  /ping        → 200 \"pong\"\n");
   fprintf(stdout, "  GET  /echo?size=N → 200 with N bytes\n");
   fprintf(stdout, "  POST /echo        → 200 echo body\n");
+  fprintf(stdout, "  GET  /compute     → 200 decimal result\n");
   fflush(stdout);
 }
 
@@ -121,19 +137,50 @@ static const char *async_message(xpp::AsyncError error) {
   return "unknown async error";
 }
 
-static int run_server(xpp::Promise<xpp::http::Result<void>> service) {
-  auto completed = std::move(service).into_result().await();
-  if (completed.is_err()) {
-    fprintf(stderr, "HTTP service failed: %s\n", async_message(completed.unwrap_err()));
-    return 1;
+using Factory = xpp::http::Callback<xpp::http::Router()>;
+
+static xpp::Promise<int> run_server(uint16_t port, bool local, const char *cert, const char *key,
+                                    Factory factory) {
+  auto stop = xpp::Rc<example::Shutdown>::make();
+  if (!stop->install()) {
+    std::fprintf(stderr, "Failed to register shutdown signals\n");
+    return xpp::resolve(1);
   }
-  auto &result = completed.unwrap();
-  if (result.is_ok()) return 0;
-  auto message = result.unwrap_err().message().as_bytes();
-  fputs("HTTP service failed: ", stderr);
-  if (!message.empty()) fwrite(message.data(), 1, message.size(), stderr);
-  fputc('\n', stderr);
-  return 1;
+  auto address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::unspecified(), port);
+  return xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address))
+    .then([=](xpp::io::Result<xpp::net::TcpListener> binding) mutable -> xpp::Promise<int> {
+      if (!binding) {
+        std::fprintf(stderr, "Bind failed: %s\n", binding.unwrap_err().message());
+        return xpp::resolve(1);
+      }
+      auto listener = std::move(binding).unwrap();
+      auto address  = listener.local_addr();
+      if (!address) return xpp::resolve(1);
+      auto                    port = address.unwrap().port();
+      xpp::http::ServeOptions options;
+      options.on_ready = [port] { report_ready(port); };
+      options.shutdown = stop->signal.cancelled();
+      if (cert) {
+#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+        options.tls = xpp::net::TlsConfig::server(cert, key).with_skip_verify(true);
+#else
+        (void)key;
+        std::fprintf(stderr, "HTTPS requires a TLS backend\n");
+        return xpp::resolve(1);
+#endif
+      }
+      auto service =
+        local ? xpp::http::serve(std::move(listener), factory(), std::move(options.shutdown))
+              : xpp::http::serve(std::move(listener), std::move(factory), std::move(options));
+      if (local) report_ready(port);
+      return std::move(service).then([stop](xpp::http::Result<void> result) {
+        if (result) return 0;
+        auto message = result.unwrap_err().message().as_bytes();
+        std::fprintf(stderr, "HTTP service failed: %.*s\n", static_cast<int>(message.size()),
+                     reinterpret_cast<const char *>(message.data()));
+        return 1;
+      });
+    });
 }
 
 int main(int argc, char *argv[]) {
@@ -146,65 +193,11 @@ int main(int argc, char *argv[]) {
     return usage(argv[0]);
   if (argc == 5 && (!*argv[3] || !*argv[4])) return usage(argv[0]);
 
-  xpp::EventLoop loop;
-  if (!loop) {
-    fprintf(stderr, "Failed to create event loop\n");
-    return 1;
-  }
-  xpp::WaitScope scope(loop);
-
-  auto address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::unspecified(), port);
-  auto binding =
-    xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address)).into_result().await();
-  if (binding.is_err()) {
-    fprintf(stderr, "Failed to bind 0.0.0.0:%u: %s\n", static_cast<unsigned>(port),
-            async_message(binding.unwrap_err()));
-    return 1;
-  }
-  auto &bound = binding.unwrap();
-  if (bound.is_err()) {
-    fprintf(stderr, "Failed to bind 0.0.0.0:%u: %s\n", static_cast<unsigned>(port),
-            bound.unwrap_err().message());
-    return 1;
-  }
-  auto listener = std::move(bound).unwrap();
-  auto local    = listener.local_addr();
-  if (!local) {
-    fprintf(stderr, "Failed to get listening address\n");
-    return 1;
-  }
-  port = local.unwrap().port();
-
-  example::Shutdown stop;
-  if (stop.install().is_err()) {
-    fprintf(stderr, "Failed to register shutdown signals\n");
-    return 1;
-  }
-
   const char *sample = std::getenv("XPP_BENCH_FLIGHT_SAMPLE");
   if (sample && !workers) {
     std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE requires an explicit worker count\n");
     return 1;
   }
-  if (workers == 0) {
-    auto service = xpp::http::serve(std::move(listener), make_router(), stop.signal.cancelled());
-    report_ready(port);
-    return run_server(std::move(service));
-  }
-
-  xpp::http::ServeOptions options;
-  options.on_ready = [port] { report_ready(port); };
-  options.shutdown = stop.signal.cancelled();
-  if (argc == 5) {
-#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
-    // Authenticate the server without requiring client certificates.
-    options.tls = xpp::net::TlsConfig::server(argv[3], argv[4]).with_skip_verify(true);
-#else
-    fprintf(stderr, "HTTPS requires a TLS backend\n");
-    return 1;
-#endif
-  }
-
   xpp::tracing::Subscriber subscriber;
   if (sample) {
     char        *end  = nullptr;
@@ -221,14 +214,23 @@ int main(int argc, char *argv[]) {
     }
     subscriber = std::move(built).unwrap();
   }
-  xpp::Runtime runtime(workers, subscriber);
-  auto         service =
-    xpp::http::serve(std::move(listener), runtime.executors(), make_router, std::move(options));
-  const int result = run_server(std::move(service));
+  Factory     factory = make_router;
+  const char *cert    = argc == 5 ? argv[3] : nullptr;
+  const char *key     = argc == 5 ? argv[4] : nullptr;
+  auto        start   = [&] {
+    return run_server(port, workers == 0, cert, key, std::move(factory)).into_result();
+  };
+  // Bind and accept on a runtime worker so the listener counts towards the CPU budget.
+  auto result =
+    workers ? xpp::Runtime(workers, subscriber).block_on(start) : xpp::Runtime().block_on(start);
   if (subscriber) {
     const auto stats = subscriber.stats();
     std::fprintf(stderr, "flight records=%" PRIu64 " dropped=%" PRIu64 "\n", stats.accepted,
                  stats.dropped);
   }
-  return result;
+  if (!result) {
+    std::fprintf(stderr, "HTTP service failed: %s\n", async_message(result.unwrap_err()));
+    return 1;
+  }
+  return result.unwrap();
 }
