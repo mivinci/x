@@ -335,7 +335,7 @@ XCAPI_LOCAL(void) xHttpConnFinishDispatch(struct xHttpConn_ *conn, int rc);
 #ifdef X_HAS_HTTP3
 XCAPI_LOCAL(xErrno)
 xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_t port,
-                   const xTlsConf *config);
+                   xQuicDispatcher dispatcher, size_t worker, const xTlsConf *config);
 #endif
 XCAPI(void) xHttpConnClose(struct xHttpConn_ *conn);
 XCAPI(void) xHttpConnResetParser(struct xHttpConn_ *conn);

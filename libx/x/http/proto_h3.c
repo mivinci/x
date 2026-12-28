@@ -714,7 +714,7 @@ static void endpoint_event(void *arg, unsigned events) {
 }
 
 xErrno xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_t port,
-                          const xTlsConf *config) {
+                          xQuicDispatcher dispatcher, size_t worker, const xTlsConf *config) {
   static const char *alpn[] = {"h3", NULL};
   xTlsConf           tls    = *config;
   tls.alpn                  = alpn;
@@ -728,7 +728,14 @@ xErrno xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_
   options.receive_window        = (H3_REQUESTS + H3_UNI_STREAMS) * H3_STREAM_WINDOW;
   options.stream_send_buffer    = XHTTP_WRITE_HIGH_WATER;
   options.send_buffer           = H3_SEND_WINDOW;
-  xErrno rc = xQuicEndpointBind(host, port, xQuicRole_Server, &tls, &options, &server->h3_endpoint);
-  if (rc == xErrno_Ok) xQuicEndpointSetNotify(server->h3_endpoint, endpoint_event, server);
+  xErrno rc =
+    dispatcher
+      ? xQuicEndpointJoin(dispatcher, worker, &tls, &options, &server->h3_endpoint)
+      : xQuicEndpointBind(host, port, xQuicRole_Server, &tls, &options, &server->h3_endpoint);
+  if (rc == xErrno_Ok) {
+    snprintf(server->alt_svc, sizeof(server->alt_svc), "h3=\":%u\"",
+             (unsigned)xQuicEndpointPort(server->h3_endpoint));
+    xQuicEndpointSetNotify(server->h3_endpoint, endpoint_event, server);
+  }
   return rc;
 }

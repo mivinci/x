@@ -51,6 +51,7 @@
 #include <xpp/http/router.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/accept_queue.h>
+#include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
@@ -68,6 +69,10 @@
 #include <x/base/error.h>
 #include <x/base/trace.h>
 #include <x/http/server.h>
+#ifdef X_HAS_HTTP3
+#include <x/base/memory.h>
+#include <x/quic/quic.h>
+#endif
 
 #if X_TRACING
 #include <xpp/tracing/context.h>
@@ -81,7 +86,7 @@ class Server;
 
 /// Settings shared by the workers serving one bound listener.
 struct ServeOptions {
-  /// Maximum accepted sockets awaiting registration per worker.
+  /// Per-worker queue depth for accepted TCP sockets and, independently, QUIC datagrams.
   size_t queue_capacity = 64;
   /// Zero selects the server default. The value must fit in an int.
   uint64_t               idle_timeout_ms = 60000;
@@ -90,6 +95,8 @@ struct ServeOptions {
   Callback<void()> on_ready;
   /// Resolve to stop accepting and drain all active connections.
   Promise<void> shutdown;
+  /// Serve HTTP/3 on the same UDP port. Requires TLS and an HTTP/3 build.
+  bool http3 = false;
 };
 
 namespace _ {
@@ -629,6 +636,24 @@ struct WorkerConfig {
       : tls(std::move(options.tls)), idle_timeout_ms(options.idle_timeout_ms), starting(count),
         ready(std::move(ready)) {}
 
+#ifdef X_HAS_HTTP3
+  // Startup can be cancelled while a worker is still inside its factory.
+  // Only the listener owns the socket. This reference protects late joins.
+  xQuicDispatcher dispatcher = nullptr;
+  ~WorkerConfig() {
+    if (dispatcher) xRelease(dispatcher);
+  }
+#endif
+
+  xErrno configure(xHttpServer server, size_t index) const {
+#ifdef X_HAS_HTTP3
+    if (dispatcher) return xHttpServerJoinHttp3(server, dispatcher, index, tls.unwrap().raw());
+#else
+    (void)index;
+#endif
+    return tls ? xHttpServerSetTls(server, tls.unwrap().raw()) : xErrno_Ok;
+  }
+
   const Option<net::TlsConfig> tls;
   const uint64_t               idle_timeout_ms;
   std::atomic<size_t>          starting;
@@ -644,8 +669,8 @@ inline Error serve_error(const char *reason, Error::Kind kind = Error::Kind::Io)
 
 // Construct, poll and destroy the router and its connections on one loop.
 struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
-  ServeWorker(Arc<WorkerConfig> config, FdReceiver incoming, Router router)
-      : config(std::move(config)), incoming(std::move(incoming)) {
+  ServeWorker(Arc<WorkerConfig> config, size_t index, FdReceiver incoming, Router router)
+      : config(std::move(config)), index(index), incoming(std::move(incoming)) {
     server.m_router                  = std::move(router);
     server.m_idle_timeout_ms         = this->config->idle_timeout_ms;
     server.lifetime->cancel_handlers = true;
@@ -672,8 +697,7 @@ struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
       auto rc = server.open();
       if (rc == xErrno_Cancelled) return cx.cancel();
       if (rc != xErrno_Ok) return Result<void>(err, serve_error("cannot create HTTP worker"));
-      if (config->tls &&
-          xHttpServerSetTls(server.m_server, config->tls.unwrap().raw()) != xErrno_Ok)
+      if (config->configure(server.m_server, index) != xErrno_Ok)
         return Result<void>(err, serve_error("cannot configure HTTPS worker", Error::Kind::Tls));
       if (config->starting.fetch_sub(1) == 1) config->ready.resolve();
     }
@@ -706,6 +730,7 @@ struct ServeWorker final : xpp::_::PromiseNode<Result<void>> {
   }
 
   Arc<WorkerConfig>                                  config;
+  size_t                                             index;
   FdReceiver                                         incoming;
   xpp::_::OwnPromiseNode<Option<net::_::AcceptedFd>> receive;
   ServerImpl                                         server;
@@ -728,6 +753,9 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
 
   ~ServeWorkers() override {
     stop();
+#ifdef X_HAS_HTTP3
+    xQuicDispatcherDestroy(dispatcher);
+#endif
   }
 
   void stop() {
@@ -736,6 +764,12 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
     bool rebind = loop != xEventLoopCurrent();
     if (rebind) xEventLoopEnter(loop);
     xTcpListenerDestroy(raw);
+#ifdef X_HAS_HTTP3
+    // A pending ready promise means workers are still joining a paused
+    // dispatcher. Once started, keep routing existing sessions until the
+    // last worker has finished its HTTP/3 GOAWAY and body drain.
+    if (dispatcher && !ready) xQuicDispatcherDrain(dispatcher);
+#endif
     if (rebind) xEventLoopLeave();
     raw = nullptr;
     connections.close();
@@ -757,6 +791,22 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
       cancelled = true;
       return;
     }
+    if (options.http3 && (!options.tls || !xHttpServerSupportsHttp3())) {
+      failure = serve_error("HTTP/3 requires TLS and HTTP/3 support", Error::Kind::Protocol);
+      return;
+    }
+#ifdef X_HAS_HTTP3
+    if (options.http3) {
+      const auto     address = listener.local_addr();
+      net::_::IpText text;
+      if (!address || xQuicDispatcherBind(net::_::format_ip(text, address.unwrap().ip()),
+                                          address.unwrap().port(), workers.len(),
+                                          options.queue_capacity, &dispatcher) != xErrno_Ok) {
+        failure = serve_error("cannot bind HTTP/3 to the listener port");
+        return;
+      }
+    }
+#endif
     raw = std::move(listener).into_raw();
     if (!raw) {
       failure = serve_error("serve requires an idle TCP listener on its owning loop");
@@ -769,11 +819,17 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
     auto started = xpp::async<void>();
     auto config  = Arc<WorkerConfig>::make(workers.len(), options, std::move(started.second));
     ready        = xpp::_::_extract_node(std::move(started.first));
-    for (const auto &worker : workers) {
+#ifdef X_HAS_HTTP3
+    if (dispatcher) {
+      xRetain(dispatcher);
+      config->dispatcher = dispatcher;
+    }
+#endif
+    for (size_t index = 0; index < workers.len(); ++index) {
       jobs.spawn_on(
-        worker,
-        [config](RouterFactory make, FdReceiver rx) {
-          return io::_::operation<Result<void>, ServeWorker>(config, std::move(rx), make());
+        workers[index],
+        [config, index](RouterFactory make, FdReceiver rx) {
+          return io::_::operation<Result<void>, ServeWorker>(config, index, std::move(rx), make());
         },
         factory, connections.subscribe(options.queue_capacity));
     }
@@ -789,7 +845,15 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
     }
     if (cx.failed()) return;
     if (raw && !workers.empty()) launch();
-    if (raw && ready && ready->poll(cx)) ready.reset();
+    if (raw && ready && ready->poll(cx)) {
+      ready.reset();
+#ifdef X_HAS_HTTP3
+      if (dispatcher && xQuicDispatcherStart(dispatcher) != xErrno_Ok) {
+        failure = serve_error("cannot start HTTP/3 dispatch");
+        return;
+      }
+#endif
+    }
     if (!raw || ready) return;
     if (connections.arm(raw, cx) != xErrno_Ok)
       failure = serve_error("cannot update HTTP listener");
@@ -848,6 +912,9 @@ struct ServeWorkers final : xpp::_::PromiseNode<Result<void>>, xpp::_::LoopTask 
   ServeOptions                                 options;
   xEventLoop                                   loop = nullptr;
   xTcpListener                                 raw  = nullptr;
+#ifdef X_HAS_HTTP3
+  xQuicDispatcher dispatcher = nullptr;
+#endif
   task::JoinSet<Result<void>>                  jobs;
   xpp::_::OwnPromiseNode<void>                 shutdown, ready;
   xpp::_::OwnPromiseNode<Option<Result<void>>> joined;

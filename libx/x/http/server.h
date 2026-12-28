@@ -22,6 +22,9 @@
 #include <x/http/client.h> /* xHttpCtx, xHttpInitFunc, xHttpDataFunc, xHttpDoneFunc */
 #include <x/net/tcp.h>
 #include <x/net/tls.h>
+#ifdef X_HAS_HTTP3
+#include <x/quic/quic.h>
+#endif
 
 /* ── Types ─────────────────────────────────────────────────────────────── */
 
@@ -355,5 +358,13 @@ XCAPI(int) xHttpServerSupportsHttp3(void);
  */
 XCAPI(xErrno) xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t port,
                                      const xTlsConf *config);
+
+#ifdef X_HAS_HTTP3
+/** Configure a worker for HTTPS handoff and join a shared HTTP/3 port.
+ * Call on the server loop before starting the dispatcher or accepting TCP
+ * descriptors. The server owns its worker endpoint. The caller owns the dispatcher. */
+XCAPI(xErrno) xHttpServerJoinHttp3(xHttpServer server, xQuicDispatcher dispatcher, size_t worker,
+                                   const xTlsConf *config);
+#endif
 
 #endif /* XHTTP_SERVER_H */
