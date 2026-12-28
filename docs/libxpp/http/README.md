@@ -91,6 +91,7 @@ The server answers 500 when a handler returns `Err`. By default, xpp disables ex
 
 - [Client construction, requests and timeouts](client.md)
 - [Server routes, middleware and asynchronous handlers](server.md)
+- [Reverse proxy, load balancing and streaming admission](proxy.md)
 - [Reading and producing bodies](body.md)
 - [libx HTTP (C API)](../../libx/http/)
 - [Promises and coroutines](../promise/)

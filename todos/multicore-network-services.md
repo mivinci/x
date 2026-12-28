@@ -1,5 +1,26 @@
 # 多核网络服务
 
+2026-12-28 完成多核 HTTP 与反向代理的本地验收。两套系统上的三运行时对照、
+HTTP/3 多会话和单连接处理器策略见[压测结果与复测命令](../libxpp/bench/http/README.md#多核对照结果)。
+
+- [ReverseProxy](../docs/libxpp/http/proxy.md) 共享 Client 和上游负载，支持轮询、
+  加权轮询和随机二选一。流式并发许可随 Body 保留到 EOF、错误或丢弃。
+- [H2 路由](../docs/libxpp/http/server.md#parallel-http2-handlers)显式选择 Local、
+  Parallel 或 Adaptive。并行处理器在请求作用域内运行，响应通道可以先交给写端，
+  再等待子任务排空。容量为 1 的通道和客户端取消都有[回归用例](../libxpp/xpp/http/dispatch_test.cpp)。
+- [QUIC 分发器](../docs/libx/quic.md#one-port-on-several-workers)按目标连接 ID
+  预留和回收路由。收发都由一个 UDP 入口批量处理，TLS、流控和协议回调固定在
+  连接所属 worker。[H3 测试](../libxpp/xpp/http/http3_workers_test.cpp)覆盖
+  多会话、多流、端口冲突、证书失败、排空和重绑。
+- 真实代理用 128 条在途慢响应和 256 个排队请求占满额度，第 385 个请求收到
+  503。中断占用者后 256 个排队请求全部成功。SIGTERM 期间的 5 个在途响应均完整
+  收到 65,536 字节，随后可立即重绑。C++11 和 C++20 各用 1、4 个 worker
+  通过 H1、H2、H3 向 TLS 上游转发 262,153 字节，12 组逐字节校验均通过。
+- 在 macOS 单独录制 68 份全量 Flight Recorder 快照，共 37,888 个响应，覆盖
+  17 个场景和 1、2、4、8 个 worker。所有响应的开始和结束均在同一线程。
+  四 worker 的 H2 单连接计算组记录了 640 个响应和 395 次任务跨线程交接。
+  计数方式见[录制与分析](../libxpp/bench/http/README.md#flight-recorder-开销)。
+
 2026-12-24 [Runtime 入口](../docs/libxpp/http/server.md#running-on-a-runtime)已支持
 `http::serve(listener, factory, options)`。工厂默认在当前 Runtime 的每个 worker 上
 各执行一次。显式传入执行器集合可选取部分 worker。传入现成的 Router 时，服务固定在
@@ -8,7 +29,7 @@
 
 2026-12-23 已实现 [HTTP 单端口分发](../docs/libxpp/http/server.md#one-port-on-several-workers)。
 一个 TCP 监听器在注册 socket 和握手之前选定目标循环，worker 各自管理路由、连接和
-TLS 上下文。后续重点是复用这套能力实现通用 TCP 代理，以及按 QUIC 连接 ID 分发 UDP 数据报。
+TLS 上下文。HTTP 代理直接复用这套交接机制，UDP 使用独立的连接 ID 路由。
 
 2026-12-23 已用[回环服务](../libxpp/xpp/net/runtime_service_test.cpp)验证第一步。
 监听器固定在一个 Executor，通过容量为 1 的通道交出 TCP 连接。暂停接收端时，第二次

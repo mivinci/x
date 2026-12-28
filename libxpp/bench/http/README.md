@@ -1,9 +1,9 @@
-# xpp echo server 压测基准
+# HTTP 服务与反向代理压测
 
-`echo_server.cpp` 提供三个路由，分别返回 `pong`、指定大小的正文和原样回显的 POST 请求体。
-`echo_server.go` 用于复现早期 HTTP/1.1 的 wrk 对照实验。
-
-基准程序调用 `TcpListener::bind`，把监听器和 `Router` 交给 `http::serve`。传入端口 `0` 可以让系统选端口。SIGINT 或 SIGTERM 会停止接收新连接并等待在途响应写完。
+`echo_server.cpp`、`echo_server.go` 和 `hyper/src/main.rs` 分别使用 XPP、Go net/http
+和 Tokio + Hyper。三个程序接受相同的端口、worker 数和可选的 TLS 证书、密钥参数。
+`GET /ping` 返回 `pong`，`GET /echo?size=N` 生成 N 个 `x`，`POST /echo` 回显原始字节。
+`GET /compute?seed=42` 执行 131,072 轮相同的 64 位乘加，返回 `802374099654017066`。
 
 ## 单端口多线程
 
@@ -18,9 +18,193 @@ cmake --build build-bench --target xpp_http_echo_server
 ./build-bench/libxpp/bench/xpp_http_echo_server 8443 4 cert.pem key.pem
 ```
 
-指定 worker 数时，主线程负责监听。每个 worker 在自己的事件循环上初始化路由和可选的 TLS 上下文。一个端口接收所有连接，握手、收发和协议处理都在选定的 worker 上完成。证书和私钥用 PEM 格式，HTTPS 采用单向认证。服务在所有 worker 就绪后打印地址，初始化失败会释放监听端口。
+指定 worker 数时，用其中一个 worker 监听，监听循环计入总预算。每个 worker 在自己的事件循环上初始化路由和可选的 TLS 上下文。一个端口接收所有连接，握手、收发和协议处理都在选定的 worker 上完成。证书和私钥用 PEM 格式，HTTPS 采用单向认证。服务在所有 worker 就绪后打印地址，初始化失败会释放监听端口。
 
-对比 1、2、4、8 个 worker 时，固定客户端线程数、总连接数与请求大小。测握手时每个请求新建连接并关闭会话恢复，记录实际完成的握手数。测长连接时先预热，分别观察吞吐和 P99。HTTP/2 的多个流共享同一条连接，要让多个 worker 同时处理协议工作，需要建立多条 TCP 连接。
+对比 1、2、4、8 个 worker 时，固定客户端线程数、总连接数与请求大小。测握手时每个请求新建连接并关闭会话恢复，记录实际完成的握手数。测长连接时先预热，分别观察吞吐和 P99。HTTP/2 的多个流共享同一条连接，协议处理固定在所属 worker。计算路由用
+[`http::dispatch`](../../../docs/libxpp/http/server.md#parallel-http2-handlers) 分发处理器。
+设置 `XPP_BENCH_DISPATCH=local`、`parallel` 或 `adaptive` 可以复测同一个二进制的三种模式。
+`XPP_BENCH_UPSTREAM=http://127.0.0.1:8000` 让三个程序都将请求代理到指定上游。
+
+## 三套运行时的统一对照
+
+从仓库根目录运行。准备带有 `IP:127.0.0.1` 的 PEM 证书。下列命令使用同一套客户端和上游。
+Go 需要支持 `http.Protocols`，Rust 依赖由 Cargo.lock 固定。HTTP/3 需要
+[QUIC 依赖](../../../docs/libx/quic.md#build)，仅对照 H1/H2 时可以关闭这两个开关。
+
+```sh
+cmake -S . -B build-net -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 \
+  -DX_BUILD_STATIC=ON -DX_BUILD_TESTS=OFF -DX_BUILD_BENCHMARKS=ON \
+  -DX_TLS_BACKEND=openssl -DX_TRACING=OFF -DX_QUIC=ON -DX_HTTP3=ON
+cmake --build build-net --target xpp_http_echo_server -j 4
+go build -o build-net/server-go libxpp/bench/http/echo_server.go
+go build -o build-net/load libxpp/bench/http/load/main.go
+cargo build --release --locked --manifest-path libxpp/bench/http/hyper/Cargo.toml --target-dir build-net/rust
+python3 -B libxpp/bench/http/compare.py \
+  --xpp build-net/libxpp/bench/xpp_http_echo_server --go build-net/server-go \
+  --hyper build-net/rust/release/xpp-hyper-echo-server --load build-net/load \
+  --cert cert.pem --key key.pem --workers 1 2 4 8 --repeat 5 > build-net/http.jsonl
+```
+
+| 场景 | 每轮计时请求 | 连接 × 并发流 | 内容 |
+| --- | ---: | ---: | --- |
+| `h1` | 32,768 | 16 × 1 | 明文长连接，1 KiB |
+| `connect` | 2,048 | 16 × 1 | 每次重新建立 TCP 连接，pong |
+| `tls` | 512 | 16 × 1 | 每次完整 TLS 握手，pong |
+| `https` | 16,384 | 16 × 1 | H1 长连接，1 KiB |
+| `h2-hot` | 16,384 | 1 × 32 | 单连接多流，1 KiB |
+| `h2-compute` | 4,096 | 1 × 32 | 单连接多流，每请求做计算 |
+| `h2-many` | 16,384 | 8 × 4 | 多连接多流，1 KiB |
+| `mixed` | 16,384 | 1 × 32 | 每 16 项中一项计算、15 项 pong |
+| `proxy-1k` | 16,384 | 16 × 1 | 下游 H1，1 KiB |
+| `proxy-64k` | 2,048 | 16 × 1 | 下游 H1，64 KiB |
+| `proxy-1m` | 128 | 16 × 1 | 下游 H1，1 MiB |
+| `proxy-post` | 2,048 | 16 × 1 | 下游 H1，回显 64 KiB 二进制上传 |
+| `proxy-h2` | 8,192 | 1 × 32 | 下游 H2，1 KiB |
+
+每组轮换启动顺序，同一时间只跑一个被测服务。worker 数分别控制 Runtime、GOMAXPROCS
+和 Tokio 工作线程。负载进程固定 `GOMAXPROCS=4`，每个连接有独立的 Transport。
+代理共用独立的 4 worker Go 上游，走明文 H1。Go 代理在 H1 上传时开启
+`EnableFullDuplex`，让上游传输独占请求体的读取。三套代理均允许边收边发。
+
+每个并发槽预热 4 次，随后以闭环方式领取请求。客户端核对每次响应的协议、状态、
+完整正文和 EOF，并用 `httptrace` 核对实际新建连接数。任一不符就退出。连接复用率包含
+预热。macOS 的大量短连接可耗尽临时端口，默认在短连接进程之间留 2 秒，间隔位于
+计时区间之外，可用 `--short-pause` 调整。选取单独场景用 `--cases h2-compute mixed`。
+
+JSON Lines 中 `RPS` 是成功请求数除以计时秒数。延迟单位 µs，从发起到读完整个
+响应，按向上取整的百分位排名取 P50、P95、P99 和 P99.9。`ShortP99` 仅用于混合
+场景的短请求。低样本量时 P99.9 可能就是最大值。`CPU` 取被测进程的用户态与内核态
+总秒数，包括初始化、预热和退出。`CPU_us` 以总请求数（含预热）为分母。
+`RSS` 以 MiB 表示峰值内存，macOS 取 wait4，Linux 在负载结束后读服务进程的
+`/proc/PID/status` 中的 VmHWM，以免计入启动器在 exec 前的内存。
+
+### HTTP/3 多会话
+
+`http3.py` 令 XPP 服务在 HTTPS 端口启用 `XPP_BENCH_HTTP3=1`。使用支持 HTTP/3
+和 `--parallel-max-host` 的 curl，每个进程限制为一条连接。1 会话 32 流（`h3-hot`）、
+4 会话各 8 流（`h3-four`）与 8 会话各 4 流（`h3-many`）都请求 1 KiB。
+`h3-compute` 用 8 会话各 4 流执行与 H2 相同的计算。脚本逐项检查 HTTP/3、200、长度、
+连接数和汇总字节。每轮吞吐包含 curl 启动和握手，延迟来自 curl 的 `time_total`。
+这组使用独立客户端，只比较 XPP 的 worker 配置。
+
+```sh
+python3 -B libxpp/bench/http/http3.py --curl /usr/bin/curl \
+  --xpp build-net/libxpp/bench/xpp_http_echo_server --cert cert.pem --key key.pem \
+  --requests 16384 --repeat 5 > build-net/http3.jsonl
+```
+
+### Linux 分配计数
+
+使用单独的二进制复测分配。XPP 和 Hyper 通过链接器统计程序及静态库成功调用的
+malloc、calloc、realloc、aligned_alloc 和 posix_memalign。realloc 计新申请的大小。
+动态 TLS 等共享库内部的分配在这个范围之外。Go 在关停时读取 runtime.MemStats
+中的 Mallocs 和 TotalAlloc。两类计数都包含启动与预热，按所有请求均摊。
+不同内存管理器的记账范围有差异，分配数用于定位开销。
+
+```sh
+cc -O2 -std=c99 -c libxpp/bench/http/allocations.c -o build-net/allocations.o
+wrap=-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=aligned_alloc,--wrap=posix_memalign
+cmake -S . -B build-alloc -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 \
+  -DX_BUILD_STATIC=ON -DX_BUILD_TESTS=OFF -DX_BUILD_BENCHMARKS=ON \
+  -DX_TLS_BACKEND=openssl -DX_TRACING=OFF -DX_QUIC=ON -DX_HTTP3=ON \
+  -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ $PWD/build-net/allocations.o $wrap"
+cmake --build build-alloc --target xpp_http_echo_server -j 4
+cargo rustc --release --locked --manifest-path libxpp/bench/http/hyper/Cargo.toml \
+  --target-dir build-alloc/rust --bin xpp-hyper-echo-server -- \
+  -C link-arg="$PWD/build-net/allocations.o" -C link-arg="$wrap"
+python3 -B libxpp/bench/http/compare.py --allocations --repeat 3 \
+  --xpp build-alloc/libxpp/bench/xpp_http_echo_server --go build-net/server-go \
+  --hyper build-alloc/rust/release/xpp-hyper-echo-server --load build-net/load \
+  --cert cert.pem --key key.pem > build-alloc/allocations.jsonl
+```
+
+## 多核对照结果
+
+2026-12-28 在 10 核 Apple M4、16 GiB 内存上测试。macOS 27.0.1 使用 Apple Clang 21，
+Debian ARM64 虚拟机使用 GCC 16.2、Linux 6.1、8 个 vCPU 和约 4.9 GiB 内存。
+XPP 使用 C++20、`-O3 -DNDEBUG -fno-exceptions`、静态 libx、OpenSSL、QUIC 和
+HTTP/3，关闭追踪。Go 1.27.3，Rust 1.96.0，Tokio 1.54.1，Hyper 1.12.0。
+客户端、被测服务、可选的上游都在同一系统里跑回环。每个 worker 数代表运行时的
+并行预算，操作系统调度各线程。两套系统都按上面的参数完成 860 组，各计时
+9,336,320 个请求、另预热 69,120 个。所有正文和连接数校验通过。
+
+表中每格为 **吞吐（请求/秒） / P99（µs）**，分别取 5 轮中位数并四舍五入。
+不同平台分别比较。
+
+### macOS · 4 worker
+
+| 场景 | XPP | Go net/http | Tokio + Hyper |
+| --- | ---: | ---: | ---: |
+| `h1` | 177,072 / 279 | 178,155 / 315 | 188,311 / 284 |
+| `connect` | 33,801 / 994 | 34,099 / 988 | 33,264 / 1,095 |
+| `tls` | 10,625 / 2,806 | 10,126 / 2,924 | 12,893 / 2,273 |
+| `https` | 160,621 / 305 | 171,083 / 341 | 179,136 / 302 |
+| `h2-hot` | 146,869 / 463 | 101,223 / 590 | 124,651 / 520 |
+| `h2-compute` | 24,093 / 1,682 | 25,570 / 2,812 | 27,975 / 2,205 |
+| `h2-many` | 184,461 / 486 | 170,791 / 555 | 191,531 / 488 |
+| `mixed` | 121,441 / 576 | 97,274 / 658 | 118,334 / 575 |
+| `proxy-1k` | 81,096 / 424 | 58,022 / 634 | 91,641 / 390 |
+| `proxy-64k` | 36,858 / 936 | 33,718 / 1,060 | 42,062 / 918 |
+| `proxy-1m` | 4,870 / 6,415 | 4,602 / 6,100 | 7,097 / 5,109 |
+| `proxy-post` | 19,601 / 1,677 | 22,206 / 1,748 | 28,185 / 1,542 |
+| `proxy-h2` | 75,853 / 699 | 44,290 / 1,229 | 67,041 / 868 |
+
+### Linux ARM64 虚拟机 · 4 worker
+
+| 场景 | XPP | Go net/http | Tokio + Hyper |
+| --- | ---: | ---: | ---: |
+| `h1` | 224,138 / 377 | 211,832 / 403 | 265,842 / 367 |
+| `connect` | 88,561 / 576 | 88,879 / 596 | 97,428 / 564 |
+| `tls` | 10,322 / 3,343 | 10,378 / 3,484 | 15,653 / 2,185 |
+| `https` | 209,830 / 401 | 199,550 / 430 | 248,777 / 375 |
+| `h2-hot` | 135,889 / 628 | 102,874 / 750 | 104,745 / 754 |
+| `h2-compute` | 23,716 / 1,879 | 25,335 / 2,896 | 27,348 / 2,278 |
+| `h2-many` | 232,422 / 563 | 178,660 / 671 | 220,081 / 558 |
+| `mixed` | 116,955 / 676 | 95,652 / 790 | 117,466 / 724 |
+| `proxy-1k` | 97,686 / 453 | 63,344 / 717 | 109,534 / 436 |
+| `proxy-64k` | 46,851 / 878 | 40,048 / 1,102 | 54,348 / 748 |
+| `proxy-1m` | 5,428 / 6,904 | 6,148 / 5,821 | 6,666 / 5,659 |
+| `proxy-post` | 23,614 / 1,983 | 23,330 / 1,707 | 29,405 / 1,444 |
+| `proxy-h2` | 76,213 / 769 | 41,855 / 1,443 | 79,577 / 850 |
+
+### XPP 的 HTTP/3
+
+| 平台与场景 | 1 worker | 2 workers | 4 workers | 8 workers |
+| --- | ---: | ---: | ---: | ---: |
+| macOS `h3-hot` | 49,339 / 410 | 49,619 / 409 | 49,432 / 412 | 49,818 / 401 |
+| macOS `h3-four` | 71,757 / 479 | 79,522 / 443 | 77,511 / 448 | 77,813 / 450 |
+| macOS `h3-many` | 58,432 / 595 | 65,843 / 561 | 63,254 / 712 | 53,155 / 1,089 |
+| macOS `h3-compute` | 6,473 / 5,255 | 11,888 / 3,070 | 20,040 / 1,903 | 25,876 / 2,309 |
+| Linux VM `h3-hot` | 59,190 / 408 | 59,155 / 392 | 58,612 / 399 | 59,616 / 388 |
+| Linux VM `h3-four` | 127,682 / 352 | 113,271 / 385 | 110,651 / 379 | 107,337 / 427 |
+| Linux VM `h3-many` | 46,162 / 1,653 | 31,933 / 1,730 | 27,158 / 1,749 | 31,055 / 1,713 |
+| Linux VM `h3-compute` | 6,891 / 4,985 | 13,020 / 2,832 | 21,974 / 1,773 | 29,096 / 1,977 |
+
+四个 worker 下，Linux 虚拟机的 `h3-four` 和 `h3-many` 都保持 32 个并发流，
+客户端进程数从 4 个增到 8 个后，吞吐从每秒 110,651 次降到 27,158 次。
+额外五轮复测中，8 客户端共享全部 vCPU 时每秒 17,089–43,007 次，给客户端
+和服务分别绑定 4 个 vCPU 后为 18,582–26,981 次。改变 CPU 亲和性、批量
+发送和各 worker 直接发送均未在所有配置下提速。该组同时受客户端布局、虚拟机
+调度和跨循环交接成本影响。计算场景的 8 会话能让多个 worker 同时执行处理器。
+
+### 单连接并行和流式写入
+
+在 macOS 上另外轮换 `XPP_BENCH_DISPATCH` 的三种模式，每组 5 轮。四个 worker
+处理同一条 H2 连接时，计算路由的 Local、Parallel、Adaptive 分别为每秒 7,814、
+24,182、24,157 次，P99 为 4,358、1,697、1,678 µs。混合请求的短请求 P99
+分别为 604、525、532 µs。Adaptive 的计算场景平均进程 CPU 从 Local 的
+129.92 µs/请求升至 148.65 µs/请求。
+
+开发期间对流式代理做过一次四 worker 交替对照，每组 5 轮，计时请求数为上表的
+两倍。原先的 4 KiB 中转写入、直接写入持有的块和再启用 TCP_NODELAY 三版，
+64 KiB 响应分别为每秒 11,860、11,629、34,121 次，POST 分别为 9,718、9,803、
+19,528 次。该对照使用当时版本，正式数据还包含完整单块正文的快速路径。
+
+Linux 另用链接计数构建跑完 468 组、4,815,360 个计时请求。4 worker 的 XPP
+代理转发 1 KiB、64 KiB 和 1 MiB 响应时，平均每请求分别产生 36.1、47.3 和
+170.4 次分配。分块复制与协议队列仍占用内存。单独试验过合并字节存储与引用计数，
+在 macOS 的 1 MiB 负载下 CPU 时间接近，RSS 从 14.33 MiB 升到 15.08 MiB，
+正式版沿用现有的 `Bytes` 存储。
 
 ## Flight Recorder 开销
 
@@ -37,7 +221,15 @@ XPP_BENCH_FLIGHT_SAMPLE=0.01 build-flight/libxpp/bench/xpp_http_echo_server 8080
 XPP_BENCH_FLIGHT_SAMPLE=1 build-flight/libxpp/bench/xpp_http_echo_server 8080 4
 ```
 
-在另一终端先预热，再测 131,072 次请求。每组使用独立的日志路径，逐项检查状态码，
+需要检查跨 worker 调度时，在启动命令前设置 `XPP_BENCH_FLIGHT_PATH=recent.json`。
+这会默认全量采样，正常退出时导出 Perfetto 快照。用小批次防止覆盖，例如
+`build-net/load -url https://127.0.0.1:8443 -ca cert.pem -case compute -h2 -c 1 -m 32 -n 512`。
+关停后运行 `python3 -B libxpp/bench/http/handoffs.py recent.json`。脚本要求全量、
+无丢失、无覆盖的记录，按请求开始和结束核对连接所属线程，在首个响应开始至最后
+一个响应结束之间计数。任务最近一次入队和下一次轮询位于不同线程时计一次交接。
+该指标只统计任务调度。报文转交另见 [QUIC 工作队列](../../../docs/libx/quic.md#one-port-on-several-workers)。
+
+测量录制开销时，在另一终端先预热，再测 131,072 次请求。每组使用独立的日志路径，逐项检查状态码，
 按每轮日志第三列的微秒数计算延迟分位数。服务端与客户端同机时，两端共享 CPU。
 
 ```sh

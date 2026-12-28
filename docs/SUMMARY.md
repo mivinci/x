@@ -85,6 +85,7 @@
   - [HTTP](libxpp/http/README.md)
     - [Client](libxpp/http/client.md)
     - [Server](libxpp/http/server.md)
+    - [Reverse proxy](libxpp/http/proxy.md)
     - [Body](libxpp/http/body.md)
     - [WebSockets](libxpp/http/websocket.md)
     - [Server-sent events](libxpp/http/sse.md)

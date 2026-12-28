@@ -80,6 +80,17 @@ the stream and its last request releases the consumer's hold on the transfer.
 
 `remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to drain a receiver or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and folds the remaining streams into byte counts.
 
+## Resource lifetime
+
+`body.hold(std::move(resource))` ties a movable resource to the reader.
+For example, a [streaming service](../service.md#http) attaches its concurrency
+permit before handing a response back to the router. The resource follows
+the body through moves, stream conversion and collection. The consumer
+releases it on EOF, a terminal read error or drop. An already empty body
+releases it immediately. Repeated calls attach independent resources.
+Their destructors run on the consuming thread, which can differ from the
+producer's thread.
+
 ## Streaming request bodies
 
 A [server handler](server.md#request-body) can consume `req.into_body()` as chunks arrive. When the 256-slot queue fills, the server waits for room before accepting more data on that request. Dropping the reader lets the server discard the remaining upload and reuse the connection. An interrupted upload reports an error after the reader drains the queued bytes.
