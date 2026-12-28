@@ -240,6 +240,8 @@ The default response is 404 for a missing route. `fallback(handler)` supplies a 
 
 ### Middleware
 
+Use [`http::service_layer(policy)`](../service.md#http) to share request limits, deadlines and circuit state across routes. Each HTTP/2 or HTTP/3 request passes through the policy independently.
+
 A layer receives a `Router::HandlerFn` and returns another handler of the same type. The first registered layer is outermost. Matching happens before middleware, so `req.param("id")` is available there. A layer can return an early response or forward the request to `next`.
 
 In `xpp::http`, `Router::HandlerFn` is `Callback<Promise<Result<Response>>(Request)>` and `Router::LayerFn` is `Callback<HandlerFn(HandlerFn)>`. Both accept copyable lambdas and function pointers directly.

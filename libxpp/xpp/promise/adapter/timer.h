@@ -19,31 +19,31 @@
 #include <new>
 #include <utility>
 
+#include <xpp/allocator.h>
 #include <xpp/own.h>
 #include <xpp/promise/adapter/core.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/promise/error.h>
-#include <xpp/timer.h>
 
 #include <x/base/event.h>
 
 namespace xpp {
 
+namespace _ {
+struct TimerDeadline {
+  uint64_t ns;
+};
+} // namespace _
+
 /* ── TimerAdapter ────────────────────────────────────────────────── */
 
 class TimerAdapter {
 public:
-  TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms) {
-    Own<Resolver> pending(new (std::nothrow) Resolver(std::move(resolver)));
-    if (!pending) {
-      resolver.reject(AsyncError::OutOfMemory);
-      return;
-    }
-    auto          result = _::start_managed_timer(&fire, std::move(pending), &cancel, ms, 0);
-    if (result.is_ok())
-      m_handle = result.unwrap();
-    else
-      result.unwrap_err()->reject(_::submission_failure("xTimerStart failed"));
-  }
+  TimerAdapter(PromiseResolver<void> &&resolver, uint64_t ms)
+      : TimerAdapter(std::move(resolver), ms, false) {}
+
+  TimerAdapter(PromiseResolver<void> &&resolver, _::TimerDeadline deadline)
+      : TimerAdapter(std::move(resolver), deadline.ns, true) {}
 
   ~TimerAdapter() {
     if (m_handle) xTimerStop(m_handle);
@@ -56,12 +56,29 @@ public:
 
 private:
   using Resolver = PromiseResolver<void>;
+  using Pending  = Own<Resolver, _::SignalAllocator>;
+
+  TimerAdapter(Resolver &&resolver, uint64_t time, bool absolute) {
+    auto memory = _::SignalAllocator{}.allocate(Layout::of<Resolver>());
+    if (!memory) {
+      resolver.reject(AsyncError::OutOfMemory);
+      return;
+    }
+    Pending pending(::new (memory.unwrap().data()) Resolver(std::move(resolver)));
+    m_handle = absolute ? xTimerStartManagedAt(&fire, pending.get(), &cancel, time)
+                        : xTimerStartManaged(&fire, pending.get(), &cancel, time, 0);
+    if (m_handle)
+      pending.release();
+    else
+      pending->reject(_::submission_failure("xTimerStart failed"));
+  }
+
   static void fire(void *arg) {
-    Own<Resolver> resolver(static_cast<Resolver *>(arg));
+    Pending resolver(static_cast<Resolver *>(arg));
     resolver->resolve();
   }
   static void cancel(void *arg) {
-    Own<Resolver> resolver(static_cast<Resolver *>(arg));
+    Pending resolver(static_cast<Resolver *>(arg));
     if (resolver->is_pending()) resolver->reject(AsyncError::Cancelled);
   }
 

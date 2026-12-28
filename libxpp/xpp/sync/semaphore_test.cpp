@@ -14,6 +14,7 @@
 #include <xpp/own.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/test/runtime.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -35,6 +36,28 @@ TEST(SemaphoreTest, CopiesShareCapacityAndPermitsTransferOwnership) {
     EXPECT_EQ(copy.available_permits(), 1u);
   }
   EXPECT_EQ(limit.available_permits(), 2u);
+}
+
+TEST(SemaphoreTest, BoundedAcquireCountsAllWaitersAndExcludesHandoffs) {
+  test::Runtime rt;
+  Semaphore     slots(1);
+  auto          permit = slots.acquire_bounded(0).await();
+  ASSERT_TRUE(permit);
+  EXPECT_FALSE(slots.acquire_bounded(0).await());
+  auto head = slots.acquire().into_operation();
+  EXPECT_FALSE(timeout(0, head.wait()).await());
+  EXPECT_FALSE(slots.acquire_bounded(1).await());
+
+  permit = none;
+  // The head owns the grant before it polls again. One waiter can now
+  // queue, and refreshing that wait keeps its original place.
+  auto next = slots.acquire_bounded(1).into_operation();
+  EXPECT_FALSE(timeout(0, next.wait()).await());
+  EXPECT_FALSE(timeout(0, next.wait()).await());
+  EXPECT_FALSE(slots.acquire_bounded(1).await());
+  head.wait().await();
+  EXPECT_TRUE(next.wait().await());
+  EXPECT_EQ(slots.available_permits(), 1u);
 }
 
 TEST(SemaphoreTest, CancellationPassesReservationToOldestRemainingWaiter) {

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/runtime.h>
+#include <xpp/service.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task.h>
 #include <xpp/test/runtime.h>
@@ -205,6 +207,67 @@ TEST_F(FlightOutput, SharedRuntimeTasksCarryParentsAndBudgets) {
   EXPECT_EQ(budgets, 1);
 }
 
+TEST_F(FlightOutput, ServiceQueueAndRetryShareOneRecordedCall) {
+  auto               recorder = tr::flight_recorder();
+  auto               metrics  = tr::metrics();
+  auto               sub      = tr::registry().with(metrics).with(recorder).build().unwrap();
+  xpp::test::Runtime rt(sub);
+  auto               policy = xpp::ServicePolicy().concurrency_limit(1).buffer(1).timeout(50);
+  auto               hold   = rt.spawn(policy.wrap([] { return xpp::after(3); }));
+  rt.run_until_idle();
+  int  attempts = 0;
+  auto run      = policy
+               .wrap([&]() -> xpp::Result<int, int> {
+                 if (++attempts == 1) return xpp::err(5);
+                 return xpp::ok(42);
+               })
+               .retry(1, 2, [](int e) { return e == 5; });
+  auto queued = rt.spawn(run);
+  rt.advance(5);
+  ASSERT_TRUE(hold.is_finished());
+  ASSERT_TRUE(queued.is_finished());
+  EXPECT_EQ(queued.join().await().unwrap(), 42);
+  ASSERT_TRUE(recorder.snapshot(path.c_str()).await());
+  ASSERT_TRUE(sub.flush().await());
+  auto counts = metrics.snapshot();
+  EXPECT_EQ(counts.runtime[xTraceKind_ServiceBegin], 2u);
+  EXPECT_EQ(counts.runtime[xTraceKind_ServiceQueue], 1u);
+  EXPECT_EQ(counts.runtime[xTraceKind_ServiceAdmit], 3u);
+  EXPECT_EQ(counts.runtime[xTraceKind_ServiceRetry], 1u);
+  EXPECT_EQ(counts.runtime[xTraceKind_ServiceEnd], 2u);
+
+  auto root = read_json(path);
+  ASSERT_NE(root.get(), nullptr);
+  const auto *events = xJsonObjectGet(root.get(), "traceEvents");
+  const char *id     = nullptr;
+  const char *task   = nullptr;
+  for (int i = 0; i < xJsonArraySize(events); ++i) {
+    auto *args = xJsonObjectGet(xJsonArrayGet(events, i), "args");
+    if (std::strcmp(xJsonString(xJsonObjectGet(args, "kind")), "service.queue") == 0) {
+      id   = xJsonString(xJsonObjectGet(args, "subject"));
+      task = xJsonString(xJsonObjectGet(args, "task_id"));
+    }
+  }
+  ASSERT_NE(id, nullptr);
+  ASSERT_NE(task, nullptr);
+  EXPECT_STRNE(id, "0x0");
+  const char *kinds[]  = {"service.begin", "service.queue", "service.admit",
+                          "service.retry", "service.admit", "service.end"};
+  const int   values[] = {50, 1, 1, 2, 2, 0};
+  size_t      index    = 0;
+  for (int i = 0; i < xJsonArraySize(events); ++i) {
+    auto *args    = xJsonObjectGet(xJsonArrayGet(events, i), "args");
+    auto *subject = xJsonString(xJsonObjectGet(args, "subject"));
+    if (!subject || std::strcmp(id, subject) != 0) continue;
+    ASSERT_LT(index, sizeof(kinds) / sizeof(*kinds));
+    EXPECT_STREQ(xJsonString(xJsonObjectGet(args, "kind")), kinds[index]);
+    EXPECT_EQ(xJsonInt(xJsonObjectGet(args, "value")), values[index]);
+    EXPECT_STREQ(task, xJsonString(xJsonObjectGet(args, "task_id")));
+    ++index;
+  }
+  EXPECT_EQ(index, sizeof(kinds) / sizeof(*kinds));
+}
+
 TEST_F(FlightOutput, SampledHistoryDoesNotSuppressOtherLayers) {
   auto metrics  = tr::metrics();
   auto recorder = tr::flight_recorder().sample(0.5);
@@ -349,6 +412,26 @@ TEST_F(FlightOutput, IndependentRequestsRetainOnlyRecentAutomaticFiles) {
     EXPECT_STREQ(xJsonString(xJsonObjectGet(meta, "trigger")), "slow_request");
     EXPECT_STRNE(xJsonString(xJsonObjectGet(meta, "subject")), "0x1");
   }
+}
+
+TEST_F(FlightOutput, ServiceThresholdCoversQueueAndExecution) {
+  auto recorder      = tr::flight_recorder().directory(directory.c_str()).on_slow_request_ms(5);
+  auto sub           = tr::registry().with(recorder).build().unwrap();
+  auto ctx           = sub.native_context();
+  const uint64_t now = xMonoNs();
+  put(ctx, xTraceKind_ServiceBegin, now - 5000000, 42, 10);
+  put(ctx, xTraceKind_ServiceQueue, now - 4999000, 42, 1);
+  put(ctx, xTraceKind_ServiceAdmit, now - 1000000, 42, 1);
+  put(ctx, xTraceKind_ServiceEnd, now, 42);
+  ASSERT_TRUE(sub.close().await());
+  auto paths = files();
+  ASSERT_EQ(paths.size(), 1u);
+  auto root = read_json(paths.front());
+  ASSERT_NE(root.get(), nullptr);
+  const auto *meta = xJsonObjectGet(root.get(), "flightRecorder");
+  EXPECT_STREQ(xJsonString(xJsonObjectGet(meta, "trigger")), "slow_request");
+  EXPECT_STREQ(xJsonString(xJsonObjectGet(meta, "subject")), "0x2a");
+  EXPECT_EQ(xJsonInt(xJsonObjectGet(meta, "duration_ns")), 5000000);
 }
 
 TEST_F(FlightOutput, DelayedTriggerUsesItsDeadlineEvenWhenTheExporterStartsLate) {

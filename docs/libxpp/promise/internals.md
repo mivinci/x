@@ -100,7 +100,7 @@ The driver drops the callable after its final poll and any required fiber unwind
 
 Each pool worker caches up to 64 released task blocks. It accepts blocks of at most 1 KiB each and limits their total requested size to 16 KiB. Reuse requires a match on both size and alignment. An outside thread returns a task block to the global allocator.
 
-Each thread that releases promise nodes or coroutine frames can separately cache up to 8 KiB of that storage. It reuses blocks of the exact requested size in pointer-sized increments up to 128 bytes, including any node header. Over-aligned nodes bypass this cache. A frame can outlive its original worker. Thread exit drains the cache, and later thread-local destructors release their blocks directly to the allocator.
+Each thread can cache up to 8 KiB of storage shared by promise nodes, coroutine frames, void resolver states and timer registrations. It reuses blocks of the exact requested size in pointer-sized increments up to 256 bytes, including any node header. Over-aligned nodes bypass this cache. A frame can outlive its original worker. Thread exit drains the cache, and later thread-local destructors release their blocks directly to the allocator.
 
 The native scheduler counts admitted shared tasks through their final `finish` callbacks. An independent root reads the runtime's shutdown flags directly. It joins the C++ cancellation list only when it needs a task tree or cleanup that can outlive its runnable. On shutdown, `xSchedulerClose()` releases the pool's initial worker use after the native count drains. Pinned bodies, deferred fiber unwinds and process drivers hold separate worker uses. A join can still await cleanup on an outside loop after the workers have stopped.
 

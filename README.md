@@ -43,7 +43,7 @@ In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also suppor
 
 | Library | Language | Description |
 |---------|----------|-------------|
-| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, channels, I/O, [QUIC streams](docs/libxpp/quic.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
+| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, [Service](docs/libxpp/service.md), channels, I/O, [QUIC streams](docs/libxpp/quic.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
 | **libx** | C99 | Event loop, async I/O, [QUIC v1](docs/libx/quic.md), HTTP/1.1, HTTP/2, [HTTP/3](docs/libx/http/server.md#http3), WebSocket, WebRTC, P2P, DNS, filesystem |
 
 ## Quick Start

@@ -253,9 +253,11 @@ auto recorder = xpp::tracing::flight_recorder()
     .directory("traces");
 ```
 
-- A threshold of zero disables that trigger. Poll and HTTP durations are
-  measured when the matching end arrives. HTTP covers both client requests
-  and server responses. Timer lateness uses the firing loop's clock.
+- A threshold of zero disables that trigger. Poll and request durations are
+  measured when the matching end arrives. Slow requests include HTTP client
+  requests, server responses and [Service calls](service.md#tracing-and-cost)
+  from first poll through queueing, retries and completion. Timer lateness uses
+  the firing loop's clock.
 - The first sampled event meeting a threshold pins the history. A second
   trigger during capture or cooldown increments `suppressed`. Cooldown starts
   at the trigger and defaults to 30 seconds. Manual snapshots bypass cooldown.

@@ -38,7 +38,8 @@ static const char *const kTraceKindNames[xTraceKind_Count] = {
   "http.request.begin", "http.request.end", "http.response.begin", "http.response.end",
   "worker.park",        "worker.unpark",    "worker.spin.begin",   "worker.spin.end",
   "worker.steal",       "worker.queue",     "task.budget.exhausted", "timer.fire",
-  "io.poll.begin",      "io.poll.end",
+  "io.poll.begin",      "io.poll.end",      "service.begin",     "service.queue",
+  "service.admit",      "service.retry",    "service.end",
 };
 
 static uint64_t gTraceNextId;

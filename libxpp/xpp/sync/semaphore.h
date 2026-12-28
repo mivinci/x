@@ -13,6 +13,7 @@
 #define XPP_SYNC_SEMAPHORE_H
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -29,6 +30,12 @@ namespace sync {
 
 /// Copies share a fixed pool. Pending acquisitions queue in first-poll order.
 class Semaphore {
+  enum class Admission {
+    Pending,
+    Granted,
+    Full
+  };
+
   struct Waiter : _::Waiter {
     bool                 polled = false; // Poll owner only.
     sys::_::Atomic<bool> granted{false};
@@ -68,26 +75,33 @@ class Semaphore {
 
     /// Poll an acquisition. The first poll takes a permit or joins the FIFO.
     /// Later polls find the grant or refresh the waker in place.
-    bool acquire(Waiter &entry, const PromiseContext &cx) {
-      if (entry.granted.load(std::memory_order_acquire)) return true;
+    Admission acquire(Waiter &entry, const PromiseContext &cx, size_t limit = SIZE_MAX) {
+      if (entry.granted.load(std::memory_order_acquire)) return Admission::Granted;
       if (!entry.polled) {
         entry.polled = true;
-        if (try_acquire()) return true;
+        if (try_acquire()) return Admission::Granted;
+        if (!limit) return Admission::Full;
       }
       const auto          &waker = cx.waker(); // Can throw, so nothing is published yet.
       Option<PromiseWaker> replaced;           // Dropped after unlocking.
       auto                 queue = waiting.lock();
-      if (entry.granted.load(std::memory_order_relaxed)) return true;
+      if (entry.granted.load(std::memory_order_relaxed)) return Admission::Granted;
       if (queue->empty()) {
         // Take a permit returned since the first attempt, or mark the queue
         // in the same step. A later release waits for this critical section.
         size_t free = available.load(std::memory_order_relaxed);
         while (!available.compare_exchange_weak(
           free, free ? free - 1 : Queued, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
-        if (free) return true;
+        if (free) return Admission::Granted;
+      }
+      // Bound the queue at its insertion point. A refresh keeps its place,
+      // and an assigned permit no longer counts against the waiting limit.
+      if (!entry.waker) {
+        if (queued >= limit) return Admission::Full;
+        ++queued;
       }
       replaced = queue->register_or_update(entry, waker);
-      return false;
+      return Admission::Pending;
     }
 
     /// A wake that fails here would strand its waiter, so it terminates.
@@ -110,6 +124,7 @@ class Semaphore {
         // Reserve the slot before waking. A new arrival cannot take it
         // between notification and the selected task's next poll.
         waker = queue->wake(*next);
+        --queued;
         if (queue->empty()) available.store(0, std::memory_order_relaxed);
         // The waiter may consume the grant and destroy its node from here on.
         next->granted.store(true, std::memory_order_release);
@@ -124,7 +139,10 @@ class Semaphore {
       {
         auto queue = waiting.lock();
         removed    = queue->cancel(entry);
-        if (removed && queue->empty()) available.store(0, std::memory_order_relaxed);
+        if (removed) {
+          --queued;
+          if (queue->empty()) available.store(0, std::memory_order_relaxed);
+        }
       }
       if (!removed && entry.granted.load(std::memory_order_relaxed)) release();
     }
@@ -140,6 +158,7 @@ class Semaphore {
     sys::_::Atomic<size_t>           available;
     const bool                       ambiguous;
     sys::Mutex<_::WaitQueue<Waiter>> waiting;
+    size_t                           queued = 0; // Protected by waiting.
   };
 
 public:
@@ -182,6 +201,13 @@ public:
       xpp::_::OwnPromiseNode<Permit>(xpp::_::promise::allocate<Acquire>(nullptr, m_state)));
   }
 
+  /// On first poll, take a permit or join the FIFO if fewer than max_waiters
+  /// are waiting. Return None immediately when neither is possible.
+  Promise<Option<Permit>> acquire_bounded(size_t max_waiters) const {
+    auto *node = xpp::_::promise::allocate<BoundedAcquire>(nullptr, m_state, max_waiters);
+    return Promise<Option<Permit>>(xpp::_::OwnPromiseNode<Option<Permit>>(node));
+  }
+
   /// Start fn on admission. Keep the permit through the returned promise,
   /// then release it before the next continuation, also on failure or drop.
   template <class Func>
@@ -194,20 +220,42 @@ public:
   }
 
 private:
-  struct Acquire final : xpp::_::PromiseNode<Permit>, Waiter {
-    explicit Acquire(const Arc<State> &state) : state(state) {}
+  struct Reservation : Waiter {
+    explicit Reservation(const Arc<State> &state) : state(state) {}
 
-    ~Acquire() override {
+    ~Reservation() {
       if (state) state->cancel(*this);
     }
 
+    Arc<State> state; // Empty once a permit owns the slot.
+  };
+
+  struct Acquire final : xpp::_::PromiseNode<Permit>, Reservation {
+    using Reservation::Reservation;
+
     Option<Permit> poll(const PromiseContext &cx) override {
-      if (!cx.has_budget() || !state->acquire(*this, cx)) return none;
+      if (!cx.has_budget() || state->acquire(*this, cx) != Admission::Granted) return none;
       cx.consume_budget();
       return Permit(std::move(state));
     }
+  };
 
-    Arc<State> state; // Empty once a permit owns the slot.
+  struct BoundedAcquire final : xpp::_::PromiseNode<Option<Permit>>, Reservation {
+    BoundedAcquire(const Arc<State> &state, size_t limit) : Reservation(state), limit(limit) {}
+
+    Option<Option<Permit>> poll(const PromiseContext &cx) override {
+      if (!cx.has_budget()) return none;
+      auto admission = state->acquire(*this, cx, limit);
+      if (admission == Admission::Pending) return none;
+      cx.consume_budget();
+      if (admission == Admission::Full) {
+        polled = false; // This waiter was never linked.
+        return Option<Permit>(none);
+      }
+      return Option<Permit>(Permit(std::move(state)));
+    }
+
+    size_t limit;
   };
 
   template <class T> struct Guarded final : xpp::_::PromiseNode<T> {

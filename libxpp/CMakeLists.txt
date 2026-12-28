@@ -23,7 +23,7 @@ endfunction()
 add_subdirectory(xpp)
 
 # Build an example explicitly with --target xpp_<name>.
-set(xpp_examples chat file_transfer framed_echo http_batch http_download process runtime
+set(xpp_examples chat file_transfer framed_echo http_batch http_download process runtime service
     stream_proxy tracing)
 if(X_TRACING)
   list(APPEND xpp_examples flight_recorder)

@@ -91,9 +91,9 @@ From the repository root, select the C++ standard in a separate build directory.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_runtime xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build11 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_runtime xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build20 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 ```
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `Runtime::block_on` to run one root task on the calling thread. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
@@ -101,6 +101,7 @@ The programs live in `build11/libxpp/` and `build20/libxpp/`. The network exampl
 The network examples parse [command-line arguments](cli.md) before starting the runtime. Run `xpp_http_download --help` for the download options or `xpp_quic_echo client --help` for one subcommand. Use `--` before a filename or message that starts with a dash.
 
 - `xpp_runtime < README.md` counts newline bytes. `Runtime(2)` runs two workers while `main` reads standard input and waits for results. A [JoinSet](promise/tasks.md) keeps up to four 64 KiB blocks in flight and returns counts in completion order.
+- [`xpp_service`](service.md#run-the-example) runs three reads through two replicas and demonstrates queue limits, retries and overload rejection on a paused clock.
 - `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy upstream-port [port]` forwards GET and POST to an HTTP server on `127.0.0.1`. It streams request and response bodies, preserves the upstream status and forwards selected headers. A downstream disconnect cancels the pending upstream transfer. See [streaming bodies](http/body.md).
@@ -197,6 +198,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [Timer](timer.md) — Callback-based timer with pause/resume
 - [Filesystem](fs.md) — Async file I/O (`File`, `stat`, `exists`, `create_dir`, `rename`)
 - [Child processes](process.md) — Run a command or service in a task scope, pipe data and collect exit status
+- [Service](service.md) — Shared request limits, deadlines, retries, circuit breakers, round-robin dispatch and HTTP layers
 - [Tracing and structured logging](tracing.md) — Typed events, spans, bounded outputs, metrics, sampling and Perfetto traces
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
 - [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)

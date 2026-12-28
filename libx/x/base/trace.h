@@ -69,7 +69,19 @@ XDEF_ENUM(xTraceKind){
   xTraceKind_TimerFire           = 35,
   xTraceKind_IoPollBegin         = 36,
   xTraceKind_IoPollEnd           = 37,
-  xTraceKind_Count               = 38,
+
+  /* Service call events share one nonzero unique subject id per call. They are
+   * ordinary events delivered to every sink without detail opt-in. begin.value
+   * is the timeout in ms, or UINT64_MAX when no timeout is set; queue/admit
+   * value is the 1-based attempt number; retry.value is the backoff in ms.
+   * end.value is 0 success, 1 application error, 2 overload, 3 timeout,
+   * 4 rate limited, 5 circuit open, 6 cancelled or dropped, 7 runtime failure. */
+  xTraceKind_ServiceBegin = 38,
+  xTraceKind_ServiceQueue = 39,
+  xTraceKind_ServiceAdmit = 40,
+  xTraceKind_ServiceRetry = 41,
+  xTraceKind_ServiceEnd   = 42,
+  xTraceKind_Count        = 43,
 };
 
 typedef struct xTraceRecord {
