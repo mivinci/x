@@ -39,7 +39,7 @@ if(NOT XQUIC_BACKEND_LINKS)
     "and OpenSSL 3.5+ with SSL_set_quic_tls_cbs. Check PKG_CONFIG_PATH and OPENSSL_ROOT_DIR.")
 endif()
 
-add_library(xquic ${X_LIB_TYPE} connection.c endpoint.c stream.c tls.c quic.h quic_private.h)
+add_library(xquic ${X_LIB_TYPE} connection.c dispatcher.c endpoint.c stream.c tls.c quic.h quic_private.h)
 target_compile_features(xquic PRIVATE c_std_99)
 target_compile_definitions(xquic PUBLIC X_HAS_QUIC)
 target_include_directories(xquic PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../..")

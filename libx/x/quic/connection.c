@@ -12,14 +12,23 @@
 
 #include <openssl/rand.h>
 
-static xErrno add_route(xQuicConn c, const ngtcp2_cid *cid) {
+static xErrno add_route(xQuicConn c, const ngtcp2_cid *cid, QuicRoute *reservation) {
   if (xMapGet(c->ep->routes, cid)) return xErrno_AlreadyExists;
-  QuicRoute *route = malloc(sizeof(*route));
-  if (!route) return xErrno_NoMemory;
-  route->cid = *cid;
+  /* Keep the original key address stable when claiming a routed Initial.
+   * The queue owns a reservation until the last step of quic_connect. */
+  QuicRoute *route = reservation;
+  if (!route) {
+    route = malloc(sizeof(*route));
+    if (!route) return xErrno_NoMemory;
+    route->cid = *cid;
+  }
   xErrno err = xMapSet(c->ep->routes, &route->cid, c);
+  if (!err && !reservation && c->ep->worker) {
+    err = quic_dispatch_register(c->ep->worker, route);
+    if (err) xMapDel(c->ep->routes, cid);
+  }
   if (err) {
-    free(route);
+    if (!reservation) free(route);
     return err;
   }
   route->next = c->routes;
@@ -36,6 +45,7 @@ static int remove_cid(ngtcp2_conn *quic, const ngtcp2_cid *cid, void *user) {
     if (ngtcp2_cid_eq(&route->cid, cid)) {
       *link = route->next;
       xMapDel(c->ep->routes, cid);
+      if (c->ep->worker) quic_dispatch_remove(c->ep->worker, cid);
       free(route);
       break;
     }
@@ -53,7 +63,7 @@ static int new_cid(ngtcp2_conn *quic, ngtcp2_cid *cid, ngtcp2_stateless_reset_to
                    size_t len, void *user) {
   (void)quic;
   if (!random_cid(cid, len) || RAND_bytes(token->data, sizeof(token->data)) != 1 ||
-      add_route(user, cid) != xErrno_Ok)
+      add_route(user, cid, NULL) != xErrno_Ok)
     return NGTCP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
@@ -134,13 +144,10 @@ static xErrno session_init(xQuicConn c, const char *name, const ngtcp2_pkt_hd *i
 
   ngtcp2_cid scid;
   if (!random_cid(&scid, QUIC_CID_LEN)) return xErrno_SysError;
-  xErrno err = add_route(c, &scid);
+  xErrno err = add_route(c, &scid, NULL);
   if (err) return err;
   int rv;
   if (initial) {
-    /* Retransmitted Initials may still carry the client's original DCID. */
-    err = add_route(c, &initial->dcid);
-    if (err) return err;
     params.original_dcid         = initial->dcid;
     params.original_dcid_present = 1;
     if (RAND_bytes(params.stateless_reset_token, sizeof(params.stateless_reset_token)) != 1)
@@ -179,7 +186,7 @@ void quic_retire(xQuicConn c) {
 }
 
 xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const char *name,
-                    const ngtcp2_pkt_hd *initial, xQuicConn *out) {
+                    const ngtcp2_pkt_hd *initial, QuicRoute *reservation, xQuicConn *out) {
   if (ep->active >= ep->options.max_connections ||
       (initial && ep->pending >= ep->options.max_pending_connections))
     return xErrno_Busy;
@@ -195,6 +202,8 @@ xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len
   ngtcp2_path_storage_init(&c->path, (const struct sockaddr *)&ep->local, ep->local_len, peer, len,
                            NULL);
   xErrno err = session_init(c, name, initial);
+  /* Retransmitted Initials may still carry the client's original DCID. */
+  if (!err && initial) err = add_route(c, &initial->dcid, reservation);
   if (err) {
     quic_retire(c);
     return err;
@@ -247,7 +256,9 @@ static xErrno send_datagram(xQuicConn c) {
   const ngtcp2_addr *peer = &c->path.path.remote;
   ssize_t            n;
   do {
-    if (c->ep->peer_len)
+    if (c->ep->worker)
+      n = quic_dispatch_send(c);
+    else if (c->ep->peer_len)
       n = send(xSocketFd(c->ep->socket), c->packet, c->packet_len, 0);
     else
       n = xSocketSendTo(c->ep->socket, c->packet, c->packet_len, peer->addr, peer->addrlen);
@@ -265,6 +276,7 @@ static xErrno send_datagram(xQuicConn c) {
 static void end_connection(xQuicConn c, xErrno status, const ngtcp2_ccerr *close, bool remote) {
   if (c->error.status) return;
   --c->ep->active;
+  if (c->ep->worker) quic_dispatch_finish(c->ep->worker, c->pending, true);
   uint64_t now    = xMonoNs();
   c->error.status = status;
   c->error.kind   = xQuicError_Local;
@@ -295,7 +307,7 @@ static void end_connection(xQuicConn c, xErrno status, const ngtcp2_ccerr *close
     uint64_t pto = ngtcp2_conn_get_pto2(c->quic);
     c->retire_at = now + 3 * pto;
     c->resend_at = now + pto;
-    if (!remote && c->ep->socket) {
+    if (!remote && (c->ep->socket || c->ep->worker)) {
       ngtcp2_ssize written = ngtcp2_conn_write_connection_close(
         c->quic, &c->path.path, NULL, c->packet, sizeof(c->packet), close, now);
       if (written > 0) {
@@ -389,23 +401,24 @@ void xQuicConnDestroy(xQuicConn c) {
   if (rebind) xEventLoopLeave();
 }
 
-void quic_receive(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const uint8_t *data,
-                  size_t size) {
-  ngtcp2_version_cid header;
-  if (ngtcp2_pkt_decode_version_cid(&header, data, size, QUIC_CID_LEN) != 0 || !header.dcidlen ||
-      header.dcidlen > NGTCP2_MAX_CIDLEN)
-    return;
-  ngtcp2_cid dcid;
-  ngtcp2_cid_init(&dcid, header.dcid, header.dcidlen);
-  xQuicConn c = xMapGet(ep->routes, &dcid);
+bool quic_initial(const QuicDatagram *packet, ngtcp2_pkt_hd *initial) {
+  return packet->size >= NGTCP2_MAX_UDP_PAYLOAD_SIZE &&
+         ngtcp2_accept(initial, packet->data, packet->size) == 0 &&
+         initial->version == NGTCP2_PROTO_VER_V1;
+}
+
+void quic_receive(xQuicEndpoint ep, QuicDatagram *packet) {
+  const struct sockaddr *peer = (const struct sockaddr *)&packet->peer;
+  xQuicConn              c    = xMapGet(ep->routes, &packet->dcid);
   if (!c) {
-    if (!ep->owned || !ep->server || header.version != NGTCP2_PROTO_VER_V1 ||
-        size < NGTCP2_MAX_UDP_PAYLOAD_SIZE)
-      return;
+    /* A queued retransmission can outlive its local route. Only the
+     * datagram that reserved the CID may start a distributed session. */
+    if (!ep->owned || !ep->server || (ep->worker && !packet->reservation)) return;
     ngtcp2_pkt_hd initial;
-    if (ngtcp2_accept(&initial, data, size) != 0 ||
-        quic_connect(ep, peer, len, NULL, &initial, &c) != xErrno_Ok)
+    if (!quic_initial(packet, &initial) ||
+        quic_connect(ep, peer, packet->peer_len, NULL, &initial, packet->reservation, &c))
       return;
+    packet->reservation = NULL;
   }
   uint64_t now = xMonoNs();
   if (c->error.status) {
@@ -417,9 +430,9 @@ void quic_receive(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, 
   }
   ngtcp2_path path = {
     .local  = {(struct sockaddr *)&ep->local, ep->local_len},
-    .remote = {(struct sockaddr *)peer, len},
+    .remote = {(struct sockaddr *)peer, packet->peer_len},
   };
-  int rv = ngtcp2_conn_read_pkt(c->quic, &path, NULL, data, size, now);
+  int rv = ngtcp2_conn_read_pkt(c->quic, &path, NULL, packet->data, packet->size, now);
   if (rv)
     quic_fail(c, rv);
   else

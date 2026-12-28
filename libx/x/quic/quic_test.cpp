@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <x/base/event.h>
+#include <x/base/time.h>
 #include <x/quic/quic.h>
 
 namespace {
@@ -741,6 +742,207 @@ TEST_F(QuicTest, HandshakeTimeoutAndNegotiatedIdleTimeoutExpire) {
   ASSERT_NE(pair.server, nullptr);
   ASSERT_TRUE(wait([&] { return failed(pair.client); }));
   EXPECT_EQ(xQuicConnError(pair.client).status, xErrno_Timeout);
+}
+
+class DispatcherTest : public QuicTest {
+protected:
+  xQuicDispatcher dispatcher = nullptr;
+  xQuicEndpoint   other      = nullptr;
+  xEventLoop      paused     = nullptr;
+  int             sender     = -1;
+  int             alternate  = -1;
+
+  void TearDown() override {
+    if (sender >= 0) close(sender);
+    if (alternate >= 0) close(alternate);
+    xQuicEndpointDestroy(other);
+    xQuicEndpointDestroy(server);
+    server = nullptr;
+    if (paused) xEventLoopDestroy(paused);
+    xQuicDispatcherDestroy(dispatcher);
+    QuicTest::TearDown();
+  }
+
+  xErrno join(size_t index, xQuicEndpoint *endpoint, const xQuicOptions *options = nullptr) {
+    xTlsConf tls = {};
+    tls.cert     = certificate.cert;
+    tls.key      = certificate.key;
+    tls.alpn     = kAlpn;
+    return xQuicEndpointJoin(dispatcher, index, &tls, options, endpoint);
+  }
+
+  xQuicWorkerStats stats(size_t index) {
+    xQuicWorkerStats value = {};
+    EXPECT_EQ(xQuicDispatcherGetStats(dispatcher, index, &value), xErrno_Ok);
+    return value;
+  }
+};
+
+TEST_F(DispatcherTest, StartRequiresEveryWorkerAndRollsBackBadJoins) {
+  EXPECT_EQ(xQuicDispatcherBind(host, 0, 0, 1, &dispatcher), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicDispatcherBind(host, 0, 1, 0, &dispatcher), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicDispatcherBind(host, 0, 2, SIZE_MAX, &dispatcher), xErrno_InvalidArg);
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 2, 2, &dispatcher), xErrno_Ok);
+  EXPECT_EQ(xQuicDispatcherStart(dispatcher), xErrno_InvalidState);
+  EXPECT_EQ(join(2, &other), xErrno_InvalidArg);
+  EXPECT_EQ(other, nullptr);
+  ASSERT_EQ(join(0, &server), xErrno_Ok);
+  EXPECT_EQ(join(0, &other), xErrno_InvalidState);
+  EXPECT_EQ(other, nullptr);
+  EXPECT_EQ(xQuicDispatcherStart(dispatcher), xErrno_InvalidState);
+  ASSERT_EQ(join(1, &other), xErrno_Ok);
+  EXPECT_EQ(xQuicEndpointPort(server), xQuicDispatcherPort(dispatcher));
+  EXPECT_EQ(xQuicEndpointPort(other), xQuicEndpointPort(server));
+  EXPECT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  EXPECT_EQ(xQuicDispatcherStart(dispatcher), xErrno_InvalidState);
+}
+
+TEST_F(DispatcherTest, IssuedCidsStayRoutableUntilTheSessionRetires) {
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 2, 32, &dispatcher), xErrno_Ok);
+  xQuicOptions options            = {};
+  options.max_pending_connections = 1;
+  options.max_connections         = 1;
+  ASSERT_EQ(join(0, &server, &options), xErrno_Ok);
+  ASSERT_EQ(join(1, &other, &options), xErrno_Ok);
+  ASSERT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  bind_trusted_client();
+  Pair a, b;
+  connect_pair(a);
+  ASSERT_NE(a.server, nullptr);
+  std::swap(server, other);
+  connect_pair(b);
+  ASSERT_NE(b.server, nullptr);
+  // The original DCID, the server's initial CID and new CIDs issued by
+  // the handshake must all remain routable after admission stops.
+  ASSERT_TRUE(wait([&] { return stats(0).routes > 2 && stats(1).routes > 2; }));
+  xQuicDispatcherDrain(dispatcher);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto s = stats(i);
+    EXPECT_EQ(s.assignments, 1u);
+    EXPECT_EQ(s.active, 1u);
+    EXPECT_EQ(s.pending, 0u);
+    EXPECT_EQ(s.dropped, 0u);
+  }
+  xQuicStream send = nullptr, recv = nullptr;
+  ASSERT_EQ(xQuicConnOpen(a.client, xQuicDirection_Uni, &send), xErrno_Ok);
+  EXPECT_TRUE(write_all(send, "drain", 5));
+  EXPECT_TRUE(
+    wait([&] { return xQuicConnAccept(a.server, xQuicDirection_Uni, &recv) == xErrno_Ok; }));
+  if (recv) EXPECT_EQ(read_exact(recv, 5), "drain");
+  xQuicStreamDestroy(recv);
+  xQuicStreamDestroy(send);
+  xQuicEndpointClose(other);
+  EXPECT_EQ(stats(0).active, 0u);
+  EXPECT_EQ(stats(0).routes, 0u);
+  EXPECT_EQ(stats(1).active, 1u);
+  EXPECT_EQ(xQuicConnStatus(b.server), xErrno_Ok);
+  xQuicEndpointClose(server);
+  EXPECT_EQ(stats(1).routes, 0u);
+}
+
+TEST_F(DispatcherTest, OneSlotWriterResumesAndSurvivesDispatcherShutdown) {
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 1, 1, &dispatcher), xErrno_Ok);
+  paused = xEventLoopCreate();
+  ASSERT_NE(paused, nullptr);
+  xEventLoopEnter(paused);
+  const auto joined = join(0, &server);
+  xEventLoopLeave();
+  ASSERT_EQ(joined, xErrno_Ok);
+  ASSERT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  bind_trusted_client();
+  Pair pair;
+  pair.client = connect();
+  ASSERT_NE(pair.client, nullptr);
+  // Alternate the loops explicitly. A full one-slot send queue must not
+  // block the protocol worker that is trying to send the next packet.
+  const uint64_t deadline = xMonoMs() + 5000;
+  while (!pair.server && xMonoMs() < deadline) {
+    xEventLoopRun(loop, X_RUN_NOWAIT);
+    xEventLoopEnter(paused);
+    xEventLoopRun(paused, X_RUN_NOWAIT);
+    auto accepted = xQuicEndpointAccept(server, &pair.server);
+    xEventLoopLeave();
+    ASSERT_TRUE(accepted == xErrno_Again || accepted == xErrno_Ok);
+  }
+  ASSERT_NE(pair.server, nullptr);
+  EXPECT_EQ(xQuicConnStatus(pair.client), xErrno_Ok);
+  EXPECT_EQ(stats(0).peak_outgoing, 1u);
+  EXPECT_EQ(stats(0).send_errors, 0u);
+  xQuicDispatcherDestroy(dispatcher);
+  dispatcher = nullptr;
+  xEventLoopEnter(paused);
+  xEventLoopRun(paused, X_RUN_NOWAIT);
+  EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_InvalidState);
+  xEventLoopLeave();
+}
+
+TEST_F(DispatcherTest, RetransmissionsRespectReservationsAndCancelledPostsFreeTheRing) {
+  // Capture a genuine client Initial before the dispatcher sees it.
+  sender    = socket(AF_INET, SOCK_DGRAM, 0);
+  alternate = socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_GE(sender, 0);
+  ASSERT_GE(alternate, 0);
+  sockaddr_in addr     = {};
+  addr.sin_family      = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto     *peer       = reinterpret_cast<sockaddr *>(&addr);
+  socklen_t len        = sizeof(addr);
+  ASSERT_EQ(bind(sender, peer, len), 0);
+  ASSERT_EQ(getsockname(sender, peer, &len), 0);
+  bind_trusted_client();
+  Pair pair;
+  ASSERT_EQ(xQuicEndpointConnect(client, host, ntohs(addr.sin_port), "localhost", &pair.client),
+            xErrno_Ok);
+  uint8_t initial[2048];
+  ssize_t size = 0;
+  ASSERT_TRUE(wait([&] {
+    size = recv(sender, initial, sizeof(initial), MSG_DONTWAIT);
+    return size > 0;
+  }));
+  ASSERT_GE(size, 1200);
+
+  constexpr size_t kCapacity = 2;
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 2, kCapacity, &dispatcher), xErrno_Ok);
+  paused = xEventLoopCreate();
+  ASSERT_NE(paused, nullptr);
+  xEventLoopEnter(paused);
+  auto rc = join(0, &server);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+  ASSERT_EQ(join(1, &other), xErrno_Ok);
+  ASSERT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  addr.sin_port = htons(xQuicDispatcherPort(dispatcher));
+
+  // A changed source port must not change the CID owner. The paused
+  // worker cannot claim its reservation or make queue space yet.
+  for (size_t i = 0; i <= kCapacity; ++i) {
+    int fd = i == 0 ? sender : alternate;
+    ASSERT_EQ(sendto(fd, initial, static_cast<size_t>(size), 0, peer, len), size);
+  }
+  ASSERT_TRUE(wait([&] { return stats(0).dropped == 1; }));
+  auto s = stats(0);
+  EXPECT_EQ(s.assignments, 1u);
+  EXPECT_EQ(s.active, 1u);
+  EXPECT_EQ(s.pending, 1u);
+  EXPECT_EQ(s.routes, 1u);
+  EXPECT_EQ(s.queued, kCapacity);
+  EXPECT_EQ(s.peak_queued, kCapacity);
+  EXPECT_EQ(s.posts, 1u);
+  EXPECT_EQ(stats(1).assignments, 0u);
+
+  xEventLoopDestroy(paused);
+  paused = nullptr;
+  s      = stats(0);
+  EXPECT_EQ(s.dropped, kCapacity + 1);
+  EXPECT_EQ(s.delivered, 0u);
+  EXPECT_EQ(s.queued, 0u);
+  EXPECT_EQ(s.routes, 0u);
+  EXPECT_EQ(s.pending, 0u);
+  EXPECT_EQ(s.active, 0u);
+  // The rolled-back DCID is eligible for admission on the surviving worker.
+  ASSERT_EQ(sendto(sender, initial, static_cast<size_t>(size), 0, peer, len), size);
+  ASSERT_TRUE(wait([&] { return stats(1).delivered == 1; }));
+  EXPECT_EQ(stats(1).assignments, 1u);
 }
 
 } // namespace

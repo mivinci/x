@@ -12,8 +12,6 @@
 #include <string.h>
 
 enum {
-  READ_BUDGET       = 64,
-  WRITE_BUDGET      = 64,
   CONNECTION_BUDGET = 8
 };
 
@@ -31,6 +29,10 @@ static uint64_t cid_hash(const void *key) {
 
 static bool same_cid(const void *a, const void *b) {
   return ngtcp2_cid_eq(a, b) != 0;
+}
+
+xMap quic_routes_create(void) {
+  return xMapCreate(xMapType_Hash, 16, cid_hash, same_cid);
 }
 
 static socklen_t parse_address(struct sockaddr_storage *storage, const char *host, uint16_t port) {
@@ -70,19 +72,19 @@ static xErrno configure(xQuicOptions *o, const xQuicOptions *options) {
   return xErrno_Ok;
 }
 
-static xErrno bind_socket(xQuicEndpoint ep, const char *host, uint16_t port) {
-  ep->local_len = parse_address(&ep->local, host, port);
-  if (!ep->local_len) return xErrno_InvalidArg;
+xErrno quic_bind_socket(const char *host, uint16_t port, xEventMask mask, xSocketFunc fn, void *arg,
+                        xSocket *socket, struct sockaddr_storage *local, socklen_t *len,
+                        uint16_t *bound) {
+  *len = parse_address(local, host, port);
+  if (!*len) return xErrno_InvalidArg;
   /* A bounded receive batch needs a new wake if there are datagrams left. */
-  ep->socket = xSocketCreate(ep->local.ss_family, SOCK_DGRAM, 0,
-                             xEvent_Read | xEvent_LevelTriggered, on_socket, ep);
-  if (!ep->socket) return xErrno_SysError;
-  int              fd   = xSocketFd(ep->socket);
-  struct sockaddr *addr = (struct sockaddr *)&ep->local;
-  if (bind(fd, addr, ep->local_len) != 0 || getsockname(fd, addr, &ep->local_len) != 0)
-    return xErrno_SysError;
-  ep->port = addr->sa_family == AF_INET ? ntohs(((struct sockaddr_in *)addr)->sin_port)
-                                        : ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
+  *socket = xSocketCreate(local->ss_family, SOCK_DGRAM, 0, mask | xEvent_LevelTriggered, fn, arg);
+  if (!*socket) return xErrno_SysError;
+  int              fd   = xSocketFd(*socket);
+  struct sockaddr *addr = (struct sockaddr *)local;
+  if (bind(fd, addr, *len) != 0 || getsockname(fd, addr, len) != 0) return xErrno_SysError;
+  *bound = addr->sa_family == AF_INET ? ntohs(((struct sockaddr_in *)addr)->sin_port)
+                                      : ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
   return xErrno_Ok;
 }
 
@@ -91,6 +93,7 @@ static void stop_io(xQuicEndpoint ep) {
     xTimerStop(ep->timer);
     ep->timer = NULL;
   }
+  if (ep->worker) quic_dispatch_stop(ep, true);
   if (ep->socket) {
     xSocketDestroy(ep->socket);
     ep->socket = NULL;
@@ -99,6 +102,7 @@ static void stop_io(xQuicEndpoint ep) {
 
 static void free_endpoint(xQuicEndpoint ep) {
   stop_io(ep);
+  if (ep->worker) quic_dispatch_release(ep->worker);
   xMapDestroy(ep->routes);
   SSL_CTX_free(ep->tls);
   free(ep->alpn);
@@ -120,8 +124,9 @@ static bool arm(xQuicEndpoint ep, uint64_t deadline) {
   return true;
 }
 
-xErrno xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role, const xTlsConf *tls,
-                         const xQuicOptions *options, xQuicEndpoint *out) {
+static xErrno create_endpoint(const char *host, uint16_t port, xQuicRole role, const xTlsConf *tls,
+                              const xQuicOptions *options, xQuicDispatcher dispatcher, size_t index,
+                              xQuicEndpoint *out) {
   if (!out) return xErrno_InvalidArg;
   *out = NULL;
   if (role != xQuicRole_Client && role != xQuicRole_Server) return xErrno_InvalidArg;
@@ -134,10 +139,14 @@ xErrno xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role, const 
   xListInit(&ep->connections);
   xListInit(&ep->incoming);
   xListInit(&ep->ready);
-  ep->routes = xMapCreate(xMapType_Hash, 16, cid_hash, same_cid);
+  ep->routes = quic_routes_create();
   xErrno err = ep->routes ? configure(&ep->options, options) : xErrno_NoMemory;
   if (!err) err = quic_tls_init(ep, tls);
-  if (!err) err = bind_socket(ep, host, port);
+  if (!err) {
+    err = dispatcher ? quic_dispatch_join(dispatcher, index, ep)
+                     : quic_bind_socket(host, port, xEvent_Read, on_socket, ep, &ep->socket,
+                                        &ep->local, &ep->local_len, &ep->port);
+  }
   if (!err && !arm(ep, UINT64_MAX)) err = xErrno_NoMemory;
   if (err) {
     int saved = errno;
@@ -147,6 +156,20 @@ xErrno xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role, const 
   }
   *out = ep;
   return xErrno_Ok;
+}
+
+xErrno xQuicEndpointBind(const char *host, uint16_t port, xQuicRole role, const xTlsConf *tls,
+                         const xQuicOptions *options, xQuicEndpoint *out) {
+  return create_endpoint(host, port, role, tls, options, NULL, 0, out);
+}
+
+xErrno xQuicEndpointJoin(xQuicDispatcher dispatcher, size_t index, const xTlsConf *tls,
+                         const xQuicOptions *options, xQuicEndpoint *out) {
+  if (!dispatcher) {
+    if (out) *out = NULL;
+    return xErrno_InvalidArg;
+  }
+  return create_endpoint(NULL, 0, xQuicRole_Server, tls, options, dispatcher, index, out);
 }
 
 uint16_t xQuicEndpointPort(xQuicEndpoint ep) {
@@ -191,7 +214,7 @@ xErrno xQuicEndpointConnect(xQuicEndpoint ep, const char *host, uint16_t port,
   if (!len || peer.ss_family != ep->local.ss_family) return xErrno_InvalidArg;
   if (ep->peer_len && !same_peer(ep, &peer, len)) return xErrno_Busy;
   return quic_connect(ep, (struct sockaddr *)&peer, len, server_name ? server_name : host, NULL,
-                      out);
+                      NULL, out);
 }
 
 xErrno xQuicEndpointAccept(xQuicEndpoint ep, xQuicConn *out) {
@@ -205,6 +228,7 @@ xErrno xQuicEndpointAccept(xQuicEndpoint ep, xQuicConn *out) {
   xListDel(&c->incoming);
   c->pending = false;
   --ep->pending;
+  if (ep->worker) quic_dispatch_finish(ep->worker, true, false);
   c->owned = true;
   *out     = c;
   return xErrno_Ok;
@@ -292,6 +316,7 @@ void xQuicEndpointDestroy(xQuicEndpoint ep) {
   bool rebind = quic_enter(ep);
   quic_observe(&ep->signal, NULL, NULL);
   ep->owned = false;
+  if (ep->worker) quic_dispatch_stop(ep, false);
   xList *it;
   xListForEach(it, &ep->connections) {
     xQuicConn c = xContainerOf(it, struct xQuicConn_, link);
@@ -305,25 +330,43 @@ void quic_schedule(xQuicEndpoint ep) {
   if (ep->driving || ep->error || !xEventLoopGetScheduler(ep->loop)) return;
   /* If timer allocation fails, drive the next turn through the writable
    * socket. Never dispatch user callbacks inside a stream mutation. */
-  if (!arm(ep, 0)) xSocketSetMask(ep->socket, xEvent_Read | xEvent_Write);
+  if (arm(ep, 0)) return;
+  if (ep->worker)
+    quic_dispatch_retry(ep->worker);
+  else
+    xSocketSetMask(ep->socket, xEvent_Read | xEvent_Write);
+}
+
+/* A malformed datagram consumes one unit of the read budget. A false
+ * return ends the batch, an empty packet simply advances to the next. */
+bool quic_read_datagram(xSocket socket, QuicDatagram *packet, uint8_t *buffer) {
+  packet->peer_len = sizeof(packet->peer);
+  packet->size     = 0;
+  ssize_t n =
+    xSocketRecvFrom(socket, buffer, 65536, (struct sockaddr *)&packet->peer, &packet->peer_len);
+  if (n < 0) return errno == EINTR;
+  ngtcp2_version_cid header;
+  if (n && !ngtcp2_pkt_decode_version_cid(&header, buffer, (size_t)n, QUIC_CID_LEN) &&
+      header.dcidlen && header.dcidlen <= NGTCP2_MAX_CIDLEN) {
+    ngtcp2_cid_init(&packet->dcid, header.dcid, header.dcidlen);
+    packet->data        = buffer;
+    packet->size        = (size_t)n;
+    packet->reservation = NULL;
+  }
+  return true;
 }
 
 static void receive_batch(xQuicEndpoint ep) {
-  uint8_t packet[65536];
-  for (unsigned i = 0; i < READ_BUDGET; ++i) {
-    struct sockaddr_storage peer;
-    socklen_t               len = sizeof(peer);
-    ssize_t n = xSocketRecvFrom(ep->socket, packet, sizeof(packet), (struct sockaddr *)&peer, &len);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (n) quic_receive(ep, (struct sockaddr *)&peer, len, packet, (size_t)n);
+  uint8_t      buffer[65536];
+  QuicDatagram packet;
+  for (unsigned i = 0; i < QUIC_READ_BUDGET; ++i) {
+    if (!quic_read_datagram(ep->socket, &packet, buffer)) break;
+    if (packet.size) quic_receive(ep, &packet);
   }
 }
 
 static void drive_connections(xQuicEndpoint ep, bool writable) {
-  unsigned budget = WRITE_BUDGET;
+  unsigned budget = QUIC_WRITE_BUDGET;
   size_t   count  = ep->count;
   while (count-- && budget) {
     xQuicConn c = xContainerOf(ep->connections.next, struct xQuicConn_, link);
@@ -347,7 +390,7 @@ static void drive_connections(xQuicEndpoint ep, bool writable) {
 }
 
 static void set_deadline(xQuicEndpoint ep) {
-  uint64_t deadline = UINT64_MAX;
+  uint64_t deadline = ep->packets_ready ? 0 : UINT64_MAX;
   bool     blocked  = false;
   xList   *it;
   xListForEach(it, &ep->connections) {
@@ -361,11 +404,20 @@ static void set_deadline(xQuicEndpoint ep) {
       deadline = c->retire_at;
     }
   }
-  xEventMask mask = xEvent_Read | (blocked ? xEvent_Write : 0);
-  if ((xSocketMask(ep->socket) & (xEvent_Read | xEvent_Write)) != mask &&
-      xSocketSetMask(ep->socket, mask) != xErrno_Ok) {
-    shutdown_endpoint(ep, xErrno_SysError);
-    return;
+  if (ep->worker) {
+    /* Releasing a full send queue normally wakes us. Retain a fallback
+     * deadline in case posting that wake ran out of memory. */
+    if (blocked) {
+      uint64_t retry = xMonoNs() + 10 * NGTCP2_MILLISECONDS;
+      if (deadline > retry) deadline = retry;
+    }
+  } else {
+    xEventMask mask = xEvent_Read | (blocked ? xEvent_Write : 0);
+    if ((xSocketMask(ep->socket) & (xEvent_Read | xEvent_Write)) != mask &&
+        xSocketSetMask(ep->socket, mask) != xErrno_Ok) {
+      shutdown_endpoint(ep, xErrno_SysError);
+      return;
+    }
   }
   if (!arm(ep, deadline)) shutdown_endpoint(ep, xErrno_NoMemory);
 }
@@ -373,8 +425,13 @@ static void set_deadline(xQuicEndpoint ep) {
 static void drive(xQuicEndpoint ep, xEventMask mask) {
   if (ep->driving) return;
   ep->driving = true;
-  if (mask & xEvent_Read) receive_batch(ep);
-  drive_connections(ep, (mask & xEvent_Write) != 0);
+  if (ep->packets_ready) {
+    ep->packets_ready = false;
+    quic_dispatch_receive(ep);
+  } else if (!ep->worker && (mask & xEvent_Read)) {
+    receive_batch(ep);
+  }
+  drive_connections(ep, ep->worker || (mask & xEvent_Write) != 0);
   xList *it;
   xListForEach(it, &ep->connections) {
     quic_close_unused(xContainerOf(it, struct xQuicConn_, link));
@@ -390,6 +447,13 @@ static void drive(xQuicEndpoint ep, xEventMask mask) {
   }
   ep->driving = false;
   if (!ep->owned && !ep->count) free_endpoint(ep);
+}
+
+/* A nested run inside a user callback can deliver the notification while
+ * drive is still on the stack. set_deadline schedules the deferred batch. */
+void quic_dispatch_ready(xQuicEndpoint ep) {
+  ep->packets_ready = true;
+  drive(ep, 0);
 }
 
 static void on_socket(xSocket socket, xEventMask mask, void *arg) {

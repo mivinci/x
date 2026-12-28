@@ -19,6 +19,8 @@
 #include <x/quic/quic.h>
 
 #define QUIC_CID_LEN     16
+#define QUIC_READ_BUDGET  64
+#define QUIC_WRITE_BUDGET 64
 /* Enough room for the UDP payload of a 1500-byte IPv6 packet. The path
  * always starts at 1200 bytes and only grows after a successful probe. */
 #define QUIC_PACKET_SIZE 1452
@@ -32,7 +34,11 @@ typedef struct {
   unsigned        events;
 } QuicSignal;
 
+typedef struct QuicWorker QuicWorker;
+
 struct xQuicEndpoint_ {
+  QuicWorker             *worker;
+  bool                    packets_ready;
   xEventLoop              loop;
   xSocket                 socket;
   struct sockaddr_storage local;
@@ -64,6 +70,15 @@ typedef struct QuicRoute {
   struct QuicRoute *next;
   ngtcp2_cid        cid;
 } QuicRoute;
+
+typedef struct {
+  struct sockaddr_storage peer;
+  socklen_t               peer_len;
+  ngtcp2_cid              dcid;
+  QuicRoute              *reservation;
+  uint8_t                *data;
+  size_t                  size;
+} QuicDatagram;
 
 struct xQuicConn_ {
   xQuicEndpoint           ep;
@@ -136,6 +151,23 @@ struct xQuicStream_ {
   uint64_t   acked;
 };
 
+XCAPI_LOCAL(xMap) quic_routes_create(void);
+XCAPI_LOCAL(xErrno)
+quic_bind_socket(const char *host, uint16_t port, xEventMask mask, xSocketFunc fn, void *arg,
+                 xSocket *socket, struct sockaddr_storage *local, socklen_t *len, uint16_t *bound);
+XCAPI_LOCAL(bool) quic_read_datagram(xSocket socket, QuicDatagram *packet, uint8_t *buffer);
+XCAPI_LOCAL(bool) quic_initial(const QuicDatagram *packet, ngtcp2_pkt_hd *initial);
+XCAPI_LOCAL(void) quic_dispatch_ready(xQuicEndpoint ep);
+XCAPI_LOCAL(void) quic_dispatch_receive(xQuicEndpoint ep);
+XCAPI_LOCAL(xErrno) quic_dispatch_join(xQuicDispatcher dispatcher, size_t index, xQuicEndpoint ep);
+XCAPI_LOCAL(void) quic_dispatch_stop(xQuicEndpoint ep, bool detach);
+XCAPI_LOCAL(void) quic_dispatch_retry(QuicWorker *worker);
+XCAPI_LOCAL(ssize_t) quic_dispatch_send(xQuicConn c);
+XCAPI_LOCAL(void) quic_dispatch_release(QuicWorker *worker);
+XCAPI_LOCAL(xErrno) quic_dispatch_register(QuicWorker *worker, QuicRoute *route);
+XCAPI_LOCAL(void) quic_dispatch_remove(QuicWorker *worker, const ngtcp2_cid *cid);
+XCAPI_LOCAL(void) quic_dispatch_finish(QuicWorker *worker, bool pending, bool active);
+
 XCAPI_LOCAL(xErrno) quic_tls_init(xQuicEndpoint ep, const xTlsConf *tls);
 XCAPI_LOCAL(xErrno) quic_tls_session(xQuicConn c, const char *name);
 XCAPI_LOCAL(void) quic_tls_free(xQuicConn c);
@@ -155,10 +187,8 @@ static inline bool quic_enter(xQuicEndpoint ep) {
 
 XCAPI_LOCAL(xErrno)
 quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const char *name,
-             const ngtcp2_pkt_hd *initial, xQuicConn *out);
-XCAPI_LOCAL(void)
-quic_receive(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len, const uint8_t *data,
-             size_t size);
+             const ngtcp2_pkt_hd *initial, QuicRoute *reservation, xQuicConn *out);
+XCAPI_LOCAL(void) quic_receive(xQuicEndpoint ep, QuicDatagram *packet);
 XCAPI_LOCAL(void) quic_fail(xQuicConn c, int rv);
 XCAPI_LOCAL(void) quic_shutdown(xQuicConn c, xErrno status);
 XCAPI_LOCAL(void) quic_retire(xQuicConn c);
