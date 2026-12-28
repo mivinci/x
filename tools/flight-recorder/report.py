@@ -233,7 +233,8 @@ def analyze(payload, limit=4096):
         if kind == "timer.fire":
             max_late = max(max_late or 0, value)
         if source == subject and at == trigger_at and task_id:
-            if ((trigger == "slow_request" and kind in ("http.request.end", "http.response.end"))
+            if ((trigger == "slow_request"
+                 and kind in ("http.request.end", "http.response.end", "service.end"))
                     or (trigger == "late_timer" and kind == "timer.fire")):
                 trigger_task = task_id
 

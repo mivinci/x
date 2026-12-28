@@ -199,6 +199,11 @@ static void record(xTraceSink sink, const xTraceRecord *r) {
     timed_event(recorder, r, xTraceKind_HttpResponseBegin, xFlightTrigger_SlowRequest,
                 config->slow_request_ms * NS_PER_MS);
     break;
+  case xTraceKind_ServiceBegin:
+  case xTraceKind_ServiceEnd:
+    timed_event(recorder, r, xTraceKind_ServiceBegin, xFlightTrigger_SlowRequest,
+                config->slow_request_ms * NS_PER_MS);
+    break;
   case xTraceKind_TimerFire:
     if (config->timer_late_us && r->value >= config->timer_late_us * NS_PER_US)
       trigger(recorder, r, xFlightTrigger_LateTimer, r->value);

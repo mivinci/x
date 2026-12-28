@@ -68,7 +68,12 @@ TEST(TraceTest, KindValuesAreStable) {
   EXPECT_EQ(xTraceKind_TimerFire, 35);
   EXPECT_EQ(xTraceKind_IoPollBegin, 36);
   EXPECT_EQ(xTraceKind_IoPollEnd, 37);
-  EXPECT_EQ(xTraceKind_Count, 38);
+  EXPECT_EQ(xTraceKind_ServiceBegin, 38);
+  EXPECT_EQ(xTraceKind_ServiceQueue, 39);
+  EXPECT_EQ(xTraceKind_ServiceAdmit, 40);
+  EXPECT_EQ(xTraceKind_ServiceRetry, 41);
+  EXPECT_EQ(xTraceKind_ServiceEnd, 42);
+  EXPECT_EQ(xTraceKind_Count, 43);
 }
 
 TEST(TraceTest, DisabledMacroDoesNotEvaluateArguments) {
@@ -159,6 +164,11 @@ TEST(TraceTest, KindNamesAreLowerDottedAndSafe) {
   EXPECT_STREQ(xTraceKindName(xTraceKind_TimerFire), "timer.fire");
   EXPECT_STREQ(xTraceKindName(xTraceKind_IoPollBegin), "io.poll.begin");
   EXPECT_STREQ(xTraceKindName(xTraceKind_IoPollEnd), "io.poll.end");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceBegin), "service.begin");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceQueue), "service.queue");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceAdmit), "service.admit");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceRetry), "service.retry");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceEnd), "service.end");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(-1)), "unknown");
   EXPECT_STREQ(xTraceKindName(xTraceKind_Count), "unknown");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(xTraceKind_Count + 100)), "unknown");
@@ -401,6 +411,30 @@ TEST(TraceTest, EnabledMacroWithSinkEvaluatesArgumentsOnce) {
   EXPECT_EQ(state.records[1].kind, xTraceKind_TaskSteal);
   EXPECT_EQ(state.records[1].subject, 93u);
   EXPECT_EQ(state.records[1].value, 94u);
+}
+
+TEST(TraceTest, ServiceKindsAreOrdinaryEvents) {
+  TraceCaptureState state;
+  TraceFakeSink     sink;
+  sink.vtable.record = fake_record;
+  sink.state         = &state;
+
+  xTraceContext    context = {&sink.vtable, 1, 2, 3};
+  const auto       subject = xTraceNextId();
+  const xTraceKind kinds[] = {
+    xTraceKind_ServiceBegin, xTraceKind_ServiceQueue, xTraceKind_ServiceAdmit,
+    xTraceKind_ServiceRetry, xTraceKind_ServiceEnd,
+  };
+  const uint64_t values[] = {UINT64_MAX, 1, 2, 15, 7};
+  for (int i = 0; i < 5; i++)
+    xTraceRecordAt(context, kinds[i], subject, values[i]);
+
+  ASSERT_EQ(state.records.size(), 5u);
+  for (int i = 0; i < 5; i++) {
+    EXPECT_EQ(state.records[i].kind, kinds[i]);
+    EXPECT_EQ(state.records[i].subject, subject);
+    EXPECT_EQ(state.records[i].value, values[i]);
+  }
 }
 
 TEST(TraceTest, RetainAndReleaseDelegateToSink) {

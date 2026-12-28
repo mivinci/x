@@ -96,6 +96,7 @@ class ReportTest(unittest.TestCase):
     def test_triggering_task_survives_the_report_limit(self):
         for trigger, kind in [("slow_poll", "task.poll.end"),
                               ("slow_request", "http.response.end"),
+                              ("slow_request", "service.end"),
                               ("late_timer", "timer.fire")]:
             with self.subTest(trigger=trigger):
                 subject = 2 if trigger == "slow_poll" else 2**64 - 1
