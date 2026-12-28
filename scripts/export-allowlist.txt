@@ -162,6 +162,14 @@ xFiberMain
 xFiberSwitch
 xFiberYield
 xFiberProcArg
+xFlightRecorderContext
+xFlightRecorderDestroy
+xFlightRecorderFlush
+xFlightRecorderGetStats
+xFlightRecorderOpen
+xFlightRecorderSnapshot
+xFlightSnapshotGetInfo
+xFlightSnapshotRead
 xFree
 xFsReqCancel
 xFsReqSubmit
@@ -476,6 +484,7 @@ xSchedulerRunPinned
 xSchedulerStop
 xSchedulerSubmit
 xSchedulerSubmitInPlace
+xSchedulerSubmitInPlaceTraced
 xSctpTransportCloseStream
 xSctpTransportCreate
 xSctpTransportDestroy

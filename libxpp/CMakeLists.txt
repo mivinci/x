@@ -25,6 +25,18 @@ add_subdirectory(xpp)
 # Build an example explicitly with --target xpp_<name>.
 set(xpp_examples chat file_transfer framed_echo http_batch http_download process runtime
     stream_proxy tracing)
+if(X_TRACING)
+  list(APPEND xpp_examples flight_recorder)
+  if(XPP_BUILD_TESTS)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME flight_recorder_report
+        COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../tools/flight-recorder/test_report.py")
+      set_tests_properties(flight_recorder_report PROPERTIES LABELS "xpp")
+    endif()
+  endif()
+endif()
 if(TARGET xp2p)
   list(APPEND xpp_examples drop)
 endif()
@@ -41,6 +53,9 @@ endforeach()
 
 if(MINGW)
   target_link_options(xpp_process PRIVATE -municode)
+  if(TARGET xpp_flight_recorder)
+    target_link_options(xpp_flight_recorder PRIVATE -municode)
+  endif()
 endif()
 
 if(TARGET xquic)

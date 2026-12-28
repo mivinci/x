@@ -52,7 +52,7 @@ struct NativeTraceCapture {
 };
 
 struct NativeTraceSink {
-  struct xTraceSink_  vtable;
+  struct xTraceSink_  vtable = {};
   NativeTraceCapture *capture;
 };
 
@@ -517,6 +517,9 @@ TEST(NativeSchedulerTraceTest, NestedDirectAndExplicitChildIdsStayDistinct) {
     if (record.kind == xTraceKind_TaskSubmit) submits.push_back(record);
   ASSERT_EQ(submits.size(), 3u);
   const uint64_t parent_id   = submits[0].task_id;
+  EXPECT_EQ(submits[0].value, 0u);
+  EXPECT_EQ(submits[1].value, parent_id);
+  EXPECT_EQ(submits[2].value, parent_id);
   const uint64_t direct_id   = submits[1].task_id;
   const uint64_t explicit_id = submits[2].task_id;
   EXPECT_EQ(parent_id, parent.parent_seen.task_id);
@@ -551,6 +554,64 @@ TEST(NativeSchedulerTraceTest, UnboundSchedulerTaskConsumesNoId) {
   xRunnableRelease(runnable);
   uint64_t after = xTraceNextId();
   EXPECT_EQ(after, before + 1);
+  xSchedulerRelease(scheduler);
+}
+
+TEST(NativeSchedulerTraceTest, FlightDetailsPairWaitAndBackendPoll) {
+  NativeTraceCapture capture;
+  NativeTraceSink    sink;
+  init_sink(sink, capture);
+  sink.vtable.details = true;
+  NativeContextScope scope(make_context(sink, 0, 0, 0));
+  xScheduler         scheduler = xSchedulerCreate();
+  SchedulerWorker    owner(scheduler);
+  ASSERT_EQ(xSchedulerInstall(owner.handle), xErrno_Ok);
+
+  // A pending wake returns the backend immediately, even without a timer.
+  xEventLoopWake(owner.loop);
+  xEventLoopRun(owner.loop, X_RUN_WAIT);
+  auto records = capture.snapshot();
+  ASSERT_EQ(records.size(), 4u);
+  EXPECT_EQ(records[0].kind, xTraceKind_WorkerPark);
+  EXPECT_EQ(records[1].kind, xTraceKind_IoPollBegin);
+  EXPECT_EQ(records[2].kind, xTraceKind_IoPollEnd);
+  EXPECT_EQ(records[3].kind, xTraceKind_WorkerUnpark);
+  for (const auto &record : records)
+    EXPECT_EQ(record.subject, xTraceThreadId());
+  xSchedulerRelease(scheduler);
+}
+
+TEST(NativeSchedulerTraceTest, FlightDetailsIdentifyBothSidesOfSteal) {
+  NativeTraceCapture capture;
+  NativeTraceSink    sink;
+  init_sink(sink, capture);
+  sink.vtable.details        = true;
+  const auto         binding = make_context(sink, 0, 0, 0);
+  NativeContextScope scope(binding);
+  xScheduler         scheduler = xSchedulerCreate();
+  SchedulerWorker    owner(scheduler);
+  StealBody          body;
+  OwnedRunnable      task;
+  ASSERT_EQ(xSchedulerSubmit(scheduler, steal_poll, steal_finish, &body, &task.handle), xErrno_Ok);
+  uint64_t thief = 0;
+  std::thread([&] {
+    NativeContextScope peer_scope(binding);
+    SchedulerWorker    peer(scheduler);
+    thief = xTraceThreadId();
+    EXPECT_EQ(xSchedulerRunOne(peer.handle, 1), 1);
+  }).join();
+  EXPECT_TRUE(body.finished);
+  EXPECT_EQ(capture.count_kind(xTraceKind_WorkerSteal), 1);
+  EXPECT_GE(capture.count_kind(xTraceKind_WorkerQueue), 1);
+  for (const auto &record : capture.snapshot()) {
+    if (record.kind == xTraceKind_WorkerSteal) {
+      EXPECT_EQ(record.subject, xTraceThreadId());
+      EXPECT_EQ(record.thread_id, thief);
+      EXPECT_EQ(record.value, 1u);
+    }
+    if (record.kind == xTraceKind_WorkerQueue && record.thread_id == xTraceThreadId())
+      EXPECT_EQ(record.value, 1u);
+  }
   xSchedulerRelease(scheduler);
 }
 

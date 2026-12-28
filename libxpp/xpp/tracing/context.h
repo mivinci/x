@@ -41,17 +41,25 @@ inline ActivationFrame *&active() noexcept {
 inline xTraceSink default_loop_sink() noexcept;
 #endif
 
-// A frame owns its handles. In particular, destroying or replacing the Span
-// object from which an Activation was made cannot invalidate the active scope.
+// Explicit activations own their handles. A task can also lend the frame
+// its immutable subscriber for the duration of a poll or publication.
 struct ActivationFrame {
   ActivationFrame *previous = nullptr;
   Subscriber       subscriber;
   Span             span;
   unsigned         depth = 0;
 #if X_TRACING
+  const Subscriber *borrowed            = nullptr;
   xTraceContext   previous_native     = xTraceContext();
   xTraceLoopScope previous_loop_scope = xTraceLoopScope{nullptr, false};
 #endif
+
+  const Subscriber &binding() const noexcept {
+#if X_TRACING
+    if (borrowed) return *borrowed;
+#endif
+    return subscriber;
+  }
 
   void push() noexcept {
     depth    = xEventLoopRunDepth();
@@ -210,7 +218,7 @@ inline Snapshot snapshot() {
   Snapshot               result;
   const ActivationFrame *frame = visible_frame();
   if (frame) {
-    result.subscriber = frame->subscriber;
+    result.subscriber = frame->binding();
     result.span       = frame->span;
     return result;
   }
@@ -279,6 +287,36 @@ private:
 class TaskActivation {
 public:
   TaskActivation(const Snapshot &snapshot, uint64_t task_id) noexcept {
+    enter(snapshot, task_id);
+  }
+
+#if X_TRACING
+  // The driver must outlive this frame. Reuse the admission-time sampling
+  // decision and avoid contending on the same subscriber refcount from
+  // every worker. Spans and late-bound defaults still use normal activation.
+  TaskActivation(const Snapshot *bound, xTraceContext native) noexcept {
+    if (!bound->subscriber || bound->span) {
+      enter(*bound, native.task_id);
+      return;
+    }
+    m_frame.borrowed = &bound->subscriber;
+    m_frame.push();
+    if (native.sink && !bound->subscriber.native_context().sink) native.sink = nullptr;
+    m_frame.previous_native = xTraceSwap(native);
+    work_capture()          = &capture_work_context;
+  }
+#endif
+
+  ~TaskActivation() noexcept {
+    m_frame.pop();
+    m_frame.span.exit();
+  }
+
+  TaskActivation(const TaskActivation &)            = delete;
+  TaskActivation &operator=(const TaskActivation &) = delete;
+
+private:
+  void enter(const Snapshot &snapshot, uint64_t task_id) noexcept {
     m_frame.span = snapshot.span;
     if (m_frame.span) {
       m_frame.subscriber = m_frame.span.subscriber();
@@ -304,15 +342,6 @@ public:
     m_frame.span.enter();
   }
 
-  ~TaskActivation() noexcept {
-    m_frame.pop();
-    m_frame.span.exit();
-  }
-
-  TaskActivation(const TaskActivation &)            = delete;
-  TaskActivation &operator=(const TaskActivation &) = delete;
-
-private:
   ActivationFrame m_frame;
 };
 
@@ -320,7 +349,7 @@ private:
 
 inline Subscriber current() {
   const _::ActivationFrame *frame = _::visible_frame();
-  if (frame) return frame->subscriber;
+  if (frame) return frame->binding();
 #if !X_TRACING
   const Arc<xpp::_::LocalKey> &key = _::subscriber_key();
 

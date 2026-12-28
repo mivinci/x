@@ -20,6 +20,7 @@
  */
 
 #include <cerrno>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 #include <xpp/promise/error.h>
 #include <xpp/runtime.h>
 #include <xpp/string.h>
+#include <xpp/tracing.h>
 #include <xpp/vec.h>
 
 static int usage(const char *program) {
@@ -179,6 +181,11 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  const char *sample = std::getenv("XPP_BENCH_FLIGHT_SAMPLE");
+  if (sample && !workers) {
+    std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE requires an explicit worker count\n");
+    return 1;
+  }
   if (workers == 0) {
     auto service = xpp::http::serve(std::move(listener), make_router(), stop.signal.cancelled());
     report_ready(port);
@@ -198,8 +205,30 @@ int main(int argc, char *argv[]) {
 #endif
   }
 
-  xpp::Runtime runtime(workers);
+  xpp::tracing::Subscriber subscriber;
+  if (sample) {
+    char        *end  = nullptr;
+    const double rate = std::strtod(sample, &end);
+    if (end == sample || *end || !(rate >= 0.0 && rate <= 1.0)) {
+      std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE must be between 0 and 1\n");
+      return 1;
+    }
+    auto built =
+      xpp::tracing::registry().with(xpp::tracing::flight_recorder().sample(rate)).build();
+    if (!built) {
+      std::fprintf(stderr, "Cannot open flight recorder: %s\n", built.unwrap_err().message());
+      return 1;
+    }
+    subscriber = std::move(built).unwrap();
+  }
+  xpp::Runtime runtime(workers, subscriber);
   auto         service =
     xpp::http::serve(std::move(listener), runtime.executors(), make_router, std::move(options));
-  return run_server(std::move(service));
+  const int result = run_server(std::move(service));
+  if (subscriber) {
+    const auto stats = subscriber.stats();
+    std::fprintf(stderr, "flight records=%" PRIu64 " dropped=%" PRIu64 "\n", stats.accepted,
+                 stats.dropped);
+  }
+  return result;
 }

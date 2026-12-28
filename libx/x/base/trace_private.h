@@ -27,6 +27,24 @@ struct xTraceSink_ {
   void (*retain)(xTraceSink sink);
   void (*release)(xTraceSink sink);
   void (*record)(xTraceSink sink, const xTraceRecord *record);
+  bool details; /* Opt in to high-frequency worker, timer and backend events. */
 };
+
+#if X_TRACING
+/* Extra scheduler probes must not compete for space in a live subscriber's
+ * delivery queue when a recorder is installed in front of that subscriber. */
+XCAPI_INLINE(bool) xTraceSinkAccepts(xTraceSink sink, xTraceKind kind) {
+  return sink && (kind < xTraceKind_WorkerPark || kind > xTraceKind_IoPollEnd || sink->details);
+}
+
+#define X_TRACE_DETAIL(kind, subject, value)               \
+  do {                                                     \
+    xTraceContext _detail = xTraceCurrent();               \
+    if (_detail.sink && _detail.sink->details)             \
+      xTraceRecordAt(_detail, (kind), (subject), (value)); \
+  } while (0)
+#else
+#define X_TRACE_DETAIL(kind, subject, value) ((void)0)
+#endif
 
 #endif // XBASE_TRACE_PRIVATE_H

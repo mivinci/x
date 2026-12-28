@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>XPP Flight Recorder</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f9fafb;
+  --ink: #152233;
+  --muted: #526273;
+  --rule: #d7dee7;
+  --track: #e5eaf0;
+  --queue: #c87b19;
+  --run: #087867;
+  --wait: #527bca;
+  --finalize: #9555ad;
+  --selection: #e3f3ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10161c;
+    --ink: #e5eef9;
+    --muted: #a5b6c4;
+    --rule: #364350;
+    --track: #243340;
+    --queue: #edab55;
+    --run: #46c4a9;
+    --wait: #80abfd;
+    --finalize: #cd93e6;
+    --selection: #153933;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: auto;
+  max-width: 1050px;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+main { padding: 28px 4% 40px; }
+header, .controls, .pager, .legend, .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+header, .pager { justify-content: space-between; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 23px; letter-spacing: -.6px; }
+h2 { margin: 24px 0 8px; font-size: 17px; }
+p, label, .legend, .pager { color: var(--muted); font-size: 13px; }
+p { margin: 4px 0 10px; overflow-wrap: anywhere; }
+#notice { border-left: 3px solid var(--queue); padding-left: 12px; color: var(--ink); }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: right; white-space: nowrap; }
+th, td { border-bottom: 1px solid var(--rule); padding: 8px 10px; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+td:first-child, th:first-child { text-align: left; }
+button, input, select {
+  background: var(--bg); color: var(--ink); border: 1px solid var(--rule);
+  border-radius: 6px; padding: 7px 10px; min-height: 36px; font: inherit;
+}
+button { cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.id { color: var(--run); background: transparent; padding: 0; border: 0; min-height: 24px; text-decoration: underline; }
+button.id, code { font-family: ui-monospace, monospace; }
+label { display: grid; gap: 3px; }
+label:first-child { flex: 1 1 180px; min-width: 0; }
+input, select { min-width: 0; width: 100%; }
+tr.selected { background: var(--selection); }
+.pager { margin-top: 10px; }
+.track { position: relative; background: var(--track); height: 8px; border-radius: 3px; overflow: hidden; }
+.track i { position: absolute; top: 0; bottom: 0; background: var(--run); }
+.share { min-width: 96px; }
+#timeline { height: 28px; margin: 12px 0 6px; }
+.legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
+.legend .run::before { background: var(--run); }
+.legend .queue::before { background: var(--queue); }
+.legend .wait::before { background: var(--wait); }
+.legend .finalize::before { background: var(--finalize); }
+#links { gap: 3px 9px; overflow-wrap: anywhere; }
+#detail { border-block: 1px solid var(--rule); margin-top: 16px; padding: 12px 0; }
+#detail h2 { margin-top: 0; }
+@media (max-width: 600px) {
+  main { padding-top: 16px; }
+  .controls label { flex: 1 1 172px; min-width: 0; }
+  .controls label:first-child { flex-basis: 100%; }
+  th, td { padding: 7px 6px; }
+  th:first-child, td:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; }
+  .selected td:first-child { background: var(--selection); }
+  input, select, button { min-height: 44px; }
+  button.id { min-height: 32px; }
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>XPP Flight Recorder</h1><code id="trigger"></code></header>
+<p id="summary"></p>
+<p id="notice" hidden></p>
+<section id="worker-section">
+  <h2>Workers</h2>
+  <p>Poll share measures time inside task polls across the captured window. Idle combines overlapping park and I/O waits.</p>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Thread</th><th>Polls</th><th>Poll share</th><th>Polling</th><th>Idle</th>
+        <th>Spinning</th><th>Stolen tasks</th><th>Peak queue</th></tr></thead>
+      <tbody id="workers"></tbody>
+    </table>
+  </div>
+</section>
+<section>
+  <h2>Tasks</h2>
+  <div class="controls">
+    <label>Task, parent or trace ID<input type="search" id="filter" placeholder="0x…"></label>
+    <label>Poll thread<select id="thread"><option value="">All threads</option></select></label>
+    <label>Sort by<select id="sort">
+      <option value="queue">Longest queue</option><option value="run">Most polling</option>
+      <option value="wait">Longest suspension</option><option value="finalize">Longest finalization</option>
+      <option value="span">Longest lifetime</option>
+      <option value="migrations">Most migrations</option><option value="steals">Most steals</option>
+    </select></label>
+  </div>
+  <section id="detail" aria-live="polite" hidden>
+    <h2 id="title"></h2>
+    <div class="row" id="links"></div>
+    <div class="track" id="timeline" role="img"></div>
+    <div class="legend" id="legend"></div>
+    <p id="status"></p>
+  </section>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Task</th><th>Parent</th><th>Queued</th><th>Polling</th><th>Suspended</th>
+        <th>Finalizing</th><th>Polls</th><th>Migrations</th><th>Steals</th></tr></thead>
+      <tbody id="tasks"></tbody>
+    </table>
+  </div>
+  <div class="pager"><span id="page" aria-live="polite"></span>
+    <div class="row"><button id="prev">Previous</button><button id="next">Next</button></div>
+  </div>
+  <p>* A boundary is missing or crosses the capture window. Durations cover observed intervals only.</p>
+</section>
+</main>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("data").textContent);
+const taskById = new Map(data.tasks.map(task => [task.id, task]));
+const children = new Map();
+for (const task of data.tasks) {
+  if (!task.parent) continue;
+  if (!children.has(task.parent)) children.set(task.parent, []);
+  children.get(task.parent).push(task.id);
+}
+function add(parent, tag, text, cls) {
+  const item = document.createElement(tag);
+  if (cls) item.className = cls;
+  if (text !== undefined) item.textContent = text;
+  parent.append(item);
+  return item;
+}
+function time(ns) {
+  for (const [multiplier, unit] of [[1e9, " s"], [1e6, " ms"], [1e3, " µs"]]) {
+    if (ns >= multiplier) return (ns / multiplier).toFixed(2) + unit;
+  }
+  return ns + " ns";
+}
+function bar(track, kind, start, end, length) {
+  if (length <= 0) return;
+  const mark = add(track, "i");
+  mark.style.left = (100 * start / length) + "%";
+  mark.style.width = (100 * (end - start) / length) + "%";
+  mark.style.background = "var(--" + kind + ")";
+}
+const trigger = String(data.trigger).replaceAll("_", " ");
+byId("trigger").textContent = data.trigger === "manual"
+  ? trigger : [trigger, data.subject, time(data.trigger_duration)].join(" · ");
+const summary = [time(data.duration), data.events.toLocaleString() + " events",
+                 data.task_count.toLocaleString() + " tasks"];
+if (data.max_late !== null) summary.push("Max timer lateness " + time(data.max_late));
+byId("summary").textContent = summary.join(" · ");
+const warnings = [];
+if (data.sample_rate < 1)
+  warnings.push("Sampled at " + (data.sample_rate * 100) + "%. Poll shares include captured tasks only.");
+if (data.dropped || data.overwritten)
+  warnings.push(data.dropped + " dropped and " + data.overwritten + " overwritten since registration.");
+if (data.events !== data.expected) warnings.push("Snapshot record count differs from the visible events.");
+if (data.task_count > data.tasks.length)
+  warnings.push("Showing " + data.tasks.length + " of " + data.task_count + " tasks. Use --limit 0 to include all.");
+byId("notice").hidden = warnings.length === 0;
+byId("notice").textContent = warnings.join(" ");
+
+byId("worker-section").hidden = data.workers.length === 0;
+for (const w of data.workers) {
+  const row = add(byId("workers"), "tr");
+  add(row, "td", w.id + (w.partial ? " *" : ""));
+  add(row, "td", w.polls);
+  const percent = data.duration ? 100 * w.run / data.duration : 0;
+  const cell = add(row, "td", percent.toFixed(1) + "%", "share");
+  bar(add(cell, "div", undefined, "track"), "run", 0, w.run, data.duration);
+  for (const ns of [w.run, w.idle, w.spin]) add(row, "td", time(ns));
+  add(row, "td", w.stolen);
+  add(row, "td", w.peak === null ? "—" : w.peak);
+  byId("thread").add(new Option(w.id, w.id));
+}
+const pageSize = 12;
+let rows = [], selected, page = 0;
+function link(parent, id) {
+  if (!taskById.has(id)) return add(parent, "span", id || "—");
+  const button = add(parent, "button", id, "id");
+  button.onclick = () => {
+    selected = taskById.get(id);
+    if (!rows.includes(selected)) {
+      byId("filter").value = byId("thread").value = "";
+      filterRows();
+    }
+    page = Math.floor(rows.indexOf(selected) / pageSize);
+    draw();
+  };
+  return button;
+}
+function showTask(task) {
+  byId("detail").hidden = !task;
+  if (!task) return;
+  byId("title").textContent = "Task " + task.id + " · " + time(task.span);
+  const links = byId("links");
+  links.replaceChildren();
+  if (task.parent) {
+    add(links, "span", "Parent");
+    link(links, task.parent);
+  }
+  if (children.has(task.id)) {
+    const ids = children.get(task.id);
+    add(links, "span", ids.length + (ids.length === 1 ? " child" : " children"));
+    for (const id of ids.slice(0, 8)) link(links, id);
+    if (ids.length > 8) {
+      add(links, "button", "Show all").onclick = () => {
+        byId("filter").value = "parent:" + task.id;
+        byId("thread").value = "";
+        update();
+      };
+    }
+  }
+  const timeline = byId("timeline"), legend = byId("legend");
+  timeline.replaceChildren();
+  legend.replaceChildren();
+  for (const [kind, left, right] of task.segments) bar(timeline, kind, left, right, task.span);
+  for (const [kind, label] of [["queue","Queued"], ["run","Polling"], ["wait","Suspended"],
+                               ["finalize","Finalizing"]]) {
+    add(legend, "span", label + " " + time(task[kind]), kind);
+  }
+  timeline.setAttribute("aria-label", "Task phases, " + [...legend.children].map(x => x.textContent).join(", "));
+  const lines = ["Poll threads " + (task.threads.join(", ") || "—"), task.budget + " exhausted budgets"];
+  if (task.trace) lines.push("Trace " + task.trace);
+  if (task.cancelled) lines.push("Cancelled");
+  if (task.partial) lines.push("Partial history");
+  if (task.trimmed) lines.push("Timeline limited to the first " + task.segments.length + " intervals");
+  byId("status").textContent = lines.join(" · ");
+}
+function draw() {
+  const body = byId("tasks"), start = page * pageSize;
+  body.replaceChildren();
+  for (const task of rows.slice(start, start + pageSize)) {
+    const row = add(body, "tr");
+    if (task === selected) row.className = "selected";
+    const cell = add(row, "td");
+    link(cell, task.id);
+    if (task.partial) cell.append(" *");
+    link(add(row, "td"), task.parent);
+    for (const ns of [task.queue, task.run, task.wait, task.finalize]) add(row, "td", time(ns));
+    for (const count of [task.polls, task.migrations, task.steals]) add(row, "td", count);
+  }
+  byId("prev").disabled = page === 0;
+  byId("next").disabled = start + pageSize >= rows.length;
+  byId("page").textContent = rows.length
+    ? (start + 1) + "–" + Math.min(rows.length, start + pageSize) + " of " + rows.length
+    : "No matching tasks";
+  showTask(selected);
+}
+function filterRows() {
+  const query = byId("filter").value.trim().toLowerCase();
+  const thread = byId("thread").value, sort = byId("sort").value;
+  rows = data.tasks.filter(t => {
+    if (thread && !t.threads.includes(thread)) return false;
+    if (query.startsWith("parent:")) return t.parent === query.slice(7);
+    return !query || [t.id, t.parent, t.trace].some(id => id && id.includes(query));
+  });
+  rows.sort((a, b) => b[sort] - a[sort]);
+}
+function update() {
+  filterRows();
+  page = 0;
+  selected = rows[0];
+  draw();
+}
+for (const id of ["filter", "thread", "sort"]) byId(id).oninput = update;
+for (const step of [-1, 1]) {
+  byId(step < 0 ? "prev" : "next").onclick = () => {
+    page += step;
+    selected = rows[page * pageSize];
+    draw();
+  };
+}
+update();
+if (taskById.has(data.trigger_task)) {
+  selected = taskById.get(data.trigger_task);
+  const heading = byId("trigger");
+  if (data.trigger === "slow_poll") heading.textContent = trigger + " · " + time(data.trigger_duration);
+  heading.append(" · Task ");
+  link(heading, selected.id);
+  page = Math.floor(rows.indexOf(selected) / pageSize);
+  draw();
+}
+</script>
+</body>
+</html>

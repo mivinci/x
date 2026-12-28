@@ -14,6 +14,7 @@
 #include <xpp/tracing/dispatch.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
+#include <xpp/tracing/flight_recorder.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/instrument.h>
 #include <xpp/tracing/layer.h>

@@ -4,6 +4,22 @@ X provides C99 libraries in `libx/` and header-only C++ bindings in `libxpp/`.
 Run commands from the repository root. Start with the public header, its callers and
 the nearest test. Use the CMake targets to identify which backends the build selects.
 
+## Shared work and review
+
+- Give each contributor a file scope, the shared API contract and one observable
+  acceptance case. Pass review findings and their reproductions to anyone working
+  on the same boundary. Use separate build directories for concurrent builds.
+- Derive assertions from the public contract. For example, take two snapshots
+  with a write between them to check both the capture boundary and retention.
+  Use explicit signals to force concurrency cases and unblock peers on failure.
+  Check totals against the actual loop counts and the configured capacity.
+- Verify changes through real callers and dependencies, including both settings
+  of feature switches. Report the exact commands and outcomes, distinguishing
+  syntax checks, linked tests and measurements. Flag anything still unverified.
+- Review the integrated diff for duplicate logic, work added to hot paths and
+  accesses after ownership transfer. A submission may finish on another thread
+  before the submitting function returns. Recheck the final code after fixes.
+
 ## Module boundaries
 
 - `libx/x/<module>/` owns the C API, data structures, backends and C++ Google Tests.
