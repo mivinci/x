@@ -22,6 +22,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task/local.h>
+#include <xpp/vec.h>
 
 #include <x/base/event.h>
 #include <x/base/scheduler.h>
@@ -30,6 +31,53 @@ namespace xpp {
 namespace _ {
 
 using TaskRef = Arc<TaskState>;
+
+// A handler runs on its caller's task. Track only the children it adds
+// during its polls, so abandoning one branch cannot stop a sibling's work.
+// A scoped task keeps its normal parent and cleanup barrier.
+class TaskPollScope {
+public:
+  using Children = Vec<ArcWeak<TaskState>>;
+
+  TaskPollScope(uint64_t deadline, Children &children)
+      : m_outer(top()), m_depth(xEventLoopRunDepth()), m_deadline(deadline), m_children(children) {
+    top() = this;
+  }
+  ~TaskPollScope() {
+    top() = m_outer;
+  }
+  TaskPollScope(const TaskPollScope &)            = delete;
+  TaskPollScope &operator=(const TaskPollScope &) = delete;
+
+  static uint64_t deadline_ns();
+  static void     abort(Children &children);
+
+private:
+  friend class TaskState;
+
+  static TaskPollScope *&top() {
+    static thread_local TaskPollScope *binding = nullptr;
+    return binding;
+  }
+  static TaskPollScope *current() {
+    auto *scope = top();
+    return scope && scope->m_depth == xEventLoopRunDepth() ? scope : nullptr;
+  }
+
+  void track(const TaskRef &task) {
+    for (auto *scope = this; scope && scope->m_depth == m_depth; scope = scope->m_outer) {
+      auto &list = scope->m_children;
+      if (!list.empty() && list.len() == list.capacity())
+        list.retain([](const ArcWeak<TaskState> &child) { return !child.is_expired(); });
+      list.push(ArcWeak<TaskState>(task));
+    }
+  }
+
+  TaskPollScope *m_outer;
+  unsigned       m_depth;
+  uint64_t       m_deadline;
+  Children      &m_children;
+};
 
 // All branches in one tree must compare time in the same clock domain.
 // Timer callbacks are hints. Every decision also reads the clock under
@@ -146,6 +194,7 @@ public:
       m_deadline       = parent->m_deadline;
       m_deadline_owner = parent->m_deadline_owner;
       m_scope          = parent->m_scope;
+      m_poll_deadline  = parent->m_poll_deadline;
     }
     if (options.scope || !options.parent) m_scope = this;
     if (options.scope && options.timeout_ms != UINT64_MAX) {
@@ -163,6 +212,13 @@ public:
     task->m_self    = ArcWeak<TaskState>(task);
     task->m_driver  = driver;
     task->m_publish = publish;
+    if (options.parent || options.scope) {
+      if (auto *scope = TaskPollScope::current()) {
+        task->m_poll_deadline = std::min(task->m_poll_deadline, scope->m_deadline);
+        // A nested scope already owns its cancellation and grace period.
+        if (!options.scope) scope->track(task);
+      }
+    }
     return task;
   }
 
@@ -172,6 +228,12 @@ public:
 
   TaskState *scope() const {
     return m_scope;
+  }
+
+  // A caller's budget is visible to downstream calls. Only the owning
+  // task scope can expire the tree or start its cleanup grace period.
+  uint64_t deadline_ns() const noexcept {
+    return std::min(m_deadline, m_poll_deadline);
   }
 
   bool in_scope(const ArcWeak<TaskState> &group) const {
@@ -694,10 +756,26 @@ private:
 
   uint64_t m_grace;
   uint64_t m_deadline      = UINT64_MAX;
+  uint64_t m_poll_deadline = UINT64_MAX;
   uint64_t m_abort_at      = UINT64_MAX;
   xTimer   m_timer         = nullptr;
   xTimer   m_service_timer = nullptr;
 };
+
+inline uint64_t TaskPollScope::deadline_ns() {
+  auto *scope = current();
+  if (scope) return scope->m_deadline;
+  auto *task = TaskContext::current_task();
+  return task ? task->deadline_ns() : UINT64_MAX;
+}
+
+inline void TaskPollScope::abort(Children &children) {
+  auto owned = std::move(children);
+  for (auto &weak : owned) {
+    auto task = weak.upgrade();
+    if (task) task.as_deref()->request_abort();
+  }
+}
 
 inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
                                 const PromiseWaker &waker, bool pinned) {
