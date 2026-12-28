@@ -105,6 +105,9 @@ struct WakeState : ReadyTask {
   // handoff or to acquire a strong reference, never to send a wake.
   std::atomic<bool>      stop_requested{false};
   bool                   local_abort = false;
+  // Blocking jobs register a callback waker for immediate queue withdrawal.
+  // Set before admission and immutable for the lifetime of the waker.
+  bool                   blocking = false;
   sys::_::SpinMutex      root_gate;
   TaskState             *local_root = nullptr;
   std::atomic<xRunnable> runnable{nullptr};
@@ -288,6 +291,12 @@ private:
       wake();
     else if (auto task = s->runnable.load())
       xRunnableAbort(task);
+  }
+
+  void stop_task(bool force) const {
+    const bool blocking = state()->blocking;
+    if (force) abort_task();
+    if (blocking) wake();
   }
 
   // Option retains Arc's one-word layout and supports copying a reset handle.

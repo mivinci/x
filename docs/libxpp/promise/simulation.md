@@ -255,6 +255,8 @@ index is in `args.value`. Inspect `SimulationFailure::save_error` and
 
 Run TLS, QUIC, blocking work, native descriptors and real thread races on
 native loops. Submitting `xpp::work` on a simulated loop sets the driver status
-to `xErrno_NotSupported`. The wall clock (`xWallMs()`), external randomness and
+to `xErrno_NotSupported`. A simulated runtime rejects `spawn_blocking` before
+starting a worker. Its `join().into_result()` reports `AsyncError::SubmissionFailed`.
+The wall clock (`xWallMs()`), external randomness and
 globals live outside the simulation. Inject time and inputs, reset shared state
 for each seed and explicitly rebuild service state after a restart.

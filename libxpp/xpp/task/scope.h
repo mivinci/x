@@ -16,6 +16,7 @@
 #include <xpp/compiler.h>
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
+#include <xpp/task/blocking.h>
 #include <xpp/task/spawn.h>
 
 namespace xpp {
@@ -44,6 +45,16 @@ public:
     auto options = child();
     return _::submit_current(_::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
                              options);
+  }
+
+  /// Run a synchronous child on the runtime's blocking pool. The scope
+  /// waits for its return and cleanup even if the handle has been dropped.
+  template <class Func, class... Args>
+  JoinHandle<_::TaskResult<Func, Args...>> spawn_blocking(Func &&fn, Args &&...args) const {
+    auto options = child();
+    return _::submit_blocking(_::blocking_runtime(),
+                              _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...),
+                              options);
   }
 
   template <class Func, class... Args>

@@ -98,6 +98,61 @@ Enable `XPP_BUILD_CHECK` and use `xpp_check_target(app)` for an opt-in Clang che
 
 Use [`xpp::work(fn)`](adapter.md#thread-pool-work) for occasional blocking calls or synchronous computations. This keeps the event loop free to serve other tasks and I/O. By default, these jobs share a pool with asynchronous file operations and system DNS lookups.
 
+## Run blocking tasks
+
+`runtime.spawn_blocking(fn, args...)` submits a synchronous call immediately and returns
+a `task::JoinHandle<T>`. Each runtime creates its own bounded pool on first use. With
+`Runtime(n)`, up to `n` **additional** threads start on demand and 64 jobs can wait.
+A caller-driven `Runtime()` defaults to one blocking thread and 64 waiting jobs.
+
+For a four-thread server, give three workers to the event loops and one to synchronous
+calls. Both limits in `Blocking{threads, queue_capacity}` must be positive. Here a
+scoped job owns its input and the caller can handle a full queue.
+
+```cpp
+#include <utility>
+
+#include <xpp/task.h>
+#include <xpp/vec.h>
+
+int main() {
+  xpp::Runtime runtime(3, xpp::Blocking{1, 64});
+  auto result = runtime.block_on([] {
+    return xpp::task::scope([](xpp::task::Scope group) {
+      xpp::Vec<int> samples;
+      samples.push(17);
+      samples.push(25);
+      auto job = group.spawn_blocking([](xpp::Vec<int> input) {
+        int sum = 0;
+        for (int value : input) sum += value;
+        return sum;
+      }, std::move(samples));
+      return job.join().into_result();
+    });
+  });
+  if (result.is_err()) return 1;
+  return result.unwrap() == 42 ? 0 : 1;
+}
+```
+
+Use `xpp::spawn_blocking(fn, args...)` inside a runtime for an independent job.
+Use the runtime method when submitting from another thread. A standalone event loop
+can use `work` or a dedicated [WorkPool](#isolate-synchronous-work). The blocking
+call returns a transferable value or `void`. Keep asynchronous operations on the
+consumer side. Calling `.await()` or `Runtime::block_on` inside the function violates
+the [blocking wait contract](await.md).
+
+- In C++20, `co_await job` waits for the value. Use `co_await job.join().into_result()`
+  to handle `AsyncError::WorkPoolFull` when all threads and waiting slots are occupied,
+  or `AsyncError::ExecutorClosed` when the runtime has closed admission.
+- Dropping the handle detaches the job. While queued, `cancel()` and `abort()` remove
+  the job and release its slot. A running function can check `xpp::task::is_cancelled()`
+  between chunks. A cooperative stop lets it return a result. An abort discards the
+  result after the function returns.
+- A [scoped child](structured.md) inherits its parent's cancellation and deadline.
+  A deadline can expire while a function runs. The scope waits for that call and
+  its captures to finish before publishing the timeout.
+
 ## Isolate synchronous work
 
 If you control the compute loop, put [checkpoints](structured.md#cooperative-scheduling) between short chunks. For calls such as `std::sort`, consider how many can run at once. The default global pool adds workers on demand without a configured limit. In a shared pool with a thread limit, a burst of sorts can occupy every worker and delay a file read.
@@ -135,7 +190,7 @@ After `pool.request_stop()`, `.into_result()` reports `AsyncError::Cancelled` fo
 
 ## Choose a submission API
 
-Each `spawn` call takes a callable and optional owned arguments. It queues work immediately and returns a move-only `xpp::task::JoinHandle<T>`. The callable runs on the destination loop. A worker may finish before the caller receives the handle. `xpp::spawn` and `xpp::spawn_local` are the shortcuts for the functions in `xpp::task`.
+Each submission takes a callable and optional owned arguments. It queues work immediately and returns a move-only `xpp::task::JoinHandle<T>`. A worker may finish before the caller receives the handle. The free submission functions in `xpp::task` are also available directly in `xpp`.
 
 | Call | Execution | Lifetime |
 | --- | --- | --- |
@@ -143,10 +198,13 @@ Each `spawn` call takes a callable and optional owned arguments. It queues work 
 | `xpp::spawn_local(fn, args...)` | Current loop | Independent |
 | `executor.spawn(fn, args...)` | Selected loop | Independent |
 | `runtime.spawn(fn, args...)` | Selected runtime, eligible for migration | Independent |
+| `runtime.spawn_blocking(fn, args...)` | Selected runtime's blocking pool | Independent |
+| `xpp::spawn_blocking(fn, args...)` | Current runtime's blocking pool | Independent |
 | `group.spawn(fn, args...)` | Current runtime, eligible for migration | Child of the submitting [scope member](structured.md) |
 | `group.spawn_local(fn, args...)` | Current loop | Child of the submitting scope member |
+| `group.spawn_blocking(fn, args...)` | Current runtime's blocking pool | Child of the submitting scope member |
 
-A standalone event loop runs both forms on that loop. Use a [JoinSet](tasks.md) to collect jobs in completion order. Its submission functions return `void`. A fiber starts immediately on its own stack and returns a promise.
+A standalone event loop runs `spawn` and `spawn_local` on that loop. Use a [JoinSet](tasks.md) to collect jobs in completion order. Its submission functions return `void`. A fiber starts immediately on its own stack and returns a promise.
 
 For an existing promise, move it into a local factory argument on the owning loop. For example, `auto job = xpp::spawn_local([](xpp::Promise<int> p) { return p; }, std::move(pending));`. Prefer creating the operation inside the factory when possible.
 
@@ -231,7 +289,7 @@ int main() {
 
 `request_stop()` closes admission through every executor and requests immediate termination of accepted tasks. `shutdown()` also joins the pool when called externally. A worker requests stop and returns so it can complete its current poll. With a caller-driven runtime the owner drives shutdown. The destructor requests immediate shutdown.
 
-`shutdown(grace_ms)` closes admission, signals cooperative cancellation, then requests termination of remaining work at the deadline. Concurrent requests select the earliest deadline. Running polls and required cleanup can take longer. A synchronous call inside a task must return before the worker can exit.
+`shutdown(grace_ms)` closes admission, signals cooperative cancellation, then requests termination of remaining work at the deadline. Concurrent requests select the earliest deadline. Running polls and required cleanup can take longer. The runtime withdraws queued blocking jobs and waits for running calls to return. Calling shutdown from a blocking job on that runtime requests stop and lets the caller finish.
 
 A task can close a socket registered on a separate event loop. The task's join and its parent's join wait for that loop to release the registration. The worker threads can exit before this happens, so the caller can finish `shutdown()` and then drive or destroy the separate loop. Await the join before reusing the port.
 

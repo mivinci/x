@@ -11,6 +11,7 @@
 
 // IWYU pragma: begin_exports
 #include <xpp/runtime.h>
+#include <xpp/task/blocking.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>
 #include <xpp/task/join_set.h>

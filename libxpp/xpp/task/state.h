@@ -26,6 +26,7 @@
 
 #include <x/base/event.h>
 #include <x/base/scheduler.h>
+#include <x/base/task.h>
 #if X_SIMULATION
 #include <x/sim/simulation.h>
 #endif
@@ -99,6 +100,8 @@ struct TaskOptions {
   // Lazy roots are promoted on their running worker. Eager submissions
   // override this with the target clock before crossing a runtime boundary.
   xTestClock shared_clock = xSimClock(xSimCurrent());
+#else
+  xTestClock shared_clock = nullptr;
 #endif
   TaskTree::StartTimer start_timer = &xTimerStartManagedAt;
   TaskState           *parent      = nullptr;
@@ -122,7 +125,8 @@ struct RuntimeEntry : xList {
   TaskState           *task = nullptr;
   const PromiseWaker  *wake = nullptr;
 
-  bool admit(const RuntimeRef *runtime, TaskState *state, const PromiseWaker &waker, bool pinned);
+  bool admit(const RuntimeRef *runtime, TaskState *state, const PromiseWaker &waker,
+             bool hold_worker);
   void track_root(const RuntimeState *runtime, const PromiseWaker &waker);
 
   void retire() {
@@ -167,12 +171,10 @@ class TaskState : public xList {
         auto request      = task->m_request;
         auto signal       = task->m_cancel;
         lock.unlock();
-        if (request == Abort) {
 #if XPP_FIBER
-          task->abort_fibers();
+        if (request == Abort) task->abort_fibers();
 #endif
-          task->m_waker.abort_task();
-        }
+        task->m_waker.stop_task(request == Abort);
         if (signal) signal.unwrap().cancel();
       }
     }
@@ -180,10 +182,7 @@ class TaskState : public xList {
 
   static Arc<TaskTree> tree_for(const PromiseWaker &waker, const TaskOptions &options) {
     auto *loop  = waker.state()->loop.as_deref();
-    auto  clock = loop ? loop->clock.handle : nullptr;
-#if X_SIMULATION
-    if (!loop) clock = options.shared_clock;
-#endif
+    auto  clock = loop ? loop->clock.handle : options.shared_clock;
     if (!options.parent) return Arc<TaskTree>::make(clock, options.start_timer);
     const auto &tree = options.parent->m_tree;
     if (tree->clock.handle != clock)
@@ -305,7 +304,7 @@ public:
     state->stop_requested.store(true, std::memory_order_release);
     if (abort) state->local_abort = true;
     lock.unlock();
-    if (abort) wake.abort_task();
+    wake.stop_task(abort);
   }
 
   void link_local() {
@@ -505,8 +504,8 @@ private:
         current->m_request = level;
         current->m_waker.state()->stop_requested.store(true, std::memory_order_release);
         current->m_accepting = false;
-        if (level == Abort &&
-            (current->m_body_done || current->m_drop_body || !xListEmpty(&current->m_children)))
+        if (level == Abort && (current->m_waker.state()->blocking || current->m_body_done ||
+                               current->m_drop_body || !xListEmpty(&current->m_children)))
           current->m_cancelled = true;
         notices.push(current);
         if (!xListEmpty(&current->m_children)) {
@@ -790,7 +789,7 @@ inline void TaskPollScope::abort(Children &children) {
 }
 
 inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
-                                const PromiseWaker &waker, bool pinned) {
+                                const PromiseWaker &waker, bool hold_worker) {
   {
     auto        *target = runtime ? runtime->get() : nullptr;
     sys::_::Lock lock;
@@ -803,7 +802,7 @@ inline bool RuntimeEntry::admit(const RuntimeRef *runtime, TaskState *state,
       pool = *runtime;
       task = state;
       wake = &waker;
-      if (pinned) target->worker_uses.fetch_add(1, std::memory_order_relaxed);
+      if (hold_worker) target->worker_uses.fetch_add(1, std::memory_order_relaxed);
       xListAddTail(&target->tasks, this);
     }
   }
@@ -912,6 +911,7 @@ inline void RuntimeState::request_stop(uint64_t grace_ms) {
   lock.unlock();
   if (force) xSchedulerStop(scheduler);
   if (!first) return;
+  if (auto group = blocking_group.load(std::memory_order_acquire)) xTaskGroupStop(group);
   if (!scheduler) return release_worker_use();
   // Each attached worker owns a RuntimeRef until it leaves its loop. The
   // callback can run inline, including when a worker initiates shutdown.

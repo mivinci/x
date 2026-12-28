@@ -6,9 +6,11 @@
  * runtime_test.cpp - Per-poll activation, defaults and cleanup.
  */
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -21,6 +23,7 @@
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
 #include <xpp/tracing/instrument.h>
+#include <xpp/tracing/span.h>
 
 namespace xpp {
 namespace {
@@ -123,6 +126,54 @@ struct PendingProbeNode final : _::PromiseNode<int> {
 inline Promise<int> make_pending_probe(Proof *proof) {
   return Promise<int>(
     _::OwnPromiseNode<int>(_::promise::allocate<PendingProbeNode>(nullptr, std::move(proof))));
+}
+
+TEST(TracingInstrumentTest, BlockingJobSeesItsRuntimeSubscriber) {
+  auto    subscriber = make_subscriber();
+  Runtime runtime(1, Blocking{1, 1}, subscriber);
+  auto    job = runtime.spawn_blocking([] { return tracing::current().id(); });
+  EXPECT_EQ(job.join().await(), subscriber.id());
+}
+
+TEST(TracingInstrumentTest, BlockingWorkerRestoresContextWithoutNativeSink) {
+  struct ExitLayer {
+    std::atomic<unsigned> &exits;
+    void                   on_exit(tracing::SpanId) {
+      // A layer can reenter tracing before the worker takes its next job.
+      EXPECT_FALSE(tracing::current_span());
+      EXPECT_FALSE(tracing::current());
+      ++exits;
+    }
+  };
+  std::atomic<unsigned> exits{0};
+  auto                  built = tracing::registry().with(ExitLayer{exits}).build();
+  ASSERT_TRUE(built.is_ok());
+  auto subscriber = std::move(built).unwrap();
+  auto span       = tracing::in_scope(subscriber, [] { return tracing::span("scoped"); });
+  ASSERT_EQ(subscriber.native_context().sink, nullptr);
+  struct Observation {
+    std::thread::id thread;
+    uint64_t        subscriber;
+    uint64_t        span;
+  };
+  auto inspect = [] {
+    return Observation{std::this_thread::get_id(), tracing::current().id(),
+                       tracing::current_span().id()};
+  };
+
+  Runtime runtime(1, Blocking{1, 1});
+  auto    scoped = runtime.block_on([&] {
+    return task::scope([&](task::Scope group) {
+      return span.in_scope([&] { return group.spawn_blocking(inspect).join(); });
+    });
+  });
+  auto    next   = runtime.spawn_blocking(inspect).join().await();
+  EXPECT_EQ(scoped.subscriber, span.subscriber().id());
+  EXPECT_EQ(scoped.span, span.id());
+  EXPECT_EQ(exits.load(), X_TRACING ? 2u : 0u);
+  EXPECT_EQ(next.thread, scoped.thread);
+  EXPECT_EQ(next.subscriber, 0u);
+  EXPECT_EQ(next.span, 0u);
 }
 
 TEST(TracingInstrumentTest, PollErrorAndDropRestoreOuterSubscriber) {

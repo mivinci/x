@@ -295,6 +295,13 @@ spin intervals, park and wake boundaries, exhausted poll budgets, backend
 polls and timer firings in its own history. These details bypass the live
 delivery queue. A task submission carries its submitting task ID when available.
 
+[`spawn_blocking`](promise/executor.md#run-blocking-tasks) records `work.submit`,
+`work.begin`, `work.end` and `work.publish` with one subject and the submitting
+task and span IDs when available. The interval from submit to begin measures
+queueing and dispatch, including thread startup on a cold pool. Begin to end
+measures the synchronous call. Rejected jobs and jobs cancelled in the queue
+have only submit and publish records.
+
 `SnapshotInfo` and the JSON `flightRecorder` object include the retained
 interval, trigger time, subject, duration, effective sample rate, event count
 and compact byte count. `overwritten` and `dropped` are cumulative.

@@ -178,11 +178,12 @@ enum class Entry {
 };
 
 bool runtimeEntry(llvm::StringRef name) {
-  return name == "xpp::Runtime::spawn" || name == "xpp::Runtime::block_on" ||
-         name == "xpp::test::Node::spawn" || name == "xpp::test::Node::spawn_shared" ||
-         name == "xpp::Executor::spawn" || name == "xpp::task::spawn" ||
-         name == "xpp::task::Scope::spawn" || name == "xpp::task::Scope::spawn_service" ||
-         name == "xpp::task::JoinSet::spawn";
+  return name == "xpp::Runtime::spawn" || name == "xpp::Runtime::spawn_blocking" ||
+         name == "xpp::Runtime::block_on" || name == "xpp::test::Node::spawn" ||
+         name == "xpp::test::Node::spawn_shared" || name == "xpp::Executor::spawn" ||
+         name == "xpp::task::spawn" || name == "xpp::task::spawn_blocking" ||
+         name == "xpp::task::Scope::spawn" || name == "xpp::task::Scope::spawn_blocking" ||
+         name == "xpp::task::Scope::spawn_service" || name == "xpp::task::JoinSet::spawn";
 }
 
 bool localEntry(llvm::StringRef name) {
@@ -689,9 +690,10 @@ private:
     const auto *target = call ? call->getDirectCallee() : nullptr;
     if (!target || !genuine(target)) return false;
     auto name = plainName(target);
-    return name == "xpp::task::spawn" || name == "xpp::task::spawn_local" ||
-           name == "xpp::task::Scope::spawn" || name == "xpp::task::Scope::spawn_service" ||
-           name == "xpp::task::Scope::spawn_local" ||
+    return name == "xpp::task::spawn" || name == "xpp::task::spawn_blocking" ||
+           name == "xpp::task::spawn_local" || name == "xpp::task::Scope::spawn" ||
+           name == "xpp::task::Scope::spawn_blocking" ||
+           name == "xpp::task::Scope::spawn_service" || name == "xpp::task::Scope::spawn_local" ||
            name == "xpp::task::Scope::spawn_local_service";
   }
 

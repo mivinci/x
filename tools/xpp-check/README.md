@@ -11,15 +11,22 @@ The checker finds these calls by name:
 
 | Call | Checked |
 | --- | --- |
-| `xpp::Runtime::spawn`, `xpp::Runtime::block_on`, `xpp::Executor::spawn` | factory and every submitted argument |
+| `xpp::Runtime::spawn`, `xpp::Runtime::spawn_blocking`, `xpp::Runtime::block_on`, `xpp::Executor::spawn` | factory and every submitted argument |
 | `xpp::test::Node::spawn`, `xpp::test::Node::spawn_shared` | same rules as the underlying executor and runtime |
-| `xpp::spawn`, `xpp::task::spawn`, `xpp::task::Scope::spawn`, `xpp::task::Scope::spawn_service` | same, including calls outside a checked task |
+| `xpp::spawn`, `xpp::task::spawn`, `xpp::task::spawn_blocking`, `xpp::spawn_blocking`, `xpp::task::Scope::spawn`, `xpp::task::Scope::spawn_blocking`, `xpp::task::Scope::spawn_service` | same, including calls outside a checked task |
 | `xpp::task::JoinSet::spawn`, `xpp::task::JoinSet::spawn_on(executor or runtime, fn, ...)` | factory and every submitted argument |
 | `spawn_local` on the current loop, a scope or a join set, and `Scope::spawn_local_service`, inside a checked task | child factory, arguments and result |
 | `xpp::http::dispatch(handler, Dispatch mode = Dispatch::Adaptive)` | handler factory, captures, body and its single owned `xpp::http::Request` parameter |
 | `xpp::sync::Mutex<T>::condvar(predicate)` | predicate captures and body |
 
-`spawn` and `Scope::spawn_service` may schedule a task on any worker. Both follow the same rules for function addresses and nested submissions. The checker applies the same entry rules to both runtime modes because the worker count is a runtime choice. Standalone `spawn_local` and `Scope::spawn_local_service` calls stay outside the migration check. Within a checked factory the parent may move or exit while a local child runs, so the checker follows that child recursively.
+`spawn` and `Scope::spawn_service` may run on any event-loop worker.
+`spawn_blocking` moves its synchronous call to a dedicated blocking thread.
+All three follow the same rules for function addresses and nested submissions.
+The checker applies the same entry rules to both runtime modes
+because the worker count is a runtime choice. Standalone `spawn_local` and
+`Scope::spawn_local_service` calls stay outside the migration check. Within a
+checked factory the parent may move or exit while a local child runs, so the
+checker follows that child recursively.
 
 An HTTP dispatch takes a handler written at the call (or a named non-member
 function) and an optional `xpp::http::Dispatch` mode, and returns a

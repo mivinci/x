@@ -12,11 +12,13 @@
 #endif
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -36,6 +38,7 @@
 #include <xpp/task.h>
 #include <xpp/test/runtime.h>
 #include <xpp/tracing.h>
+#include <xpp/vec.h>
 
 #include <x/base/time.h>
 #include <x/base/trace.h>
@@ -205,6 +208,82 @@ TEST_F(FlightOutput, SharedRuntimeTasksCarryParentsAndBudgets) {
   }
   EXPECT_GE(children, 2);
   EXPECT_EQ(budgets, 1);
+}
+
+uint64_t read_id(const xJson *args, const char *key) {
+  const char *value = xJsonString(xJsonObjectGet(args, key));
+  EXPECT_NE(value, nullptr) << key;
+  return value ? std::strtoull(value, nullptr, 16) : 0;
+}
+
+TEST_F(FlightOutput, BlockingJobsCarryParentsThroughExecutionAndQueuedCancellation) {
+  auto recorder = tr::flight_recorder();
+  auto built    = tr::registry().with(recorder).build();
+  ASSERT_TRUE(built.is_ok());
+  std::promise<void> started, release;
+  auto               entered = started.get_future();
+  auto               gate    = release.get_future();
+  xTraceContext      parent{};
+  xpp::Runtime       runtime(3, xpp::Blocking{1, 64}, built.unwrap());
+  auto               running = runtime.block_on([&] {
+    auto span = tr::span("root").in_scope([] { return tr::span("parent"); });
+    return span.in_scope([&] {
+      parent = xTraceCurrent();
+      return xpp::spawn_blocking([&] {
+        started.set_value();
+        EXPECT_EQ(gate.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        EXPECT_EQ(tr::current_span().id(), parent.span_id);
+        EXPECT_EQ(xTraceCurrent().trace_id, parent.trace_id);
+        EXPECT_EQ(xTraceCurrent().task_id, parent.task_id);
+        return 42;
+      });
+    });
+  });
+
+  if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "blocking worker did not start";
+  }
+  auto queued = runtime.spawn_blocking([] { ADD_FAILURE() << "cancelled work ran"; });
+  queued.cancel();
+  auto cancelled = queued.join().into_result().await();
+  release.set_value();
+  EXPECT_EQ(running.join().await(), 42);
+  ASSERT_TRUE(cancelled.is_err());
+  EXPECT_EQ(cancelled.unwrap_err(), xpp::AsyncError::Cancelled);
+  ASSERT_NE(parent.task_id, 0u);
+  ASSERT_NE(parent.span_id, 0u);
+  ASSERT_NE(parent.trace_id, parent.span_id);
+
+  ASSERT_TRUE(recorder.snapshot(path.c_str()).await().is_ok());
+  auto root = read_json(path);
+  ASSERT_NE(root.get(), nullptr);
+  xpp::Vec<const xJson *> work;
+  auto                   *events = xJsonObjectGet(root.get(), "traceEvents");
+  for (int i = 0; i < xJsonArraySize(events); ++i) {
+    auto       *args = xJsonObjectGet(xJsonArrayGet(events, i), "args");
+    const char *kind = xJsonString(xJsonObjectGet(args, "kind"));
+    if (kind && std::strncmp(kind, "work.", 5) == 0) work.push(args);
+  }
+
+  const char *kinds[] = {"work.submit",  "work.begin", "work.submit",
+                         "work.publish", "work.end",   "work.publish"};
+  ASSERT_EQ(work.len(), sizeof(kinds) / sizeof(*kinds));
+  const auto running_id = read_id(work[0], "subject");
+  const auto queued_id  = read_id(work[2], "subject");
+  EXPECT_NE(running_id, 0u);
+  EXPECT_NE(queued_id, 0u);
+  EXPECT_NE(running_id, queued_id);
+  EXPECT_NE(read_id(work[0], "thread_id"), read_id(work[1], "thread_id"));
+  EXPECT_EQ(read_id(work[1], "thread_id"), read_id(work[4], "thread_id"));
+  for (size_t i = 0; i < work.len(); ++i) {
+    const bool withdrawn = i == 2 || i == 3;
+    EXPECT_STREQ(xJsonString(xJsonObjectGet(work[i], "kind")), kinds[i]);
+    EXPECT_EQ(read_id(work[i], "subject"), withdrawn ? queued_id : running_id);
+    EXPECT_EQ(read_id(work[i], "task_id"), withdrawn ? 0u : parent.task_id);
+    EXPECT_EQ(read_id(work[i], "trace_id"), withdrawn ? 0u : parent.trace_id);
+    EXPECT_EQ(read_id(work[i], "span_id"), withdrawn ? 0u : parent.span_id);
+  }
 }
 
 TEST_F(FlightOutput, ServiceQueueAndRetryShareOneRecordedCall) {

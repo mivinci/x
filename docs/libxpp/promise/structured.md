@@ -40,6 +40,11 @@ The body can return a value while a child is still running. If a failure, cancel
 
 `handle.detach()` discards a handle while preserving the lifetime chosen at submission. Use `xpp::task::JoinSet<T> jobs(group)` for completion-order results with per-job failure isolation and the group's cancellation and cleanup guarantees.
 
+Use [`group.spawn_blocking(fn, args...)`](executor.md#run-blocking-tasks) to keep a
+synchronous call in the subtree. A queued job can be withdrawn immediately. A running
+call can observe `task::is_cancelled()` and finish cleanup on its blocking thread.
+An independent `xpp::spawn_blocking` job has its own lifetime.
+
 ## Companion services
 
 Use `group.spawn_service(fn, args...)` for work that should run alongside its parent, such as a heartbeat or a temporary server. `group.spawn_local_service` pins the service to the submitting loop. Both return the same `JoinHandle<T>` as ordinary tasks.

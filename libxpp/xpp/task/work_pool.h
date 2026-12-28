@@ -10,7 +10,6 @@
 #define XPP_TASK_WORK_POOL_H
 
 #include <cstddef>
-#include <limits>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -20,8 +19,8 @@
 #include <xpp/promise.h>
 #include <xpp/promise/adapter/work.h>
 #include <xpp/promise/error.h>
-#include <xpp/sys/mutex.h>
 #include <xpp/task/result.h>
+#include <xpp/task/work_group.h>
 
 #include <x/base/task.h>
 
@@ -35,44 +34,26 @@ template <class T, class Func> class WorkPoolAdapter {
 
     // The C queue borrows the job until run, stop or a successful cancel
     // claims it. Keep the cancellation handle in that same allocation.
-    sys::Mutex<xTask> task{nullptr};
-    Option<Arc<Job>>  queued;
+    WorkTicket       ticket;
+    Option<Arc<Job>> queued;
   };
 
 public:
   WorkPoolAdapter(PromiseResolver<T> &&resolver, xTaskGroup group, Func &&fn) {
-    auto   job = Arc<Job>::make(std::move(resolver), std::move(fn));
-    xErrno error;
-    {
-      // A callback can arrive before submit returns. Publish the queue's
-      // strong reference before letting it take the handle.
-      auto task = job->task.lock();
-      error     = xTaskSubmitDetached(group, &run, &stop, job.get(), &*task);
-      if (error == xErrno_Ok) {
-        m_job         = Arc<Job>::downgrade(job);
-        auto *entry   = job.get();
-        entry->queued = std::move(job);
-        return;
-      }
-    }
-    if (error == xErrno_Busy)
-      job->reject(async_failure(AsyncError::WorkPoolFull));
-    else if (error == xErrno_InvalidState)
-      job->reject(async_failure(AsyncError::ExecutorClosed));
-    else if (error == xErrno_NoMemory)
-      job->reject(async_failure(AsyncError::OutOfMemory));
-    else
-      job->reject(submission_failure(xstrerror(error)));
+    // Publish ownership before submission. On success a worker can have
+    // destroyed the job by the time submit returns.
+    auto  job     = Arc<Job>::make(std::move(resolver), std::move(fn));
+    auto *entry   = job.get();
+    m_job         = Arc<Job>::downgrade(job);
+    entry->queued = std::move(job);
+    auto rc       = entry->ticket.submit(group, &run, &stop, entry);
+    if (rc != xErrno_Ok) entry->queued.take()->reject(work_failure(rc));
   }
 
   ~WorkPoolAdapter() {
-    // Hold a strong reference until after unlocking. A capture's destructor
-    // may submit another job or stop its pool.
     auto owner = m_job.upgrade();
-    if (auto *job = owner.as_deref()) {
-      auto task = job->task.lock();
-      if (*task && xTaskCancel(*task) == xErrno_Ok) job->queued = none;
-    }
+    auto *job   = owner.as_deref();
+    if (job && job->ticket.withdraw()) job->queued = none;
   }
 
   WorkPoolAdapter(const WorkPoolAdapter &)            = delete;
@@ -80,9 +61,8 @@ public:
 
 private:
   static Arc<Job> take(void *arg) {
-    auto *job  = static_cast<Job *>(arg);
-    auto  task = job->task.lock();
-    *task      = nullptr;
+    auto *job = static_cast<Job *>(arg);
+    job->ticket.claim();
     return job->queued.take();
   }
 
@@ -106,13 +86,8 @@ class WorkPool {
 public:
   /// Start workers on demand. Both limits must be positive.
   WorkPool(size_t threads, size_t queue_capacity) {
-    if (!threads || !queue_capacity)
-      XPP_THROW_AS(std::invalid_argument, "WorkPool requires positive worker and queue limits");
-    const size_t max = std::numeric_limits<long>::max();
-    if (threads > max || queue_capacity > max - threads)
-      XPP_THROW_AS(std::length_error, "WorkPool capacity exceeds the pending task limit");
-    xTaskGroupConf conf = {threads, queue_capacity};
-    m_group             = xTaskGroupCreate(&conf);
+    const auto conf = _::work_limits(Blocking{threads, queue_capacity});
+    m_group         = xTaskGroupCreate(&conf);
     if (!m_group) XPP_THROW(std::bad_alloc(), "xpp out of memory");
   }
 
