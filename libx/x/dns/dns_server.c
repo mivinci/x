@@ -17,11 +17,18 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#define xNetBind        bind
+#define xNetGetSockName getsockname
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <x/base/net_io.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 #endif
 
 /* ───────────────────── Zone ───────────────────── */
@@ -201,6 +208,10 @@ xErrno xDnsServerAddZone(xDnsServer server, xDnsZone zone) {
 }
 
 static xErrno bind_socket(struct xDnsServer_ *s, const char *host, uint16_t port) {
+#if X_SIMULATION
+  /* Virtual nodes have IPv4 addresses and no dual-stack wildcard socket. */
+  if ((!host || !*host) && xSimCurrent()) host = "0.0.0.0";
+#endif
   /* Try IPv6 dual-stack first. */
   xSocket sock = xSocketCreate(AF_INET6, SOCK_DGRAM, 0, xEvent_Read, on_server_readable, s);
   if (sock) {
@@ -209,7 +220,7 @@ static xErrno bind_socket(struct xDnsServer_ *s, const char *host, uint16_t port
 #ifdef _WIN32
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
 #else
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    xNetSetSockOpt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 #endif
     struct sockaddr_in6 sin6;
     memset(&sin6, 0, sizeof(sin6));
@@ -222,7 +233,7 @@ static xErrno bind_socket(struct xDnsServer_ *s, const char *host, uint16_t port
       }
     } /* else ::0 (any) */
     if (sock) {
-      if (bind(fd, (struct sockaddr *)&sin6, sizeof(sin6)) != 0) {
+      if (xNetBind(fd, (struct sockaddr *)&sin6, sizeof(sin6)) != 0) {
         xSocketDestroy(sock);
         sock = NULL;
       }
@@ -250,7 +261,7 @@ static xErrno bind_socket(struct xDnsServer_ *s, const char *host, uint16_t port
   } else {
     sin.sin_addr.s_addr = htonl(INADDR_ANY);
   }
-  if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+  if (xNetBind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
     xSocketDestroy(sock);
     return xErrno_SysError;
   }
@@ -262,7 +273,7 @@ bound:
   if (port == 0) {
     struct sockaddr_storage ss;
     socklen_t               sslen = sizeof(ss);
-    if (getsockname(xSocketFd(s->sock), (struct sockaddr *)&ss, &sslen) == 0) {
+    if (xNetGetSockName(xSocketFd(s->sock), (struct sockaddr *)&ss, &sslen) == 0) {
       if (ss.ss_family == AF_INET)
         s->port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
       else

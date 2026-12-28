@@ -73,7 +73,13 @@ TEST(TraceTest, KindValuesAreStable) {
   EXPECT_EQ(xTraceKind_ServiceAdmit, 40);
   EXPECT_EQ(xTraceKind_ServiceRetry, 41);
   EXPECT_EQ(xTraceKind_ServiceEnd, 42);
+#if X_SIMULATION
+  EXPECT_EQ(xTraceKind_SimStep, 43);
+  EXPECT_EQ(xTraceKind_SimPacket, 44);
+  EXPECT_EQ(xTraceKind_Count, 45);
+#else
   EXPECT_EQ(xTraceKind_Count, 43);
+#endif
 }
 
 TEST(TraceTest, DisabledMacroDoesNotEvaluateArguments) {

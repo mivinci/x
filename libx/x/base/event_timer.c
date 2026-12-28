@@ -93,6 +93,9 @@ static xTimer submit_timer(struct xEventLoop_ *loop, xTimerFunc fn, void *arg, x
   t->heap_idx       = TIMER_INVALID_IDX;
   t->ready          = 0;
   t->loop           = loop;
+#if X_SIMULATION
+  if (loop->simulation) t->ordinal = ++loop->timer_sequence;
+#endif
   /* Initial setup may precede handing the loop to its driver. */
   if (!loop->run_depth) xAtomicStore(&loop->timer_owner, loop_thread_id(), xAtomicRelease);
 
@@ -178,7 +181,11 @@ xErrno xTimerStop(xTimer timer_) {
   }
   xEventLoop          loop  = timer->loop;
   struct xEventLoop_ *owner = (struct xEventLoop_ *)loop;
-  if (xAtomicLoad(&owner->timer_owner, xAtomicAcquire) != loop_thread_id()) {
+  bool                remote = xAtomicLoad(&owner->timer_owner, xAtomicAcquire) != loop_thread_id();
+#if X_SIMULATION
+  if (owner->simulation && owner != xEventLoopCurrent()) remote = true;
+#endif
+  if (remote) {
     /* Destroy unregisters every timer before closing the backend. Pin
      * the loop across the post, including its final wake syscall. */
     xAtomicFetchAdd(&owner->work_wakers, 1, xAtomicRelaxed);

@@ -1,5 +1,8 @@
 file(GLOB_RECURSE XBASE_HEADERS "*.h")
 file(GLOB_RECURSE XBASE_SOURCES "*.c")
+if(NOT X_SIMULATION)
+  list(FILTER XBASE_SOURCES EXCLUDE REGEX "/event_sim\\.c$")
+endif()
 
 # ── Exclude POSIX-only sources on Windows ──
 if(WIN32)
@@ -23,6 +26,12 @@ else()
   target_compile_definitions(xbase PUBLIC X_TRACING=0)
 endif()
 x_source_group(xbase "${CMAKE_CURRENT_SOURCE_DIR}")
+if(X_SIMULATION)
+  # The virtual backend and the reactor share private state. Keep them in one DSO.
+  file(GLOB XSIM_SOURCES CONFIGURE_DEPENDS "../sim/*.c" "../sim/*.h")
+  target_sources(xbase PRIVATE ${XSIM_SOURCES})
+endif()
+target_compile_definitions(xbase PUBLIC X_SIMULATION=$<BOOL:${X_SIMULATION}>)
 set_target_properties(xbase PROPERTIES FOLDER "libx")
 
 if(WIN32)

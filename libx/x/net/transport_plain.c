@@ -5,7 +5,7 @@
  *
  * transport_plain.c - Plain TCP transport implementation
  *
- * Maps transport read/writev directly to read(2)/writev(2) syscalls.
+ * The owning xSocket closes the descriptor.
  */
 
 #include "transport.h"
@@ -14,7 +14,8 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/uio.h>
-#include <unistd.h>
+
+#include <x/base/net_io.h>
 
 /* ───────────────────── Plain TCP context ───────────────────── */
 
@@ -28,7 +29,7 @@ static ssize_t plain_read(void *ctx, void *buf, size_t len) {
   xTransportPlain_ *p = (xTransportPlain_ *)ctx;
   ssize_t           n;
   do {
-    n = read(p->fd, buf, len);
+    n = xNetRead(p->fd, buf, len);
   } while (n < 0 && errno == EINTR);
   return n;
 }
@@ -37,7 +38,7 @@ static ssize_t plain_writev(void *ctx, const struct iovec *iov, int iovcnt) {
   xTransportPlain_ *p = (xTransportPlain_ *)ctx;
   ssize_t           n;
   do {
-    n = writev(p->fd, iov, iovcnt);
+    n = xNetWritev(p->fd, iov, iovcnt);
   } while (n < 0 && errno == EINTR);
   return n;
 }

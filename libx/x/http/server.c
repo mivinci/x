@@ -15,16 +15,15 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <x/base/log.h>
+#include <x/base/net_io.h>
 #include <x/net/transport_private.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -333,7 +332,7 @@ xHttpServer xHttpServerCreate(const xHttpServerConf *conf) {
   xEventLoop loop = xEventLoopCurrent();
   if (!loop) return NULL;
 
-  signal(SIGPIPE, SIG_IGN);
+  xNetIgnoreSigPipe();
 
   struct xHttpServer_ *s = (struct xHttpServer_ *)calloc(1, sizeof(*s));
   if (!s) return NULL;
@@ -387,7 +386,7 @@ static uint16_t listener_port(xTcpListener listener) {
   if (fd < 0) return 0;
   struct sockaddr_in addr;
   socklen_t          len = sizeof(addr);
-  if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) return 0;
+  if (xNetGetSockName(fd, (struct sockaddr *)&addr, &len) != 0) return 0;
   return ntohs(addr.sin_port);
 }
 
@@ -476,7 +475,7 @@ void xHttpConnAttach(struct xHttpServer_ *s, struct xHttpConn_ *conn) {
     /* Streaming responses also write short HTTP/1 chunk terminators.
      * Let the tail through while earlier data awaits acknowledgement. */
     int enabled = 1;
-    setsockopt(xSocketFd(conn->sock), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+    xNetSetSockOpt(xSocketFd(conn->sock), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
   }
   if (conn->sock && s->idle_timeout_ms > 0) xSocketSetTimeout(conn->sock, s->idle_timeout_ms, 0);
   conn->next = s->conns;
@@ -696,13 +695,17 @@ static void conn_finish_socket(xSocket sock) {
    * flight after GOAWAY. Closing with unread bytes can reset TCP and lose
    * the final response. Bound the discard to the bytes already queued. */
   int fd = xSocketFd(sock);
-  shutdown(fd, SHUT_WR);
+  xNetShutdown(fd, SHUT_WR);
+#if X_SIMULATION
+  /* Only kernel sockets need the FIONREAD workaround for close with unread data. */
+  if (xSimIsFd(fd)) return;
+#endif
   int queued = 0;
   if (ioctl(fd, FIONREAD, &queued) != 0) return;
   while (queued > 0) {
     char    buf[4096];
     size_t  limit = (size_t)queued < sizeof(buf) ? (size_t)queued : sizeof(buf);
-    ssize_t n     = recv(fd, buf, limit, 0);
+    ssize_t n     = xNetRecv(fd, buf, limit, 0);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     queued -= (int)n;
@@ -1603,14 +1606,20 @@ xErrno xHttpServerAcceptFd(xHttpServer server, int fd) {
   if (fd < 0) return xErrno_InvalidArg;
   struct xHttpServer_ *s = (struct xHttpServer_ *)server;
   if (!s || s->loop != xEventLoopCurrent() || s->draining || s->destroying) {
-    close(fd);
+    xNetClose(fd);
     if (!s) return xErrno_InvalidArg;
     return s->loop != xEventLoopCurrent() ? xErrno_InvalidContext : xErrno_InvalidState;
   }
+#if X_SIMULATION && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
+  if (s->tls_ctx && xSimIsFd(fd)) {
+    xNetClose(fd);
+    return xErrno_NotSupported;
+  }
+#endif
 
   struct xHttpConn_ *conn = calloc(1, sizeof(*conn));
   if (!conn) {
-    close(fd);
+    xNetClose(fd);
     return xErrno_NoMemory;
   }
 
@@ -1629,7 +1638,7 @@ xErrno xHttpServerAcceptFd(xHttpServer server, int fd) {
   if (!conn->sock) {
     if (conn->transport.destroy) conn->transport.destroy(conn->transport.ctx);
     free(conn);
-    close(fd);
+    xNetClose(fd);
     return xErrno_SysError;
   }
   xHttpConnAttach(s, conn);

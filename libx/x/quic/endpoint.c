@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
+
 enum {
   CONNECTION_BUDGET = 8
 };
@@ -77,6 +81,9 @@ xErrno quic_bind_socket(const char *host, uint16_t port, xEventMask mask, xSocke
                         uint16_t *bound) {
   *len = parse_address(local, host, port);
   if (!*len) return xErrno_InvalidArg;
+#if X_SIMULATION
+  if (xSimCurrent()) return xErrno_NotSupported;
+#endif
   /* A bounded receive batch needs a new wake if there are datagrams left. */
   *socket = xSocketCreate(local->ss_family, SOCK_DGRAM, 0, mask | xEvent_LevelTriggered, fn, arg);
   if (!*socket) return xErrno_SysError;

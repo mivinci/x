@@ -14,16 +14,14 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <x/base/list.h>
 #include <x/base/log.h>
+#include <x/base/net_io.h>
 
 /* Default listen backlog */
 #define XTCP_DEFAULT_BACKLOG 128
@@ -172,7 +170,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
   while (l->listen_sock && (l->callback || l->fd_callback)) {
     struct sockaddr_storage client_addr;
     socklen_t               addr_len = sizeof(client_addr);
-    int client_fd = accept(l->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
+    int client_fd = xNetAccept(l->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
     if (client_fd < 0) {
       if (errno == EINTR || errno == ECONNABORTED) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -200,10 +198,8 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
 #endif
 
     if (l->fd_callback) {
-      /* The destination loop sets O_NONBLOCK when it adopts the fd. */
-      int flags = fcntl(client_fd, F_GETFD, 0);
-      if (flags < 0 || fcntl(client_fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
-        close(client_fd);
+      if (xNetPrepareSocket(client_fd, false) < 0) {
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
 #endif
@@ -227,7 +223,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       /* TLS mode: create pending connection for async handshake */
       xTcpPendingConn_ *pc = (xTcpPendingConn_ *)calloc(1, sizeof(xTcpPendingConn_));
       if (!pc) {
-        close(client_fd);
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
 #endif
@@ -242,7 +238,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       xTransportTlsServerInit(&pc->transport, l->tls_ctx, client_fd);
       if (!pc->transport.read) {
         /* Init failed */
-        close(client_fd);
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
 #endif
@@ -261,7 +257,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
         xSocketCreateFromFd(client_fd, xEvent_Read | xEvent_Write, pending_conn_on_event, pc);
       if (!pc->sock) {
         if (pc->transport.destroy) pc->transport.destroy(pc->transport.ctx);
-        close(client_fd);
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
         xTcpTraceRelease_(&pc->trace);
@@ -283,7 +279,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
       memset(&transport, 0, sizeof(transport));
       xTransportPlainInit(&transport, client_fd);
       if (!transport.read) {
-        close(client_fd);
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
 #endif
@@ -294,7 +290,7 @@ static void listener_on_event(xSocket sock, xEventMask mask, void *arg) {
         xSocketCreateFromFd(client_fd, xEvent_Read | xEvent_LevelTriggered, noop_sock_cb, NULL);
       if (!client_sock) {
         if (transport.destroy) transport.destroy(transport.ctx);
-        close(client_fd);
+        xNetClose(client_fd);
 #if X_TRACING
         xTcpTraceRelease_(&accepted_trace);
 #endif
@@ -337,11 +333,17 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
     return NULL;
   }
 
-  /* Ignore SIGPIPE */
-  signal(SIGPIPE, SIG_IGN);
+#if X_SIMULATION
+  if (conf && conf->tls_ctx && xSimCurrent()) {
+    errno = EOPNOTSUPP;
+    return NULL;
+  }
+#endif
+
+  xNetIgnoreSigPipe();
 
   /* Create listening socket */
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  int fd = xNetSocket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     int saved = errno;
     xLog(false, "xnet: socket() failed: %s", strerror(saved));
@@ -351,12 +353,12 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
 
   /* SO_REUSEADDR */
   int optval = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
+  xNetSetSockOpt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
 
   /* SO_REUSEPORT (optional) */
   if (conf && conf->reuseport) {
 #ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(optval));
+    xNetSetSockOpt(fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(optval));
 #endif
   }
 
@@ -369,7 +371,7 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
   if (host) {
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
       xLog(false, "xnet: invalid bind address: %s", host);
-      close(fd);
+      xNetClose(fd);
       errno = EINVAL;
       return NULL;
     }
@@ -377,19 +379,19 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
   }
 
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+  if (xNetBind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
     int saved = errno;
     xLog(false, "xnet: bind() failed: %s", strerror(saved));
-    close(fd);
+    xNetClose(fd);
     errno = saved;
     return NULL;
   }
 
   int backlog = (conf && conf->backlog > 0) ? conf->backlog : XTCP_DEFAULT_BACKLOG;
-  if (listen(fd, backlog) < 0) {
+  if (xNetListen(fd, backlog) < 0) {
     int saved = errno;
     xLog(false, "xnet: listen() failed: %s", strerror(saved));
-    close(fd);
+    xNetClose(fd);
     errno = saved;
     return NULL;
   }
@@ -397,7 +399,7 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
   /* Allocate listener */
   xTcpListener_ *l = (xTcpListener_ *)calloc(1, sizeof(xTcpListener_));
   if (!l) {
-    close(fd);
+    xNetClose(fd);
     errno = ENOMEM;
     return NULL;
   }
@@ -415,7 +417,7 @@ static xTcpListener listener_create(const char *host, uint16_t port, const xTcpL
   l->listen_sock = xSocketCreateFromFd(fd, xEvent_Read, listener_on_event, l);
   if (!l->listen_sock) {
     int saved = errno;
-    close(fd);
+    xNetClose(fd);
     free(l);
     errno = saved;
     return NULL;

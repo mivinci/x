@@ -16,6 +16,10 @@
 
 #include <x/base/trace.h>
 #include <x/base/trace_private.h>
+#if X_SIMULATION
+#include <x/base/memory.h>
+#include <x/sim/simulation_private.h>
+#endif
 
 /* Admission owns the completion reference through finish. A queued
  * pointer, a stolen batch and an executing worker successively borrow that
@@ -33,6 +37,17 @@ enum Phase {
 
 #if X_TRACING
 static inline void task_trace(struct xRunnable_ *task, xTraceKind kind, uint64_t value) {
+#if X_SIMULATION
+  /* The controller can wake or abort a task without entering a worker.
+   * A signal racing finish must never chase the task's retired shard. */
+  if (!task->trace.sink) return;
+  if (task->sim_clock) {
+    xTestClock previous = xSimSwapClock(task->sim_clock);
+    xTraceRecordAt(task->trace, kind, task->trace.task_id, value);
+    xSimSwapClock(previous);
+    return;
+  }
+#endif
   X_TRACE_AT(task->trace, kind, task->trace.task_id, value);
 }
 #ifdef _MSC_VER
@@ -83,6 +98,10 @@ enum {
 };
 
 struct xScheduler_ {
+#if X_SIMULATION
+  xTestClock sim_clock;
+  unsigned   next_shard;
+#endif
   int      refs;
   unsigned injected;     /* batch hint for the global FIFO only */
   unsigned waiters;
@@ -229,6 +248,9 @@ void xSchedulerRetain(xScheduler s) {
 
 void xSchedulerRelease(xScheduler s) {
   if (!s || xAtomicSub(&s->refs, 1, xAtomicAcqRel)) return;
+#if X_SIMULATION
+  if (s->sim_clock) xRelease(s->sim_clock);
+#endif
   xCondDestroy(&s->drained);
   xMutexDestroy(&s->consumer);
   xMutexDestroy(&s->lock);
@@ -244,6 +266,9 @@ void xRunnableRetain(xRunnable task) {
 void xRunnableRelease(xRunnable task) {
   if (!task || xAtomicSub(&task->refs, 1, xAtomicAcqRel)) return;
 #if X_TRACING
+#if X_SIMULATION
+  if (task->sim_clock && task->trace.sink) xRelease(task->sim_clock);
+#endif
   xTraceRelease(task->trace);
 #endif
   if (task->reclaim) {
@@ -282,6 +307,20 @@ xErrno xSchedulerAttach(xScheduler s, xEventLoop handle, xSchedulerWorker *out) 
     free(w);
     return xErrno_InvalidState;
   }
+#if X_SIMULATION
+  /* A worker can steal only from peers in the same clock domain. Publish
+   * that domain once, before opening admission on the first worker. */
+  xTestClock clock = loop->simulation ? loop->test_clock : NULL;
+  if (s->sim_clock != clock) {
+    if (s->sim_clock || !xListEmpty(&s->workers)) {
+      xMutexUnlock(&s->lock);
+      free(w);
+      return xErrno_InvalidContext;
+    }
+    xRetain(clock);
+    xAtomicStore(&s->sim_clock, clock, xAtomicRelease);
+  }
+#endif
   xSchedulerRetain(s);
   unsigned count = xAtomicAdd(&s->worker_count, 1, xAtomicRelaxed);
   w->shard_base  = (count - 1) * SHARDS_PER_WORKER % SCHEDULER_SHARDS;
@@ -337,6 +376,33 @@ static bool pinned_ready(void *arg) {
          (loop->worker && xSchedulerReady(loop->worker));
 }
 
+#if X_SIMULATION
+/* Two ready workers can represent different legal choices when a shared
+ * child is replaced by a pinned one. Include queue state in the replay
+ * fingerprint before either entry can reach user code. */
+uint64_t sim_task_state(struct xEventLoop_ *loop) {
+  uint64_t hash           = xAtomicLoad(&loop->pinned_sequence, xAtomicRelaxed);
+  hash                    = sim_mix(hash, !mpsc_empty(&loop->pinned.head));
+  xSchedulerWorker worker = loop->worker;
+  if (!worker) return hash;
+  hash = sim_mix(hash, xAtomicLoad(&worker->scheduler->injected, xAtomicRelaxed));
+  hash = sim_mix(hash, queue_count(queue_snapshot(&worker->local)));
+  return sim_mix(hash, loop->pinned.prefer_shared);
+}
+
+size_t sim_shared_tasks(xSchedulerWorker worker) {
+  if (!worker) return 0;
+  xScheduler scheduler = worker->scheduler;
+  /* Only the first attached worker accounts for a shared scheduler.
+   * The controller never attaches or detaches while reading the counts. */
+  if (scheduler->workers.next != &worker->link) return 0;
+  size_t total = 0;
+  for (unsigned i = 0; i < SCHEDULER_SHARDS; ++i)
+    total += xAtomicLoad(&scheduler->shards[i].active, xAtomicRelaxed) / ACTIVE_UNIT;
+  return total;
+}
+#endif
+
 static xPinnedTask *pop_pinned(struct xEventLoop_ *loop) {
   xMpsc *node = xMpscPop(&loop->pinned.head, &loop->pinned.tail);
   return node ? xContainerOf(node, xPinnedTask, link) : NULL;
@@ -357,6 +423,9 @@ static int pinned_run(void *arg, int budget) {
       /* The thread is fixed for this batch. User callbacks can still
        * change the bound loop or replace its worker between turns. */
       int used = current_worker(w, caller) ? run_one(w, budget - count) : 0;
+#if X_SIMULATION
+      if (loop->simulation && xSimStatus(loop->simulation)) return count + used;
+#endif
       if (used) {
         count += used;
         continue;
@@ -417,6 +486,9 @@ xErrno xSchedulerRunPinned(xEventLoop handle) {
   if (handle != xEventLoopCurrent()) return xErrno_InvalidContext;
   if (loop_closing(loop) || loop->scheduler.run != pinned_run) return xErrno_InvalidState;
   if (loop->pinned.owner != loop_thread_id()) return xErrno_InvalidContext;
+#if X_SIMULATION
+  if (loop->simulation) return xErrno_InvalidContext;
+#endif
   if (loop->run_depth) return xErrno_Busy;
   loop->pinned.driving = true;
   while (!xAtomicLoad(&loop->pinned.closed, xAtomicAcquire)) {
@@ -441,6 +513,9 @@ xErrno xSchedulerPostPinned(xEventLoop handle, xPinnedTask *task) {
   if (!loop->pinned.destroy || xAtomicLoad(&loop->pinned.closed, xAtomicAcquire) ||
       loop_closing(loop))
     return xErrno_InvalidState;
+#if X_SIMULATION
+  if (loop->simulation) xAtomicAdd(&loop->pinned_sequence, 1, xAtomicRelaxed);
+#endif
   mpsc_push_range(&loop->pinned.head, &loop->pinned.tail, &task->link, &task->link);
   if (loop->pinned.owner != loop_thread_id() || loop->scheduler.external_poll) xEventLoopWake(loop);
   return xErrno_Ok;
@@ -788,18 +863,24 @@ static void link_task(xRunnable task) {
 static bool admit_task(xRunnable task, const xTraceContext *child) {
   struct xSchedulerShard_ *shard  = task->shard;
   unsigned                active = xAtomicLoad(&shard->active, xAtomicRelaxed);
+  bool                     track  = false;
 #if X_TRACING
   /* A traced task must be reachable for a cancellation event even before
    * its first poll. */
   task->trace = child ? *child : xTraceCurrent();
   if (task->trace.sink) {
     xTraceRetain(task->trace);
-    active = SHARD_GATED;
+    track = true;
   }
 #else
   (void)child;
 #endif
-  if (!(active & SHARD_GATED) &&
+#if X_SIMULATION
+  /* Stop walks the live list in order. Recording must not change whether
+   * a simulated task joins it at admission or at its first suspension. */
+  if (task->sim_clock) track = true;
+#endif
+  if (!track && !(active & SHARD_GATED) &&
       xAtomicCasStrong(&shard->active, &active, active + ACTIVE_UNIT, xAtomicRelaxed))
     return true;
 
@@ -807,11 +888,14 @@ static bool admit_task(xRunnable task, const xTraceContext *child) {
   bool accepted = shard->scheduler->accepting;
   if (accepted) {
     xAtomicAdd(&shard->active, ACTIVE_UNIT, xAtomicRelaxed);
+    if (track) link_task(task);
 #if X_TRACING
     if (task->trace.sink) {
+#if X_SIMULATION
+      if (task->sim_clock) xRetain(task->sim_clock);
+#endif
       if (!task->trace.task_id || task->trace.task_id == tl_active_task_id)
         task->trace.task_id = xTraceNextId();
-      link_task(task);
       task_trace(task, xTraceKind_TaskSubmit, child ? xTraceCurrent().task_id : tl_active_task_id);
     }
 #endif
@@ -839,12 +923,23 @@ static xErrno submit(xScheduler s, xRunnable task, xPollFunc poll, xFinishFunc f
   task->finish      = finish;
   task->body        = body;
   task->reclaim     = reclaim;
+#if X_SIMULATION
+  task->sim_clock  = xAtomicLoad(&s->sim_clock, xAtomicAcquire);
+  task->first_poll = 0;
+#endif
   /* A stolen batch usually completes together. Move the producer to
    * the next shard before peers start retiring that batch. */
-  xSchedulerWorker w     = local_worker(s);
-  unsigned         index = w && w->active
-                             ? w->shard_base + (w->submitted++ / STEAL_BATCH) % SHARDS_PER_WORKER
-                             : tl_shard++ % SCHEDULER_SHARDS;
+  xSchedulerWorker w = local_worker(s);
+  unsigned         index;
+  if (w && w->active) index = w->shard_base + (w->submitted++ / STEAL_BATCH) % SHARDS_PER_WORKER;
+#if X_SIMULATION
+  else if (task->sim_clock)
+    /* Stop traverses shards by index. A previous world on this thread
+     * must not affect the order in which this world's tasks are aborted. */
+    index = xAtomicFetchAdd(&s->next_shard, 1, xAtomicRelaxed) % SCHEDULER_SHARDS;
+#endif
+  else
+    index = tl_shard++ % SCHEDULER_SHARDS;
   task->shard            = &s->shards[index];
   if (!admit_task(task, child)) {
 #if X_TRACING
@@ -940,6 +1035,12 @@ static bool signal_task(xRunnable task, bool aborting) {
       return false;
     }
     if (xAtomicCasStrong(&task->phase, &phase, next, xAtomicAcqRel)) {
+#if X_SIMULATION
+      /* The Idle winner owns publication, so the worker and its clock
+       * cannot retire until after we enqueue. */
+      if (phase == Idle && task->sim_clock)
+        xSimNoteWake(task->sim_clock, task->first_poll, aborting);
+#endif
 #if X_TRACING
       if (aborting) {
         task_trace(task, xTraceKind_TaskCancel, 0);
@@ -1086,6 +1187,12 @@ static xSchedulerWorker choose_peer_locked(xSchedulerWorker w) {
   w->seed        = w->seed * 1664525u + 1013904223u;
   unsigned peers = count - 1;
   unsigned skip  = (w->seed >> 8) % peers;
+#if X_SIMULATION
+  if (w->loop->simulation && !loop_closing(w->loop)) {
+    skip = (unsigned)xSimChoose(w->loop->simulation, xSimDomain_Scheduler, SimSteal, peers);
+    if (xSimStatus(w->loop->simulation)) return NULL;
+  }
+#endif
   xList   *pos   = &w->link;
   for (unsigned i = 0; i < peers + skip; ++i) {
     do {
@@ -1110,6 +1217,9 @@ enum {
  * than its poll. Sample an active producer without holding queue slots
  * or locks. A stable snapshot needs no further delay. */
 static void coalesce_steal(xSchedulerWorker w, xSchedulerWorker peer) {
+#if X_SIMULATION
+  if (w->loop->simulation) return;
+#endif
   if (!w->batch_until || w->external || !xListEmpty(&w->loop->ready_timers)) return;
   uint64_t start = xMonoNs();
   if (start >= w->batch_until) return;
@@ -1286,6 +1396,9 @@ static int run_task(xSchedulerWorker w, xRunnable task, int budget) {
   }
 
   int used = 0;
+#if X_SIMULATION
+  if (task->sim_clock && !task->first_poll) task->first_poll = xSimSteps(w->loop->simulation);
+#endif
   for (;;) {
     ++used;
 #if X_TRACING

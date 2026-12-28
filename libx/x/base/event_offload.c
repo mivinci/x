@@ -8,6 +8,9 @@
  */
 
 #include "event_private.h"
+#if X_SIMULATION
+#include <x/sim/simulation_private.h>
+#endif
 
 #ifndef X_TRACING
 #define X_TRACING 0
@@ -66,6 +69,12 @@ xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn,
                   xWorkCancelFunc on_cancel, void *arg) {
   struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
   if (!loop || !work_fn || loop_closing(loop)) return NULL;
+#if X_SIMULATION
+  if (loop->simulation) {
+    sim_fail(loop->simulation, xErrno_NotSupported, "external worker submitted in simulation");
+    return NULL;
+  }
+#endif
 
   if (!group) {
     xTaskGroup g = loop->task_group;

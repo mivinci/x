@@ -14,6 +14,10 @@
 #include <string.h>
 #include <sys/uio.h>
 
+#if X_SIMULATION
+#include <x/sim/socket.h>
+#endif
+
 /* ───────────────────── Internal constructor ───────────────────── */
 
 xTcpConn xTcpConnCreate_(xSocket sock, xTransport transport) {
@@ -36,6 +40,9 @@ xErrno xTcpConnStartTls(xTcpConn conn, xTlsCtx ctx, const char *hostname) {
   xTcpConn_ *c = conn;
   if (!c || !ctx || !hostname || !*hostname || xTlsCtxIsServer(ctx)) return xErrno_InvalidArg;
   if (!c->sock || !c->transport.read || c->transport.handshake) return xErrno_InvalidState;
+#if X_SIMULATION
+  if (xSimIsFd(xSocketFd(c->sock))) return xErrno_NotSupported;
+#endif
   xTransport tls = {0};
   if (xTransportTlsClientInit(&tls, ctx, hostname, xSocketFd(c->sock)) < 0) return xErrno_SysError;
 #if X_TRACING && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))

@@ -60,6 +60,10 @@ typedef struct xRunnable_ {
   bool                     repoll;
   unsigned char            short_polls;
   xTraceContext            trace;
+#if X_SIMULATION
+  xTestClock sim_clock;
+  uint64_t   first_poll;
+#endif
 } xRunnableStorage;
 
 /** Create a scheduler with one owned reference. The caller supplies the threads. */

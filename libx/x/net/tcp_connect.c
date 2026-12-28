@@ -19,9 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <x/base/log.h>
+#include <x/base/net_io.h>
 #include <x/net/dns.h>
 
 /* Default connect timeout: 10 seconds */
@@ -162,11 +162,11 @@ static void connector_succeed(xTcpConnector_ *c) {
   /* Apply socket options */
   if (c->conf.nodelay) {
     int val = 1;
-    setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val));
+    xNetSetSockOpt(c->fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val));
   }
   if (c->conf.keepalive) {
     int val = 1;
-    setsockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val));
+    xNetSetSockOpt(c->fd, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val));
   }
 
   /* Cancel timeout */
@@ -338,7 +338,7 @@ static void connector_do_tcp_connect(xTcpConnector_ *c) {
     c->sock = xSocketCreate(addr->family, SOCK_STREAM, 0, xEvent_Write, connector_sock_cb, c);
     if (!c->sock) continue;
     c->fd = xSocketFd(c->sock);
-    if (connect(c->fd, (struct sockaddr *)&addr->addr, addr->addrlen) == 0) {
+    if (xNetConnect(c->fd, (struct sockaddr *)&addr->addr, addr->addrlen) == 0) {
       connector_connected(c);
       return;
     }
@@ -360,7 +360,7 @@ static void connector_sock_cb(xSocket sock, xEventMask mask, void *arg) {
 
   int       err = 0;
   socklen_t len = sizeof(err);
-  if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
+  if (xNetGetSockOpt(c->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) err = errno;
   if (err != 0) {
     c->connect_error = err;
     xSocketDestroy(sock);
@@ -394,6 +394,9 @@ xErrno xTcpConnectStart(const char *host, uint16_t port, const xTcpConnectConf *
   if (!loop || !host || !callback) return xErrno_InvalidArg;
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
   if (conf && (conf->tls_ctx || conf->tls)) return xErrno_NotSupported;
+#elif X_SIMULATION
+  /* Both TLS backends require a native descriptor. */
+  if (conf && (conf->tls_ctx || conf->tls) && xSimCurrent()) return xErrno_NotSupported;
 #endif
 
   xTcpConnector_ *c = (xTcpConnector_ *)calloc(1, sizeof(xTcpConnector_));

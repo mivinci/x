@@ -16,10 +16,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
-#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <unistd.h>
+
+#include <x/base/net_io.h>
 #endif
 
 /* ───────────────────── Internal structure ───────────────────── */
@@ -110,8 +110,8 @@ static void reset_write_timer(struct xSocket_ *s) {
  * socket_open - create a non-blocking, close-on-exec socket fd.
  *
  * On Linux/BSD with SOCK_CLOEXEC/SOCK_NONBLOCK support, both flags are
- * set atomically in the socket() call.  On other platforms we fall back
- * to two separate fcntl() calls.
+ * set atomically in the socket() call. Other POSIX platforms prepare the
+ * descriptor with fcntl() after creation.
  *
  * Returns the fd on success, -1 on failure.
  */
@@ -134,21 +134,15 @@ static int socket_open(int family, int type, int protocol) {
   ioctlsocket(sock, FIONBIO, &mode);
   return (int)sock;
 #elif defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
-  return socket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, protocol);
+  return xNetSocket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, protocol);
 #else
-  int fd = socket(family, type, protocol);
+  int fd = xNetSocket(family, type, protocol);
   if (fd < 0) return -1;
-
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
-
-  int fdflags = fcntl(fd, F_GETFD, 0);
-  if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) goto fail;
-
+  if (xNetPrepareSocket(fd, true) < 0) {
+    xNetClose(fd);
+    return -1;
+  }
   return fd;
-fail:
-  close(fd);
-  return -1;
 #endif
 }
 
@@ -179,7 +173,7 @@ fail_fd:
 #ifdef _WIN32
   closesocket(fd);
 #else
-  close(fd);
+  xNetClose(fd);
 #endif
 fail:
   free(s);
@@ -198,11 +192,7 @@ xSocket xSocketCreateFromFd(int fd, xEventMask mask, xSocketFunc callback, void 
     SetHandleInformation((HANDLE)(SOCKET)fd, HANDLE_FLAG_INHERIT, 0);
   }
 #else
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return NULL;
-
-  int fdflags = fcntl(fd, F_GETFD, 0);
-  if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) return NULL;
+  if (xNetPrepareSocket(fd, true) < 0) return NULL;
 #endif
 
   struct xSocket_ *s = (struct xSocket_ *)calloc(1, sizeof(*s));
@@ -235,7 +225,7 @@ void xSocketDestroy(xSocket sock) {
 #ifdef _WIN32
   closesocket(s->fd);
 #else
-  close(s->fd);
+  xNetClose(s->fd);
 #endif
   free(s);
 }
@@ -312,7 +302,7 @@ ssize_t xSocketSendTo(xSocket sock, const void *buf, size_t len, const struct so
 #ifdef _WIN32
   return (ssize_t)sendto(fd, (const char *)buf, (int)len, 0, dest, destlen);
 #else
-  return sendto(fd, buf, len, 0, dest, destlen);
+  return xNetSendTo(fd, buf, len, 0, dest, destlen);
 #endif
 }
 
@@ -333,6 +323,6 @@ ssize_t xSocketRecvFrom(xSocket sock, void *buf, size_t len, struct sockaddr *sr
   if (srclen) *srclen = (socklen_t)fromlen;
   return n;
 #else
-  return recvfrom(fd, buf, len, 0, src, srclen);
+  return xNetRecvFrom(fd, buf, len, 0, src, srclen);
 #endif
 }
