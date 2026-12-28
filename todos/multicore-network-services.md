@@ -2,6 +2,7 @@
 
 2026-12-28 完成多核 HTTP 与反向代理的本地验收。两套系统上的三运行时对照、
 HTTP/3 多会话和单连接处理器策略见[压测结果与复测命令](../libxpp/bench/http/README.md#多核对照结果)。
+与 Go、Tokio + Hyper 的[性能差距和后续优化](http-performance-gaps.md)按场景记录。
 
 - [ReverseProxy](../docs/libxpp/http/proxy.md) 共享 Client 和上游负载，支持轮询、
   加权轮询和随机二选一。流式并发许可随 Body 保留到 EOF、错误或丢弃。

@@ -2,6 +2,7 @@
 
 2026-12-28 更新。Service 已合并。多核网络与反向代理已完成本地实现和验收，
 [压测记录](../libxpp/bench/http/README.md#多核对照结果)覆盖两套系统和四档 worker 数。
+后续优化见[HTTP 服务与反向代理性能差距](http-performance-gaps.md)。
 下一项是确定性并发模拟。
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
