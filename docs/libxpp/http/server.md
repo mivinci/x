@@ -137,13 +137,13 @@ int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
 }
 ```
 
-The server above accepts clients without client certificates. Clients still verify the server certificate. For mutual TLS configure a client CA and keep verification enabled. Omit `options.tls` for cleartext HTTP. For QUIC over UDP use the [HTTP/3 handle API](#http3).
+The server above accepts clients without client certificates. Clients still verify the server certificate. For mutual TLS configure a client CA and keep verification enabled. Omit `options.tls` for cleartext HTTP. Set `options.http3 = true` to serve [HTTP/3](#http3) over UDP on the same port.
 
 The explicit executor list can select a subset of workers or a separate pool. Bind and poll the service on the same loop, which can itself be a selected worker. Each worker gets its own copy of the `xpp::http::Callback<Router()>` factory. These copies can run concurrently. Protect shared mutable captures or exchange messages over a channel.
 
 The listener reserves space in a worker queue before accepting a connection. It rotates among available workers and pauses when every queue is full. The first free slot lets it resume accepting from the kernel backlog. `queue_capacity` defaults to 64 pending sockets per worker and must be positive. Established connections and HTTP/2 streams use separate resources. `idle_timeout_ms` defaults to 60,000 and must fit in an `int`. Zero selects the underlying server default.
 
-The optional `ServeOptions::on_ready` callback (`xpp::http::Callback<void()>`) runs once on the listener loop after every worker has initialized its router and TLS context. A shutdown signal ready on the first poll skips startup. On setup failure the service closes the listener and joins the workers before reporting the error. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), the same cleanup precedes rethrowing an exception from the factory or `on_ready`. Resolving `shutdown` releases the port, lets workers take queued sockets and [drains admitted requests](#graceful-shutdown). Aborting a service task also waits for request cleanup when you join it. Other services sharing the runtime can continue running.
+The optional `ServeOptions::on_ready` callback (`xpp::http::Callback<void()>`) runs once on the listener loop after every worker has initialized its router and TLS context. A shutdown signal ready on the first poll skips startup. On setup failure the service closes the listener and joins the workers before reporting the error. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), the same cleanup precedes rethrowing an exception from the factory or `on_ready`. Resolving `shutdown` releases the TCP listener, lets workers take queued sockets and [drains admitted requests](#graceful-shutdown). With HTTP/3 enabled, the UDP port stays bound through the drain. Aborting a service task also waits for request cleanup when you join it. Other services sharing the runtime can continue running.
 
 ## Routes and path parameters
 
@@ -213,7 +213,7 @@ router.route("GET /stream", [](xpp::http::Request request) {
 });
 ```
 
-The server reads into a reusable 4 KiB buffer. When a write reaches the stream or connection threshold, it keeps the current bytes and waits for room before reading more. HTTP/3 counts unacknowledged response data toward its 64 KiB stream and 1 MiB connection thresholds. See [the underlying writer](../../libx/http/server.md#response-flow-control).
+The server holds the current `Bytes` chunk and passes slices of up to 16 KiB directly to the protocol writer. The writer copies each accepted slice synchronously. When a write reaches the stream or connection threshold, the server keeps the chunk and offset until the writer has room. The next chunk stays with the source. HTTP/3 counts unacknowledged response data toward its 64 KiB stream and 1 MiB connection thresholds. See [the underlying writer](../../libx/http/server.md#response-flow-control).
 
 HTTP/1.1 uses chunked framing, so the same connection can carry later requests when keep-alive is enabled. HTTP/1.0 closes the connection at the end of the response. HTTP/2 and HTTP/3 send DATA frames and end the individual stream. Let the server select framing. An empty channel closed by its producer yields an empty response.
 
@@ -293,6 +293,50 @@ The server waits for a handler's children before sending a buffered response. A 
 
 Return `Err` from a handler to send a 500 response. In the default mode, catch any exceptions inside callbacks. With [xpp exceptions enabled](../promise/error.md#choose-an-exception-mode), the server also answers 500 for uncaught handler or middleware exceptions before a response, including after suspension in `.then()` or `co_await`. A standalone `Router` leaves exception handling to its caller.
 
+### Parallel HTTP/2 handlers
+
+Several streams can share one HTTP/2 connection. The worker that owns the
+socket runs the router, middleware, header compression, flow control and
+response writer. Wrap a handler in `http::dispatch` to let the runtime poll
+it on another worker. The handler takes an owned `Request` by value.
+
+```cpp
+#include <utility>
+
+#include <xpp/http/dispatch.h>
+#include <xpp/http/server.h>
+
+xpp::http::Router compute_routes(xpp::http::Response (*compute)(xpp::http::Request)) {
+  namespace http = xpp::http;
+  return http::Router()
+      .route("POST /compute", http::dispatch(compute))
+      .route("GET /ping", [](http::Request) { return http::Response::ok("pong"); });
+}
+```
+
+| Mode | Execution |
+| --- | --- |
+| `Dispatch::Local` | Run on the connection worker. |
+| `Dispatch::Parallel` | Submit each eligible request as a child of its request task. |
+| `Dispatch::Adaptive` | The default for wrapped routes. Submit an expensive handler when another stream is active on the same connection. |
+
+Eligibility requires an HTTP/2 server request in a runtime with at least two
+workers. Other requests execute locally. Adaptive mode times the factory and
+individual polls, excluding suspended time. A poll of at least 20 µs marks the
+route expensive. Each completed request whose longest poll was below 5 µs
+reduces the score by one, from a maximum of 16 to zero. Copies of a wrapped
+handler share the estimate.
+
+Use owned captures that can move across workers. A handler can resume on a
+different worker after suspension. Keep loop-bound resources in local routes
+or middleware. The optional `xpp-check` tool checks the handler and its
+captures at this boundary.
+
+A dispatched handler can use `request.scope()` to start children. The
+connection starts reading a streaming reply as soon as the handler publishes
+it, so a producer can keep sending through a capacity-one channel. Dropping
+the pending reply aborts the handler. The request waits for child cleanup.
+
 ## Server handle API
 
 Use `xpp::http::Server::builder()` for an explicit server handle. Create it under an active `xpp::WaitScope`.
@@ -370,7 +414,21 @@ auto running = server.serve();
 if (!server.port()) return 1;
 ```
 
-`build()` checks the backend and TLS credentials. `serve()` binds TCP first, then UDP on the same IPv4 address and port. Port zero lets TCP choose the number. A failure releases the pair and resolves `running` with an error. `server.port()` returns zero until the first successful bind and remembers that port after shutdown. The TCP listener advertises the bound UDP port on HTTPS responses unless a handler sets its own `Alt-Svc`. The [TCP listener overload](#starting-a-service) serves TCP only. WebSocket upgrades use HTTP/1.1.
+`build()` checks the backend and TLS credentials. `serve()` binds TCP first, then UDP on the same IPv4 address and port. Port zero lets TCP choose the number. A failure releases the pair and resolves `running` with an error. `server.port()` returns zero until the first successful bind and remembers that port after shutdown. The TCP listener advertises the bound UDP port on HTTPS responses unless a handler sets its own `Alt-Svc`. The overload taking a prebuilt router serves TCP. WebSocket upgrades use HTTP/1.1.
+
+To use several workers, pass a router factory to [`http::serve`](#running-on-a-runtime)
+and set both `options.tls` and `options.http3 = true`. The UDP socket binds the
+TCP listener's actual address and port. Missing TLS configuration or HTTP/3
+support yields `Error::Kind::Protocol`. If another process owns the UDP port,
+startup returns an I/O error and releases the TCP listener. The readiness
+callback runs after all workers have joined the
+[QUIC dispatcher](../../libx/quic.md#one-port-on-several-workers).
+
+`queue_capacity` gives each worker that many inbound and outbound datagram
+slots in addition to its TCP queue. A connection's streams and new connection
+IDs stay on the same worker. Shutdown stops new sessions and keeps routing
+established ones until all workers finish. Await service completion before
+rebinding the UDP port.
 
 The paired listeners use server authentication by default. To require a client certificate on both transports, pass the client CA as the third argument of `TlsConfig::server` and keep peer verification enabled. TCP uses the selected TLS backend. QUIC uses TLS 1.3 through OpenSSL.
 
@@ -380,6 +438,7 @@ The paired listeners use server authentication by default. To require a client c
 
 - [Body](body.md)
 - [Client](client.md)
+- [Reverse proxy](proxy.md)
 - [WebSockets](websocket.md)
 - [Server-sent events](sse.md)
 - [Executors and tasks](../promise/executor.md)

@@ -131,6 +131,7 @@ xEventLoopGetScheduler
 xEventLoopLeave
 xEventLoopNextTimeout
 xEventLoopPost
+xEventLoopPostManaged
 xEventLoopRun
 xEventLoopRunDepth
 xEventLoopStepUntil
@@ -200,6 +201,7 @@ xHttpClientDestroy
 xHttpClientDo
 xHttpClientDoBytes
 xHttpClientDoSse
+xHttpClientForward
 xHttpClientGet
 xHttpClientGetSse
 xHttpClientInspect
@@ -210,7 +212,9 @@ xHttpClientResumeUpload
 xHttpClientSetPoolHooks
 xHttpClientSupportsHttp3
 xHttpClientTrySession
+xHttpClientValidOrigin
 xHttpCtxAbortStream
+xHttpCtxActiveRequests
 xHttpCtxEndStream
 xHttpCtxPauseBody
 xHttpCtxResumeBody
@@ -231,6 +235,7 @@ xHttpProtoH2Init
 xHttpServerAcceptFd
 xHttpServerCreate
 xHttpServerDestroy
+xHttpServerJoinHttp3
 xHttpServerListen
 xHttpServerListenHttp3
 xHttpServerListenOn
@@ -409,11 +414,18 @@ xQuicConnError
 xQuicConnOpen
 xQuicConnSetNotify
 xQuicConnStatus
+xQuicDispatcherBind
+xQuicDispatcherDestroy
+xQuicDispatcherDrain
+xQuicDispatcherGetStats
+xQuicDispatcherPort
+xQuicDispatcherStart
 xQuicEndpointAccept
 xQuicEndpointBind
 xQuicEndpointClose
 xQuicEndpointConnect
 xQuicEndpointDestroy
+xQuicEndpointJoin
 xQuicEndpointPinPeer
 xQuicEndpointPort
 xQuicEndpointSetNotify

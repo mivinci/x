@@ -4,7 +4,8 @@
  * found in the LICENSE file.
  */
 
-// xpp_stream_proxy upstream-port [port]  --  loopback GET and POST reverse proxy.
+// xpp_stream_proxy UPSTREAM [PORT] [OPTIONS] --  streaming reverse proxy.
+// UPSTREAM is a loopback port or an HTTP(S) origin; --upstream adds targets.
 
 #include "server.h"
 
@@ -14,117 +15,124 @@
 
 #include <xpp/cli.h>
 #include <xpp/http/client.h>
+#include <xpp/http/proxy.h>
 #include <xpp/http/server.h>
+#include <xpp/http/service.h>
+#include <xpp/net/addr.h>
+#include <xpp/net/tcp.h>
+#include <xpp/net/tls.h>
+#include <xpp/option.h>
+#include <xpp/path.h>
+#include <xpp/promise.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
+#include <xpp/service.h>
 #include <xpp/string.h>
+#include <xpp/vec.h>
 
 namespace {
 
 struct Args : xpp::cli::Parser<Args> {
-  uint16_t upstream = 0;
-  uint16_t port     = 0;
+  xpp::String               upstream;
+  uint16_t                  port    = 0;
+  size_t                    workers = 4;
+  bool                      http3   = false;
+  xpp::Vec<xpp::String>     origins;
+  xpp::Option<xpp::PathBuf> cert;
+  xpp::Option<xpp::PathBuf> key;
+  xpp::Option<xpp::PathBuf> ca;
 
   static void cli(Command &cmd) {
     cmd.arg("UPSTREAM", &Args::upstream)
       .positional()
-      .min(1)
-      .max_digits(5)
-      .help("Port of the upstream server on 127.0.0.1");
+      .help("Upstream port on 127.0.0.1 or a full HTTP(S) origin");
     cmd.arg("PORT", &Args::port)
       .positional()
       .optional()
       .max_digits(5)
       .help("Proxy port (default: let the OS choose)");
+    cmd.arg("upstream", &Args::origins).help("Additional upstream origin (repeatable)");
+    cmd.arg("workers", &Args::workers).min(1).help("Number of runtime workers (default 4)");
+    cmd.arg("http3", &Args::http3)
+      .help("Serve HTTP/3 on the HTTPS port (requires --cert and --key)");
+    cmd.arg("cert", &Args::cert).help("PEM certificate chain for inbound TLS");
+    cmd.arg("key", &Args::key).help("PEM private key for inbound TLS");
+    cmd.arg("ca", &Args::ca).help("PEM CA certificate for outbound TLS");
   }
 };
 
-// Copy end-to-end metadata only. Each connection decides its own framing.
-template <class Builder>
-void copy_header(const xpp::http::HeaderMap &from, Builder &to, const char *name) {
-  if (auto value = from.get(name)) {
-    xpp::String key;
-    key.push_str(name);
-    to.header(std::move(key), value.unwrap());
+int report_error(const xpp::http::Error &error) {
+  auto text = error.message().as_bytes();
+  std::fprintf(stderr, "%.*s\n", static_cast<int>(text.size()),
+               reinterpret_cast<const char *>(text.data()));
+  return 1;
+}
+
+// A bare decimal argument selects a loopback upstream.
+xpp::String origin_of(xpp::String value) {
+  if (!value.empty() && value.as_bytes()[0] >= '0' && value.as_bytes()[0] <= '9') {
+    auto origin = xpp::String::from_utf8("http://127.0.0.1:").unwrap();
+    origin.push_str(value);
+    return origin;
   }
+  return value;
 }
 
-xpp::http::Result<xpp::http::Response> downstream(xpp::http::Result<xpp::http::Response> upstream) {
-  if (upstream.is_err()) {
-    auto status = upstream.unwrap_err().is_timeout() ? xpp::http::StatusCode::GatewayTimeout
-                                                     : xpp::http::StatusCode::BadGateway;
-    return xpp::ok(xpp::http::Response::builder().status(status).body());
-  }
-  auto &response = upstream.unwrap();
-  auto  output   = xpp::http::Response::builder();
-  output.status(response.status());
-  for (auto name : {"Content-Type", "Content-Encoding", "Location", "Retry-After"})
-    copy_header(response.headers(), output, name);
-  return xpp::ok(output.body(response.into_body()));
-}
-
-xpp::Promise<xpp::http::Result<xpp::http::Response>> forward(xpp::http::Client &client,
-                                                             xpp::http::Request request) {
-#if XPP_HAS_COROUTINES
-  co_return downstream(co_await client.send(std::move(request)));
-#else
-  return client.send(std::move(request)).then(downstream);
-#endif
-}
-
-xpp::http::Router proxy(const xpp::Rc<xpp::http::Client> &client, uint16_t upstream) {
-  char prefix[sizeof("http://127.0.0.1:65535")];
-  std::snprintf(prefix, sizeof(prefix), "http://127.0.0.1:%u", static_cast<unsigned>(upstream));
-  auto origin = xpp::String::from_utf8(prefix).unwrap();
-  return xpp::http::Router().fallback([client, origin](xpp::http::Request incoming) {
-    auto method = incoming.method();
-    if (method != xpp::http::Method::Get && method != xpp::http::Method::Post) {
-      auto reply = xpp::http::Response::builder()
-                     .status(xpp::http::StatusCode::MethodNotAllowed)
-                     .header("Allow", "GET, POST")
-                     .body();
-      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(xpp::ok(std::move(reply)));
-    }
-    if (!incoming.url().starts_with("/")) {
-      auto reply = xpp::http::Response::builder().status(xpp::http::StatusCode::BadRequest).body();
-      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(xpp::ok(std::move(reply)));
-    }
-    xpp::String url;
-    url.reserve(origin.len() + incoming.url().len());
-    url.push_str(origin);
-    url.push_str(incoming.url());
-    auto request = xpp::http::Request::builder();
-    request.method(method).url(std::move(url));
-    for (auto name : {"Accept", "Content-Type", "Content-Encoding"})
-      copy_header(incoming.headers(), request, name);
-    auto body = method == xpp::http::Method::Post ? incoming.into_body() : xpp::http::Body::empty();
-    auto outgoing = request.body(std::move(body));
-    if (outgoing.is_err())
-      return xpp::resolve<xpp::http::Result<xpp::http::Response>>(
-        xpp::err(std::move(outgoing).unwrap_err()));
-    return forward(*client, std::move(outgoing).unwrap());
-  });
-}
-
-xpp::Promise<int> run(uint16_t upstream, uint16_t port) {
+xpp::Promise<int> run(Args args) {
+  if (args.cert.is_some() != args.key.is_some())
+    return xpp::resolve(example::fail("--cert and --key must be given together"));
+  if (args.http3 && !args.cert)
+    return xpp::resolve(example::fail("--http3 requires --cert and --key"));
   auto stop = xpp::Rc<example::Shutdown>::make();
   if (!stop->install()) return xpp::resolve(example::fail("cannot register shutdown signals"));
-  auto built = xpp::http::Client::builder()
-                 .redirect(0)
-                 .error_for_status(false)
-                 .no_proxy("127.0.0.1")
-                 .timeout(30000)
-                 .build();
-  if (!built) return xpp::resolve(example::fail("cannot create upstream client"));
-  // The router and its in-flight requests share one client on this loop.
-  auto client = xpp::Rc<xpp::http::Client>::make(std::move(built).unwrap());
-  return example::listen(port).then(
-    [stop, client, upstream](xpp::io::Result<xpp::net::TcpListener> listener) {
-      if (!listener) return xpp::resolve(example::fail(listener.unwrap_err().message()));
-      auto service = xpp::http::serve(std::move(listener).unwrap(), proxy(client, upstream),
-                                      stop->signal.cancelled())
-                       .then([](xpp::http::Result<void> result) {
-                         return result ? 0 : example::fail("proxy stopped with an error");
+
+  auto client = xpp::http::Client::builder();
+  client.proxy("").timeout(30000).max_connections(256).max_connections_per_origin(128);
+  if (args.ca) client.tls(args.ca.unwrap().as_path());
+  auto built = client.build();
+  if (!built) return xpp::resolve(report_error(built.unwrap_err()));
+
+  auto builder = xpp::http::ReverseProxy::builder();
+  builder.upstream(origin_of(std::move(args.upstream)));
+  for (auto &origin : args.origins)
+    builder.upstream(std::move(origin));
+  auto proxy = builder.client(std::move(built).unwrap()).build();
+  if (!proxy) return xpp::resolve(report_error(proxy.unwrap_err()));
+
+  // All routers share the pool, the load samples and one admission budget.
+  auto handler = xpp::http::streaming_service_handler(
+    xpp::service(std::move(proxy).unwrap()).concurrency_limit(128).buffer(256).timeout(30000));
+
+  xpp::http::ServeOptions options;
+  options.shutdown = stop->signal.cancelled();
+  options.http3    = args.http3;
+  if (args.cert) {
+#if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
+    // Clients verify this server. The example does not require client certificates.
+    options.tls =
+      xpp::net::TlsConfig::server(args.cert.unwrap().as_path(), args.key.unwrap().as_path())
+        .with_skip_verify(true);
+#else
+    return xpp::resolve(example::fail("inbound TLS requires a TLS backend"));
+#endif
+  }
+
+  auto addr   = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), args.port);
+  auto config = xpp::Rc<xpp::http::ServeOptions>::make(std::move(options));
+  return xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(addr))
+    .then([stop, handler, config](xpp::io::Result<xpp::net::TcpListener> binding) {
+      if (!binding) return xpp::resolve(example::fail(binding.unwrap_err().message()));
+      auto local = binding->local_addr();
+      if (!local) return xpp::resolve(example::fail("cannot read listener address"));
+      auto port        = local.unwrap().port();
+      config->on_ready = [port] {
+        std::printf("Listening on 127.0.0.1:%u\n", static_cast<unsigned>(port));
+        std::fflush(stdout);
+      };
+      auto factory = [handler] { return xpp::http::Router().fallback(handler); };
+      auto service = xpp::http::serve(std::move(binding).unwrap(), factory, std::move(*config))
+                       .then([stop](xpp::http::Result<void> result) {
+                         return result ? 0 : report_error(result.unwrap_err());
                        });
       return stop->drain(std::move(service), "Closing unfinished requests after shutdown timeout");
     });
@@ -135,6 +143,7 @@ xpp::Promise<int> run(uint16_t upstream, uint16_t port) {
 int main(int argc, char **argv) {
   auto args = Args::parse(argc, argv);
   if (!args) return args.unwrap_err().report();
-  xpp::Runtime runtime;
-  return runtime.block_on(run, args->upstream, args->port);
+  size_t workers = args->workers;
+  if (workers > SIZE_MAX / sizeof(xpp::Executor)) return example::fail("worker count out of range");
+  return xpp::Runtime(workers).block_on(run, std::move(*args));
 }

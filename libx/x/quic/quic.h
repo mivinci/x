@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * quic.h - QUIC v1 over a single event-loop UDP socket.
+ * quic.h - QUIC v1 over loop-owned UDP endpoints.
  */
 
 #ifndef XQUIC_QUIC_H
@@ -15,6 +15,7 @@
 #include <x/base/error.h>
 #include <x/net/tls.h>
 
+typedef struct xQuicDispatcher_ *xQuicDispatcher;
 typedef struct xQuicEndpoint_ *xQuicEndpoint;
 typedef struct xQuicConn_     *xQuicConn;
 typedef struct xQuicStream_   *xQuicStream;
@@ -34,6 +35,22 @@ XDEF_STRUCT(xQuicOptions) {
   size_t   send_buffer;             /**< Connection bytes retained until ACK (1 MiB). */
   uint64_t handshake_timeout_ms;    /**< Handshake deadline (10 seconds). */
   uint64_t idle_timeout_ms;         /**< Advertised idle timeout (30 seconds). */
+};
+
+/** Per-worker counters. Queued Initials reserve active and pending slots. */
+XDEF_STRUCT(xQuicWorkerStats) {
+  size_t   active;
+  size_t   pending;
+  size_t   routes;
+  size_t   queued;
+  size_t   peak_queued;
+  size_t   outgoing; /**< Datagrams waiting for the shared UDP sender. */
+  size_t   peak_outgoing;
+  uint64_t send_errors; /**< Asynchronous UDP send failures, excluding retries. */
+  uint64_t assignments; /**< First Initials assigned to this worker. */
+  uint64_t delivered;   /**< Datagrams handed to the protocol stack. */
+  uint64_t dropped;     /**< Assigned datagrams lost to overload or teardown. */
+  uint64_t posts;       /**< Coalesced loop notifications. */
 };
 
 XDEF_ENUM(xQuicErrorKind){
@@ -65,6 +82,32 @@ XDEF_ENUM(xQuicEvent){
 };
 
 typedef void (*xQuicNotifyFunc)(void *arg, unsigned events);
+
+/**
+ * Bind one server socket on the current loop. Each worker has capacity
+ * datagram slots per direction. The binding loop handles UDP reads and
+ * writes. QUIC timers, encryption and stream callbacks run on the worker.
+ * Join all workers before Start enables reads. Call Start, Drain and Destroy
+ * on the binding loop. Workers may share that loop. Other threads can read
+ * Port and GetStats while holding a live reference.
+ */
+XCAPI(xErrno) xQuicDispatcherBind(const char *host, uint16_t port, size_t workers, size_t capacity,
+                                  xQuicDispatcher *out);
+XCAPI(uint16_t) xQuicDispatcherPort(xQuicDispatcher dispatcher);
+XCAPI(xErrno)   xQuicDispatcherGetStats(xQuicDispatcher dispatcher, size_t worker,
+                                        xQuicWorkerStats *out);
+/** Create a server endpoint on the calling worker loop. The worker index
+ * is zero-based. Keep the dispatcher alive until all joins return. The
+ * endpoint owns its TLS state, timers and connection handles, just as in Bind. */
+XCAPI(xErrno) xQuicEndpointJoin(xQuicDispatcher dispatcher, size_t worker, const xTlsConf *tls,
+                                const xQuicOptions *options, xQuicEndpoint *out);
+XCAPI(xErrno) xQuicDispatcherStart(xQuicDispatcher dispatcher);
+/** Stop admitting new sessions. Existing CIDs continue to receive data. */
+XCAPI(void) xQuicDispatcherDrain(xQuicDispatcher dispatcher);
+/** Stop receiving, notify attached endpoints of closure and release the
+ * owner reference. For graceful shutdown, drain first and wait for accepted
+ * sessions to finish. Each worker releases its own handles on its loop. */
+XCAPI(void) xQuicDispatcherDestroy(xQuicDispatcher dispatcher);
 
 /**
  * Bind a numeric IPv4/IPv6 address on the current loop. Port zero requests

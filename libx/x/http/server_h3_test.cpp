@@ -480,18 +480,38 @@ TEST_F(HttpServerH3Test, ShutdownSendsGoawayAndDrainsAdmittedRequest) {
   ASSERT_EQ(xHttpServerShutdown(server, [](void *arg) { ++self(arg).drained; }, this), xErrno_Ok);
   EXPECT_EQ(drained, 0);
   EXPECT_EQ(xHttpServerPort(server), 0);
-  xQuicStream control = nullptr;
-  ASSERT_TRUE(
-    wait([&] { return xQuicConnAccept(conn, xQuicDirection_Uni, &control) == xErrno_Ok; }));
-  streams.push_back(control);
-  ASSERT_EQ(xQuicStreamId(control), 3);
-  std::string frames;
+  // QUIC can deliver the QPACK streams before the control stream. Keep
+  // each prefix so a split stream type or frame can be retried on the next turn.
+  const size_t             first = streams.size();
+  std::vector<std::string> incoming;
+  uint64_t                 rejected = 0;
   ASSERT_TRUE(wait([&] {
-    char   buf[256];
-    size_t n = 0;
-    if (xQuicStreamRead(control, buf, sizeof(buf), &n) == xErrno_Ok) frames.append(buf, n);
-    return frames.find(std::string("\x07\x01\x04", 3)) != std::string::npos;
+    xQuicStream uni = nullptr;
+    while (xQuicConnAccept(conn, xQuicDirection_Uni, &uni) == xErrno_Ok) {
+      streams.push_back(uni);
+      incoming.emplace_back();
+    }
+    for (size_t i = 0; i < incoming.size(); ++i) {
+      auto  &wire = incoming[i];
+      char   buf[256];
+      size_t n = 0;
+      while (xQuicStreamRead(streams[first + i], buf, sizeof(buf), &n) == xErrno_Ok && n)
+        wire.append(buf, n);
+      size_t   pos = 0;
+      uint64_t type, len;
+      if (!read_integer(wire, pos, type) || type != 0) continue;
+      while (read_integer(wire, pos, type) && read_integer(wire, pos, len) &&
+             len <= wire.size() - pos) {
+        if (type == 7) {
+          const size_t end = pos + len;
+          return read_integer(wire, pos, rejected) && pos == end;
+        }
+        pos += len;
+      }
+    }
+    return false;
   }));
+  EXPECT_EQ(rejected, static_cast<uint64_t>(xQuicStreamId(stream) + 4));
   EXPECT_EQ(drained, 0);
   ASSERT_EQ(xHttpCtxSend(pending, "done", 4), xErrno_Ok);
   expect_body(stream, "done");

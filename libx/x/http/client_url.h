@@ -21,6 +21,7 @@ XDEF_STRUCT(xHttpUrl_) {
 };
 
 XCAPI_LOCAL(int) xHttpUrlParse(xHttpUrl_ *out, const char *url);
+XCAPI_LOCAL(int) xHttpUrlParseForward(xHttpUrl_ *out, const char *url);
 XCAPI_LOCAL(int)
 xHttpUrlResolve(xHttpUrl_ *out, const xHttpUrl_ *base, const char *location, size_t len);
 XCAPI_LOCAL(void) xHttpUrlFree(xHttpUrl_ *url);

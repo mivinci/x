@@ -9,22 +9,34 @@
 
 #include "event_private.h"
 
-xErrno xEventLoopPost(xEventLoop loop_, xEventLoopPostFunc fn, void *arg) {
-  struct xEventLoop_ *l = (struct xEventLoop_ *)loop_;
+static xErrno post_impl(struct xEventLoop_ *l, xEventLoopPostFunc fn, void *arg,
+                        xEventLoopPostFunc on_cancel) {
   if (!l || !fn) return xErrno_InvalidArg;
   if (loop_closing(l)) return xErrno_InvalidState;
 
   struct xWork_ *w = event_work_alloc(l);
   if (!w) return xErrno_NoMemory;
 
-  w->post_fn = fn;
-  w->arg     = arg;
+  w->post_fn     = fn;
+  w->post_cancel = on_cancel;
+  w->arg         = arg;
 
   /* Enqueue into the done queue (lock-free). */
   xMpscPush(&l->done_head, &l->done_tail, &w->mpsc);
 
-  /* Wake the event loop so it drains the queue promptly. */
+  /* Wake the event loop so it drains the queue promptly. Wakes are
+   * coalesced, so a batch of posts issues at most one backend wake. */
   xEventLoopWake((xEventLoop)l);
 
   return xErrno_Ok;
+}
+
+xErrno xEventLoopPost(xEventLoop loop_, xEventLoopPostFunc fn, void *arg) {
+  return post_impl((struct xEventLoop_ *)loop_, fn, arg, NULL);
+}
+
+xErrno xEventLoopPostManaged(xEventLoop loop_, xEventLoopPostFunc fn, void *arg,
+                             xEventLoopPostFunc on_cancel) {
+  if (!on_cancel) return xErrno_InvalidArg;
+  return post_impl((struct xEventLoop_ *)loop_, fn, arg, on_cancel);
 }

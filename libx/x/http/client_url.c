@@ -6,6 +6,8 @@
 
 #include "client_url.h"
 
+#include "client_pool.h"
+
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
@@ -62,7 +64,7 @@ void xHttpUrlFree(xHttpUrl_ *url) {
   memset(url, 0, sizeof(*url));
 }
 
-int xHttpUrlParse(xHttpUrl_ *out, const char *url) {
+static int parse(xHttpUrl_ *out, const char *url, int normalize) {
   if (!out) return -1;
   memset(out, 0, sizeof(*out));
   xUrl raw;
@@ -111,13 +113,29 @@ int xHttpUrlParse(xHttpUrl_ *out, const char *url) {
   memcpy(out->path, raw.path_len ? raw.path : "/", path_len);
   if (query_len) memcpy(out->path + path_len, raw.query - 1, query_len);
   out->path[path_len + query_len] = 0;
-  remove_dots(out->path);
+  if (normalize) remove_dots(out->path);
   xUrlFree(&raw);
   return 0;
 fail:
   xHttpUrlFree(out);
   xUrlFree(&raw);
   return -1;
+}
+
+int xHttpUrlParse(xHttpUrl_ *out, const char *url) {
+  return parse(out, url, 1);
+}
+
+int xHttpUrlParseForward(xHttpUrl_ *out, const char *url) {
+  return parse(out, url, 0);
+}
+
+int xHttpClientValidOrigin(const char *origin) {
+  xHttpUrl_ parsed;
+  if (!origin || strchr(origin, '#') || xHttpUrlParseForward(&parsed, origin)) return 0;
+  int valid = !strcmp(parsed.path, "/");
+  xHttpUrlFree(&parsed);
+  return valid;
 }
 
 int xHttpUrlResolve(xHttpUrl_ *out, const xHttpUrl_ *base, const char *location, size_t len) {

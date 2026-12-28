@@ -228,10 +228,18 @@ On the thread driving the loop, `xTimerStop()` removes an active timer immediate
 | --- | --- | --- |
 | `xEventLoopWake` | `xErrno xEventLoopWake(xEventLoop loop)` | **Thread-safe** (signal-handler-safe) |
 | `xEventLoopPost` | `xErrno xEventLoopPost(xEventLoop loop, xEventLoopPostFunc fn, void *arg)` | **Thread-safe** |
+| `xEventLoopPostManaged` | `xErrno xEventLoopPostManaged(xEventLoop loop, xEventLoopPostFunc fn, void *arg, xEventLoopPostFunc on_cancel)` | **Thread-safe** |
 | `xWorkSubmit` | `xWork xWorkSubmit(xTaskGroup group, xTaskFunc work_fn, xWorkDoneFunc done_fn, xWorkCancelFunc on_cancel, void *arg)` | **Thread-safe** (caller must have entered owning loop) |
 | `xWorkCancel` | `xErrno xWorkCancel(xWork work)` | **Thread-safe** (owning loop must be current; handle must still be live) |
 
-`xWorkSubmit()` requires the owning loop to be current. A `NULL` `group` uses the loop's configured default group, falling back to `xTaskGroupGlobal()`. It returns a borrowed `xWork` handle valid only until the loop dispatches completion or cancellation, even when the selected callback is `NULL`; the loop may immediately reuse the slot for another item. Use `xWorkCancel()` only before dispatch begins. `NULL` returns `xErrno_InvalidArg`, an unbound or different current loop returns `xErrno_InvalidContext`, and an item already claimed by dispatch returns `xErrno_InvalidState`. Accepted cancellation suppresses `done_fn` and attempts to skip queued work, but a running `work_fn` continues with `arg` until it returns. Keep `arg` alive through `work_fn` and the selected callback: after an accepted `xWorkCancel()` before dispatch, `on_cancel` runs later on the loop thread with `result` (the worker's return value if it ran, or `NULL` if it was skipped), even when cancellation follows worker completion. Keep `arg` and any result it owns alive until `on_cancel` returns. Loop destruction waits for in-flight workers, invokes `on_cancel` for undispatched work, and discards queued posts; destroy-time cleanup must not call back into the loop being destroyed. If `xWorkSubmit()` fails, `arg` remains with the caller and no callback runs.
+Use `xEventLoopPostManaged` when a queued callback owns a resource. A successful
+post transfers `arg` to exactly one callback on the loop thread. Dispatch calls
+`fn(arg)`. If destruction finds the post still queued, it calls `on_cancel(arg)`.
+Supply both functions and keep the loop alive until the post returns. Dispatch
+can begin before the submitting thread returns. On error the caller retains
+`arg`.
+
+`xWorkSubmit()` requires the owning loop to be current. A `NULL` `group` uses the loop's configured default group, falling back to `xTaskGroupGlobal()`. It returns a borrowed `xWork` handle valid only until the loop dispatches completion or cancellation, even when the selected callback is `NULL`; the loop may immediately reuse the slot for another item. Use `xWorkCancel()` only before dispatch begins. `NULL` returns `xErrno_InvalidArg`, an unbound or different current loop returns `xErrno_InvalidContext`, and an item already claimed by dispatch returns `xErrno_InvalidState`. Accepted cancellation suppresses `done_fn` and attempts to skip queued work, but a running `work_fn` continues with `arg` until it returns. Keep `arg` alive through `work_fn` and the selected callback: after an accepted `xWorkCancel()` before dispatch, `on_cancel` runs later on the loop thread with `result` (the worker's return value if it ran, or `NULL` if it was skipped), even when cancellation follows worker completion. Keep `arg` and any result it owns alive until `on_cancel` returns. Loop destruction waits for in-flight workers, invokes `on_cancel` for undispatched work, and discards queued plain posts. Destroy-time cleanup must not call back into the loop being destroyed. If `xWorkSubmit()` fails, `arg` remains with the caller and no callback runs.
 
 #### Signal
 

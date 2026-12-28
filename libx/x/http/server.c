@@ -472,9 +472,9 @@ void xHttpConnAttach(struct xHttpServer_ *s, struct xHttpConn_ *conn) {
   conn->keep_alive = 1;
   xIOBufferInit(&conn->read_buf);
   xIOBufferInit(&conn->write_buf);
-  if (conn->sock && conn->transport.handshake) {
-    /* TLS writes buffer slices as separate records. Let the short final
-     * record through even while earlier records await acknowledgement. */
+  if (conn->sock) {
+    /* Streaming responses also write short HTTP/1 chunk terminators.
+     * Let the tail through while earlier data awaits acknowledgement. */
     int enabled = 1;
     setsockopt(xSocketFd(conn->sock), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
   }
@@ -1318,6 +1318,12 @@ xErrno xHttpCtxSetUser(xHttpCtx *ctx, void *user) {
   return xErrno_Ok;
 }
 
+size_t xHttpCtxActiveRequests(const xHttpCtx *ctx) {
+  if (!ctx || !ctx->internal_) return 0;
+  const struct xHttpStream_ *stream = ctx->internal_;
+  return ctx->http_version == xHttpVersion_H1 ? 1 : stream->conn->active_requests;
+}
+
 void *xHttpCtxUser(xHttpCtx *ctx) {
   if (!ctx || !ctx->internal_) return NULL;
   struct xHttpStream_ *stream = (struct xHttpStream_ *)ctx->internal_;
@@ -1517,16 +1523,38 @@ int xHttpServerSupportsHttp3(void) {
 #endif
 }
 
+#ifdef X_HAS_HTTP3
+/* Each transport selects its own ALPN list. Match the QUIC server's
+ * client authentication policy on TCP, including explicit mTLS. */
+static xTlsConf http3_tcp_config(const xTlsConf *config) {
+  xTlsConf tcp    = *config;
+  tcp.alpn        = NULL;
+  tcp.skip_verify = config->skip_verify || !config->ca;
+  return tcp;
+}
+
+xErrno xHttpServerJoinHttp3(xHttpServer server, xQuicDispatcher dispatcher, size_t worker,
+                            const xTlsConf *config) {
+  if (!server || !dispatcher || !config) return xErrno_InvalidArg;
+  struct xHttpServer_ *s   = server;
+  xTlsConf             tcp = http3_tcp_config(config);
+  xErrno               rc  = xHttpServerSetTls(server, &tcp);
+  if (rc) return rc;
+  rc = xHttpProtoH3Listen(s, NULL, 0, dispatcher, worker, config);
+  if (rc) {
+    xTlsCtxDestroy(s->tls_ctx);
+    s->tls_ctx = NULL;
+  }
+  return rc;
+}
+#endif
+
 xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t port,
                               const xTlsConf *config) {
   if (!server || !config || !config->cert || !config->key) return xErrno_InvalidArg;
 #ifdef X_HAS_HTTP3
   struct xHttpServer_ *s = server;
-  /* Each transport selects its own ALPN list. Match the QUIC server's
-   * client authentication policy on TCP, including explicit mTLS. */
-  xTlsConf tcp    = *config;
-  tcp.alpn        = NULL;
-  tcp.skip_verify = config->skip_verify || !config->ca;
+  xTlsConf             tcp = http3_tcp_config(config);
   /* The kernel chooses ephemeral TCP and UDP ports independently. When
    * TCP picks an occupied UDP port, try another pair before publishing it. */
   for (unsigned attempt = 1;; ++attempt) {
@@ -1535,11 +1563,9 @@ xErrno xHttpServerListenHttp3(xHttpServer server, const char *host, uint16_t por
     /* A separate plain HTTP listener, if present, owns xHttpServerPort(). */
     uint16_t bound = listener_port(s->tls_listener);
     errno          = 0;
-    rc = bound ? xHttpProtoH3Listen(s, host ? host : "0.0.0.0", bound, config) : xErrno_SysError;
-    if (rc == xErrno_Ok) {
-      snprintf(s->alt_svc, sizeof(s->alt_svc), "h3=\":%u\"", (unsigned)bound);
-      return xErrno_Ok;
-    }
+    rc             = bound ? xHttpProtoH3Listen(s, host ? host : "0.0.0.0", bound, NULL, 0, config)
+                           : xErrno_SysError;
+    if (rc == xErrno_Ok) return xErrno_Ok;
     int saved = errno;
     stop_https(s);
     xTlsCtxDestroy(s->tls_ctx);

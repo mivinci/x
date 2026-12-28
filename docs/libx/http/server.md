@@ -196,6 +196,12 @@ The paired listener selects `h2` or `http/1.1` on TCP and `h3` on QUIC. Both pre
 
 Shutdown ends admission and advertising immediately. HTTP/3 sends GOAWAY and retains the UDP socket to drive active streams and acknowledgements. Each session has five seconds to drain before the server closes it and releases outstanding requests.
 
+With `X_HAS_HTTP3`, use `xHttpServerJoinHttp3(server, dispatcher, index, &tls)`
+on each worker of a [shared QUIC listener](../quic.md#one-port-on-several-workers).
+This configures TLS for `xHttpServerAcceptFd` and registers the worker's
+HTTP/3 endpoint. Bind TCP and UDP to the same address and port before starting
+the dispatcher. A worker owns its endpoint and the caller owns the dispatcher.
+
 ### Configuration
 
 | Function | Description | Default |
@@ -234,6 +240,10 @@ HTTP/3 withholds credit for paused DATA and continues to process other requests,
 Save the context in per-request state during `on_request`. Each accepted chunk is delivered once. A nonzero `on_data` return still requests a 413 response. Resuming can synchronously call `on_data`, `on_done` or `on_close`, and a consumer can pause again. Cancel outstanding resume work in `on_close` before releasing the context.
 
 ### Response writing — `xHttpCtx*` functions
+
+On the serving loop, `xHttpCtxActiveRequests(ctx)` reports the connection's
+current number of request streams, including the caller and paused uploads.
+Use the value as a scheduling hint for multiplexed connections.
 
 | Function | Signature | Description |
 | --- | --- | --- |

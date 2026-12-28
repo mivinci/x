@@ -52,11 +52,43 @@ int main(void) {
 }
 ```
 
-Every endpoint binds a numeric IPv4 or IPv6 address on the current [event loop](base/event.md). Port zero assigns an ephemeral port. Read it with `xQuicEndpointPort`. All destinations must use the socket's address family. A client endpoint can make several connections. A server endpoint demultiplexes incoming packets by destination connection ID.
+`xQuicEndpointBind` binds a numeric IPv4 or IPv6 address on the current [event loop](base/event.md). Port zero assigns an ephemeral port. Read it with `xQuicEndpointPort`. All destinations must use the socket's address family. A client endpoint can make several connections. A server endpoint demultiplexes incoming packets by destination connection ID.
 
 For a client that always sends to one numeric address and port, call `xQuicEndpointPinPeer(endpoint, host, port)` before the first connection. This connects the UDP socket to that peer, lets the kernel cache its route, and enables path MTU discovery. Every handshake still checks its own server identity. Repeating the same destination succeeds. Changing it or pinning an endpoint with existing unpinned sessions returns `xErrno_Busy`.
 
 `xQuicEndpointBind` consumes the [TLS configuration](net/tls.md) synchronously. Supply a NULL-terminated list of nonempty ALPN strings, each up to 255 bytes. The server selects the first protocol in its list that the client offers. A server requires a PEM certificate chain and key. An encrypted key uses `key_password`. Clients verify the server against the system trust roots or `ca` by default. Supplying a CA on a verifying server requires a trusted client certificate as well. Set `cert` and `key` on that client. Only fully authenticated sessions enter the server's accept queue.
+
+## One port on several workers
+
+Use an `xQuicDispatcher` when several loops share one server address.
+
+1. On the listener loop, call `xQuicDispatcherBind(host, port, workers, capacity, &dispatcher)`.
+   Both counts must be positive. Read the assigned port with `xQuicDispatcherPort`.
+2. On each worker loop, call `xQuicEndpointJoin(dispatcher, index, &tls, &options, &endpoint)`
+   with a distinct zero-based index. The endpoint consumes its server configuration
+   synchronously. Register its observer as for an ordinary server. Keep the dispatcher
+   alive until every join returns.
+3. After all joins succeed, call `xQuicDispatcherStart(dispatcher)` on the listener
+   loop. It enables UDP reads. If startup fails, release each worker's endpoint on
+   its own loop and destroy the dispatcher on the listener loop.
+4. Call `xQuicDispatcherDrain(dispatcher)` to stop admitting new sessions. Release
+   the endpoints and finish the accepted connections on their workers. Finally
+   call `xQuicDispatcherDestroy(dispatcher)` on the listener loop. Destroying
+   early closes the socket and signals attached workers to close their sessions.
+
+The listener owns UDP I/O. Each worker owns its TLS and transport sessions,
+streams and timers. A valid Initial reserves a destination connection ID and
+a handshake slot before the first packet leaves the listener. Retransmissions
+and newly issued IDs route to that worker, including after a peer port change.
+The transport still applies its own path validation.
+
+Each worker has `capacity` receive slots and the same number of send credits.
+A full receive queue drops the assigned datagram. A full send queue keeps the
+pending packet on its connection for a retry. A notification can deliver a
+batch of up to 64 datagrams. `xQuicDispatcherGetStats` reads a worker's active
+and pending sessions, registered IDs, queue occupancy, peaks, notifications
+and losses while the dispatcher is alive. Queued Initials count against both
+admission limits. Use stream acknowledgements for delivery confirmation.
 
 ## Drive a connection
 

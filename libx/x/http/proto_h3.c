@@ -56,7 +56,6 @@ typedef struct {
   H3Stream     *streams;
   size_t        buffered;
   size_t        request_spans;
-  size_t        active_requests;
   uint64_t      max_requests;
   uint64_t      close_code;
   xTimer        deadline;
@@ -98,7 +97,7 @@ static H3Stream *add_stream(struct xHttpConn_ *conn, xQuicStream stream, bool re
       return NULL;
     }
     s->request->proto_data = s;
-    ++h3->active_requests;
+    ++conn->active_requests;
   }
   s->quic = stream;
   s->conn = conn;
@@ -491,7 +490,7 @@ static int finish_streams(struct xHttpConn_ *conn) {
     int rc = nghttp3_conn_close_stream(h3->session, id, s->error ? s->error : NGHTTP3_H3_NO_ERROR);
     if (rc && rc != NGHTTP3_ERR_STREAM_NOT_FOUND) return protocol_error(h3, rc);
     if (request) {
-      --h3->active_requests;
+      --conn->active_requests;
       nghttp3_conn_set_max_client_streams_bidi(h3->session, ++h3->max_requests);
     }
     *link = s->next;
@@ -568,7 +567,7 @@ static int accept_streams(struct xHttpConn_ *conn, xQuicDirection dir) {
     }
     /* Drain bytes received before the observer was installed. Count
      * requests with paused input even after an early reply closed QUIC. */
-    if (s->request && (conn->server->draining || h3->active_requests > H3_REQUESTS))
+    if (s->request && (conn->server->draining || conn->active_requests > H3_REQUESTS))
       s->error = NGHTTP3_H3_REQUEST_REJECTED;
     else if (read_stream(s) < 0 || conn->closed)
       return -1;
@@ -715,7 +714,7 @@ static void endpoint_event(void *arg, unsigned events) {
 }
 
 xErrno xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_t port,
-                          const xTlsConf *config) {
+                          xQuicDispatcher dispatcher, size_t worker, const xTlsConf *config) {
   static const char *alpn[] = {"h3", NULL};
   xTlsConf           tls    = *config;
   tls.alpn                  = alpn;
@@ -729,7 +728,14 @@ xErrno xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_
   options.receive_window        = (H3_REQUESTS + H3_UNI_STREAMS) * H3_STREAM_WINDOW;
   options.stream_send_buffer    = XHTTP_WRITE_HIGH_WATER;
   options.send_buffer           = H3_SEND_WINDOW;
-  xErrno rc = xQuicEndpointBind(host, port, xQuicRole_Server, &tls, &options, &server->h3_endpoint);
-  if (rc == xErrno_Ok) xQuicEndpointSetNotify(server->h3_endpoint, endpoint_event, server);
+  xErrno rc =
+    dispatcher
+      ? xQuicEndpointJoin(dispatcher, worker, &tls, &options, &server->h3_endpoint)
+      : xQuicEndpointBind(host, port, xQuicRole_Server, &tls, &options, &server->h3_endpoint);
+  if (rc == xErrno_Ok) {
+    snprintf(server->alt_svc, sizeof(server->alt_svc), "h3=\":%u\"",
+             (unsigned)xQuicEndpointPort(server->h3_endpoint));
+    xQuicEndpointSetNotify(server->h3_endpoint, endpoint_event, server);
+  }
   return rc;
 }

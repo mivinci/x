@@ -38,7 +38,9 @@
 #include <xpp/http/error.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
+#include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/stream/core.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
@@ -53,6 +55,21 @@ class Body;
 
 namespace _ {
 struct SendResult;
+struct StreamResponse;
+
+// Store uncommon resources out of line. A regular body costs one null pointer
+// and pays no allocation or virtual call when the response ends.
+struct BodyGuard {
+  using Owner = Own<BodyGuard, xpp::_::PromiseNodeAllocator>;
+  explicit BodyGuard(Owner previous) : previous(std::move(previous)) {}
+  virtual ~BodyGuard() = default;
+  Owner previous;
+};
+
+template <class T> struct Held final : BodyGuard {
+  Held(Owner previous, T value) : BodyGuard(std::move(previous)), value(std::move(value)) {}
+  T value;
+};
 
 // The HTTP parser often delivers the entire body before its first poll.
 // Hold one chunk inline and open the bounded queue only for a second
@@ -227,6 +244,15 @@ public:
   Body(Body &&) noexcept            = default;
   Body &operator=(Body &&) noexcept = default;
 
+  /// Keep a resource such as a stream permit until the reader consumes
+  /// the body, observes a transfer error, or drops it. Destruction runs on
+  /// the consumer's thread. An already empty body releases immediately.
+  template <class T> void hold(T resource) {
+    if (remaining_size().unwrap_or(1) == 0) return;
+    m_guard.reset(
+      xpp::_::promise::allocate<_::Held<T>>(nullptr, std::move(m_guard), std::move(resource)));
+  }
+
   /* ── AsyncReader concept ──────────────────────────────────────── */
 
   /**
@@ -317,12 +343,15 @@ public:
     if (!s.is<Bytes>()) return Bytes();
     Bytes b   = std::move(s.get<Bytes>());
     m_storage = none;
+    auto release = std::move(m_guard);
     return b;
   }
 
 private:
   friend struct _::IncomingBody;
   friend struct _::SendResult;
+  friend struct _::StreamResponse;
+  friend class ReverseProxy;
 
   // An incoming body may reach EOF before the reader starts. Preserve
   // channel semantics for forwarding, partial reads and into_once_bytes().
@@ -338,6 +367,18 @@ private:
     return body;
   }
 
+  // The parser may have supplied exactly one contiguous chunk and EOF
+  // before the proxy ran. Only then can the next hop use a known length
+  // without reading ahead or losing an outstanding transfer error.
+  void prefer_buffered() {
+    if (!m_storage || !m_storage.unwrap().is<ClosedChannel>() || transfer_error()) return;
+    m_storage = none;
+    if (!m_pending.empty()) m_storage = some(Storage(std::move(m_pending)));
+    m_consumer   = none;
+    m_xfer_error = none;
+  }
+
+  _::BodyGuard::Owner m_guard;
   // None = Empty; Some(Once|Channel) holds the active source.
   Option<Storage>         m_storage;
   Option<_::BodyConsumer> m_consumer;
@@ -354,7 +395,10 @@ private:
     return error && error->is_some() ? &error->unwrap() : nullptr;
   }
 
-  io::Result<size_t> channel_eof() const noexcept {
+  io::Result<size_t> channel_eof() noexcept {
+    // A permit can wake another consumer. Detach it before running any
+    // destructor and finish reading the transfer state before that wake.
+    auto release = std::move(m_guard);
     if (auto *error = transfer_error())
       return xpp::err(
         io::Error(error->is_timeout() ? io::ErrorKind::TimedOut : io::ErrorKind::Other));
@@ -389,7 +433,10 @@ private:
     }
     std::memcpy(buf, once.data(), n);
     once = once.slice_from(n);
-    if (once.size() == 0) m_storage = none;
+    if (once.size() == 0) {
+      m_storage    = none;
+      auto release = std::move(m_guard);
+    }
     return n;
   }
 
@@ -474,6 +521,7 @@ struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
         return Option<Item>(Item(ok, std::move(chunk)));
       }
       if (source.is<ClosedChannel>()) {
+        auto        release = std::move(body.m_guard);
         const auto *error = body.transfer_error();
         if (!error) break;
         Item failure(err, *error);
@@ -507,6 +555,7 @@ inline Promise<http::Result<Bytes>> Body::bytes() {
   if (m_storage.unwrap().is<ClosedChannel>()) {
     m_storage  = none;
     m_consumer = none;
+    auto release = std::move(m_guard);
     if (const auto *error = transfer_error())
       return xpp::resolve(http::Result<Bytes>(xpp::err, *error));
     return xpp::resolve(http::Result<Bytes>(xpp::ok, std::move(m_pending)));

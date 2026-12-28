@@ -110,7 +110,8 @@ struct Subscription final : xpp::_::StreamSource<http::Result<Event>> {
         if (last_id) builder.header(String::from_utf8("Last-Event-ID").unwrap(), last_id.unwrap());
         auto req = builder.body();
         if (!req) return finish(std::move(req).unwrap_err());
-        request = xpp::_::_extract_node(client.unwrap().submit(std::move(req).unwrap(), false));
+        request = xpp::_::_extract_node(
+          client.unwrap().submit(std::move(req).unwrap(), http::Client::Mode::Local));
       }
       auto response = request->poll(cx);
       if (!response) return none;

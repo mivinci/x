@@ -1,12 +1,14 @@
 # xpp 后续项目
 
-2026-12-28 更新。第一个项目 Service 已在本地完成实现和验收。
-下一项用多核反向代理验证实际负载，再把故障场景带入可复现的测试环境。
+2026-12-28 更新。Service 已合并。多核网络与反向代理已完成本地实现和验收，
+[压测记录](../libxpp/bench/http/README.md#多核对照结果)覆盖两套系统和四档 worker 数。
+后续优化见[HTTP 服务与反向代理性能差距](http-performance-gaps.md)。
+下一项是确定性并发模拟。
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
 | --- | --- | --- | --- |
 | 1 | [Service](../docs/libxpp/service.md) | HTTP、RPC 和普通异步函数如何共享一套请求级背压和故障处理策略？ | [C++11 示例](../libxpp/examples/service.cpp)组合并发上限、有界排队、过载拒绝、截止时间、指数退避和轮询。[策略测试](../libxpp/xpp/service/limits_test.cpp)覆盖限流、熔断和取消回收，[HTTP 测试](../libxpp/xpp/http/service_test.cpp)覆盖 H1/H2/H3。[基准](../libxpp/bench/service_bench.cpp)测量就绪与挂起路径。 |
-| 2 | [多核网络与反向代理](multicore-network-services.md) | 怎样让多个核心处理热点流量并控制长计算带来的尾延迟？ | 扩展[流式代理](../libxpp/examples/stream_proxy.cpp)，覆盖 TLS、上游连接池、负载均衡、排空、单条 H2 热连接和按 QUIC 连接 ID 分发。固定 CPU 预算对照 Go net/http 和 Tokio + Hyper。 |
+| 2 | [多核网络与反向代理](multicore-network-services.md) | 怎样让多个核心处理热点流量并控制长计算带来的尾延迟？ | [流式代理](../docs/libxpp/http/proxy.md)共享上游连接池与准入，已验证 TLS、负载均衡、排空、[单连接 H2 并行](../libxpp/xpp/http/dispatch_test.cpp)和[按 QUIC 连接 ID 分发](../libx/x/quic/dispatcher.c)。 |
 | 3 | 确定性并发模拟 | 如何复现网络故障、任务唤醒、超时和取消之间的竞态？ | 从[暂停时钟](../libxpp/xpp/test/runtime.h)扩展到多个逻辑 worker 和节点。注入 TCP、UDP、DNS 延迟、丢包、分区和断连，用种子与决策日志重放受控交错，关联 Flight Recorder 时间线。 |
 | 4 | Runtime 资源隔离与执行组 | 如何在同一 Runtime 上给网络和计算分别分配资源？ | 按组限定 worker、并发数、队列和内存，优先组内窃取，允许显式借用空闲算力。复测[混合负载](multicore-network-services.md#长计算与-https-尾延迟)的 P99、各组 CPU、排队和饥饿。 |
 | 5 | 原生 RPC 与 gRPC | 跨语言服务如何表达类型、截止时间和双向流？ | 从 HTTP/2 trailers、状态码、Protobuf 编解码与生成代码起步，验证跨语言一元调用和取消。再覆盖三种流式调用、服务发现、负载均衡、产物体积及无异常构建。 |

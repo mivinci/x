@@ -384,6 +384,17 @@ typedef void (*xEventLoopPostFunc)(void *arg);
 XCAPI(xErrno) xEventLoopPost(xEventLoop loop, xEventLoopPostFunc fn, void *arg);
 
 /**
+ * @brief Post work that owns its argument, with cleanup on loop teardown.
+ *
+ * On success the loop calls exactly one of fn(arg) during dispatch or
+ * on_cancel(arg) during destruction. Both callbacks are required. As with
+ * xEventLoopPost, keep the loop alive through the call. Dispatch may start
+ * before this function returns. On error the caller still owns arg.
+ */
+XCAPI(xErrno) xEventLoopPostManaged(xEventLoop loop, xEventLoopPostFunc fn, void *arg,
+                                    xEventLoopPostFunc on_cancel);
+
+/**
  * Optional scheduler owned by the loop. Install on the loop thread before
  * publishing work. ready() reports runnable tasks. run() returns the number
  * of dispatch steps consumed, at most budget. The shared scheduler counts

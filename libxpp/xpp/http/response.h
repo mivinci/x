@@ -176,6 +176,7 @@ public:
 
 private:
   friend class ResponseBuilder;
+  friend class ReverseProxy;
   friend struct _::Upgrade;
   friend Result<Response> _::make_response(const xHttpCtx &ctx, bool error_for_status);
   _::Upgrade::Owner m_upgrade;

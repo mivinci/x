@@ -194,6 +194,13 @@ reads. The server sends a streaming response afterwards. The listener's
 owns a move-only body. For retries, build a fresh outbound request from
 owned, replayable values.
 
+Use `http::streaming_service_handler(endpoint)` to keep a concurrency permit
+through a channel-backed response. The [body](http/body.md#resource-lifetime)
+releases it on EOF, transfer error or drop. Buffered responses release the
+permit when the handler returns. The timeout, circuit decision and
+`service.end` event still cover the call through response creation.
+See the [reverse proxy](http/proxy.md) for a shared multi-worker policy.
+
 | Outcome | HTTP adapter |
 | --- | --- |
 | `Overloaded` or `CircuitOpen` | 503 Service Unavailable |

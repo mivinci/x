@@ -37,6 +37,7 @@ class RequestBuilder;
 namespace _ {
 
 struct ServerHandler;
+template <class Handler> struct DispatchHandler;
 Result<Request> make_request(xHttpCtx *ctx);
 
 inline bool has_nul(const String &text) {
@@ -170,6 +171,8 @@ public:
 private:
   friend class RequestBuilder;
   friend class Client;
+  friend class ReverseProxy;
+  template <class Handler> friend struct _::DispatchHandler;
   friend class Router;
   friend struct _::ServerHandler;
   friend Result<Request> _::make_request(xHttpCtx *ctx);
@@ -184,6 +187,7 @@ private:
   Body                           m_body;
   Version::Value                 m_version    = Version::Unknown;
   xHttpVersion                   m_preference = xHttpVersion_Default;
+  bool                           m_contended  = false;
   Vec<Pair<String, String>>      m_path_params;
   Option<PromiseWaker>           m_owner;
 };

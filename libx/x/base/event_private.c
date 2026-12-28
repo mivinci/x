@@ -161,13 +161,15 @@ int loop_run_done(struct xEventLoop_ *loop, int max_batch) {
 }
 
 /* Both the in-flight drain and the final destroy pass cancel pending
- * offloads exactly once. Plain posts have no cleanup callback. */
+ * offloads and managed posts exactly once. Plain posts have no cleanup. */
 void loop_cleanup_done(struct xEventLoop_ *loop) {
   xMpsc *node;
   while ((node = xMpscPop(&loop->done_head, &loop->done_tail)) != NULL) {
     struct xWork_ *w = xContainerOf(node, struct xWork_, mpsc);
     if (w->work_fn) {
       offload_dispatch(loop, w, 1);
+    } else if (w->post_cancel) {
+      w->post_cancel(w->arg);
     }
 #if X_TRACING
     event_work_trace_drop(w);

@@ -133,6 +133,10 @@ public:
     }
   }
 
+  Option<Permit> take_permit() {
+    return m_permit.take();
+  }
+
   void release(uint64_t status) {
     if (!m_children.empty()) {
       if (status == kSuccess)

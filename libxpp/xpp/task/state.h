@@ -270,9 +270,10 @@ public:
     if (auto *root = TaskContext::local_root())
       return root->wake_state() == wake.state() ? TaskContext::task() : nullptr;
     auto *current = TaskContext::current_task();
-    if (!current || current->m_scope != current || current->m_waker.state() != wake.state())
-      return nullptr;
-    return current;
+    // A dispatched HTTP handler is a child of the connection's request
+    // task. Only members of that very scope may obtain its capability.
+    if (!current || current->m_scope->m_waker.state() != wake.state()) return nullptr;
+    return current->m_scope;
   }
 
   bool secondary_failure() const {
