@@ -1,16 +1,28 @@
 # xpp 后续项目
 
-2026-12-24 更新。Runtime 多线程调度、[结构化并发](../docs/libxpp/promise/structured.md)
-和原生 HTTP 客户端已在工作区实现。其余方向按实际需求排期。
+2026-12-28 更新。第一个项目 Service 已在本地完成实现和验收。
+下一项用多核反向代理验证实际负载，再把故障场景带入可复现的测试环境。
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
 | --- | --- | --- | --- |
-| 1 | [Runtime 多线程调度](multithreaded-scheduler.md) | 怎样让空闲 worker 接手可运行任务，同时保留依赖特定线程的任务？ | 先验证任务倾斜、跨线程唤醒、取消和退出，再用[多核网络服务](multicore-network-services.md)验证连接分发与实际扩展能力。 |
-| 2 | [原生 HTTP 客户端](native-http-client.md) | 如何统一 H1/H2/H3 的连接池、背压与请求重放，并移除 libcurl 依赖？ | 在[客户端测试](../libxpp/xpp/http/client_test.cpp)和[跨 worker 测试](../libxpp/xpp/http/client_runtime_test.cpp)中检查传输、复用与取消，按实际协议对照吞吐、尾延迟与缓冲峰值。 |
-| 3 | WebTransport | 浏览器应用需要同时使用可靠流和允许丢失的实时消息时，如何复用现有 QUIC 与 H3？ | 接入 QUIC DATAGRAM、HTTP Datagram 和会话管理，在 [Drop](../libxpp/examples/drop.cpp) 中验证多流传输、进度消息、取消与浏览器互通。 |
-| 4 | RPC 与 gRPC | 跨语言服务需要类型化调用、截止时间和双向流时，如何映射到 Promise 与 Stream？ | 从 HTTP/2、Protobuf 和一个跨语言一元调用起步，验证 trailers、状态码与取消，再扩展到客户端流、服务端流和双向流。 |
-| 5 | 结构化并发 | 请求派生多项任务时，谁负责传播超时、取消兄弟任务并等待清理？ | 基于 [JoinSet](../docs/libxpp/promise/tasks.md) 和 [CancellationToken](../docs/libxpp/channels/cancellation_token.md)，验证首个错误、父任务取消及跨循环退出。 |
-| 6 | Tracing 与运行时可观测性 | 当一次请求变慢时，如何区分排队、任务调度、I/O 等待和背压？ | 用一条慢请求串起任务、连接和流，在[现有基准](../libxpp/bench/http/README.md)中分别测量关闭追踪、采样和全量记录的开销。 |
+| 1 | [Service](../docs/libxpp/service.md) | HTTP、RPC 和普通异步函数如何共享一套请求级背压和故障处理策略？ | [C++11 示例](../libxpp/examples/service.cpp)组合并发上限、有界排队、过载拒绝、截止时间、指数退避和轮询。[策略测试](../libxpp/xpp/service/limits_test.cpp)覆盖限流、熔断和取消回收，[HTTP 测试](../libxpp/xpp/http/service_test.cpp)覆盖 H1/H2/H3。[基准](../libxpp/bench/service_bench.cpp)测量就绪与挂起路径。 |
+| 2 | [多核网络与反向代理](multicore-network-services.md) | 怎样让多个核心处理热点流量并控制长计算带来的尾延迟？ | 扩展[流式代理](../libxpp/examples/stream_proxy.cpp)，覆盖 TLS、上游连接池、负载均衡、排空、单条 H2 热连接和按 QUIC 连接 ID 分发。固定 CPU 预算对照 Go net/http 和 Tokio + Hyper。 |
+| 3 | 确定性并发模拟 | 如何复现网络故障、任务唤醒、超时和取消之间的竞态？ | 从[暂停时钟](../libxpp/xpp/test/runtime.h)扩展到多个逻辑 worker 和节点。注入 TCP、UDP、DNS 延迟、丢包、分区和断连，用种子与决策日志重放受控交错，关联 Flight Recorder 时间线。 |
+| 4 | Runtime 资源隔离与执行组 | 如何在同一 Runtime 上给网络和计算分别分配资源？ | 按组限定 worker、并发数、队列和内存，优先组内窃取，允许显式借用空闲算力。复测[混合负载](multicore-network-services.md#长计算与-https-尾延迟)的 P99、各组 CPU、排队和饥饿。 |
+| 5 | 原生 RPC 与 gRPC | 跨语言服务如何表达类型、截止时间和双向流？ | 从 HTTP/2 trailers、状态码、Protobuf 编解码与生成代码起步，验证跨语言一元调用和取消。再覆盖三种流式调用、服务发现、负载均衡、产物体积及无异常构建。 |
+| 6 | WebTransport | 浏览器怎样同时使用可靠流和允许丢失的实时消息？ | 接入 QUIC DATAGRAM、HTTP Datagram、会话管理及单双向流。在 [Drop](../libxpp/examples/drop.cpp) 中验证浏览器多流文件传输、进度消息与取消。 |
+| 7 | 分布式 Tracing | 如何从一次跨服务请求定位到下游进程中的任务和 I/O？ | 通过 HTTP 与 RPC 传递 Trace ID 和父 span，串联网关、多个并发下游和本地 Flight Recorder。验证跨进程关联、采样一致性和上下文隔离。 |
+
+## 已有基础
+
+- [Service](../docs/libxpp/service.md#tracing-and-cost) 已接入 Tracing 与 Flight Recorder。
+  手册记录了单次调用、批量提交、挂起与分配次数的基准条件和结果。
+- [Runtime 多线程调度](multithreaded-scheduler.md)支持任务迁移、跨线程唤醒和固定执行器。
+  [结构化并发](../docs/libxpp/promise/structured.md)负责子任务、截止时间、取消和清理。
+- [原生 HTTP 客户端](native-http-client.md)统一 H1/H2/H3 的连接池和背压。
+  [客户端测试](../libxpp/xpp/http/client_test.cpp)和[跨 worker 测试](../libxpp/xpp/http/client_runtime_test.cpp)覆盖复用与取消。
+- [Tracing 与 Flight Recorder](../docs/libxpp/tracing.md#flight-recorder)提供进程内事件、慢请求快照和离线任务分析。
+  [HTTP 基准](../libxpp/bench/http/README.md)记录采样与全量录制的测量方法。
 
 原生客户端和 WebTransport 的协议依赖与已有验证见 [QUIC 和 HTTP/3 设计](quic-and-http3.md)。
 具体优化继续按[路由匹配](router-o-n-match-to-trie.md)和[请求分配](http-server-per-request-allocations.md)各自的基准决定。

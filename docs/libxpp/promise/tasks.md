@@ -100,6 +100,7 @@ Place `timeout` around `slots.with_permit(fn)` to include time spent waiting for
 ## Permit ownership and FIFO order
 
 - `acquire()` returns a lazy `Promise<Semaphore::Permit>`. Its first poll takes a free permit or joins the FIFO queue. Constructing the promise reserves nothing.
+- `acquire_bounded(n)` returns a lazy `Promise<Option<Semaphore::Permit>>`. The first poll takes a permit if available. Otherwise it joins the same FIFO when fewer than `n` waiters are queued, or resolves to `None`. A waiter with a reserved permit has already left the queue. [Service](../service.md) uses this operation to bound waiting requests.
 - `try_acquire()` immediately returns an `Option<Semaphore::Permit>`. `available_permits()` is a snapshot of free slots.
 - Releasing a permit reserves it for the oldest waiter before waking that waiter. A concurrent `try_acquire()` can take only unreserved capacity. Dropping a queued acquisition removes it. Dropping a selected acquisition before its next poll hands the reservation to the next waiter or restores it to the pool.
 
