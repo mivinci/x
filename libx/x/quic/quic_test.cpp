@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <x/base/event.h>
+#include <x/base/socket.h>
 #include <x/base/time.h>
 #include <x/quic/quic.h>
 
@@ -838,6 +839,90 @@ TEST_F(DispatcherTest, IssuedCidsStayRoutableUntilTheSessionRetires) {
   EXPECT_EQ(xQuicConnStatus(b.server), xErrno_Ok);
   xQuicEndpointClose(server);
   EXPECT_EQ(stats(1).routes, 0u);
+}
+
+// Model a NAT rebinding with a pair of loopback sockets. The client sees
+// one address throughout. The server sees the sender's source port change.
+struct RebindingPeer {
+  xSocket     front   = nullptr;
+  xSocket     back    = nullptr;
+  sockaddr_in client  = {};
+  sockaddr_in server  = {};
+  bool        rebound = false;
+
+  ~RebindingPeer() {
+    xSocketDestroy(front);
+    xSocketDestroy(back);
+  }
+
+  static void forward(xSocket socket, xEventMask, void *arg) {
+    auto       &peer = *static_cast<RebindingPeer *>(arg);
+    uint8_t     bytes[2048];
+    sockaddr_in source = {};
+    socklen_t   len    = sizeof(source);
+    auto        n =
+      xSocketRecvFrom(socket, bytes, sizeof(bytes), reinterpret_cast<sockaddr *>(&source), &len);
+    if (n <= 0) return;
+    const bool reply       = source.sin_port == peer.server.sin_port;
+    auto      &destination = reply ? peer.client : peer.server;
+    xSocket    out         = reply || !peer.rebound ? peer.front : peer.back;
+    EXPECT_EQ(xSocketSendTo(out, bytes, static_cast<size_t>(n),
+                            reinterpret_cast<sockaddr *>(&destination), sizeof(destination)),
+              n);
+  }
+
+  uint16_t open(uint16_t from, uint16_t to) {
+    client.sin_family      = AF_INET;
+    client.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server                 = client;
+    client.sin_port        = htons(from);
+    server.sin_port        = htons(to);
+    front =
+      xSocketCreate(AF_INET, SOCK_DGRAM, 0, xEvent_Read | xEvent_LevelTriggered, forward, this);
+    back =
+      xSocketCreate(AF_INET, SOCK_DGRAM, 0, xEvent_Read | xEvent_LevelTriggered, forward, this);
+    if (!front || !back) return 0;
+    sockaddr_in local = client;
+    local.sin_port    = 0;
+    socklen_t len     = sizeof(local);
+    auto     *addr    = reinterpret_cast<sockaddr *>(&local);
+    if (bind(xSocketFd(front), addr, len) || bind(xSocketFd(back), addr, len) ||
+        getsockname(xSocketFd(front), addr, &len))
+      return 0;
+    return ntohs(local.sin_port);
+  }
+};
+
+TEST_F(DispatcherTest, EstablishedSessionKeepsItsOwnerWhenThePeerPortChanges) {
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 2, 32, &dispatcher), xErrno_Ok);
+  ASSERT_EQ(join(0, &server), xErrno_Ok);
+  ASSERT_EQ(join(1, &other), xErrno_Ok);
+  ASSERT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  bind_trusted_client();
+  RebindingPeer peer;
+  auto          port = peer.open(xQuicEndpointPort(client), xQuicDispatcherPort(dispatcher));
+  ASSERT_NE(port, 0);
+  Pair pair;
+  ASSERT_EQ(xQuicEndpointConnect(client, host, port, "localhost", &pair.client), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return xQuicEndpointAccept(server, &pair.server) == xErrno_Ok; }));
+  ASSERT_EQ(xQuicConnStatus(pair.client), xErrno_Ok);
+  xQuicStream send = nullptr, recv = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &send), xErrno_Ok);
+  EXPECT_TRUE(write_all(send, "before", 6));
+  EXPECT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.server, xQuicDirection_Uni, &recv) == xErrno_Ok; }));
+  if (recv) {
+    EXPECT_EQ(read_exact(recv, 6), "before");
+    peer.rebound = true;
+    xQuicDispatcherDrain(dispatcher);
+    EXPECT_TRUE(write_all(send, "after", 5));
+    EXPECT_EQ(read_exact(recv, 5), "after");
+    EXPECT_TRUE(wait([&] { return xQuicStreamAcked(send) == 11; }));
+    EXPECT_EQ(stats(0).assignments, 1u);
+    EXPECT_EQ(stats(1).delivered, 0u);
+  }
+  xQuicStreamDestroy(recv);
+  xQuicStreamDestroy(send);
 }
 
 TEST_F(DispatcherTest, OneSlotWriterResumesAndSurvivesDispatcherShutdown) {
