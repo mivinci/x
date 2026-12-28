@@ -31,11 +31,15 @@
 
 #include <examples/shutdown.h>
 #include <xpp/bytes.h>
+#include <xpp/http/dispatch.h>
+#include <xpp/http/proxy.h>
 #include <xpp/http/server.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/tls.h>
+#include <xpp/option.h>
+#include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
 #include <xpp/rc.h>
@@ -89,10 +93,10 @@ static xpp::http::Response compute(xpp::http::Request req) {
   return xpp::http::Response::ok(text);
 }
 
-static xpp::http::Router make_router() {
+static xpp::http::Router make_router(xpp::http::Dispatch mode) {
   xpp::http::Router router;
   router.route("GET /ping", [](xpp::http::Request) { return xpp::http::Response::ok("pong"); });
-  router.route("GET /compute", compute);
+  router.route("GET /compute", xpp::http::dispatch(compute, mode));
   router.route("GET /echo", [](xpp::http::Request req) -> xpp::http::Response {
     xpp::Vec<uint8_t> body;
     auto              size = parameter(req.url(), "size=", 64);
@@ -160,6 +164,7 @@ static xpp::Promise<int> run_server(uint16_t port, bool local, const char *cert,
       xpp::http::ServeOptions options;
       options.on_ready = [port] { report_ready(port); };
       options.shutdown = stop->signal.cancelled();
+      options.http3    = std::getenv("XPP_BENCH_HTTP3") != nullptr;
       if (cert) {
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
         options.tls = xpp::net::TlsConfig::server(cert, key).with_skip_verify(true);
@@ -194,11 +199,22 @@ int main(int argc, char *argv[]) {
   if (argc == 5 && (!*argv[3] || !*argv[4])) return usage(argv[0]);
 
   const char *sample = std::getenv("XPP_BENCH_FLIGHT_SAMPLE");
+#ifdef _WIN32
+  const auto *snapshot = _wgetenv(L"XPP_BENCH_FLIGHT_PATH");
+#else
+  const auto *snapshot = std::getenv("XPP_BENCH_FLIGHT_PATH");
+#endif
+  if (snapshot && !sample) sample = "1";
+  if (std::getenv("XPP_BENCH_HTTP3") && argc != 5) {
+    std::fprintf(stderr, "XPP_BENCH_HTTP3 requires workers, certificate and key\n");
+    return 1;
+  }
   if (sample && !workers) {
     std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE requires an explicit worker count\n");
     return 1;
   }
   xpp::tracing::Subscriber subscriber;
+  xpp::Option<xpp::tracing::FlightRecorder> recorder;
   if (sample) {
     char        *end  = nullptr;
     const double rate = std::strtod(sample, &end);
@@ -206,15 +222,43 @@ int main(int argc, char *argv[]) {
       std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE must be between 0 and 1\n");
       return 1;
     }
-    auto built =
-      xpp::tracing::registry().with(xpp::tracing::flight_recorder().sample(rate)).build();
+    recorder   = xpp::tracing::flight_recorder();
+    auto built = xpp::tracing::registry().with(recorder.unwrap().sample(rate)).build();
     if (!built) {
       std::fprintf(stderr, "Cannot open flight recorder: %s\n", built.unwrap_err().message());
       return 1;
     }
     subscriber = std::move(built).unwrap();
   }
-  Factory     factory = make_router;
+  auto mode = xpp::http::Dispatch::Adaptive;
+  if (auto dispatch = std::getenv("XPP_BENCH_DISPATCH")) {
+    if (!std::strcmp(dispatch, "local"))
+      mode = xpp::http::Dispatch::Local;
+    else if (!std::strcmp(dispatch, "parallel"))
+      mode = xpp::http::Dispatch::Parallel;
+    else if (std::strcmp(dispatch, "adaptive"))
+      return usage(argv[0]);
+  }
+  Factory factory = [mode] { return make_router(mode); };
+  if (auto upstream = std::getenv("XPP_BENCH_UPSTREAM")) {
+    auto client = xpp::http::Client::builder()
+                    .http1_only()
+                    .proxy("")
+                    .max_connections(256)
+                    .max_connections_per_origin(256)
+                    .build();
+    if (!client) return 1;
+    auto built = xpp::http::ReverseProxy::builder()
+                   .upstream(upstream)
+                   .client(std::move(client).unwrap())
+                   .build();
+    if (!built) {
+      std::fprintf(stderr, "Invalid XPP_BENCH_UPSTREAM\n");
+      return 1;
+    }
+    auto proxy = std::move(built).unwrap();
+    factory    = [proxy] { return xpp::http::Router().fallback(proxy); };
+  }
   const char *cert    = argc == 5 ? argv[3] : nullptr;
   const char *key     = argc == 5 ? argv[4] : nullptr;
   auto        start   = [&] {
@@ -224,6 +268,15 @@ int main(int argc, char *argv[]) {
   auto result =
     workers ? xpp::Runtime(workers, subscriber).block_on(start) : xpp::Runtime().block_on(start);
   if (subscriber) {
+    if (snapshot) {
+      auto saved = recorder.unwrap().snapshot(xpp::Path(snapshot)).await();
+      if (!saved) {
+        std::fprintf(stderr, "Cannot save flight snapshot: %s\n", saved.unwrap_err().message());
+        return 1;
+      }
+      std::fprintf(stderr, "snapshot records=%" PRIu64 " overwritten=%" PRIu64 "\n", saved->records,
+                   saved->overwritten);
+    }
     const auto stats = subscriber.stats();
     std::fprintf(stderr, "flight records=%" PRIu64 " dropped=%" PRIu64 "\n", stats.accepted,
                  stats.dropped);

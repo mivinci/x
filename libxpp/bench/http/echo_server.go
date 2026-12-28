@@ -100,7 +100,17 @@ func makeProxy() http.Handler {
 		MaxIdleConns:        256,
 		MaxIdleConnsPerHost: 256,
 	}
-	return proxy
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The upstream transport owns the inbound body until its write
+		// completes. Flushing a response must not drain that reader.
+		if r.ProtoMajor == 1 && r.ContentLength != 0 {
+			if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	})
 }
 
 func usage() {
@@ -211,5 +221,13 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "HTTP service failed: %v\n", err)
 		os.Exit(1)
+	}
+	if path := os.Getenv("XPP_BENCH_ALLOC_LOG"); path != "" {
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		record := fmt.Sprintf("%d %d\n", stats.Mallocs, stats.TotalAlloc)
+		if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+			panic(err)
+		}
 	}
 }

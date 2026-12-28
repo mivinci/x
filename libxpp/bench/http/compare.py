@@ -8,11 +8,13 @@
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import select
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -46,10 +48,16 @@ CASES = {
 
 
 @contextlib.contextmanager
-def serve(binary, workers, tls=None, upstream=None):
+def serve(binary, workers, tls=None, upstream=None, *, http3=False, alloc_log=None):
     args = [binary, "0", str(workers), *(tls or [])]
     env = os.environ.copy()
     env.pop("XPP_BENCH_UPSTREAM", None)
+    env.pop("XPP_BENCH_HTTP3", None)
+    env.pop("XPP_BENCH_ALLOC_LOG", None)
+    if alloc_log:
+        env["XPP_BENCH_ALLOC_LOG"] = str(alloc_log)
+    if http3:
+        env["XPP_BENCH_HTTP3"] = "1"
     if upstream:
         env["XPP_BENCH_UPSTREAM"] = upstream
     process = subprocess.Popen(args, stdout=subprocess.PIPE, env=env, text=True)
@@ -63,6 +71,14 @@ def serve(binary, workers, tls=None, upstream=None):
             raise RuntimeError(f"{binary} startup failed: {line!r}")
         scheme = "https" if tls else "http"
         yield f"{scheme}://127.0.0.1:{match[1]}", usage
+        if sys.platform.startswith("linux"):
+            # wait4 can inherit the Python launcher's pre-exec RSS. VmHWM
+            # accounts for the server's address space since exec instead.
+            status = Path(f"/proc/{process.pid}/status").read_text()
+            peak = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.MULTILINE)
+            if not peak:
+                raise RuntimeError("server did not report a resident high-water mark")
+            usage["RSS"] = int(peak[1]) / 1024
     finally:
         # wait4 accounts only for this server, excluding the load generator and origin.
         try:
@@ -84,12 +100,13 @@ def serve(binary, workers, tls=None, upstream=None):
         if process.returncode != 0:
             raise RuntimeError(f"{args} exited with {process.returncode}")
         usage["CPU"] = stats.ru_utime + stats.ru_stime
-        usage["RSS"] = stats.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
+        if "RSS" not in usage:
+            usage["RSS"] = stats.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024)
 
 
-def run(args, binary, workers, case, upstream):
+def run(args, binary, workers, case, upstream, *, alloc_log=None):
     tls = [args.cert, args.key] if case.tls else None
-    with serve(binary, workers, tls, upstream) as (url, usage):
+    with serve(binary, workers, tls, upstream, alloc_log=alloc_log) as (url, usage):
         count = max(case.connections * case.streams, round(case.count * args.scale))
         flags = [args.load, "-url", url, "-case", case.workload, "-n", str(count),
                  "-c", str(case.connections), "-m", str(case.streams)]
@@ -102,7 +119,16 @@ def run(args, binary, workers, case, upstream):
         output = subprocess.check_output(flags, env=dict(os.environ, GOMAXPROCS="4"), timeout=90)
         data = json.loads(output)
     data.update(usage)
-    data["CPU_us"] = data["CPU"] * 1e6 / count
+    data["Warmup"] = 4 * case.connections * case.streams
+    data["CPU_us"] = data["CPU"] * 1e6 / (data["Warmup"] + count)
+    data["ReusePct"] = 100 * (1 - data["Connections"] / (data["Warmup"] + count))
+    data["ErrorPct"] = 100 * data["Errors"] / count
+    if alloc_log:
+        calls, size = map(int, alloc_log.read_text().split())
+        if calls <= 0 or size <= 0:
+            raise ValueError(f"missing allocation counts from {binary}")
+        data["Allocations"] = calls / (data["Warmup"] + count)
+        data["AllocatedBytes"] = size / (data["Warmup"] + count)
     return data
 
 
@@ -114,9 +140,15 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--short-pause", type=float, default=2.0 if sys.platform == "darwin" else 0,
+                        help="seconds between short-connection processes, outside timing")
+    parser.add_argument("--allocations", action="store_true",
+                        help="require instrumented servers and collect allocation counts")
     args = parser.parse_args()
-    if min(args.workers) <= 0 or args.repeat < 1 or args.scale <= 0:
+    if min(args.workers) <= 0 or args.repeat < 1 or not math.isfinite(args.scale) or args.scale <= 0:
         parser.error("workers, repeat and scale must be positive")
+    if not math.isfinite(args.short_pause) or args.short_pause < 0:
+        parser.error("short-pause must be nonnegative")
     servers = [("XPP", args.xpp), ("Go", args.go), ("Tokio", args.hyper)]
     for name in args.cases:
         case = CASES[name]
@@ -127,10 +159,19 @@ def main():
                 for rep in range(args.repeat):
                     offset = rep % len(servers)
                     for runtime, binary in servers[offset:] + servers[:offset]:
-                        record = run(args, binary, workers, case, upstream)
+                        if args.allocations:
+                            with tempfile.TemporaryDirectory() as tmp:
+                                record = run(args, binary, workers, case, upstream,
+                                             alloc_log=Path(tmp) / "allocations")
+                        else:
+                            record = run(args, binary, workers, case, upstream)
                         record.update(runtime=runtime, workers=workers, case=name, repeat=rep + 1,
                                       concurrency=case.connections * case.streams)
                         print(json.dumps(record), flush=True)
+                        # Thousands of closes per process can exhaust the local
+                        # ephemeral port range before TIME_WAIT sockets expire.
+                        if case.short and args.short_pause:
+                            time.sleep(args.short_pause)
 
 
 if __name__ == "__main__":
