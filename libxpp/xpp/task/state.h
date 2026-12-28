@@ -26,6 +26,9 @@
 
 #include <x/base/event.h>
 #include <x/base/scheduler.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 namespace _ {
@@ -92,6 +95,11 @@ struct TaskTree {
 };
 
 struct TaskOptions {
+#if X_SIMULATION
+  // Lazy roots are promoted on their running worker. Eager submissions
+  // override this with the target clock before crossing a runtime boundary.
+  xTestClock shared_clock = xSimClock(xSimCurrent());
+#endif
   TaskTree::StartTimer start_timer = &xTimerStartManagedAt;
   TaskState           *parent      = nullptr;
   bool                 lazy_root   = false;
@@ -173,6 +181,9 @@ class TaskState : public xList {
   static Arc<TaskTree> tree_for(const PromiseWaker &waker, const TaskOptions &options) {
     auto *loop  = waker.state()->loop.as_deref();
     auto  clock = loop ? loop->clock.handle : nullptr;
+#if X_SIMULATION
+    if (!loop) clock = options.shared_clock;
+#endif
     if (!options.parent) return Arc<TaskTree>::make(clock, options.start_timer);
     const auto &tree = options.parent->m_tree;
     if (tree->clock.handle != clock)

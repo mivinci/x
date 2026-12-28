@@ -74,6 +74,7 @@ cd build && ctest
 | `XPP_BUILD_CHECK` | `OFF` | Build [xpp-check](tools/xpp-check/README.md) to check supported task submissions with Clang |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |
 | `X_TRACING` | `OFF` | Native runtime events, spans and the [Flight Recorder](docs/libxpp/tracing.md#flight-recorder) for rolling Perfetto snapshots |
+| `X_SIMULATION` | `OFF` | [Deterministic simulation tests](docs/libxpp/promise/simulation.md) with virtual workers, time, TCP, UDP, DNS and schedule replay on POSIX |
 | `XPP_ENABLE_EXCEPTIONS` | `OFF` | Enable C++ exception propagation through xpp. The default policy supports `-fno-exceptions` and [checked async errors](docs/libxpp/promise/error.md). |
 | `CMAKE_CXX_STANDARD` | not set | Optional C++ standard override; `xpp` requires C++11, and `co_await` examples/tests need C++20 (test scripts pass `20`) |
 

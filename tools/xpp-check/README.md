@@ -12,6 +12,7 @@ The checker finds these calls by name:
 | Call | Checked |
 | --- | --- |
 | `xpp::Runtime::spawn`, `xpp::Runtime::block_on`, `xpp::Executor::spawn` | factory and every submitted argument |
+| `xpp::test::Node::spawn`, `xpp::test::Node::spawn_shared` | same rules as the underlying executor and runtime |
 | `xpp::spawn`, `xpp::task::spawn`, `xpp::task::Scope::spawn`, `xpp::task::Scope::spawn_service` | same, including calls outside a checked task |
 | `xpp::task::JoinSet::spawn`, `xpp::task::JoinSet::spawn_on(executor or runtime, fn, ...)` | factory and every submitted argument |
 | `spawn_local` on the current loop, a scope or a join set, and `Scope::spawn_local_service`, inside a checked task | child factory, arguments and result |

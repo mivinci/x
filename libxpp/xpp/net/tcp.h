@@ -18,7 +18,6 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
@@ -43,6 +42,7 @@
 
 #include <x/base/error.h>
 #include <x/base/event.h>
+#include <x/base/net_io.h>
 #include <x/net/tcp.h>
 
 namespace xpp {
@@ -124,7 +124,7 @@ public:
     bool encrypted = state() && state()->tls;
     return m_async.perform(xEvent_Read, buf, len, [encrypted](int fd, void *data, size_t size) {
       if (encrypted) return io::Result<size_t>(err, io::Error::from_errno(EOPNOTSUPP));
-      return io::_::fd_result(::recv(fd, data, size, MSG_PEEK));
+      return io::_::fd_result(xNetRecv(fd, data, size, MSG_PEEK));
     });
   }
 
@@ -134,7 +134,7 @@ public:
     if (!lease) return -1;
     int       err = 0;
     socklen_t len = sizeof(err);
-    getsockopt(lease.fd(), SOL_SOCKET, SO_ERROR, &err, &len);
+    if (xNetGetSockOpt(lease.fd(), SOL_SOCKET, SO_ERROR, &err, &len) != 0) return -1;
     return err;
   }
 
@@ -144,7 +144,7 @@ public:
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int       val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, &len) != 0)
+    if (xNetGetSockOpt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, &len) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, val != 0);
   }
@@ -154,7 +154,7 @@ public:
     _::OwnedSocket::Lease lease(m_async);
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int val = enable ? 1 : 0;
-    if (setsockopt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) != 0)
+    if (xNetSetSockOpt(lease.fd(), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -165,7 +165,7 @@ public:
     if (!lease) return io::Result<uint32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     uint32_t  val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
+    if (xNetGetSockOpt(lease.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
       return io::Result<uint32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<uint32_t>(xpp::ok, val);
   }
@@ -174,7 +174,7 @@ public:
   io::Result<bool> set_ttl(uint32_t ttl) {
     _::OwnedSocket::Lease lease(m_async);
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
-    if (setsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
+    if (xNetSetSockOpt(lease.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -185,7 +185,7 @@ public:
     if (!lease) return io::Result<int32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     struct linger lng = {};
     socklen_t     len = sizeof(lng);
-    if (getsockopt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, &len) != 0)
+    if (xNetGetSockOpt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, &len) != 0)
       return io::Result<int32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<int32_t>(xpp::ok, lng.l_onoff ? lng.l_linger : -1);
   }
@@ -197,7 +197,7 @@ public:
     struct linger lng;
     lng.l_onoff  = seconds >= 0 ? 1 : 0;
     lng.l_linger = seconds >= 0 ? seconds : 0;
-    if (setsockopt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, sizeof(lng)) != 0)
+    if (xNetSetSockOpt(lease.fd(), SOL_SOCKET, SO_LINGER, &lng, sizeof(lng)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }

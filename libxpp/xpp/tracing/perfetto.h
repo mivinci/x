@@ -297,7 +297,16 @@ inline void perfetto_append_prefix(FormatBuffer &out, Text name, const char *cat
   out.append_literal(",\"ts\":");
   out.append_uint(timestamp_ns / 1000);
   out.append_literal(",\"pid\":");
-  out.append_uint(perfetto_process_id());
+  uint64_t process_id = perfetto_process_id();
+#if X_SIMULATION
+  // Perfetto imports pid and tid as separate 32-bit identifiers. Preserve
+  // the full logical ID in args while separating nodes on the timeline.
+  if (thread_id >> 32) {
+    process_id = thread_id >> 32;
+    thread_id &= UINT32_MAX;
+  }
+#endif
+  out.append_uint(process_id);
   out.append_literal(",\"tid\":");
   out.append_uint(thread_id);
 }

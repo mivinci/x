@@ -30,6 +30,9 @@
 #include <xpp/tuple.h>
 
 #include <x/base/scheduler.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 #if X_TRACING
 #include <xpp/tracing/span.h>
@@ -327,6 +330,9 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   }
 
   void schedule(const LoopRef &loop, void *storage) {
+#if X_SIMULATION && X_TRACING
+    SimulationClockScope clock(loop->clock.handle);
+#endif
     auto owner = loop->runtime();
     if (owner) {
       auto ref = owner.take();
@@ -346,6 +352,9 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
   }
 
   void schedule_shared(const RuntimeRef &runtime, const WakeRef &keep, void *storage) {
+#if X_SIMULATION && X_TRACING
+    SimulationClockScope clock(runtime->clock.handle);
+#endif
     if (!admit(&runtime)) return;
     auto *handle = ::new (storage) SharedRunnable(keep);
 #if X_TRACING
@@ -374,6 +383,9 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     auto &state  = *self->wake_state();
     state.target = pinned;
     state.loop.as_deref()->track(pinned);
+#if X_SIMULATION
+    state.first_poll = xSimSteps(xSimCurrent());
+#endif
     state.queued.exchange(false, std::memory_order_acq_rel);
     self->poll_local();
   }
@@ -628,6 +640,9 @@ task::JoinHandle<T> submit_shared(const RuntimeRef &runtime, Body &&body,
   static_assert(!LocalResult<T>::value, "thread-local results require spawn_local");
   using Driver      = SpawnState<T, JoinOutput<T>>;
   options.lazy_root = !options.parent && !options.scope && !options.isolated && !options.service;
+#if X_SIMULATION
+  options.shared_clock = runtime->clock.handle;
+#endif
   auto driver       = Driver::make(nullptr, std::forward<Body>(body), JoinOutput<T>{}, options);
   return driver.launch(runtime);
 }

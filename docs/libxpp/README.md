@@ -173,6 +173,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Error handling](promise/error.md) — domain errors, `AsyncError` and exception modes
   - [Deferred Resolution](promise/deferred.md) — `async()`, `PromiseResolver`, cross-thread
   - [Timers & Timeouts](promise/timers.md) — `after()` and `timeout()`
+  - [Deterministic simulation](promise/simulation.md) — virtual nodes, workers, network faults and replay
   - [Combinators](promise/combinators.md) — `all()`, `race()`, `timeout()`, `repeat_while()`, `for_each_concurrent()`
   - [Utilities (try\_next)](promise/utils.md) — `try_next()`, sequential fall-through
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract

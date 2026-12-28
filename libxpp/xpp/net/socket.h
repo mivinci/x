@@ -10,7 +10,6 @@
 #define XPP_NET_SOCKET_H
 
 #include <poll.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
@@ -27,6 +26,7 @@
 #include <xpp/sys/internal.h>
 #include <xpp/task/state.h>
 
+#include <x/base/net_io.h>
 #include <x/base/socket.h>
 #include <x/net/tcp.h>
 
@@ -89,7 +89,7 @@ public:
       if (connection)
         xTcpConnClose(connection);
       else
-        ::close(descriptor);
+        xNetClose(descriptor);
       return;
     }
     registration = self;
@@ -230,6 +230,11 @@ private:
   // Rearming an unchanged mask need not generate another edge on kqueue.
   // Recheck after registration, including when a waiter was replaced.
   xEventMask probe(xEventMask mask) const {
+#if X_SIMULATION
+    // The simulation checks the new interest on its next dispatch. poll()
+    // would report POLLNVAL and continuously wake a blocked operation.
+    if (xSimIsFd(descriptor)) return 0;
+#endif
     pollfd pfd{};
     pfd.fd = descriptor;
     if (mask & xEvent_Read) pfd.events |= POLLIN;
@@ -515,7 +520,7 @@ public:
       init(fd, nullptr);
     }
     XPP_CATCH(...) {
-      ::close(fd);
+      xNetClose(fd);
       XPP_RETHROW();
     }
   }

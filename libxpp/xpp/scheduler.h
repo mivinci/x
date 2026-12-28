@@ -27,6 +27,9 @@
 #include <x/base/memory.h>
 #include <x/base/scheduler.h>
 #include <x/base/time.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
 
@@ -97,6 +100,20 @@ public:
 
   const xTestClock handle;
 };
+
+#if X_SIMULATION
+// The controller can publish a root or freeze a trace while no worker
+// is bound, including after the last node has crashed.
+struct SimulationClockScope {
+  explicit SimulationClockScope(xTestClock clock) : previous(xSimSwapClock(clock)) {}
+  ~SimulationClockScope() {
+    xSimSwapClock(previous);
+  }
+  SimulationClockScope(const SimulationClockScope &)            = delete;
+  SimulationClockScope &operator=(const SimulationClockScope &) = delete;
+  xTestClock            previous;
+};
+#endif
 
 // Admission and final teardown are separate. Tasks that were already
 // accepted can still enqueue wakes and owner-thread cleanup while closing.
@@ -235,6 +252,9 @@ public:
   }
 
   bool is_owner() const {
+#if X_SIMULATION
+    if (m_virtual_owner && m_virtual_owner != xEventLoopCurrent()) return false;
+#endif
     return m_owner.is_current();
   }
 
@@ -326,8 +346,19 @@ public:
   void request_stop() {
     sys::_::Lock lock(m_gate);
     m_stopping.store(true, std::memory_order_release);
-    if (m_loop) xSchedulerClosePinned(m_loop);
+    if (!m_loop) return;
+    xSchedulerClosePinned(m_loop);
+#if X_SIMULATION
+    if (m_virtual_owner) xSimRequestExit(m_loop);
+#endif
   }
+
+#if X_SIMULATION
+  // Only read by the controller between steps on the owning thread.
+  bool retired() const {
+    return !m_loop;
+  }
+#endif
 
 private:
   struct Local {
@@ -368,6 +399,9 @@ private:
   Option<RuntimeRef>    m_runtime;
   xSchedulerWorker       m_worker = nullptr;
   xEventLoop            m_loop;
+#if X_SIMULATION
+  const xEventLoop m_virtual_owner = xSimCurrent() ? m_loop : nullptr;
+#endif
   const sys::_::ThreadId m_owner;
   sys::_::Mutex         m_gate;
   std::atomic<bool>      m_stopping{false};

@@ -39,6 +39,7 @@
     - [Error handling](libxpp/promise/error.md)
     - [Deferred Resolution](libxpp/promise/deferred.md)
     - [Timers & Timeouts](libxpp/promise/timers.md)
+    - [Deterministic simulation testing](libxpp/promise/simulation.md)
     - [Combinators (all/race/select/timeout)](libxpp/promise/combinators.md)
     - [Utilities (try\_next)](libxpp/promise/utils.md)
     - [Custom Adapters](libxpp/promise/adapter.md)

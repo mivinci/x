@@ -5,9 +5,8 @@
  *
  * udp.h - xpp::net::UdpSocket: Promise-based async UDP.
  *
- * libx has no UDP API, so UdpSocket is built directly on ::socket(),
- * ::bind(), and a single owner-loop registration. recv_from/send_to use the fast-path syscall
- * + EAGAIN readiness wait pattern (same as io::read/io::write).
+ * UdpSocket uses the libx socket operations and a single owner-loop
+ * registration. recv_from/send_to wait for readiness on EAGAIN.
  *
  * recv_from and peek_from return the byte count and peer address together
  * on success. A zero-length datagram still has a sender.
@@ -20,7 +19,6 @@
 
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
@@ -37,6 +35,7 @@
 #include <xpp/result.h>
 
 #include <x/base/error.h>
+#include <x/base/net_io.h>
 
 namespace xpp {
 namespace net {
@@ -79,20 +78,15 @@ public:
     socklen_t               slen;
     addr.to_sockaddr(&ss, &slen);
 
-    int fd = ::socket(ss.ss_family, SOCK_DGRAM, 0);
+    int fd = xNetSocket(ss.ss_family, SOCK_DGRAM, 0);
     if (fd < 0) {
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(errno)));
     }
 
-    if (io::_::set_nonblocking(fd) != 0) {
+    if (xNetPrepareSocket(fd, true) != 0 ||
+        xNetBind(fd, reinterpret_cast<struct sockaddr *>(&ss), slen) != 0) {
       int err = errno;
-      ::close(fd);
-      return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(err)));
-    }
-
-    if (::bind(fd, reinterpret_cast<struct sockaddr *>(&ss), slen) != 0) {
-      int err = errno;
-      ::close(fd);
+      xNetClose(fd);
       return xpp::resolve(io::Result<UdpSocket>(xpp::err, io::Error::from_errno(err)));
     }
 
@@ -169,7 +163,7 @@ public:
     struct sockaddr_storage ss;
     socklen_t               slen;
     addr.to_sockaddr(&ss, &slen);
-    if (::connect(lease.fd(), reinterpret_cast<struct sockaddr *>(&ss), slen) != 0)
+    if (xNetConnect(lease.fd(), reinterpret_cast<struct sockaddr *>(&ss), slen) != 0)
       return xErrno_SysError;
     return xErrno_Ok;
   }
@@ -184,14 +178,14 @@ public:
   /** @brief Connected-mode recv. */
   Promise<io::Result<size_t>> recv(void *buf, size_t len) {
     return m_async.perform(xEvent_Read, buf, len, [](int sock, void *data, size_t size) {
-      return io::_::fd_result(::recv(sock, data, size, 0));
+      return io::_::fd_result(xNetRecv(sock, data, size, 0));
     });
   }
 
   /** @brief Connected-mode send. */
   Promise<io::Result<size_t>> send(const void *buf, size_t len) {
     return m_async.perform(xEvent_Write, buf, len, [](int sock, const void *data, size_t size) {
-      return io::_::fd_result(::send(sock, data, size, 0));
+      return io::_::fd_result(xNetSend(sock, data, size, 0));
     });
   }
 
@@ -199,14 +193,14 @@ public:
   ssize_t try_recv(void *buf, size_t len) {
     _::OwnedSocket::Lease lease(m_async, xEvent_Read);
     if (!lease) return -1;
-    return ::recv(lease.fd(), buf, len, 0);
+    return xNetRecv(lease.fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking send. Returns -1/EAGAIN if buffer full. */
   ssize_t try_send(const void *buf, size_t len) {
     _::OwnedSocket::Lease lease(m_async, xEvent_Write);
     if (!lease) return -1;
-    return ::send(lease.fd(), buf, len, 0);
+    return xNetSend(lease.fd(), buf, len, 0);
   }
 
   /** @brief Sync non-blocking recv_from. Returns -1/EAGAIN if no data. */
@@ -216,7 +210,7 @@ public:
     struct sockaddr_storage ss;
     socklen_t               slen = sizeof(ss);
     ssize_t                 n =
-      ::recvfrom(lease.fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
+      xNetRecvFrom(lease.fd(), buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), &slen);
     if (n < 0) return {static_cast<ssize_t>(-1), none};
     return {n, SocketAddr::from_sockaddr(reinterpret_cast<struct sockaddr *>(&ss), slen)};
   }
@@ -235,7 +229,7 @@ public:
   /** @brief Read without consuming (connected mode). */
   Promise<io::Result<size_t>> peek(void *buf, size_t len) {
     return m_async.perform(xEvent_Read, buf, len, [](int sock, void *data, size_t size) {
-      return io::_::fd_result(::recv(sock, data, size, MSG_PEEK));
+      return io::_::fd_result(xNetRecv(sock, data, size, MSG_PEEK));
     });
   }
 
@@ -252,7 +246,7 @@ public:
     if (!lease) return -1;
     int       err = 0;
     socklen_t len = sizeof(err);
-    getsockopt(lease.fd(), SOL_SOCKET, SO_ERROR, &err, &len);
+    if (xNetGetSockOpt(lease.fd(), SOL_SOCKET, SO_ERROR, &err, &len) != 0) return -1;
     return err;
   }
 
@@ -261,7 +255,7 @@ public:
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int       val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(lease.fd(), SOL_SOCKET, SO_BROADCAST, &val, &len) != 0)
+    if (xNetGetSockOpt(lease.fd(), SOL_SOCKET, SO_BROADCAST, &val, &len) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, val != 0);
   }
@@ -270,7 +264,7 @@ public:
     _::OwnedSocket::Lease lease(m_async);
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     int val = enable ? 1 : 0;
-    if (setsockopt(lease.fd(), SOL_SOCKET, SO_BROADCAST, &val, sizeof(val)) != 0)
+    if (xNetSetSockOpt(lease.fd(), SOL_SOCKET, SO_BROADCAST, &val, sizeof(val)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -280,7 +274,7 @@ public:
     if (!lease) return io::Result<uint32_t>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
     uint32_t  val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
+    if (xNetGetSockOpt(lease.fd(), IPPROTO_IP, IP_TTL, &val, &len) != 0)
       return io::Result<uint32_t>(xpp::err, io::Error::from_errno(errno));
     return io::Result<uint32_t>(xpp::ok, val);
   }
@@ -288,7 +282,7 @@ public:
   io::Result<bool> set_ttl(uint32_t ttl) {
     _::OwnedSocket::Lease lease(m_async);
     if (!lease) return io::Result<bool>(xpp::err, io::Error::from_kind(io::ErrorKind::Other));
-    if (setsockopt(lease.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
+    if (xNetSetSockOpt(lease.fd(), IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0)
       return io::Result<bool>(xpp::err, io::Error::from_errno(errno));
     return io::Result<bool>(xpp::ok, true);
   }
@@ -302,7 +296,7 @@ private:
     struct sockaddr_storage ss;
     socklen_t               slen;
     target.to_sockaddr(&ss, &slen);
-    return ::sendto(sock, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
+    return xNetSendTo(sock, buf, len, 0, reinterpret_cast<struct sockaddr *>(&ss), slen);
   }
 
   Promise<io::Result<Pair<size_t, SocketAddr>>> receive_from(void *buf, size_t len, int flags) {
@@ -311,7 +305,7 @@ private:
       struct sockaddr_storage ss {};
       socklen_t               slen = sizeof(ss);
       auto                   *sa   = reinterpret_cast<struct sockaddr *>(&ss);
-      ssize_t                 n    = ::recvfrom(sock, data, size, flags, sa, &slen);
+      ssize_t                 n    = xNetRecvFrom(sock, data, size, flags, sa, &slen);
       if (n < 0) return err(io::Error::from_errno(errno));
       auto address = SocketAddr::from_sockaddr(sa, slen);
       if (!address) return err(io::Error::from_errno(EAFNOSUPPORT));

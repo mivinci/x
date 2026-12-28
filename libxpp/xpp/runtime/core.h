@@ -41,8 +41,17 @@
 
 #include <x/base/event.h>
 #include <x/base/thread.h>
+#if X_SIMULATION
+#include <x/sim/simulation.h>
+#endif
 
 namespace xpp {
+
+#if X_SIMULATION
+namespace test {
+class Node;
+}
+#endif
 
 namespace task {
 template <class T> class JoinSet;
@@ -71,6 +80,14 @@ public:
   Runtime &operator=(const Runtime &) = delete;
 
   ~Runtime() {
+#if X_SIMULATION
+    if (m_sim) {
+      // The world owns these loops. Teardown must not advance the clock or
+      // dispatch another node's callbacks after the scenario has returned.
+      request_stop();
+      return;
+    }
+#endif
     shutdown();
     // A task can own the last reference to its runtime. No worker accesses
     // this object after startup, so it is safe to finish shutdown on exit.
@@ -101,6 +118,16 @@ public:
       XPP_THROW(ExecutorClosed(), "xpp executor closed");
     tracing::_::RuntimeDefault runtime_default(default_subscriber());
     auto                       worker = executor();
+#if X_SIMULATION
+    if (m_sim) {
+      auto job = worker.spawn(std::forward<Func>(fn), std::forward<Args>(args)...);
+      while (!job.is_finished()) {
+        if (!_::LoopDispatch::step(m_sim, UINT64_MAX))
+          XPP_THROW_AS(std::runtime_error, "simulation stalled during block_on");
+      }
+      return static_cast<T>(job.join().await());
+    }
+#endif
     if (!m_state->scheduler) {
       if (!worker.m_loop->is_owner())
         XPP_THROW_AS(std::logic_error, "current-thread runtime must be driven by its owner");
@@ -136,6 +163,23 @@ public:
   /// registered on event loops driven independently of this Runtime.
   void shutdown(uint64_t grace_ms = 0) {
     m_state->request_stop(grace_ms);
+#if X_SIMULATION
+    if (m_sim) {
+      if (xEventLoopRunDepth() || !xSimCanDrive(m_sim)) return;
+      // The last task body only requests exit. A peer's loop teardown can
+      // still own a cleanup acknowledgement needed to publish the join.
+      tracing::_::RuntimeDefault runtime_default(default_subscriber());
+      for (const auto &worker : m_executors) {
+        while (!worker.m_loop->retired()) {
+          if (_::LoopDispatch::step(m_sim, UINT64_MAX)) continue;
+          if (xSimStatus(m_sim)) return;
+          XPP_THROW_AS(std::runtime_error, "simulation stalled during shutdown");
+        }
+      }
+      if (m_state->trace) m_state->trace->flush_once();
+      return;
+    }
+#endif
     if (!m_state->scheduler) {
       auto &owner = m_executors[0].m_loop;
       if (!owner->is_owner() || !m_loop || xEventLoopRunDepth()) return;
@@ -161,6 +205,15 @@ public:
 
 private:
   friend class test::Runtime;
+#if X_SIMULATION
+  friend class test::Node;
+  Runtime(xSim sim, _::RuntimeRef state, Vec<Executor> workers,
+          const tracing::Subscriber &subscriber)
+      : m_sim(sim), m_state(std::move(state)), m_executors(std::move(workers)) {
+    install_trace(subscriber);
+  }
+  xSim m_sim = nullptr;
+#endif
 
   Runtime(EventLoop loop, const tracing::Subscriber &subscriber)
       : m_state(_::RuntimeState::create(false, xEventLoopTestClock(loop.handle()))),
