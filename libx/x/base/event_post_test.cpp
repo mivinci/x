@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -180,4 +181,95 @@ TEST_F(EventPostTest, PostStopsRunningLoop) {
 
   /* If we get here, the loop was stopped successfully. */
   SUCCEED();
+}
+
+namespace {
+
+struct PostCounts {
+  xEventLoop       loop;
+  std::thread::id  owner = std::this_thread::get_id();
+  std::atomic<int> run{0};
+  int              cancelled = 0;
+  int              plain     = 0;
+
+  static void dispatch(void *arg) {
+    auto &counts = *static_cast<PostCounts *>(arg);
+    EXPECT_EQ(counts.loop, xEventLoopCurrent());
+    EXPECT_EQ(counts.owner, std::this_thread::get_id());
+    ++counts.run;
+  }
+
+  static void cancel(void *arg) {
+    auto &counts = *static_cast<PostCounts *>(arg);
+    EXPECT_EQ(counts.loop, xEventLoopCurrent());
+    EXPECT_EQ(counts.owner, std::this_thread::get_id());
+    ++counts.cancelled;
+  }
+
+  static void regular(void *arg) {
+    ++static_cast<PostCounts *>(arg)->plain;
+  }
+};
+
+} // namespace
+
+TEST_F(EventPostTest, ManagedPostDispatchesOnce) {
+  PostCounts counts;
+  counts.loop = loop;
+  ASSERT_EQ(xEventLoopPostManaged(loop, counts.dispatch, &counts, counts.cancel), xErrno_Ok);
+  run_until_count(loop, counts.run, 1, 5000);
+  xEventLoopDestroy(loop);
+  loop = nullptr;
+  EXPECT_EQ(counts.run.load(), 1);
+  EXPECT_EQ(counts.cancelled, 0);
+}
+
+TEST_F(EventPostTest, ManagedPostRejectsMissingCallbacks) {
+  auto noop = [](void *) {};
+  EXPECT_EQ(xEventLoopPostManaged(nullptr, noop, nullptr, noop), xErrno_InvalidArg);
+  EXPECT_EQ(xEventLoopPostManaged(loop, nullptr, nullptr, noop), xErrno_InvalidArg);
+  EXPECT_EQ(xEventLoopPostManaged(loop, noop, nullptr, nullptr), xErrno_InvalidArg);
+}
+
+TEST_F(EventPostTest, ManagedPostRejectedWhileClosing) {
+  auto cancel = [](void *arg) {
+    auto noop = [](void *) {};
+    *static_cast<xErrno *>(arg) = xEventLoopPostManaged(xEventLoopCurrent(), noop, arg, noop);
+  };
+  xErrno result = xErrno_Ok;
+  ASSERT_EQ(xEventLoopPostManaged(loop, [](void *) {}, &result, cancel), xErrno_Ok);
+  xEventLoopDestroy(loop);
+  loop = nullptr;
+  EXPECT_EQ(result, xErrno_InvalidState);
+}
+
+TEST_F(EventPostTest, OnlyQueuedManagedPostsAreCancelled) {
+  constexpr int kThreads = 4;
+  constexpr int kPosts   = 16;
+  constexpr int kTotal   = kThreads * kPosts;
+  PostCounts    counts;
+  counts.loop = loop;
+  // Reuse the same work items for both kinds of post across two rounds.
+  for (int round = 0; round < 2; ++round) {
+    std::thread posters[kThreads];
+    for (auto &poster : posters) {
+      poster = std::thread([&]() {
+        for (int i = 0; i < kPosts; ++i) {
+          EXPECT_EQ(xEventLoopPostManaged(loop, counts.dispatch, &counts, counts.cancel), xErrno_Ok);
+          EXPECT_EQ(xEventLoopPost(loop, counts.regular, &counts), xErrno_Ok);
+        }
+      });
+    }
+    for (auto &poster : posters)
+      poster.join();
+    if (round == 0) {
+      run_until_count(loop, counts.run, kTotal, 5000);
+      xEventLoopRun(loop, X_RUN_NOWAIT);
+    }
+  }
+  xEventLoopDestroy(loop);
+  loop = nullptr;
+  EXPECT_EQ(counts.run.load(), kTotal);
+  EXPECT_EQ(counts.plain, kTotal);
+  EXPECT_EQ(counts.cancelled, kTotal);
 }

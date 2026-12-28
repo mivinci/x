@@ -131,6 +131,7 @@ xEventLoopGetScheduler
 xEventLoopLeave
 xEventLoopNextTimeout
 xEventLoopPost
+xEventLoopPostManaged
 xEventLoopRun
 xEventLoopRunDepth
 xEventLoopStepUntil

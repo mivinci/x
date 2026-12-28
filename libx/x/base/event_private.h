@@ -202,7 +202,10 @@ struct xWork_ {
   };
   xWorkCancelFunc on_cancel;
   void           *arg;
-  void           *result;
+  union {
+    void              *result;      /* offload work result, work_fn != NULL */
+    xEventLoopPostFunc post_cancel; /* cleanup for managed posts, work_fn == NULL */
+  };
   xEventLoop      loop; /* immutable while the handle is live */
 
   /* Protected by the loop's work_lock once submitted. */
