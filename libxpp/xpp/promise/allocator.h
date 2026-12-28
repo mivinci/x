@@ -77,7 +77,9 @@ public:
   }
 
 private:
-  static constexpr size_t kMaxBytes = 128;
+  // A service call can exceed 128 bytes even without tracing. Keep one
+  // size class per pointer up to an arena-sized block, under the same cap.
+  static constexpr size_t kMaxBytes = PromiseArena::total_capacity();
   static constexpr size_t kBudget   = 8 * 1024;
   struct Block {
     Block *next;
@@ -106,6 +108,23 @@ private:
       }
     }
   };
+};
+
+// Timer callbacks and their shared signals have exact, statically known
+// layouts. Recycle raw storage only after the last weak reference drops,
+// including when a remote stop finishes on the owning event loop.
+struct SignalAllocator {
+  Result<Span<uint8_t>, AllocError> allocate(Layout layout) const {
+    if (layout.align > alignof(std::max_align_t)) return err(AllocError{});
+    void *block = PromiseBlocks::take(PromiseBlocks::slot_for(layout.size));
+    if (!block) block = std::malloc(layout.size);
+    if (!block) return err(AllocError{});
+    return ok(Span<uint8_t>(static_cast<uint8_t *>(block), layout.size));
+  }
+
+  void deallocate(void *block, Layout layout) const noexcept {
+    PromiseBlocks::release(block, PromiseBlocks::slot_for(layout.size));
+  }
 };
 
 /* ── Header layout ────────────────────────────────────────────────── */

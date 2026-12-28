@@ -318,8 +318,8 @@ template <class T, class Adapter, class... Args> Promise<T> adapt_on_loop(Args &
 
 template <class T> Pair<Promise<T>, PromiseResolver<T>> manual_promise(const LoopRef *owner) {
   using V       = typename FixVoid<T>::Type;
-  auto state    = Arc<ResolveState<V>>::make();
-  auto resolver = PromiseResolver<T>(Arc<ResolveState<V>>::downgrade(state));
+  auto state    = ResolveRef<V>::make();
+  auto resolver = PromiseResolver<T>(ResolveRef<V>::downgrade(state));
   auto promise  = make_pending<T, ManualResolveNode<T>>(owner, std::move(state));
   return {std::move(promise), std::move(resolver)};
 }

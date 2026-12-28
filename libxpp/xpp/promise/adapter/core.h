@@ -27,6 +27,7 @@
 #include <xpp/own.h>
 #include <xpp/pair.h>
 #include <xpp/panic.h>
+#include <xpp/promise/allocator.h>
 #include <xpp/promise/error.h>
 #include <xpp/promise/node.h>
 #include <xpp/void.h>
@@ -83,6 +84,14 @@ template <class T> struct ResolveState {
   }
 };
 
+// Unit signals include timers. Typed payloads keep Arc's allocation path
+// for arbitrary size and extended alignment, including C++11.
+template <class T>
+using ResolveAlloc =
+  typename std::conditional<std::is_same<T, Void>::value, SignalAllocator, GlobalAllocator>::type;
+template <class T> using ResolveRef  = Arc<ResolveState<T>, ResolveAlloc<T>>;
+template <class T> using ResolveWeak = ArcWeak<ResolveState<T>, ResolveAlloc<T>>;
+
 /* ── poll_state helper (shared by all node types) ────────────────── */
 
 // A concurrent publisher either sees the registration or leaves a result
@@ -123,13 +132,13 @@ private:
 template <class T> class ManualResolveNode : public PromiseNode<T> {
 public:
   using ValueType = typename PromiseNode<T>::ValueType;
-  explicit ManualResolveNode(Arc<ResolveState<ValueType>> state) : m_state(std::move(state)) {}
+  explicit ManualResolveNode(ResolveRef<ValueType> state) : m_state(std::move(state)) {}
   Option<ValueType> poll(const PromiseContext &cx) override {
     return poll_state(*m_state, cx);
   }
 
 private:
-  Arc<ResolveState<ValueType>> m_state;
+  ResolveRef<ValueType> m_state;
 };
 
 /* ── AdapterPromiseNode<T, Adapter> ──────────────────────────────── */
@@ -140,8 +149,8 @@ public:
 
   template <class... AdapterArgs>
   explicit AdapterPromiseNode(AdapterArgs &&...args)
-      : m_state(Arc<ResolveState<ValueType>>::make()),
-        m_adapter(PromiseResolver<T>(Arc<ResolveState<ValueType>>::downgrade(m_state)),
+      : m_state(ResolveRef<ValueType>::make()),
+        m_adapter(PromiseResolver<T>(ResolveRef<ValueType>::downgrade(m_state)),
                   std::forward<AdapterArgs>(args)...) {}
 
   ~AdapterPromiseNode() override {
@@ -156,7 +165,7 @@ public:
   }
 
 private:
-  Arc<ResolveState<ValueType>> m_state;
+  ResolveRef<ValueType>        m_state;
   Adapter                      m_adapter;
 };
 
@@ -213,8 +222,8 @@ public:
   }
 
 private:
-  explicit PromiseResolver(ArcWeak<_::ResolveState<ValueType>> weak) : m_weak(std::move(weak)) {}
-  ArcWeak<_::ResolveState<ValueType>> m_weak;
+  explicit PromiseResolver(_::ResolveWeak<ValueType> weak) : m_weak(std::move(weak)) {}
+  _::ResolveWeak<ValueType> m_weak;
 
   friend class PromiseResolver<void>;
   template <class U, class A> friend class _::AdapterPromiseNode;
@@ -249,7 +258,7 @@ public:
   }
 
 private:
-  explicit PromiseResolver(ArcWeak<_::ResolveState<Void>> weak) : m_resolver(std::move(weak)) {}
+  explicit PromiseResolver(_::ResolveWeak<Void> weak) : m_resolver(std::move(weak)) {}
   PromiseResolver<Void> m_resolver;
 
   template <class U, class A> friend class _::AdapterPromiseNode;
