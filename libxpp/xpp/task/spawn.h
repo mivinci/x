@@ -44,6 +44,8 @@ namespace xpp {
 
 namespace _ {
 
+struct BlockingTarget;
+
 template <class Func, class... Args>
 using TaskResult =
   typename ReducePromise<StoredResult<Func, typename std::decay<Args>::type...>>::Type;
@@ -183,6 +185,8 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     void schedule(const RuntimeRef &runtime) {
       release()->schedule_shared(runtime, m_keep, m_runnable);
     }
+
+    void schedule(const BlockingTarget &target);
 
   private:
     SpawnState *release() noexcept {
@@ -411,6 +415,10 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
 #if X_TRACING
     tracing::_::TaskActivation activation(&trace, native);
 #endif
+    return poll_node(cx);
+  }
+
+  xPoll poll_node(PromiseContext &cx) {
     TaskContext context(task.as_deref(), this, bindings);
     XPP_TRY {
       if (task ? !task.as_deref()->may_poll()

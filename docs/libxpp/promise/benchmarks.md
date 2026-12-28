@@ -103,6 +103,51 @@ Each version ran six trials per chunk size with 256 short tasks and 64 pipe even
 
 With the larger chunks, pipe P99 fell 93.5% while median queue delay for short tasks rose 5.9%.
 
+## HTTPS with a bounded blocking pool
+
+On 2026-12-29, the [blocking task API](executor.md#run-blocking-tasks) ran the same
+background computation alongside a single-port HTTPS service in five configurations.
+Each used **four execution threads**. Eight client threads and one producer ran in
+the same process. The three split configurations used three event loops for HTTP
+and one thread for computation. The pinned variant used the fourth event loop.
+Both blocking pools allowed 64 waiting jobs.
+
+Each trial used eight persistent TLS 1.3 connections with HTTP/1.1 and a 1 KiB
+response. Clients targeted 8,000 requests/s with one request outstanding per connection.
+After 450 ms of warmup, each 1.68 s window contained 13,440 requests. Loaded trials
+submitted 800 jobs at 2.1 ms intervals, each performing 786,432 dependent 64-bit
+xorshift rounds. All jobs completed and returned the expected values.
+
+Each number is the median of seven interleaved trials. Request latency starts at
+the scheduled send time and includes late sends. Queue time runs from submission
+to function entry. CPU is the sum of the four execution threads, including warmup
+and drain. Each measure has its own median.
+
+| Platform | Placement | Requests/s | HTTPS P50 (µs) | HTTPS P99 (µs) | Job queue P99 (µs) | Worker CPU (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| macOS | Idle | 8,000.0 | 34.67 | 42.63 | — | 165.66 |
+| macOS | Shared `spawn` | 8,000.0 | 26.71 | 864.04 | 6.58 | 1,376.06 |
+| macOS | Pinned executor | 8,000.0 | 32.17 | 41.79 | 6.42 | 1,372.98 |
+| macOS | `spawn_blocking` | 8,000.0 | 33.29 | 42.25 | 5.92 | 1,368.95 |
+| macOS | `WorkPool::submit` | 8,000.0 | 29.17 | 41.58 | 6.25 | 1,377.36 |
+| Linux VM | Idle | 7,999.8 | 143.54 | 244.58 | — | 226.99 |
+| Linux VM | Shared `spawn` | 8,000.0 | 131.63 | 1,299.25 | 18.33 | 1,342.51 |
+| Linux VM | Pinned executor | 8,000.0 | 122.21 | 343.58 | 17.04 | 1,403.41 |
+| Linux VM | `spawn_blocking` | 8,000.0 | 119.00 | 233.42 | 27.71 | 1,374.03 |
+| Linux VM | `WorkPool::submit` | 8,000.0 | 114.58 | 219.71 | 31.46 | 1,343.74 |
+
+Moving the calculation from shared `spawn` to `spawn_blocking` reduced request P99
+by 95.1% on macOS and 82.0% on Linux. On macOS, P50 rose by 6.58 µs. Measured from
+the actual send, P50 went from 20.75 to 20.96 µs. In the Linux VM, job queue P99
+rose by 9.38 µs. The seven `spawn_blocking` request P99s ranged from 41.63 to
+50.38 µs on macOS and 182.50 to 268.04 µs in the VM.
+
+Both builds used C++11, `-O3 -DNDEBUG -fno-exceptions`, fibers on and tracing off.
+The Apple M4 host ran macOS 27.0.1 with Apple Clang 21 and OpenSSL 4.1.1. A
+four-vCPU ARM64 guest on the same host ran Linux 6.1 with GCC 16.2 and OpenSSL
+3.6.5. Throughput includes responses that arrived after the window. The fixed
+arrival rate limits what this experiment can say about maximum throughput.
+
 ## TCP echo under CPU load
 
 A separate client process sent 16-byte requests over one persistent loopback TCP connection with at most one request in flight. Four server tasks computed continuously and yielded between chunks. Round-trip time (RTT) runs from the actual send to the full reply, including client wakeup, kernel I/O and server work.

@@ -21,11 +21,13 @@
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
 #include <xpp/sys/internal.h>
+#include <xpp/task/work_group.h>
 #include <xpp/vec.h>
 
 #include <x/base/list.h>
 #include <x/base/memory.h>
 #include <x/base/scheduler.h>
+#include <x/base/task.h>
 #include <x/base/time.h>
 #if X_SIMULATION
 #include <x/sim/simulation.h>
@@ -132,12 +134,36 @@ struct RuntimeState {
   }
 
   ~RuntimeState() {
+    join_blocking();
     if (trace) trace->flush_once();
     xSchedulerRelease(scheduler);
   }
 
   void request_stop(uint64_t grace_ms = 0);
   void release_worker_use();
+
+  // A worker use acquired at admission keeps the pool alive. Only the
+  // first submit needs to take the runtime gate again to race with close.
+  xErrno blocking_pool(xTaskGroup &out) {
+    out = blocking_group.load(std::memory_order_acquire);
+    if (out) return xErrno_Ok;
+    sys::_::Lock lock(gate);
+    if (closed.load(std::memory_order_relaxed)) return xErrno_InvalidState;
+    out = blocking_group.load(std::memory_order_relaxed);
+    if (!out) {
+      out = xTaskGroupCreate(&blocking_limits);
+      if (!out) return xErrno_NoMemory;
+      blocking_group.store(out, std::memory_order_release);
+    }
+    return xErrno_Ok;
+  }
+
+  // Called after all loops have exited. Escaped executors may still own
+  // this state, but no new job can reach the group.
+  void join_blocking() {
+    auto group = blocking_group.exchange(nullptr, std::memory_order_acq_rel);
+    if (group) xTaskGroupDestroy(group);
+  }
 
   const xScheduler              scheduler;
   const TimerClock              clock;
@@ -151,10 +177,12 @@ struct RuntimeState {
   // Independent shared tasks use the scheduler's existing admission count.
   xList tasks;
   xList cancelling;
-  // The initial use covers every native finish. Pinned bodies, deferred
-  // fiber unwinds and process drivers keep the loops alive independently.
+  // The initial use covers every native finish. Pinned and blocking bodies,
+  // deferred fiber unwinds and process drivers each hold a separate use.
   std::atomic<size_t>     worker_uses{1};
   Vec<ArcWeak<LoopState>> workers;
+  xTaskGroupConf          blocking_limits{1, Blocking::kDefaultQueueCapacity};
+  std::atomic<xTaskGroup> blocking_group{nullptr};
 };
 
 using RuntimeRef = Arc<RuntimeState>;

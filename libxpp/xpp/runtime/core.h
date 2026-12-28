@@ -28,9 +28,11 @@
 #include <xpp/scheduler.h>
 #include <xpp/sys/internal.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/task/blocking.h>
 #include <xpp/task/join.h>
 #include <xpp/task/result.h>
 #include <xpp/task/spawn.h>
+#include <xpp/task/work_group.h>
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/subscriber.h>
 #include <xpp/vec.h>
@@ -68,11 +70,23 @@ public:
   /// A caller-driven runtime with an explicit default tracing subscriber.
   explicit Runtime(const tracing::Subscriber &subscriber) : Runtime(EventLoop(), subscriber) {}
 
+  /// Caller-driven event loop with an independent, bounded blocking pool.
+  explicit Runtime(Blocking blocking, const tracing::Subscriber &subscriber = {})
+      : Runtime(EventLoop(), subscriber) {
+    m_state->blocking_limits = _::work_limits(blocking);
+  }
+
   /// Start a pool, including a separate worker for Runtime(1).
   explicit Runtime(size_t threads) : Runtime(threads, tracing::Subscriber()) {}
 
   /// Start a pool with an explicit default tracing subscriber.
-  explicit Runtime(size_t threads, const tracing::Subscriber &subscriber) {
+  explicit Runtime(size_t threads, const tracing::Subscriber &subscriber)
+      : Runtime(threads, Blocking{threads, Blocking::kDefaultQueueCapacity}, subscriber) {}
+
+  /// Blocking threads are additional to the event-loop workers. They
+  /// start on demand, up to the specified limit.
+  Runtime(size_t threads, Blocking blocking, const tracing::Subscriber &subscriber = {}) {
+    m_state->blocking_limits = _::work_limits(blocking);
     initialize_pool(threads, subscriber);
   }
 
@@ -153,6 +167,18 @@ public:
                             _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...));
   }
 
+  /// Submit a synchronous call immediately, including from outside the runtime.
+  /// Dropping the handle detaches it. Use join().into_result() for overload.
+  template <class Func, class... Args>
+#if defined(__clang__)
+  __attribute__((annotate("xpp::migratable_entry")))
+#endif
+  task::JoinHandle<_::TaskResult<Func, Args...>>
+  spawn_blocking(Func &&fn, Args &&...args) const {
+    return _::submit_blocking(m_state,
+                              _::defer_task(std::forward<Func>(fn), std::forward<Args>(args)...));
+  }
+
   /// Close admission and wake every worker. Safe from inside a task.
   void request_stop() const {
     m_state->request_stop();
@@ -163,6 +189,7 @@ public:
   /// registered on event loops driven independently of this Runtime.
   void shutdown(uint64_t grace_ms = 0) {
     m_state->request_stop(grace_ms);
+    if (_::BlockingRun::contains(m_state.get())) return;
 #if X_SIMULATION
     if (m_sim) {
       if (xEventLoopRunDepth() || !xSimCanDrive(m_sim)) return;
@@ -189,6 +216,7 @@ public:
         owner->run_worker();
       }
       m_loop = none;
+      m_state->join_blocking();
       if (m_state->trace) m_state->trace->flush_once();
       return;
     }
@@ -200,6 +228,7 @@ public:
       while (auto thread = workers->pop())
         xThreadJoin(thread.unwrap());
     }
+    m_state->join_blocking();
     if (m_state->trace) m_state->trace->flush_once();
   }
 

@@ -31,6 +31,7 @@ public:
 
   using xpp::Runtime::executor;
   using xpp::Runtime::spawn;
+  using xpp::Runtime::spawn_blocking;
 
   template <class Func, class... Args>
   _::TaskResult<Func, Args...> block_on(Func &&fn, Args &&...args) {

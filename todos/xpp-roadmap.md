@@ -1,21 +1,24 @@
 # xpp 后续项目
 
-2026-12-28 更新。Service、多核网络与反向代理已合并，
+2026-12-29 更新。Service、多核网络与反向代理已合并，
 [压测记录](../libxpp/bench/http/README.md#多核对照结果)覆盖两套系统和四档 worker 数。
 后续优化见[HTTP 服务与反向代理性能差距](http-performance-gaps.md)。
-确定性并发模拟已接入测试运行时，下一项是 Runtime 资源隔离与执行组。
+确定性并发模拟已合并。Runtime 已支持有界阻塞任务，下一项是原生 RPC 与 gRPC。
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
 | --- | --- | --- | --- |
 | 1 | [Service](../docs/libxpp/service.md) | HTTP、RPC 和普通异步函数如何共享一套请求级背压和故障处理策略？ | [C++11 示例](../libxpp/examples/service.cpp)组合并发上限、有界排队、过载拒绝、截止时间、指数退避和轮询。[策略测试](../libxpp/xpp/service/limits_test.cpp)覆盖限流、熔断和取消回收，[HTTP 测试](../libxpp/xpp/http/service_test.cpp)覆盖 H1/H2/H3。[基准](../libxpp/bench/service_bench.cpp)测量就绪与挂起路径。 |
 | 2 | [多核网络与反向代理](multicore-network-services.md) | 怎样让多个核心处理热点流量并控制长计算带来的尾延迟？ | [流式代理](../docs/libxpp/http/proxy.md)共享上游连接池与准入，已验证 TLS、负载均衡、排空、[单连接 H2 并行](../libxpp/xpp/http/dispatch_test.cpp)和[按 QUIC 连接 ID 分发](../libx/x/quic/dispatcher.c)。 |
 | 3 | [确定性并发模拟](../docs/libxpp/promise/simulation.md) | 如何复现网络故障、任务唤醒、超时和取消之间的竞态？ | 已接入多节点、共享时钟、TCP、UDP、DNS 和[失败重放](../libxpp/xpp/test/simulation/explore_test.cpp)。[代理测试](../libxpp/xpp/test/simulation/proxy_test.cpp)覆盖过载、取消和 H2 多流，[生命周期测试](../libxpp/xpp/test/simulation/lifecycle_test.cpp)验证宕机、重启和客户端恢复。 |
-| 4 | Runtime 资源隔离与执行组 | 如何在同一 Runtime 上给网络和计算分别分配资源？ | 按组限定 worker、并发数、队列和内存，优先组内窃取，允许显式借用空闲算力。复测[混合负载](multicore-network-services.md#长计算与-https-尾延迟)的 P99、各组 CPU、排队和饥饿。 |
+| 4 | [Runtime 资源隔离](../docs/libxpp/promise/executor.md#run-blocking-tasks) | 如何在同一 Runtime 上给网络和同步计算分别分配资源？ | `spawn_blocking` 复用有界线程池，接入作用域取消、清理和 Flight Recorder。已复测[四线程 HTTPS 与长计算](../docs/libxpp/promise/benchmarks.md#https-with-a-bounded-blocking-pool)的 P99、CPU 和排队时间。 |
 | 5 | 原生 RPC 与 gRPC | 跨语言服务如何表达类型、截止时间和双向流？ | 从 HTTP/2 trailers、状态码、Protobuf 编解码与生成代码起步，验证跨语言一元调用和取消。再覆盖三种流式调用、服务发现、负载均衡、产物体积及无异常构建。 |
 | 6 | WebTransport | 浏览器怎样同时使用可靠流和允许丢失的实时消息？ | 接入 QUIC DATAGRAM、HTTP Datagram、会话管理及单双向流。在 [Drop](../libxpp/examples/drop.cpp) 中验证浏览器多流文件传输、进度消息与取消。 |
 | 7 | 分布式 Tracing | 如何从一次跨服务请求定位到下游进程中的任务和 I/O？ | 通过 HTTP 与 RPC 传递 Trace ID 和父 span，串联网关、多个并发下游和本地 Flight Recorder。验证跨进程关联、采样一致性和上下文隔离。 |
 
 ## 已有基础
+
+- 同步计算使用独立的阻塞线程。等多个可迁移的异步工作负载需要共享同一 Runtime
+  且互相干扰时，再评估分组窃取、空闲算力借用和分组内存配额。
 
 - [Service](../docs/libxpp/service.md#tracing-and-cost) 已接入 Tracing 与 Flight Recorder。
   手册记录了单次调用、批量提交、挂起与分配次数的基准条件和结果。
