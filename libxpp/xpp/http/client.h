@@ -123,7 +123,7 @@ public:
    * on the client's event loop.
    */
   Promise<http::Result<Response>> send(Request req) const {
-    return submit(std::move(req), true);
+    return submit(std::move(req), Mode::Normal);
   }
 
   /* ── Convenience methods (delegate to send) ───────────────────────
@@ -185,10 +185,17 @@ private:
   }
 
   friend class ClientBuilder;
+  friend class ReverseProxy;
+  friend class ReverseProxyBuilder;
   friend struct xpp::sse::_::Subscription;
   explicit Client(Arc<_::ClientState> state) : m_client(std::move(state)) {}
 
-  Promise<http::Result<Response>> submit(Request req, bool allow_forwarding) const;
+  enum class Mode {
+    Normal,
+    Local,
+    Proxy
+  };
+  Promise<http::Result<Response>> submit(Request req, Mode mode) const;
   Option<Arc<_::ClientState>>     m_client;
 };
 
@@ -914,7 +921,7 @@ struct Submission {
     const auto      &defaults = state.headers;
     Own<SendAdapter> adapter(xpp::_::new_object<SendAdapter>(pool.handle, pool.owner));
     auto             promise  = adapter->response();
-    adapter->error_for_status = state.error_for_status;
+    adapter->error_for_status = state.error_for_status && !forward;
 
     xHttpMethod method = xHttpMethod_GET;
     switch (req.method()) {
@@ -1005,17 +1012,20 @@ struct Submission {
 
     auto  &bytes = adapter->req_body;
     xErrno rc;
-    if (generation) {
+    if (forward) {
+      rc = xHttpClientForward(pool.handle, generation, &conf, bytes.data(), bytes.size(),
+                              adapter.get());
+    } else if (generation) {
       rc = xHttpClientTrySession(pool.handle, generation, &conf, bytes.data(), bytes.size(),
                                  adapter.get());
-      if (rc == xErrno_Again) {
-        if (!bytes.empty()) req.body() = Body::from(std::move(bytes));
-        return none;
-      }
     } else if (bytes.empty()) {
       rc = xHttpClientDo(pool.handle, &conf, adapter.get());
     } else {
       rc = xHttpClientDoBytes(pool.handle, &conf, bytes.data(), bytes.size(), adapter.get());
+    }
+    if (generation && rc == xErrno_Again) {
+      if (!bytes.empty()) req.body() = Body::from(std::move(bytes));
+      return none;
     }
     if (rc == xErrno_NotSupported)
       return request_error(Error::Kind::Protocol, "HTTP version unavailable on this route");
@@ -1030,6 +1040,7 @@ struct Submission {
 
   Request      req;
   xHttpVersion version;
+  bool         forward = false;
   uint64_t     deadline;
   Admission    admission;
 };
@@ -1193,7 +1204,7 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
 
 } // namespace _
 
-inline Promise<http::Result<Response>> Client::submit(Request req, bool allow_forwarding) const {
+inline Promise<http::Result<Response>> Client::submit(Request req, Mode mode) const {
   if (!is_active())
     return _::request_error(Error::Kind::Io, "HTTP client requires an active event loop");
   if (req.url().empty()) return _::request_error(Error::Kind::InvalidUrl, "empty request URL");
@@ -1202,7 +1213,9 @@ inline Promise<http::Result<Response>> Client::submit(Request req, bool allow_fo
 
   auto identity = m_client;
   auto state    = identity.take();
-  if (req.body().is_channel()) {
+  // Forwarded fields describe the inbound hop. xHttpClientForward
+  // removes its framing after defaults are merged and frames our source.
+  if (mode != Mode::Proxy && req.body().is_channel()) {
     auto framed = [](const HeaderMap &headers) {
       return headers.contains("Content-Length") || headers.contains("Transfer-Encoding");
     };
@@ -1213,6 +1226,7 @@ inline Promise<http::Result<Response>> Client::submit(Request req, bool allow_fo
   auto version =
     req.m_preference != xHttpVersion_Default ? req.m_preference : state->config.http_version;
   _::Submission request(std::move(req), version, state->config.timeout_ms);
+  request.forward     = mode == Mode::Proxy;
   const auto   &loop  = xpp::_::LoopState::get(xEventLoopCurrent());
   auto          local = _::ClientPool::get(state, loop, &_::SendAdapter::stop_upload);
   if (!local) return _::request_error(Error::Kind::Connect, "xHttpClientCreate failed");
@@ -1220,7 +1234,7 @@ inline Promise<http::Result<Response>> Client::submit(Request req, bool allow_fo
   if (!request.admission.acquire(*pool))
     return _::request_error(Error::Kind::Io, "HTTP request limit reached");
 
-  if (allow_forwarding) {
+  if (mode != Mode::Local) {
     auto plan = request.route(*pool);
     if (plan.target || plan.wait)
       return _::PendingRequest::begin(std::move(pool), std::move(request), std::move(plan));

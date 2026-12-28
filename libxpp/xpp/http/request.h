@@ -170,6 +170,7 @@ public:
 private:
   friend class RequestBuilder;
   friend class Client;
+  friend class ReverseProxy;
   friend class Router;
   friend struct _::ServerHandler;
   friend Result<Request> _::make_request(xHttpCtx *ctx);

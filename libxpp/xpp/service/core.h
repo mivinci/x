@@ -114,7 +114,11 @@ template <class T> struct ServiceOperation<Promise<T>> {
 template <class Raw>
 using ServiceResponse = typename ServiceOutput<typename ReducePromise<Raw>::Type>::Type;
 
-template <class Handler, class Retry, class... Args>
+struct ReleaseOnReturn {
+  template <class Output> static void complete(Output &, ServiceCall &) {}
+};
+
+template <class Completion, class Handler, class Retry, class... Args>
 class ServiceNode final : public PromiseNode<ServiceResponse<StoredResult<Handler, Args...>>> {
   using Raw    = StoredResult<Handler, Args...>;
   using Value  = typename ReducePromise<Raw>::Type;
@@ -180,6 +184,7 @@ private:
       m_operation.reset();
       m_replay.reset();
       auto result = ServiceOutput<Value>::convert(std::move(value).unwrap());
+      Completion::complete(result, m_call);
       auto status =
         result ? ServiceCall::kSuccess : static_cast<uint64_t>(result.unwrap_err().kind());
       m_call.release(status);
@@ -241,11 +246,7 @@ public:
   template <class... Args>
   auto operator()(Args &&...args) const
     -> Promise<_::ServiceResponse<_::StoredResult<Handler, typename std::decay<Args>::type...>>> {
-    using Node = _::ServiceNode<Handler, Retry, typename std::decay<Args>::type...>;
-    using T    = typename Node::ValueType;
-    auto *node = _::promise::allocate<Node>(nullptr, m_handler, this->m_config, m_retry,
-                                            std::forward<Args>(args)...);
-    return Promise<T>(_::OwnPromiseNode<T>(node));
+    return service_call_with(*this, _::ReleaseOnReturn{}, std::forward<Args>(args)...);
   }
 
   /// Explicitly replay copyable, idempotent requests. The predicate receives
@@ -262,6 +263,18 @@ public:
 private:
   template <class, class> friend class Service;
   friend class ServicePolicy;
+
+  // Internal adapters can move the permit into a streaming response.
+  // The regular call pays no extra storage or dynamic dispatch.
+  template <class Completion, class... Args>
+  friend auto service_call_with(const Service &service, Completion, Args &&...args)
+    -> Promise<_::ServiceResponse<_::StoredResult<Handler, typename std::decay<Args>::type...>>> {
+    using Node = _::ServiceNode<Completion, Handler, Retry, typename std::decay<Args>::type...>;
+    using T    = typename Node::ValueType;
+    auto *node = _::promise::allocate<Node>(nullptr, service.m_handler, service.m_config,
+                                            service.m_retry, std::forward<Args>(args)...);
+    return Promise<T>(_::OwnPromiseNode<T>(node));
+  }
 
   Service(Arc<Handler> handler, _::ServiceConfig config, Retry retry)
       : Builder(std::move(config)), m_handler(std::move(handler)), m_retry(std::move(retry)) {}

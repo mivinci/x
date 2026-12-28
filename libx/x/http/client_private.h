@@ -52,6 +52,7 @@ struct xClientRequest {
   void            *arg;
   void            *identity;
   int              sse;
+  int              forward;
   xHttpUrl_        url;
   xHttpUrl_        redirect;
   long             redirects;

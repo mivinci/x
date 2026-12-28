@@ -187,6 +187,14 @@ int xClientPrepareFields(xClientRequest *r) {
   int user_agent = 0, accept = 0, cache = 0, host = 0, framed = 0;
   for (size_t i = 0; i < r->nsupplied; i++) {
     const char *k = r->supplied[i].name, *v = r->supplied[i].value;
+    /* A reverse proxy selects its own authority, framing and transport.
+     * Apply this after client defaults have been merged. hop_header below
+     * also drops every field nominated by a Connection option. */
+    if (r->forward &&
+        (!strcmp(k, "host") || !strcmp(k, "content-length") || !strcmp(k, "transfer-encoding") ||
+         !strcmp(k, "te") || !strcmp(k, "trailer") || !strcmp(k, "proxy-authorization") ||
+         !strcmp(k, "proxy-authenticate") || !strcmp(k, "alt-svc")))
+      continue;
     if (r->cross_origin && (!strcmp(k, "authorization") || !strcmp(k, "cookie") ||
                             !strcmp(k, "cookie2") || !strcmp(k, "host")))
       continue;
@@ -210,7 +218,7 @@ int xClientPrepareFields(xClientRequest *r) {
       if (proxy->forward && !proxy->authorization && !r->cross_origin) add_field(r, k, v);
       continue;
     }
-    if (!strcmp(k, "connection") && has_token(v, "close")) s->close = 1;
+    if (!r->forward && !strcmp(k, "connection") && has_token(v, "close")) s->close = 1;
     if (hop_header(r, k) || (!strcmp(k, "te") && strcasecmp(v, "trailers"))) continue;
     if (r->discarded && (!strcmp(k, "expect") || !strcmp(k, "trailer") ||
                          !strcmp(k, "content-encoding") || !strcmp(k, "content-type")))
@@ -220,7 +228,7 @@ int xClientPrepareFields(xClientRequest *r) {
     if (!strcmp(k, "cache-control")) cache = 1;
     /* An explicit empty value suppresses a default, e.g. Last-Event-ID
      * after a server resets the SSE reconnect cursor. */
-    if (*v) add_field(r, k, v);
+    if (*v || r->forward) add_field(r, k, v);
   }
   const char *agent = r->client->conf.user_agent;
   if (!user_agent && agent && *agent) add_field(r, "user-agent", agent);
@@ -418,7 +426,7 @@ int xClientHeaders(xClientStream *s) {
     xClientFail(s, xHttpClientError_Status, "SSE request rejected");
     return -1;
   }
-  if (r->sse || !r->client->conf.follow_location || !r->location_len ||
+  if (r->sse || r->forward || !r->client->conf.follow_location || !r->location_len ||
       (status != 301 && status != 302 && status != 303 && status != 307 && status != 308))
     return 0;
   if (r->redirects >= r->client->conf.max_redirects) {
@@ -607,8 +615,15 @@ void xClientFinish(xClientRequest *r) {
   release_request(r);
 }
 
+typedef enum {
+  Ordinary,
+  Subscription,
+  Forward
+} RequestMode;
+
 static xErrno submit(xClient *c, const xHttpRequestConf *conf, const void *data, size_t len,
-                     void *arg, void *identity, int sse, uint64_t generation) {
+                     void *arg, void *identity, RequestMode mode, uint64_t generation) {
+  int sse = mode == Subscription;
   if (!c || !conf || !conf->url) return xErrno_Unknown;
   if (c->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
   if (c->closing) return xErrno_InvalidState;
@@ -634,12 +649,14 @@ static xErrno submit(xClient *c, const xHttpRequestConf *conf, const void *data,
   r->fields    = r->supplied + count;
   xErrno rc    = xErrno_InvalidArg;
   if (copy_fields(r, conf->headers, (char *)(r->fields + count + 5)) ||
-      xHttpUrlParse(&r->url, conf->url))
+      (mode == Forward ? xHttpUrlParseForward(&r->url, conf->url)
+                       : xHttpUrlParse(&r->url, conf->url)))
     goto fail;
   r->client          = c;
   r->arg             = arg;
   r->identity        = identity;
   r->sse             = sse;
+  r->forward         = mode == Forward;
   r->conf            = *conf;
   r->conf.headers    = NULL;
   r->conf.url        = NULL;
@@ -672,7 +689,7 @@ fail:
 }
 
 xErrno xHttpClientDo(xHttpClient client, const xHttpRequestConf *conf, void *arg) {
-  return submit(client, conf, NULL, 0, arg, arg, 0, 0);
+  return submit(client, conf, NULL, 0, arg, arg, Ordinary, 0);
 }
 
 xErrno xHttpClientDoBytes(xHttpClient client, const xHttpRequestConf *conf, const void *data,
@@ -680,7 +697,7 @@ xErrno xHttpClientDoBytes(xHttpClient client, const xHttpRequestConf *conf, cons
   if (!conf || conf->on_read || (!data && len) ||
       (conf->content_length && conf->content_length != len))
     return xErrno_InvalidArg;
-  return submit(client, conf, data, len, arg, arg, 0, 0);
+  return submit(client, conf, data, len, arg, arg, Ordinary, 0);
 }
 
 xErrno xHttpClientTrySession(xHttpClient client, uint64_t generation, const xHttpRequestConf *conf,
@@ -688,12 +705,20 @@ xErrno xHttpClientTrySession(xHttpClient client, uint64_t generation, const xHtt
   if (!generation || !conf || conf->on_read || (!data && len) ||
       (conf->content_length && conf->content_length != len))
     return xErrno_InvalidArg;
-  return submit(client, conf, data, len, arg, arg, 0, generation);
+  return submit(client, conf, data, len, arg, arg, Ordinary, generation);
+}
+
+xErrno xHttpClientForward(xHttpClient client, uint64_t generation, const xHttpRequestConf *conf,
+                          const void *data, size_t len, void *arg) {
+  if (!conf || (!data && len) || (conf->on_read && (data || len || generation)) ||
+      (!conf->on_read && conf->content_length && conf->content_length != len))
+    return xErrno_InvalidArg;
+  return submit(client, conf, data, len, arg, arg, Forward, generation);
 }
 
 xErrno xClientSubmitSse(xHttpClient client, const xHttpRequestConf *conf, void *adapter,
                         void *identity) {
-  return submit(client, conf, NULL, 0, adapter, identity, 1, 0);
+  return submit(client, conf, NULL, 0, adapter, identity, Subscription, 0);
 }
 
 xErrno xHttpClientGet(xHttpClient client, const xHttpRequestConf *conf, void *arg) {

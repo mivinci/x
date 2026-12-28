@@ -306,6 +306,21 @@ public:
     m_values.clear();
   }
 
+  /// Keep matching fields in their original order, including repeated values.
+  template <class Predicate> void retain(Predicate keep) {
+    size_t out = 0;
+    for (size_t i = 0; i < size(); ++i) {
+      if (!keep(m_keys[i], m_values[i])) continue;
+      if (out != i) {
+        m_keys[out]   = std::move(m_keys[i]);
+        m_values[out] = std::move(m_values[i]);
+      }
+      ++out;
+    }
+    m_keys.truncate(out);
+    m_values.truncate(out);
+  }
+
   /* ── Iteration (key, value pairs in storage order) ─────────────── */
 
   class const_iterator {

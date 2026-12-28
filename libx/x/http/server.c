@@ -472,9 +472,9 @@ void xHttpConnAttach(struct xHttpServer_ *s, struct xHttpConn_ *conn) {
   conn->keep_alive = 1;
   xIOBufferInit(&conn->read_buf);
   xIOBufferInit(&conn->write_buf);
-  if (conn->sock && conn->transport.handshake) {
-    /* TLS writes buffer slices as separate records. Let the short final
-     * record through even while earlier records await acknowledgement. */
+  if (conn->sock) {
+    /* Streaming responses also write short HTTP/1 chunk terminators.
+     * Let the tail through while earlier data awaits acknowledgement. */
     int enabled = 1;
     setsockopt(xSocketFd(conn->sock), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
   }

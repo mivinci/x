@@ -36,12 +36,21 @@ XDEF_STRUCT(xHttpPoolHooks) {
 };
 
 XCAPI(void)   xHttpClientSetPoolHooks(xHttpClient client, const xHttpPoolHooks *hooks);
+/** Check an HTTP(S) origin with the same parser used to open connections.
+ * A single trailing slash is allowed. */
+XCAPI(int)    xHttpClientValidOrigin(const char *origin);
 XCAPI(xErrno) xHttpClientInspect(xHttpClient client, const char *url, xHttpVersion version,
                                  xHttpRouteHint *out);
 /* Submit only on this session. Again leaves the request with the caller. */
 XCAPI(xErrno) xHttpClientTrySession(xHttpClient client, uint64_t generation,
                                     const xHttpRequestConf *conf, const void *data, size_t len,
                                     void *arg);
+/** Forward one request with its original path. Derive authority and
+ * framing from the upstream, remove hop-by-hop fields and return redirects
+ * to the caller. A zero generation uses normal pool selection. */
+XCAPI(xErrno) xHttpClientForward(xHttpClient client, uint64_t generation,
+                                 const xHttpRequestConf *conf, const void *data, size_t len,
+                                 void *arg);
 /* Retry queued requests. A nonzero generation may retire that exact
  * connection if it is still idle when the owning loop handles the wake. */
 XCAPI(void) xHttpClientPoolWake(xHttpClient client, uint64_t reclaim_generation);

@@ -41,8 +41,10 @@
 
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
+#include <xpp/bytes.h>
 #include <xpp/c_string.h>
 #include <xpp/compiler.h>
+#include <xpp/http/body.h>
 #include <xpp/http/callback.h>
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
@@ -201,11 +203,12 @@ public:
 
 /* ── Response writing (handler completed) ──────────────────────────── */
 
-// Reuse a single buffer and the normal I/O poll budget. A long response
-// must not grow a recursive promise chain with every chunk it writes.
+// Borrow directly from the current chunk. TryWrite copies synchronously
+// on success and takes no bytes on backpressure. Bound each submission
+// so a multi-megabyte producer chunk cannot bypass the write watermark.
 struct StreamResponse final : xpp::_::PromiseNode<void> {
   StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Body body, bool end_on_shutdown)
-      : ctx(ctx), conn(std::move(conn)), body(std::move(body)) {
+      : ctx(ctx), conn(std::move(conn)), source(std::move(body)) {
     if (end_on_shutdown) shutdown = xpp::_::_extract_node(this->conn->server->shutdown.cancelled());
   }
 
@@ -231,18 +234,18 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
     conn->waiter = none;
     while (!conn->closed) {
       if (shutdown && shutdown->poll(cx)) {
-        if (buffered)
+        if (!chunk.empty())
           xHttpCtxAbortStream(ctx);
         else
           finish(false);
         break;
       }
       if (cx.failed()) return none;
-      if (!buffered) {
-        Option<io::Result<size_t>> n;
+      if (chunk.empty()) {
+        xpp::_::StreamStep<Result<Bytes>> next;
         bool                       failed = false;
         XPP_TRY {
-          n = pending.read(cx, body, buffer, sizeof(buffer));
+          next = source.poll_next(cx, budget);
         }
         XPP_CATCH(...) {
           failed = true;
@@ -253,18 +256,24 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
         }
         // A user-supplied on_drain callback can close the server.
         if (conn->closed) break;
-        if (!n) {
+        if (!next) {
           conn->waiter = cx.waker();
           return none;
         }
-        const auto &count = n.unwrap();
-        if (!count || !*count) {
-          finish(count.is_err());
+        auto &item = next.unwrap();
+        if (!item || !item.unwrap()) {
+          finish(item.is_some());
           break;
         }
-        buffered = *count;
+        chunk = std::move(item).unwrap().unwrap();
+      } else if (!cx.consume_budget()) {
+        return none;
       }
-      auto rc = xHttpCtxTryWrite(ctx, buffer, buffered, writable, conn.get());
+      constexpr size_t kMaxWrite = 16 * 1024;
+      const size_t     left      = chunk.size() - offset;
+      const size_t     count     = left < kMaxWrite ? left : kMaxWrite;
+      auto             data      = reinterpret_cast<const char *>(chunk.data() + offset);
+      auto             rc        = xHttpCtxTryWrite(ctx, data, count, writable, conn.get());
       if (rc == xErrno_Again || rc == xErrno_Busy) {
         // An unrelated wake can repoll this task while the same callback
         // is armed. Retain these bytes until the writer accepts them.
@@ -272,7 +281,11 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
         return none;
       }
       if (rc != xErrno_Ok) break;
-      buffered = 0;
+      offset += count;
+      if (offset == chunk.size()) {
+        chunk  = Bytes();
+        offset = 0;
+      }
       started = true;
     }
     return Void{};
@@ -280,11 +293,11 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
 
   xHttpCtx        *ctx;
   Arc<ReqState>    conn;
-  Body             body;
-  char             buffer[4096];
-  size_t           buffered = 0;
+  Body::ChunkSource            source;
+  xpp::_::StreamBudget         budget;
+  Bytes                        chunk;
+  size_t                       offset  = 0;
   bool             started = false;
-  io::_::PendingIo pending;
   xpp::_::OwnPromiseNode<void> shutdown;
 };
 

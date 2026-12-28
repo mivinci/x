@@ -50,6 +50,15 @@ struct ServiceResponse {
   }
 };
 
+struct HoldStreamPermit {
+  template <class E>
+  static void complete(ServiceResult<Response, E> &result, xpp::_::ServiceCall &call) {
+    if (!result || !result->body().is_channel()) return;
+    auto permit = call.take_permit();
+    if (permit) result->body().hold(std::move(permit).unwrap());
+  }
+};
+
 } // namespace _
 
 /// Adapt a service to a router endpoint on the original request task.
@@ -63,6 +72,16 @@ Router::HandlerFn service_handler(Service<Handler, Retry> endpoint) {
 /// Accept a synchronous or asynchronous Response or http::Result<Response>.
 template <class Handler> Router::HandlerFn service_handler(Handler handler) {
   return service_handler(xpp::service(std::move(handler)));
+}
+
+/// Keep an admitted stream's concurrency slot until EOF, body error or drop.
+/// Buffered responses and pre-response failures release at handler return.
+template <class Handler, class Retry>
+Router::HandlerFn streaming_service_handler(Service<Handler, Retry> endpoint) {
+  return [endpoint](Request request) {
+    return service_call_with(endpoint, _::HoldStreamPermit{}, std::move(request))
+      .then(_::ServiceResponse{});
+  };
 }
 
 /// Share admission across requests and routes. The permit covers the

@@ -201,6 +201,7 @@ xHttpClientDestroy
 xHttpClientDo
 xHttpClientDoBytes
 xHttpClientDoSse
+xHttpClientForward
 xHttpClientGet
 xHttpClientGetSse
 xHttpClientInspect
@@ -211,6 +212,7 @@ xHttpClientResumeUpload
 xHttpClientSetPoolHooks
 xHttpClientSupportsHttp3
 xHttpClientTrySession
+xHttpClientValidOrigin
 xHttpCtxAbortStream
 xHttpCtxEndStream
 xHttpCtxPauseBody
