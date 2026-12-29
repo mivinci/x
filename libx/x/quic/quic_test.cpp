@@ -43,6 +43,12 @@ protected:
       xQuicConnDestroy(client);
       xQuicConnDestroy(server);
     }
+
+    void observe() {
+      client_events = server_events = 0;
+      xQuicConnSetNotify(client, notify, &client_events);
+      xQuicConnSetNotify(server, notify, &server_events);
+    }
   };
 
   quic_test::Certificate certificate;
@@ -214,6 +220,11 @@ TEST_F(QuicTest, InvalidConfigurationAndBindingFailureLeaveNoEndpoint) {
   EXPECT_EQ(xQuicEndpointBind(host, 0, xQuicRole_Client, &tls, &options, &client),
             xErrno_InvalidArg);
   EXPECT_EQ(client, nullptr);
+  options.idle_timeout_ms = 0;
+  options.datagram_queue  = SIZE_MAX;
+  EXPECT_EQ(xQuicEndpointBind(host, 0, xQuicRole_Client, &tls, &options, &client),
+            xErrno_InvalidArg);
+  EXPECT_EQ(client, nullptr);
   bind_server();
   ASSERT_NE(server, nullptr);
   EXPECT_EQ(
@@ -298,6 +309,192 @@ TEST_F(QuicTest, CustomAlpnAuthenticatesAndSupportsMultipleConnections) {
   xQuicStreamDestroy(second_stream);
   xQuicStreamDestroy(accepted_first);
   xQuicStreamDestroy(first_stream);
+}
+
+TEST_F(QuicTest, DatagramsRequireLocalEnablementAndPeerReceiveSupport) {
+  bind_server();
+  xQuicOptions options   = {};
+  options.datagram_queue = 1;
+  bind_trusted_client(&options);
+  Pair pair;
+  pair.client = connect();
+  ASSERT_NE(pair.client, nullptr);
+  EXPECT_EQ(xQuicConnMaxDatagramSize(pair.client), 0u);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.client, nullptr, 0), xErrno_Again);
+  ASSERT_TRUE(wait([&] { return xQuicEndpointAccept(server, &pair.server) == xErrno_Ok; }));
+  ASSERT_EQ(xQuicConnStatus(pair.client), xErrno_Ok);
+  EXPECT_EQ(xQuicConnMaxDatagramSize(pair.client), 0u);
+  EXPECT_EQ(xQuicConnMaxDatagramSize(pair.server), 0u);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.client, "a", 1), xErrno_NotSupported);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.server, nullptr, 0), xErrno_NotSupported);
+  size_t size = 99;
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_NotSupported);
+  EXPECT_EQ(size, 0u);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.client, nullptr, 0, &size), xErrno_Again);
+  EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_Ok);
+}
+
+TEST_F(QuicTest, DatagramsAreAtomicAndSignalSpaceAndArrivalIndependently) {
+  xQuicOptions options   = {};
+  options.datagram_queue = 1;
+  bind_server(&options);
+  bind_trusted_client(&options);
+  ASSERT_EQ(xQuicEndpointPinPeer(client, host, xQuicEndpointPort(server)), xErrno_Ok);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  pair.observe();
+
+  const size_t limit = xQuicConnMaxDatagramSize(pair.client);
+  ASSERT_GT(limit, 1u);
+  ASSERT_GT(xQuicConnMaxDatagramSize(pair.server), 0u);
+  std::string payload(limit + 1, 'd');
+  payload[0] = '\0';
+  EXPECT_EQ(xQuicConnSendDatagram(pair.client, nullptr, 1), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.client, payload.data(), limit + 1), xErrno_InvalidArg);
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, payload.data(), limit), xErrno_Ok);
+  payload[1] = 'x';
+  EXPECT_EQ(xQuicConnSendDatagram(pair.client, nullptr, 0), xErrno_Again);
+  EXPECT_EQ(xQuicConnBuffered(pair.client), 0u);
+  ASSERT_EQ(xQuicConnSendDatagram(pair.server, nullptr, 0), xErrno_Ok);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.server, "x", 1), xErrno_Again);
+  const unsigned ready = xQuicEvent_Datagram | xQuicEvent_Writable;
+  ASSERT_TRUE(wait([&] { return (pair.client_events & pair.server_events & ready) == ready; }));
+  EXPECT_EQ((pair.client_events | pair.server_events) & xQuicEvent_Readable, 0u);
+
+  size_t         size = 99;
+  const uint8_t *view = nullptr;
+  ASSERT_EQ(xQuicConnPeekDatagram(pair.client, &view, &size), xErrno_Ok);
+  EXPECT_EQ(size, 0u);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.client, nullptr, 0, &size), xErrno_Ok);
+  EXPECT_EQ(size, 0u);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.client, nullptr, 0, &size), xErrno_Again);
+  std::string received(limit, '?');
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_InvalidArg);
+  EXPECT_EQ(size, limit);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, &received[0], limit - 1, &size), xErrno_InvalidArg);
+  EXPECT_EQ(size, limit);
+  EXPECT_EQ(received, std::string(limit, '?'));
+  ASSERT_EQ(xQuicConnPeekDatagram(pair.server, &view, &size), xErrno_Ok);
+  ASSERT_EQ(size, limit);
+  EXPECT_EQ(view[1], 'd');
+  ASSERT_EQ(xQuicConnRecvDatagram(pair.server, &received[0], limit, &size), xErrno_Ok);
+  EXPECT_EQ(size, limit);
+  payload[1] = 'd';
+  EXPECT_EQ(received, payload.substr(0, limit));
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_Again);
+  EXPECT_EQ(size, 0u);
+
+  pair.server_events = 0;
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, nullptr, 0), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return pair.server_events & xQuicEvent_Datagram; }));
+  EXPECT_EQ(xQuicConnConsumeDatagram(pair.server), xErrno_Ok);
+  EXPECT_EQ(xQuicConnConsumeDatagram(pair.server), xErrno_Again);
+  EXPECT_EQ(xQuicConnPeekDatagram(pair.server, &view, &size), xErrno_Again);
+  EXPECT_EQ(view, nullptr);
+  EXPECT_EQ(size, 0u);
+}
+
+TEST_F(QuicTest, DatagramOverflowKeepsHeadAndBusySenderAllowsStreamProgress) {
+  xQuicOptions options   = {};
+  options.datagram_queue = 2;
+  bind_server(&options);
+  options.datagram_queue = 16;
+  bind_trusted_client(&options);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  pair.observe();
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, "a", 1), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return pair.server_events & xQuicEvent_Datagram; }));
+  pair.server_events = 0;
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, "b", 1), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return pair.server_events & xQuicEvent_Datagram; }));
+
+  // Keep both receive slots occupied and replenish the send ring every turn.
+  // The reliable write must reach its ACK while DATAGRAMs are still queued.
+  for (size_t i = 0; i < options.datagram_queue; ++i)
+    ASSERT_EQ(xQuicConnSendDatagram(pair.client, "c", 1), xErrno_Ok);
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, "c", 1), xErrno_Again);
+  xQuicStream stream = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &stream), xErrno_Ok);
+  const std::string body(4096, 's');
+  ASSERT_TRUE(write_all(stream, body.data(), body.size()));
+  size_t refilled = 0;
+  EXPECT_TRUE(wait([&] {
+    for (size_t i = 0; i < options.datagram_queue; ++i) {
+      auto err = xQuicConnSendDatagram(pair.client, "c", 1);
+      if (err == xErrno_Again) break;
+      EXPECT_EQ(err, xErrno_Ok);
+      if (err) return true;
+      ++refilled;
+    }
+    return xQuicStreamAcked(stream) == body.size();
+  }));
+  EXPECT_GT(refilled, 0u);
+  EXPECT_EQ(xQuicStreamAcked(stream), body.size());
+  xQuicStreamDestroy(stream);
+  char   byte = 0;
+  size_t size = 0;
+  ASSERT_EQ(xQuicConnRecvDatagram(pair.server, &byte, 1, &size), xErrno_Ok);
+  EXPECT_EQ(byte, 'a');
+  EXPECT_EQ(size, 1u);
+  ASSERT_EQ(xQuicConnRecvDatagram(pair.server, &byte, 1, &size), xErrno_Ok);
+  EXPECT_EQ(byte, 'b');
+  EXPECT_EQ(size, 1u);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, &byte, 1, &size), xErrno_Again);
+  EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_Ok);
+}
+
+TEST_F(QuicTest, DroppingDatagramsLeavesRetainedStreamUsable) {
+  xQuicOptions options   = {};
+  options.datagram_queue = 1;
+  bind_server(&options);
+  bind_trusted_client(&options);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  pair.observe();
+  xQuicStream stream = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &stream), xErrno_Ok);
+  ASSERT_EQ(xQuicConnSendDatagram(pair.server, "unread", 6), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return pair.client_events & xQuicEvent_Datagram; }));
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, "unsent", 6), xErrno_Ok);
+  xQuicConnDestroy(pair.client);
+  pair.client = nullptr;
+  ASSERT_EQ(xQuicConnSendDatagram(pair.server, "late", 4), xErrno_Ok);
+  ASSERT_TRUE(write_all(stream, "alive", 5));
+  ASSERT_TRUE(wait([&] { return xQuicStreamAcked(stream) == 5; }));
+  size_t size = 0;
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_Again);
+  xQuicStreamDestroy(stream);
+  ASSERT_EQ(xQuicConnClose(pair.server, 0, nullptr), xErrno_Ok);
+  EXPECT_EQ(xQuicConnMaxDatagramSize(pair.server), 0u);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.server, nullptr, 0), xErrno_InvalidState);
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_InvalidState);
+}
+
+TEST_F(QuicTest, LoopCancellationDiscardsQueuedDatagrams) {
+  xQuicOptions options   = {};
+  options.datagram_queue = 1;
+  bind_server(&options);
+  bind_trusted_client(&options);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  pair.observe();
+  ASSERT_EQ(xQuicConnSendDatagram(pair.client, "unread", 6), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return pair.server_events & xQuicEvent_Datagram; }));
+  ASSERT_EQ(xQuicConnSendDatagram(pair.server, "unsent", 6), xErrno_Ok);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+  loop = nullptr;
+  EXPECT_NE(pair.server_events & xQuicEvent_Closed, 0u);
+  EXPECT_EQ(xQuicConnMaxDatagramSize(pair.server), 0u);
+  EXPECT_EQ(xQuicConnSendDatagram(pair.server, nullptr, 0), xErrno_Cancelled);
+  size_t size = 99;
+  EXPECT_EQ(xQuicConnRecvDatagram(pair.server, nullptr, 0, &size), xErrno_Cancelled);
+  EXPECT_EQ(size, 0u);
 }
 
 TEST_F(QuicTest, BidiAndUniStreamsDeliverPayloadAndHalfClose) {
@@ -454,6 +651,76 @@ TEST_F(QuicTest, NotifyMayDestroyConnectionWithoutBreakingPeerSessions) {
   EXPECT_EQ(read_exact(peer, 5), "alive");
   xQuicStreamDestroy(peer);
   xQuicStreamDestroy(stream);
+}
+
+TEST_F(QuicTest, WritableCallbackDropsLastSenderAndClosesSibling) {
+  xQuicOptions options       = {};
+  options.stream_send_buffer = 1;
+  bind_server(&options);
+  bind_trusted_client();
+  Pair pair, sibling;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  connect_pair(sibling);
+  ASSERT_NE(sibling.server, nullptr);
+
+  struct Exchange {
+    xQuicStream request;
+    xQuicStream reply;
+    xQuicConn  &other;
+
+    ~Exchange() {
+      xQuicStreamDestroy(reply);
+      xQuicStreamDestroy(request);
+    }
+
+    static void writable(void *arg, unsigned events) {
+      if (!(events & xQuicEvent_Writable)) return;
+      auto  &self    = *static_cast<Exchange *>(arg);
+      size_t written = 0;
+      EXPECT_EQ(xQuicStreamWrite(self.reply, "b", 1, &written), xErrno_Ok);
+      EXPECT_EQ(written, 1u);
+      // Both connections have pending writes when the sibling closes.
+      xQuicStream pending = nullptr;
+      ASSERT_EQ(xQuicConnOpen(self.other, xQuicDirection_Uni, &pending), xErrno_Ok);
+      EXPECT_EQ(xQuicStreamWrite(pending, "x", 1, &written), xErrno_Ok);
+      EXPECT_EQ(written, 1u);
+      xQuicStreamDestroy(pending);
+      EXPECT_EQ(xQuicConnClose(self.other, 17, "sibling"), xErrno_Ok);
+      xQuicConnDestroy(self.other);
+      self.other = nullptr;
+      xQuicStreamDestroy(self.reply);
+      self.reply = nullptr;
+    }
+  } exchange{nullptr, nullptr, sibling.server};
+
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Bidi, &exchange.request), xErrno_Ok);
+  ASSERT_EQ(xQuicStreamFinish(exchange.request), xErrno_Ok);
+  ASSERT_TRUE(wait([&] {
+    return xQuicConnAccept(pair.server, xQuicDirection_Bidi, &exchange.reply) == xErrno_Ok;
+  }));
+  // Only the stream retains this connection when the first ACK restores credit.
+  xQuicConnDestroy(pair.server);
+  pair.server = nullptr;
+  xQuicStreamSetNotify(exchange.reply, Exchange::writable, &exchange);
+  size_t written = 0;
+  ASSERT_EQ(xQuicStreamWrite(exchange.reply, "a", 1, &written), xErrno_Ok);
+  ASSERT_EQ(written, 1u);
+  ASSERT_EQ(xQuicStreamWrite(exchange.reply, "b", 1, &written), xErrno_Again);
+  EXPECT_EQ(written, 0u);
+
+  EXPECT_EQ(read_exact(exchange.request, 3), "ab");
+  ASSERT_TRUE(wait([&] { return failed(pair.client) && failed(sibling.client); }));
+  EXPECT_EQ(exchange.reply, nullptr);
+  EXPECT_EQ(sibling.server, nullptr);
+  const auto finished = xQuicConnError(pair.client);
+  const auto closed   = xQuicConnError(sibling.client);
+  EXPECT_TRUE(finished.remote);
+  EXPECT_EQ(finished.kind, xQuicError_Application);
+  EXPECT_EQ(finished.code, 0u);
+  EXPECT_TRUE(closed.remote);
+  EXPECT_EQ(closed.kind, xQuicError_Application);
+  EXPECT_EQ(closed.code, 17u);
 }
 
 TEST_F(QuicTest, SmallWindowsRetryRefWritesAckAndReturnConsumedCredit) {
@@ -671,6 +938,178 @@ TEST_F(QuicTest, ResetAndStopReleaseBorrowedCapacityWhileReverseSideRemainsOpen)
   }
 }
 
+TEST_F(QuicTest, AbortGroupWakesBothHalvesAndLeavesOtherRequestsUsable) {
+  xQuicOptions options       = {};
+  options.stream_send_buffer = 8;
+  bind_server(&options);
+  bind_trusted_client();
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+
+  constexpr uint64_t kGroup      = UINT64_MAX;
+  constexpr uint64_t kCode       = (UINT64_C(1) << 62) - 1;
+  xQuicStream        requests[2] = {};
+  xQuicStream        replies[2]  = {};
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Bidi, &requests[i]), xErrno_Ok);
+    ASSERT_TRUE(write_all(requests[i], "request", 7));
+    ASSERT_TRUE(wait(
+      [&] { return xQuicConnAccept(pair.server, xQuicDirection_Bidi, &replies[i]) == xErrno_Ok; }));
+    EXPECT_EQ(read_exact(replies[i], 7), "request");
+    ASSERT_EQ(xQuicStreamSetGroup(replies[i], kGroup), xErrno_Ok);
+  }
+  ASSERT_EQ(xQuicStreamSetGroup(replies[1], 0), xErrno_Ok);
+  EXPECT_EQ(xQuicStreamSetGroup(nullptr, kGroup), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicConnAbortGroup(pair.server, 0, kCode), xErrno_InvalidArg);
+  EXPECT_EQ(xQuicConnAbortGroup(pair.server, kGroup, kCode + 1), xErrno_InvalidArg);
+  xEventLoopLeave();
+  EXPECT_EQ(xQuicStreamSetGroup(replies[0], 0), xErrno_InvalidContext);
+  EXPECT_EQ(xQuicConnAbortGroup(pair.server, kGroup, 0), xErrno_InvalidContext);
+  xEventLoopEnter(loop);
+
+  char     byte;
+  size_t   count    = 0;
+  unsigned releases = 0;
+  unsigned events   = 0;
+  xQuicStreamSetNotify(replies[0], notify, &events);
+  EXPECT_EQ(xQuicStreamRead(replies[0], &byte, 1, &count), xErrno_Again);
+  auto release = [](void *arg) { ++*static_cast<unsigned *>(arg); };
+  ASSERT_EQ(xQuicStreamWriteRef(replies[0], "response", 8, release, &releases, &count), xErrno_Ok);
+  EXPECT_EQ(count, 8u);
+  EXPECT_EQ(xQuicStreamWrite(replies[0], "!", 1, &count), xErrno_Again);
+  ASSERT_EQ(xQuicConnAbortGroup(pair.server, kGroup, kCode), xErrno_Ok);
+  EXPECT_EQ(xQuicConnAbortGroup(pair.server, kGroup, 0), xErrno_Ok);
+  EXPECT_EQ(events, 0u);
+  EXPECT_EQ(releases, 1u);
+  EXPECT_EQ(xQuicConnBuffered(pair.server), 0u);
+  EXPECT_EQ(xQuicStreamRead(replies[0], &byte, 1, &count), xErrno_InvalidState);
+  EXPECT_EQ(xQuicStreamWrite(replies[0], "!", 1, &count), xErrno_InvalidState);
+  EXPECT_EQ(xQuicStreamReadError(replies[0]).kind, xQuicError_Stopped);
+  EXPECT_EQ(xQuicStreamWriteError(replies[0]).kind, xQuicError_Reset);
+  EXPECT_EQ(xQuicStreamReadError(replies[0]).code, kCode);
+  EXPECT_EQ(xQuicStreamWriteError(replies[0]).code, kCode);
+  const unsigned ready = xQuicEvent_Readable | xQuicEvent_Writable;
+  EXPECT_TRUE(wait([&] {
+    return (events & ready) == ready && xQuicStreamReadError(requests[0]).status &&
+           xQuicStreamWriteError(requests[0]).status;
+  }));
+  const auto read  = xQuicStreamReadError(requests[0]);
+  const auto write = xQuicStreamWriteError(requests[0]);
+  EXPECT_EQ(read.kind, xQuicError_Reset);
+  EXPECT_EQ(write.kind, xQuicError_Stopped);
+  EXPECT_EQ(read.code, kCode);
+  EXPECT_EQ(write.code, kCode);
+  EXPECT_TRUE(read.remote);
+  EXPECT_TRUE(write.remote);
+
+  ASSERT_TRUE(write_all(replies[1], "ok", 2));
+  ASSERT_EQ(xQuicStreamFinish(replies[1]), xErrno_Ok);
+  EXPECT_EQ(read_exact(requests[1], 3), "ok");
+  for (size_t i = 0; i < 2; ++i) {
+    xQuicStreamDestroy(replies[i]);
+    xQuicStreamDestroy(requests[i]);
+  }
+  EXPECT_EQ(releases, 1u);
+}
+
+TEST_F(QuicTest, AbortGroupPreservesReceivedFinAndCancelsUnidirectionalTails) {
+  bind_server();
+  xQuicOptions options          = {};
+  options.stream_receive_window = 4;
+  bind_trusted_client(&options);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+
+  // The peer has delivered the FIN, but the application still owns unread bytes.
+  xQuicStream request = nullptr;
+  xQuicStream reply   = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Bidi, &request), xErrno_Ok);
+  ASSERT_TRUE(write_all(request, "done", 4));
+  ASSERT_EQ(xQuicStreamFinish(request), xErrno_Ok);
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.server, xQuicDirection_Bidi, &reply) == xErrno_Ok; }));
+  ASSERT_TRUE(wait([&] { return xQuicStreamAcked(request) == 4; }));
+  ASSERT_EQ(xQuicStreamSetGroup(reply, 1), xErrno_Ok);
+
+  xQuicStream sender   = nullptr;
+  xQuicStream receiver = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.server, xQuicDirection_Uni, &sender), xErrno_Ok);
+  ASSERT_EQ(xQuicStreamSetGroup(sender, 1), xErrno_Ok);
+  ASSERT_TRUE(write_all(sender, "blocked", 7));
+  xQuicStreamDestroy(sender);
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.client, xQuicDirection_Uni, &receiver) == xErrno_Ok; }));
+  ASSERT_GT(xQuicConnBuffered(pair.server), 0u);
+
+  xQuicStream upload = nullptr;
+  xQuicStream reader = nullptr;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &upload), xErrno_Ok);
+  ASSERT_TRUE(write_all(upload, "data", 4));
+  ASSERT_TRUE(
+    wait([&] { return xQuicConnAccept(pair.server, xQuicDirection_Uni, &reader) == xErrno_Ok; }));
+  ASSERT_EQ(xQuicStreamSetGroup(reader, 1), xErrno_Ok);
+  ASSERT_EQ(xQuicConnAbortGroup(pair.server, 1, 42), xErrno_Ok);
+  EXPECT_EQ(xQuicConnBuffered(pair.server), 0u);
+  EXPECT_EQ(xQuicStreamReadError(reply).status, xErrno_Ok);
+  EXPECT_EQ(xQuicStreamWriteError(reply).code, 42u);
+  EXPECT_EQ(read_exact(reply, 5), "done");
+  EXPECT_EQ(xQuicStreamReadError(reader).code, 42u);
+  EXPECT_TRUE(wait([&] {
+    return xQuicStreamReadError(receiver).code == 42 && xQuicStreamWriteError(upload).code == 42 &&
+           xQuicStreamReadError(request).code == 42;
+  }));
+  EXPECT_EQ(xQuicStreamWriteError(request).status, xErrno_Ok);
+  EXPECT_EQ(xQuicConnAbortGroup(pair.server, 1, 43), xErrno_Ok);
+  EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_Ok);
+  xQuicStreamDestroy(reader);
+  xQuicStreamDestroy(upload);
+  xQuicStreamDestroy(receiver);
+  xQuicStreamDestroy(reply);
+  xQuicStreamDestroy(request);
+}
+
+TEST_F(QuicTest, GroupNotificationCanAbortAgainAndDestroyBothHandles) {
+  bind_server();
+  bind_trusted_client();
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+
+  struct Observer {
+    xQuicConn   conn;
+    xQuicStream streams[2];
+    unsigned    calls;
+
+    static void ready(void *arg, unsigned events) {
+      auto &self = *static_cast<Observer *>(arg);
+      ++self.calls;
+      EXPECT_NE(events & xQuicEvent_Readable, 0u);
+      EXPECT_NE(events & xQuicEvent_Writable, 0u);
+      EXPECT_EQ(xQuicConnAbortGroup(self.conn, 1, 8), xErrno_Ok);
+      // The second stream's notification is still in the endpoint's ready list.
+      for (auto &stream : self.streams) {
+        EXPECT_EQ(xQuicStreamReadError(stream).code, 7u);
+        EXPECT_EQ(xQuicStreamWriteError(stream).code, 7u);
+        xQuicStreamDestroy(stream);
+        stream = nullptr;
+      }
+    }
+  };
+  Observer observer = {};
+  observer.conn     = pair.client;
+  for (auto &stream : observer.streams) {
+    ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Bidi, &stream), xErrno_Ok);
+    ASSERT_EQ(xQuicStreamSetGroup(stream, 1), xErrno_Ok);
+    xQuicStreamSetNotify(stream, Observer::ready, &observer);
+  }
+  ASSERT_EQ(xQuicConnAbortGroup(pair.client, 1, 7), xErrno_Ok);
+  EXPECT_TRUE(wait([&] { return observer.calls != 0; }));
+  EXPECT_EQ(observer.calls, 1u);
+  EXPECT_EQ(xQuicConnStatus(pair.client), xErrno_Ok);
+}
+
 TEST_F(QuicTest, LastSenderKeepsItsTailAndFinAcrossScopeExit) {
   xQuicOptions options          = {};
   options.stream_receive_window = 64;
@@ -745,6 +1184,121 @@ TEST_F(QuicTest, HandshakeTimeoutAndNegotiatedIdleTimeoutExpire) {
   EXPECT_EQ(xQuicConnError(pair.client).status, xErrno_Timeout);
 }
 
+TEST_F(QuicTest, HandshakeUsesThePausedLoopDeadline) {
+  // The bound server belongs to a different loop. Leave it idle so only
+  // the client clock determines when the handshake can complete.
+  bind_server();
+  struct PausedLoop {
+    xEventLoop handle = xEventLoopCreatePaused();
+    ~PausedLoop() {
+      if (handle) {
+        xEventLoopLeave();
+        xEventLoopDestroy(handle);
+      }
+    }
+  } paused;
+  ASSERT_NE(paused.handle, nullptr);
+  xEventLoopEnter(paused.handle);
+  auto clock = xEventLoopTestClock(paused.handle);
+  xTestClockAdvanceNs(clock, 123456);
+  xQuicOptions options         = {};
+  options.handshake_timeout_ms = 2;
+  bind_trusted_client(&options);
+  Pair pair;
+  pair.client = connect();
+  ASSERT_NE(pair.client, nullptr);
+  xEventLoopRun(paused.handle, X_RUN_NOWAIT);
+  xTestClockAdvanceNs(clock, 1999999);
+  xEventLoopRun(paused.handle, X_RUN_NOWAIT);
+  EXPECT_EQ(xQuicConnStatus(pair.client), xErrno_Again);
+  xTestClockAdvanceNs(clock, 1);
+  xEventLoopRun(paused.handle, X_RUN_NOWAIT);
+  EXPECT_EQ(xQuicConnStatus(pair.client), xErrno_Timeout);
+}
+
+TEST_F(QuicTest, BusySchedulerCannotHoldAnAckUntilTheApplicationReads) {
+  // Simulate unrelated runnable tasks. The server observes the new stream
+  // but leaves it in the accept queue until the sender recovers its credit.
+  auto *scheduler  = xEventLoopGetScheduler(loop);
+  scheduler->ready = [](void *) { return true; };
+  scheduler->run   = [](void *, int) { return 1; };
+  bind_server();
+  xQuicOptions options       = {};
+  options.stream_send_buffer = 1;
+  bind_trusted_client(&options);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_NE(pair.server, nullptr);
+  pair.observe();
+
+  struct Streams {
+    xQuicStream sender   = nullptr;
+    xQuicStream receiver = nullptr;
+    ~Streams() {
+      xQuicStreamDestroy(receiver);
+      xQuicStreamDestroy(sender);
+    }
+  } streams;
+  ASSERT_EQ(xQuicConnOpen(pair.client, xQuicDirection_Uni, &streams.sender), xErrno_Ok);
+  ASSERT_TRUE(write_all(streams.sender, "a", 1));
+  EXPECT_EQ(xQuicStreamWriteCapacity(streams.sender), 0u);
+  ASSERT_TRUE(wait([&] { return xQuicStreamAcked(streams.sender) == 1; }));
+  EXPECT_NE(pair.server_events & xQuicEvent_Readable, 0u);
+  EXPECT_EQ(xQuicStreamWriteCapacity(streams.sender), 1u);
+  ASSERT_EQ(xQuicConnAccept(pair.server, xQuicDirection_Uni, &streams.receiver), xErrno_Ok);
+  EXPECT_EQ(read_exact(streams.receiver, 1), "a");
+}
+
+TEST_F(QuicTest, IdleDeadlineExpiresWhileOtherConnectionsKeepSending) {
+  xQuicOptions options    = {};
+  options.idle_timeout_ms = 200;
+  bind_server();
+  bind_trusted_client(&options);
+  Pair pairs[3];
+  for (auto &pair : pairs) {
+    connect_pair(pair);
+    ASSERT_NE(pair.server, nullptr);
+  }
+  auto &idle = pairs[1];
+  idle.observe();
+
+  struct Traffic {
+    xQuicStream streams[2];
+    size_t      sent;
+
+    ~Traffic() {
+      for (auto stream : streams)
+        xQuicStreamDestroy(stream);
+    }
+
+    static void send(void *arg) {
+      auto &self = *static_cast<Traffic *>(arg);
+      for (auto stream : self.streams) {
+        size_t written = 0;
+        EXPECT_EQ(xQuicStreamWrite(stream, ".", 1, &written), xErrno_Ok);
+        EXPECT_EQ(written, 1u);
+      }
+      ++self.sent;
+    }
+  } traffic = {};
+  ASSERT_EQ(xQuicConnOpen(pairs[0].client, xQuicDirection_Uni, &traffic.streams[0]), xErrno_Ok);
+  ASSERT_EQ(xQuicConnOpen(pairs[2].client, xQuicDirection_Uni, &traffic.streams[1]), xErrno_Ok);
+  xTimer timer = xTimerStart(Traffic::send, &traffic, nullptr, 0, 20);
+  ASSERT_NE(timer, nullptr);
+  const bool expired =
+    wait([&] { return idle.client_events & idle.server_events & xQuicEvent_Closed; });
+  ASSERT_EQ(xTimerStop(timer), xErrno_Ok);
+  ASSERT_TRUE(expired);
+  EXPECT_EQ(xQuicConnStatus(idle.client), xErrno_Timeout);
+  EXPECT_EQ(xQuicConnStatus(idle.server), xErrno_Timeout);
+  EXPECT_GT(traffic.sent, 1u);
+  for (auto stream : traffic.streams) {
+    EXPECT_GT(xQuicStreamAcked(stream), 0u);
+    ASSERT_TRUE(write_all(stream, "!", 1));
+    EXPECT_TRUE(wait([&] { return xQuicStreamAcked(stream) == traffic.sent + 1; }));
+  }
+}
+
 class DispatcherTest : public QuicTest {
 protected:
   xQuicDispatcher dispatcher = nullptr;
@@ -777,6 +1331,8 @@ protected:
     EXPECT_EQ(xQuicDispatcherGetStats(dispatcher, index, &value), xErrno_Ok);
     return value;
   }
+
+  void queue_reply(Pair &first, Pair &second);
 };
 
 TEST_F(DispatcherTest, StartRequiresEveryWorkerAndRollsBackBadJoins) {
@@ -839,6 +1395,54 @@ TEST_F(DispatcherTest, IssuedCidsStayRoutableUntilTheSessionRetires) {
   EXPECT_EQ(xQuicConnStatus(b.server), xErrno_Ok);
   xQuicEndpointClose(server);
   EXPECT_EQ(stats(1).routes, 0u);
+}
+
+TEST_F(DispatcherTest, CloseCallbackCanDetachBothWorkersInOneReceiveBatch) {
+  ASSERT_EQ(xQuicDispatcherBind(host, 0, 2, 16, &dispatcher), xErrno_Ok);
+  xQuicOptions options    = {};
+  options.max_connections = 1;
+  ASSERT_EQ(join(0, &server, &options), xErrno_Ok);
+  ASSERT_EQ(join(1, &other, &options), xErrno_Ok);
+  ASSERT_EQ(xQuicDispatcherStart(dispatcher), xErrno_Ok);
+  bind_trusted_client();
+
+  struct Shutdown {
+    xQuicDispatcher &dispatcher;
+    xQuicEndpoint   &first;
+    xQuicEndpoint   &second;
+    unsigned         closed;
+
+    static void notify(void *arg, unsigned events) {
+      if (!(events & xQuicEvent_Closed)) return;
+      auto &self = *static_cast<Shutdown *>(arg);
+      // Closing the other endpoint can synchronously notify its observer.
+      if (++self.closed != 1) return;
+      for (auto *endpoint : {&self.first, &self.second}) {
+        xQuicEndpointClose(*endpoint);
+        xQuicEndpointDestroy(*endpoint);
+        *endpoint = nullptr;
+      }
+      xQuicDispatcherDestroy(self.dispatcher);
+      self.dispatcher = nullptr;
+    }
+  } shutdown{dispatcher, server, other, 0};
+
+  Pair pairs[2];
+  for (auto &pair : pairs) {
+    connect_pair(pair);
+    ASSERT_NE(pair.server, nullptr);
+    std::swap(server, other);
+  }
+  // Submit both closes before polling the shared socket. Either worker can run first.
+  for (auto &pair : pairs) {
+    xQuicConnSetNotify(pair.server, Shutdown::notify, &shutdown);
+    ASSERT_EQ(xQuicConnClose(pair.client, 31, "stop"), xErrno_Ok);
+  }
+  ASSERT_TRUE(wait([&] { return shutdown.closed == 2; }));
+  EXPECT_EQ(dispatcher, nullptr);
+  for (auto &pair : pairs)
+    EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_InvalidState);
+  EXPECT_TRUE(xQuicConnError(pairs[0].server).remote || xQuicConnError(pairs[1].server).remote);
 }
 
 // Model a NAT rebinding with a pair of loopback sockets. The client sees
@@ -959,6 +1563,150 @@ TEST_F(DispatcherTest, OneSlotWriterResumesAndSurvivesDispatcherShutdown) {
   xEventLoopRun(paused, X_RUN_NOWAIT);
   EXPECT_EQ(xQuicConnStatus(pair.server), xErrno_InvalidState);
   xEventLoopLeave();
+}
+
+void DispatcherTest::queue_reply(Pair &first, Pair &second) {
+  paused = xEventLoopCreate();
+  ASSERT_NE(paused, nullptr);
+  xEventLoopEnter(paused);
+  auto rc = xQuicDispatcherBind(host, 0, 1, 32, &dispatcher);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+
+  // Run the listener on a separate loop, one turn per scheduler step.
+  auto *scheduler    = xEventLoopGetScheduler(loop);
+  scheduler->context = paused;
+  scheduler->ready   = [](void *) { return true; };
+  scheduler->run     = [](void *arg, int) {
+    auto listener = static_cast<xEventLoop>(arg);
+    xEventLoopEnter(listener);
+    xEventLoopRun(listener, X_RUN_NOWAIT);
+    xEventLoopLeave();
+    return 1;
+  };
+  xQuicOptions options   = {};
+  options.datagram_queue = 4;
+  ASSERT_EQ(join(0, &server, &options), xErrno_Ok);
+  xEventLoopEnter(paused);
+  rc = xQuicDispatcherStart(dispatcher);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+  bind_trusted_client(&options);
+  connect_pair(first);
+  ASSERT_NE(first.server, nullptr);
+  connect_pair(second);
+  ASSERT_NE(second.server, nullptr);
+
+  first.observe();
+  ASSERT_EQ(xQuicConnSendDatagram(first.client, "a", 1), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return first.server_events & xQuicEvent_Datagram; }));
+  ASSERT_EQ(xQuicConnSendDatagram(first.server, "b", 1), xErrno_Ok);
+  *scheduler = {};
+}
+
+TEST_F(DispatcherTest, StoppingListenerWhileReadersRunClosesBothConnections) {
+  Pair first, second;
+  ASSERT_NO_FATAL_FAILURE(queue_reply(first, second));
+  xEventLoopEnter(paused);
+  xQuicDispatcherDestroy(dispatcher);
+  dispatcher = nullptr;
+  xEventLoopLeave();
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(xQuicConnStatus(first.server), xErrno_InvalidState);
+  EXPECT_EQ(xQuicConnStatus(second.server), xErrno_InvalidState);
+}
+
+TEST_F(DispatcherTest, PostingReplyDuringListenerTeardownObservesClosure) {
+  Pair first, second;
+  ASSERT_NO_FATAL_FAILURE(queue_reply(first, second));
+  ASSERT_EQ(stats(0).outgoing, 0u);
+  // The listener has stopped accepting posts but still owns the socket.
+  // Let the worker try to publish its pending reply in that interval.
+  auto *scheduler    = xEventLoopGetScheduler(paused);
+  scheduler->context = loop;
+  scheduler->destroy = [](void *arg) {
+    auto worker = static_cast<xEventLoop>(arg);
+    xEventLoopEnter(worker);
+    xEventLoopRun(worker, X_RUN_NOWAIT);
+    xEventLoopLeave();
+  };
+  xEventLoopDestroy(paused);
+  paused = nullptr;
+  xEventLoopRun(loop, X_RUN_NOWAIT);
+  EXPECT_EQ(xQuicConnStatus(first.server), xErrno_InvalidState);
+  EXPECT_EQ(xQuicConnStatus(second.server), xErrno_InvalidState);
+}
+
+TEST_F(DispatcherTest, FullOutputRingDeliversBlockedCloseAfterLastHandleDrops) {
+  // Run the socket separately so the worker can fill more than one send batch.
+  constexpr size_t kCapacity = 67;
+  paused                     = xEventLoopCreate();
+  ASSERT_NE(paused, nullptr);
+  xEventLoopEnter(paused);
+  auto rc = xQuicDispatcherBind(host, 0, 1, kCapacity, &dispatcher);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+  struct Binding {
+    xEventLoop       loop;
+    xQuicDispatcher &dispatcher;
+
+    ~Binding() {
+      xEventLoopEnter(loop);
+      xQuicDispatcherDestroy(dispatcher);
+      dispatcher = nullptr;
+      xEventLoopLeave();
+    }
+
+    static void poll(void *arg) {
+      auto socket_loop = static_cast<xEventLoop>(arg);
+      xEventLoopEnter(socket_loop);
+      xEventLoopRun(socket_loop, X_RUN_NOWAIT);
+      xEventLoopLeave();
+    }
+  } binding{paused, dispatcher};
+
+  xQuicOptions options   = {};
+  options.datagram_queue = kCapacity;
+  ASSERT_EQ(join(0, &server, &options), xErrno_Ok);
+  xEventLoopEnter(paused);
+  rc = xQuicDispatcherStart(dispatcher);
+  xEventLoopLeave();
+  ASSERT_EQ(rc, xErrno_Ok);
+  bind_trusted_client(&options);
+
+  xTimer pump = xTimerStart(Binding::poll, paused, nullptr, 0, 1);
+  ASSERT_NE(pump, nullptr);
+  Pair pair;
+  connect_pair(pair);
+  ASSERT_EQ(xTimerStop(pump), xErrno_Ok);
+  ASSERT_NE(pair.server, nullptr);
+  for (size_t i = 0; i < kCapacity; ++i)
+    ASSERT_EQ(xQuicConnSendDatagram(pair.server, ".", 1), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return stats(0).outgoing == kCapacity; }));
+
+  // The close needs a returned slot. Its encoded bytes must outlive the worker.
+  ASSERT_EQ(xQuicConnClose(pair.server, 23, "done"), xErrno_Ok);
+  xQuicConnDestroy(pair.server);
+  pair.server = nullptr;
+  xQuicEndpointDestroy(server);
+  server = nullptr;
+  pump   = xTimerStart(Binding::poll, paused, nullptr, 0, 1);
+  ASSERT_NE(pump, nullptr);
+  const bool closed = wait([&] {
+    const auto worker = stats(0);
+    return failed(pair.client) && !worker.outgoing && !worker.routes;
+  });
+  ASSERT_EQ(xTimerStop(pump), xErrno_Ok);
+  ASSERT_TRUE(closed);
+  const auto error = xQuicConnError(pair.client);
+  EXPECT_TRUE(error.remote);
+  EXPECT_EQ(error.kind, xQuicError_Application);
+  EXPECT_EQ(error.code, 23u);
+  const auto worker = stats(0);
+  EXPECT_EQ(worker.peak_outgoing, kCapacity);
+  EXPECT_EQ(worker.send_errors, 0u);
+  EXPECT_EQ(worker.active, 0u);
+  EXPECT_EQ(worker.queued, 0u);
 }
 
 TEST_F(DispatcherTest, RetransmissionsRespectReservationsAndCancelledPostsFreeTheRing) {

@@ -1,0 +1,9 @@
+[package]
+name = "xpp-wtransport-echo-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+wtransport = { version = "=0.7.2", default-features = false, features = ["ring"] }

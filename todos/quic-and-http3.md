@@ -134,10 +134,19 @@ UDP 代理覆盖了首包丢失、周期性丢包、重排与延迟。aioquic �
 双向互通均验证了负载内容、FIN 和发送缓冲上限。
 HTTP/3 已用 curl 和 aioquic 验证流式传输、并发请求和取消，并在 Edge 上验证从 H2 通过 Alt-Svc 切换到 H3。服务端保留独立的原始 QUIC 对端测试，覆盖首个请求流 0、QPACK 解阻、背压和 GOAWAY。
 
+### WebTransport
+
+2026-12-29 已接入 [WebTransport](../docs/libxpp/webtransport.md) 的浏览器 draft02 协商、
+可靠流与 HTTP Datagrams。原生客户端独占 QUIC 连接，服务端允许普通 HTTP 请求与一个
+活动会话共存。见[跨语言对照和丢包验收](../libxpp/bench/webtransport/README.md)。
+小窗口多连接吞吐、单向流和 P99.9 的复测条件见[性能待办](webtransport-performance-gaps.md)。
+
 ## 后续触发条件
 
 当应用确有低延迟恢复需求并定义了重放策略时再评估 0-RTT。有网络切换需求时评估主动迁移，
-有不可靠消息或浏览器双向会话需求时评估 QUIC DATAGRAM 与 WebTransport。
+当目标浏览器和所用 QUIC 后端均提供 `RESET_STREAM_AT` 时，增加 `webtransport-h3`
+协商与跨版本互通测试。出现同一连接需要多个并发会话的实际调用方时，再增加会话表、
+逐会话流量配额和独立排空测试。
 [原生 HTTP 客户端](native-http-client.md)记录了多线程连接复用、流控和协议回退的验证结果。
 
 QUIC 传输、TLS 与丢包恢复见 RFC 9000、9001、9002。HTTP/3、QPACK 与

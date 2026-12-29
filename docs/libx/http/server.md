@@ -196,6 +196,8 @@ The paired listener selects `h2` or `http/1.1` on TCP and `h3` on QUIC. Both pre
 
 Shutdown ends admission and advertising immediately. HTTP/3 sends GOAWAY and retains the UDP socket to drive active streams and acknowledgements. Each session has five seconds to drain before the server closes it and releases outstanding requests.
 
+With `X_WEBTRANSPORT=ON`, a `CONNECT` route can [accept WebTransport](../../libxpp/webtransport.md#c-api). HTTP/3 dispatches the route after receiving the request headers and peer SETTINGS. The request body callbacks finish at that boundary. The session handles subsequent capsules, streams and datagrams while other requests continue to use the router.
+
 With `X_HAS_HTTP3`, use `xHttpServerJoinHttp3(server, dispatcher, index, &tls)`
 on each worker of a [shared QUIC listener](../quic.md#one-port-on-several-workers).
 This configures TLS for `xHttpServerAcceptFd` and registers the worker's

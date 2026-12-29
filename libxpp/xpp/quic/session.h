@@ -30,13 +30,32 @@ namespace xpp {
 namespace quic {
 namespace _ {
 
+// Both endpoints and sessions accept a native handle in one direction.
+struct StreamInput {
+  static constexpr unsigned kReadable = xQuicEvent_Readable;
+
+  StreamInput(xQuicDirection direction) : direction(direction) {}
+  xQuicDirection direction;
+
+  template <class Owner> auto queue(Owner &owner) const -> decltype((owner.incoming[direction])) {
+    return owner.incoming[direction];
+  }
+
+  template <class Owner, class Item> xErrno read(Owner &owner, Option<Ref<Item>> &out) const {
+    typename Item::Handle raw    = nullptr;
+    auto                  result = owner.next(direction, &raw);
+    if (!result) out = owner.wrap(raw);
+    return result;
+  }
+};
+
 // Items the loop has accepted for a remote next(). Accepting removes an item
 // from C, so it waits here if that next() is cancelled. Holds at most one.
-template <class Item> struct Intake : WaitSlot {
+template <class Item, class Input> struct IntakeQueue : WaitSlot {
   using Entry = Item;
 
   // Again if there is neither an item nor a terminal status.
-  xErrno take(Option<Ref<Item>> &out) {
+  xErrno take(Option<Item> &out) {
     if (ready) {
       out = ready.take();
       return xErrno_Ok;
@@ -46,25 +65,20 @@ template <class Item> struct Intake : WaitSlot {
     return result;
   }
 
-  // The owner knows what its items share.
-  template <class Owner> xErrno accept(Owner &owner, xQuicDirection dir, Option<Ref<Item>> &out) {
-    if (ready) return take(out);
-    typename Item::Handle raw    = nullptr;
-    auto                  result = owner.next(dir, &raw);
-    if (!result) out = owner.wrap(raw);
-    return result;
+  template <class Owner> xErrno accept(Owner &owner, Input input, Option<Item> &out) {
+    if (ready || status != xErrno_Again) return take(out);
+    return input.read(owner, out);
   }
 
-  template <class Owner>
-  Option<PromiseWaker> advance(Owner &owner, xQuicDirection dir, unsigned events) {
+  template <class Owner> Option<PromiseWaker> advance(Owner &owner, Input input, unsigned events) {
     if (!active) return none;
     if (!remote || owner.dead()) {
-      if (!(events & (xQuicEvent_Readable | xQuicEvent_Closed))) return none;
+      if (!(events & (Input::kReadable | xQuicEvent_Closed))) return none;
       return waker.take();
     }
     if (!ready && status == xErrno_Again) {
       XPP_TRY {
-        status = accept(owner, dir, ready);
+        status = input.read(owner, ready);
       }
       XPP_CATCH(...) {
         status = xErrno_NoMemory;
@@ -75,9 +89,11 @@ template <class Item> struct Intake : WaitSlot {
     return waker.take();
   }
 
-  Option<Ref<Item>> ready;
-  xErrno            status = xErrno_Again;
+  Option<Item> ready;
+  xErrno       status = xErrno_Again;
 };
+
+template <class Item> using Intake = IntakeQueue<Ref<Item>, StreamInput>;
 
 struct OpenRequest : Request {
   explicit OpenRequest(xQuicDirection direction) : direction(direction) {}
@@ -86,24 +102,20 @@ struct OpenRequest : Request {
   Option<Ref<StreamState>> stream;
 };
 
-struct Session final : Resident<Session, xQuicConn> {
-  explicit Session(size_t staging_limit) : staging(Arc<Staging>::make(staging_limit)) {
+// The two transports have the same stream handles, credit and cancellation
+// rules. Each supplies its own session calls and terminal snapshot.
+template <class Self, class H> struct StreamSession : Resident<Self, H> {
+  using Resident<Self, H>::dead;
+  using Resident<Self, H>::gate;
+  using Resident<Self, H>::handle;
+  using Resident<Self, H>::owner;
+
+  explicit StreamSession(size_t staging_limit) : staging(Arc<Staging>::make(staging_limit)) {
     xListInit(&opening);
   }
 
-  static void observe(xQuicConn conn, xQuicNotifyFunc fn, void *arg) {
-    xQuicConnSetNotify(conn, fn, arg);
-  }
-  static void destroy(xQuicConn conn) {
-    xQuicConnDestroy(conn);
-  }
-
   void opened() {
-    snapshot();
-  }
-  bool finished() const {
-    auto status = xQuicConnStatus(handle);
-    return status && status != xErrno_Again;
+    static_cast<Self &>(*this).snapshot();
   }
 
   // Release unclaimed streams on the loop which owns them.
@@ -123,34 +135,11 @@ struct Session final : Resident<Session, xQuicConn> {
 
   // Everything below needs the gate, except where noted.
 
-  // Publish the state other threads see. Closed is always followed by a
-  // notification, so a snapshot can lag behind C but never misses an end.
-  void snapshot() {
-    if (status && status != xErrno_Again) return;
-    if (!alpn[0]) {
-      auto *name = xQuicConnAlpn(handle);
-      if (name) std::strncpy(alpn, name, sizeof(alpn) - 1);
-    }
-    auto current = xQuicConnStatus(handle);
-    if (current == xErrno_InvalidContext) return;
-    if (current && current != xErrno_Again) reason = xQuicConnError(handle);
-    status = current;
-  }
-
-  void commands(Lock &) {
-    if (!closing) return;
-    closing = false;
-    Binding binding(loop);
-    xQuicConnClose(handle, close_code, close_reason);
-  }
-
-  void serve(Lock &lock, unsigned events) {
-    if (!dead()) commands(lock);
-    if (!events || (events & (xQuicEvent_Connected | xQuicEvent_Closed))) snapshot();
+  void serve_streams(Lock &lock, unsigned events) {
     Option<PromiseWaker> woken[3];
     if (events & (xQuicEvent_Connected | xQuicEvent_Closed)) woken[0] = connecting.waker.take();
     for (auto dir : {xQuicDirection_Bidi, xQuicDirection_Uni})
-      woken[dir + 1] = incoming[dir].advance(*this, dir, events);
+      woken[dir + 1] = incoming[dir].advance(static_cast<Self &>(*this), dir, events);
     xList settled;
     xListInit(&settled);
     advance_opening(settled, events);
@@ -158,7 +147,7 @@ struct Session final : Resident<Session, xQuicConn> {
     for (auto &waker : woken)
       notify(waker.take());
     lock.lock();
-    wake_all(lock, settled);
+    this->wake_all(lock, settled);
   }
 
   void advance_opening(xList &settled, unsigned events) {
@@ -192,12 +181,9 @@ struct Session final : Resident<Session, xQuicConn> {
     return adopt<StreamState>(raw, staging);
   }
 
-  xErrno next(xQuicDirection dir, xQuicStream *out) {
-    return xQuicConnAccept(handle, dir, out);
-  }
-
   xErrno open(xQuicDirection dir, Option<Ref<StreamState>> &out) {
-    auto current = xQuicConnStatus(handle);
+    auto &session = static_cast<Self &>(*this);
+    auto  current = session.current_status();
     if (current) return current;
     if (spare[dir]) {
       out        = spare[dir].take();
@@ -205,28 +191,32 @@ struct Session final : Resident<Session, xQuicConn> {
       return xErrno_Ok;
     }
     xQuicStream raw = nullptr;
-    current         = xQuicConnOpen(handle, dir, &raw);
+    current         = session.open_stream(dir, &raw);
     if (!current) out = wrap(raw);
     return current;
   }
 
   // An open stream already used the peer's credit. Keep it for the next
   // open() instead of showing the peer an empty stream.
-  void recycle(xQuicDirection dir, Option<Ref<StreamState>> &stream) {
+  void cancel_open(Lock &, xQuicDirection dir, Option<Ref<StreamState>> &stream) {
     if (dead()) return;
     stream.as_deref()->state->spare = std::move(spare[dir]);
     spare[dir]                      = stream.take();
-    if (!xListEmpty(&opening)) post();
+    if (!xListEmpty(&opening)) this->post();
   }
 
   // The rest takes the gate itself.
 
   Error error_of(xErrno fallback) {
     Lock lock(gate);
-    auto detail = handle && owner->is_owner() ? xQuicConnError(handle) : reason;
-    if (detail.status) return detail;
+    if (reason.status) return reason;
+    if (handle && owner->is_owner()) {
+      Binding binding(this->loop);
+      auto    detail = Self::detail(handle);
+      if (detail.status) return detail;
+    }
     if (fallback) return error(fallback);
-    return dead() ? error(xErrno_Cancelled) : detail;
+    return dead() ? error(xErrno_Cancelled) : reason;
   }
 
   Option<Error> terminal(const PromiseContext &cx, xErrno result) {
@@ -234,6 +224,68 @@ struct Session final : Resident<Session, xQuicConn> {
     auto why = error_of(result);
     if (why.kind == xQuicError_Application && !why.code) return none;
     return why;
+  }
+
+  const Arc<Staging>       staging;
+  WaitSlot                 connecting;
+  Intake<StreamState>      incoming[2];
+  xList                    opening;
+  Option<Ref<StreamState>> spare[2];
+  xErrno                   status = xErrno_Again;
+  Error                    reason = {};
+};
+
+struct Session final : StreamSession<Session, xQuicConn> {
+  explicit Session(size_t staging_limit) : StreamSession(staging_limit) {}
+
+  static void observe(xQuicConn conn, xQuicNotifyFunc fn, void *arg) {
+    xQuicConnSetNotify(conn, fn, arg);
+  }
+  static void destroy(xQuicConn conn) {
+    xQuicConnDestroy(conn);
+  }
+  static Error detail(xQuicConn conn) {
+    return xQuicConnError(conn);
+  }
+  xErrno current_status() const {
+    return xQuicConnStatus(handle);
+  }
+  bool finished() const {
+    auto current = current_status();
+    return current && current != xErrno_Again;
+  }
+  xErrno next(xQuicDirection dir, xQuicStream *out) {
+    return xQuicConnAccept(handle, dir, out);
+  }
+  xErrno open_stream(xQuicDirection dir, xQuicStream *out) {
+    return xQuicConnOpen(handle, dir, out);
+  }
+
+  // Publish the state other threads see. Closed is always followed by a
+  // notification, so a snapshot can lag behind C but never misses an end.
+  void snapshot() {
+    if (status && status != xErrno_Again) return;
+    if (!alpn[0]) {
+      auto *name = xQuicConnAlpn(handle);
+      if (name) std::strncpy(alpn, name, sizeof(alpn) - 1);
+    }
+    auto current = current_status();
+    if (current == xErrno_InvalidContext) return;
+    if (current && current != xErrno_Again) reason = detail(handle);
+    status = current;
+  }
+
+  void commands(Lock &) {
+    if (!closing) return;
+    closing = false;
+    Binding binding(loop);
+    xQuicConnClose(handle, close_code, close_reason);
+  }
+
+  void serve(Lock &lock, unsigned events) {
+    if (!dead()) commands(lock);
+    if (!events || (events & (xQuicEvent_Connected | xQuicEvent_Closed))) snapshot();
+    serve_streams(lock, events);
   }
 
   size_t buffered() {
@@ -260,16 +312,9 @@ struct Session final : Resident<Session, xQuicConn> {
     return xErrno_Ok;
   }
 
-  const Arc<Staging>       staging;
-  WaitSlot                 connecting;
-  Intake<StreamState>      incoming[2];
-  xList                    opening;
-  Option<Ref<StreamState>> spare[2];
-  xErrno                   status    = xErrno_Again;
-  char                     alpn[256] = {}; // Fixed once connected.
+  char alpn[256] = {}; // Fixed once connected.
 
 private:
-  Error    reason            = {};
   bool     closing           = false;
   bool     closed            = false;
   uint64_t close_code        = 0;

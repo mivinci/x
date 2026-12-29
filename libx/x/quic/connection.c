@@ -94,6 +94,51 @@ static int handshake_done(ngtcp2_conn *quic, void *user) {
   return 0;
 }
 
+static xErrno queue_datagram(QuicDatagramQueue **queue, size_t capacity, const void *data,
+                             size_t len) {
+  QuicDatagramQueue *q = *queue;
+  if (!q) {
+    /* Endpoint configuration checked the allocation size. */
+    q = malloc(sizeof(*q) + capacity * sizeof(*q->frames));
+    if (!q) return xErrno_NoMemory;
+    q->first = q->count = 0;
+    *queue              = q;
+  }
+  if (q->count == capacity) return xErrno_Again;
+  QuicDatagramFrame *frame = &q->frames[(q->first + q->count) % capacity];
+  frame->len               = len;
+  if (len) memcpy(frame->data, data, len);
+  ++q->count;
+  return xErrno_Ok;
+}
+
+static void pop_datagram(QuicDatagramQueue *q, size_t capacity) {
+  q->first = (q->first + 1) % capacity;
+  --q->count;
+}
+
+static void discard_datagrams(xQuicConn c) {
+  if (!c->datagram_tx && !c->datagram_rx) return;
+  if (c->datagram_tx && c->datagram_tx->count) xListDel(&c->datagram_sender);
+  free(c->datagram_tx);
+  free(c->datagram_rx);
+  c->datagram_tx = c->datagram_rx = NULL;
+}
+
+static int recv_datagram(ngtcp2_conn *quic, uint32_t flags, const uint8_t *data, size_t len,
+                         void *user) {
+  (void)quic;
+  xQuicConn c = user;
+  if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || len > QUIC_PACKET_SIZE) return 0;
+  /* A pending server session can already have data. Once the handle is
+   * dropped, surviving streams have no consumer for connection messages. */
+  if (!c->owned && !c->pending) return 0;
+  /* Overload drops the new message without affecting reliable streams. */
+  if (!queue_datagram(&c->datagram_rx, c->ep->options.datagram_queue, data, len))
+    quic_notify(c->ep, &c->signal, xQuicEvent_Datagram);
+  return 0;
+}
+
 static void callbacks_init(ngtcp2_callbacks *cb, bool server) {
   if (server) {
     cb->recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
@@ -124,7 +169,10 @@ static xErrno session_init(xQuicConn c, const char *name, const ngtcp2_pkt_hd *i
 
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
-  settings.initial_ts              = xMonoNs();
+  /* The endpoint drains a bounded receive batch before writing. Make
+   * the ACK eligible for the first reply even on a short-RTT path. */
+  if (c->ep->flush != QUIC_FLUSH_DIRECT) settings.ack_thresh = 1;
+  settings.initial_ts              = quic_now(c->ep);
   settings.handshake_timeout       = o->handshake_timeout_ms * NGTCP2_MILLISECONDS;
   settings.max_tx_udp_payload_size =
     c->ep->peer_len ? sizeof(c->packet) : NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -141,6 +189,10 @@ static xErrno session_init(xQuicConn c, const char *name, const ngtcp2_pkt_hd *i
   params.max_idle_timeout                    = o->idle_timeout_ms * NGTCP2_MILLISECONDS;
   params.active_connection_id_limit          = 4;
   params.disable_active_migration            = 1;
+  if (o->datagram_queue) {
+    params.max_datagram_frame_size = QUIC_PACKET_SIZE;
+    cb.recv_datagram               = recv_datagram;
+  }
 
   ngtcp2_cid scid;
   if (!random_cid(&scid, QUIC_CID_LEN)) return xErrno_SysError;
@@ -179,6 +231,7 @@ void quic_retire(xQuicConn c) {
   release_protocol(c);
   while (c->routes)
     remove_cid(NULL, &c->routes->cid, c);
+  xListDel(&c->work);
   xListDel(&c->link);
   --c->ep->count;
   c->ep = NULL;
@@ -192,7 +245,16 @@ xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len
     return xErrno_Busy;
   xQuicConn c = calloc(1, sizeof(*c));
   if (!c) return xErrno_NoMemory;
-  c->ep = ep;
+  c->ep     = ep;
+  c->expiry = UINT64_MAX;
+  /* Reserve one heap entry before publishing any connection IDs. Updates
+   * after a read, a write or a timer then cannot fail for lack of memory. */
+  xErrno err = xHeapPush(ep->deadlines, c);
+  if (err) {
+    free(c);
+    return err;
+  }
+  xListInit(&c->work);
   xListInit(&c->streams);
   xListInit(&c->sending);
   xListInit(&c->accepted[xQuicDirection_Bidi]);
@@ -201,10 +263,11 @@ xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len
   ++ep->count;
   ngtcp2_path_storage_init(&c->path, (const struct sockaddr *)&ep->local, ep->local_len, peer, len,
                            NULL);
-  xErrno err = session_init(c, name, initial);
+  err = session_init(c, name, initial);
   /* Retransmitted Initials may still carry the client's original DCID. */
   if (!err && initial) err = add_route(c, &initial->dcid, reservation);
   if (err) {
+    xHeapRemove(ep->deadlines, c->heap_index);
     quic_retire(c);
     return err;
   }
@@ -221,7 +284,10 @@ xErrno quic_connect(xQuicEndpoint ep, const struct sockaddr *peer, socklen_t len
 }
 
 void quic_flush(xQuicConn c) {
-  c->needs_send = true;
+  if (!c->needs_send) {
+    c->needs_send = true;
+    if (!c->blocked) xListAddTail(&c->ep->runnable, &c->work);
+  }
   quic_schedule(c->ep);
 }
 
@@ -250,6 +316,116 @@ size_t xQuicConnBuffered(xQuicConn c) {
   return c ? xAtomicLoad(&c->buffered, xAtomicRelaxed) : 0;
 }
 
+static xErrno check_datagrams(xQuicConn c) {
+  xErrno err = xQuicConnStatus(c);
+  if (err) return err;
+  return c->ep->options.datagram_queue ? xErrno_Ok : xErrno_NotSupported;
+}
+
+static xErrno datagram_limit(xQuicConn c, size_t *limit) {
+  xErrno err = check_datagrams(c);
+  if (err) return err;
+  const ngtcp2_transport_params *peer = ngtcp2_conn_get_remote_transport_params2(c->quic);
+  if (!peer || peer->max_datagram_frame_size < 2) return xErrno_NotSupported;
+
+  /* Reserve a short header with the longest CID and packet number, plus
+   * the authentication tag. QUIC paths support at least 1200 bytes. */
+  size_t packet = ngtcp2_conn_get_path_max_tx_udp_payload_size2(c->quic);
+  if (packet > sizeof(c->packet)) packet = sizeof(c->packet);
+  if (packet > peer->max_udp_payload_size) packet = (size_t)peer->max_udp_payload_size;
+  if (packet < NGTCP2_MAX_UDP_PAYLOAD_SIZE) return xErrno_NotSupported;
+  size_t frame = packet - (1 + NGTCP2_MAX_CIDLEN + 4 + 16);
+  if (frame > peer->max_datagram_frame_size) frame = (size_t)peer->max_datagram_frame_size;
+  /* ngtcp2 includes the type and a length varint. Up to 63 payload
+   * bytes fit with a one-byte length. Larger packets need two. */
+  *limit = frame - (frame <= 1 + 1 + 63 ? 2 : 3);
+  return xErrno_Ok;
+}
+
+size_t xQuicConnMaxDatagramSize(xQuicConn c) {
+  size_t limit;
+  return datagram_limit(c, &limit) ? 0 : limit;
+}
+
+xErrno xQuicConnSendDatagram(xQuicConn c, const void *src, size_t len) {
+  if (!src && len) return xErrno_InvalidArg;
+  size_t limit;
+  xErrno err = datagram_limit(c, &limit);
+  if (err) return err;
+  if (len > limit) return xErrno_InvalidArg;
+  err = queue_datagram(&c->datagram_tx, c->ep->options.datagram_queue, src, len);
+  if (err) return err;
+  if (c->datagram_tx->count == 1) {
+    xListAddTail(&c->sending, &c->datagram_sender);
+    quic_flush(c);
+  }
+  return xErrno_Ok;
+}
+
+xErrno xQuicConnPeekDatagram(xQuicConn c, const uint8_t **data, size_t *len) {
+  if (!data || !len) return xErrno_InvalidArg;
+  *data      = NULL;
+  *len       = 0;
+  xErrno err = check_datagrams(c);
+  if (err) return err;
+  QuicDatagramQueue *q = c->datagram_rx;
+  if (!q || !q->count) return xErrno_Again;
+  const QuicDatagramFrame *frame = &q->frames[q->first];
+  *data                          = frame->data;
+  *len                           = frame->len;
+  return xErrno_Ok;
+}
+
+xErrno xQuicConnConsumeDatagram(xQuicConn c) {
+  xErrno err = check_datagrams(c);
+  if (err) return err;
+  QuicDatagramQueue *q = c->datagram_rx;
+  if (!q || !q->count) return xErrno_Again;
+  pop_datagram(q, c->ep->options.datagram_queue);
+  return xErrno_Ok;
+}
+
+xErrno xQuicConnRecvDatagram(xQuicConn c, void *dst, size_t len, size_t *nread) {
+  if (!nread) return xErrno_InvalidArg;
+  *nread = 0;
+  if (!dst && len) return xErrno_InvalidArg;
+  const uint8_t *data;
+  xErrno         err = xQuicConnPeekDatagram(c, &data, nread);
+  if (err) return err;
+  if (len < *nread) return xErrno_InvalidArg;
+  if (*nread) memcpy(dst, data, *nread);
+  pop_datagram(c->datagram_rx, c->ep->options.datagram_queue);
+  return xErrno_Ok;
+}
+
+static void pop_outgoing_datagram(xQuicConn c) {
+  QuicDatagramQueue *q        = c->datagram_tx;
+  size_t             capacity = c->ep->options.datagram_queue;
+  if (q->count == capacity) quic_notify(c->ep, &c->signal, xQuicEvent_Writable);
+  pop_datagram(q, capacity);
+  if (!q->count) xListDel(&c->datagram_sender);
+}
+
+ngtcp2_ssize quic_write_datagram(xQuicConn c, uint64_t now) {
+  QuicDatagramQueue *q = c->datagram_tx;
+  while (q->count) {
+    const QuicDatagramFrame *frame    = &q->frames[q->first];
+    int                      accepted = 0;
+    ngtcp2_ssize             n =
+      ngtcp2_conn_write_datagram(c->quic, &c->path.path, NULL, c->packet, sizeof(c->packet),
+                                 &accepted, 0, 0, frame->data, frame->len, now);
+    /* A control-only packet leaves the message pending. On a stalled
+     * write, discard a head that no longer fits after a path change. */
+    if (!n && frame->len > xQuicConnMaxDatagramSize(c)) {
+      pop_outgoing_datagram(c);
+      continue;
+    }
+    if (accepted) pop_outgoing_datagram(c);
+    return n;
+  }
+  return 0;
+}
+
 /* A short UDP write is never a partially delivered QUIC packet. Preserve
  * the encoded datagram and selected path together across EAGAIN. */
 static xErrno send_datagram(xQuicConn c) {
@@ -264,7 +440,11 @@ static xErrno send_datagram(xQuicConn c) {
       n = xSocketSendTo(c->ep->socket, c->packet, c->packet_len, peer->addr, peer->addrlen);
   } while (n < 0 && errno == EINTR);
   c->blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-  if (c->blocked) return xErrno_Again;
+  if (c->blocked) {
+    xListAddTail(&c->ep->blocked, &c->work);
+    return xErrno_Again;
+  }
+  if (n < 0 && errno == ECANCELED && c->ep->worker) return xErrno_InvalidState;
   /* A local MTU limit can reject a discovery probe before it goes on the
    * wire. Let ngtcp2 time out that probe at the current working size. */
   if (n < 0 && errno == EMSGSIZE && c->quic &&
@@ -273,11 +453,25 @@ static xErrno send_datagram(xQuicConn c) {
   return n == (ssize_t)c->packet_len ? xErrno_Ok : xErrno_SysError;
 }
 
+static void send_close(xQuicConn c, const ngtcp2_ccerr *close, uint64_t now) {
+  ngtcp2_ssize written = ngtcp2_conn_write_connection_close(
+    c->quic, &c->path.path, NULL, c->packet, sizeof(c->packet), close, now);
+  if (written > 0) {
+    c->packet_len = (size_t)written;
+    send_datagram(c);
+  }
+}
+
 static void end_connection(xQuicConn c, xErrno status, const ngtcp2_ccerr *close, bool remote) {
   if (c->error.status) return;
+  xHeapRemove(c->ep->deadlines, c->heap_index);
+  xListDel(&c->work);
+  xListInit(&c->work);
+  xListDel(&c->link);
+  xListAddTail(&c->ep->closing, &c->link);
   --c->ep->active;
   if (c->ep->worker) quic_dispatch_finish(c->ep->worker, c->pending, true);
-  uint64_t now    = xMonoNs();
+  uint64_t now    = quic_now(c->ep);
   c->error.status = status;
   c->error.kind   = xQuicError_Local;
   c->needs_send   = false;
@@ -307,18 +501,20 @@ static void end_connection(xQuicConn c, xErrno status, const ngtcp2_ccerr *close
     uint64_t pto = ngtcp2_conn_get_pto2(c->quic);
     c->retire_at = now + 3 * pto;
     c->resend_at = now + pto;
-    if (!remote && (c->ep->socket || c->ep->worker)) {
-      ngtcp2_ssize written = ngtcp2_conn_write_connection_close(
-        c->quic, &c->path.path, NULL, c->packet, sizeof(c->packet), close, now);
-      if (written > 0) {
-        c->packet_len = (size_t)written;
-        send_datagram(c);
-      }
-    }
+    if (!remote && (c->ep->socket || c->ep->worker)) send_close(c, close, now);
+  } else if (status == xErrno_Cancelled && c->connected && !c->ep->server && c->ep->socket) {
+    /* The client loop can end before its next send turn. The peer would
+     * otherwise hold open requests until its idle deadline. Send a single
+     * transport close without publishing queued data or changing local cancellation. */
+    ngtcp2_ccerr cancelled;
+    ngtcp2_ccerr_default(&cancelled);
+    send_close(c, &cancelled, now);
   }
   /* Destroy ngtcp2 before releasing the storage it may retransmit from. */
   release_protocol(c);
+  discard_datagrams(c);
   quic_end_streams(c);
+  if (c->retire_at < c->ep->next_retire) c->ep->next_retire = c->retire_at;
   quic_notify(c->ep, &c->signal, xQuicEvent_Closed);
   quic_schedule(c->ep);
 }
@@ -327,6 +523,7 @@ void quic_shutdown(xQuicConn c, xErrno status) {
   end_connection(c, status, NULL, false);
   c->retire_at = 0;
   c->blocked   = false;
+  c->ep->next_retire = 0;
 }
 
 void quic_fail(xQuicConn c, int rv) {
@@ -397,6 +594,7 @@ void xQuicConnDestroy(xQuicConn c) {
   bool rebind = quic_enter(c->ep);
   quic_observe(&c->signal, NULL, NULL);
   c->owned = false;
+  discard_datagrams(c);
   quic_release(c);
   if (rebind) xEventLoopLeave();
 }
@@ -408,7 +606,7 @@ bool quic_initial(const QuicDatagram *packet, ngtcp2_pkt_hd *initial) {
 }
 
 void quic_receive(xQuicEndpoint ep, QuicDatagram *packet) {
-  const struct sockaddr *peer = (const struct sockaddr *)&packet->peer;
+  const struct sockaddr *peer = &packet->peer.sa;
   xQuicConn              c    = xMapGet(ep->routes, &packet->dcid);
   if (!c) {
     /* A queued retransmission can outlive its local route. Only the
@@ -420,7 +618,7 @@ void quic_receive(xQuicEndpoint ep, QuicDatagram *packet) {
       return;
     packet->reservation = NULL;
   }
-  uint64_t now = xMonoNs();
+  uint64_t now = quic_now(ep);
   if (c->error.status) {
     if (c->packet_len && !c->blocked && now >= c->resend_at && now < c->retire_at) {
       c->resend_at = now + 2 * (c->retire_at - now) / 3;
@@ -436,7 +634,7 @@ void quic_receive(xQuicEndpoint ep, QuicDatagram *packet) {
   if (rv)
     quic_fail(c, rv);
   else
-    c->needs_send = true;
+    quic_flush(c);
 }
 
 void quic_send(xQuicConn c, unsigned *budget) {
@@ -452,9 +650,11 @@ void quic_send(xQuicConn c, unsigned *budget) {
   if (!c->quic || !c->needs_send) return;
   size_t quantum = ngtcp2_conn_get_send_quantum2(c->quic);
   size_t sent    = 0;
+  /* Timestamp this bounded burst once. Pacing for the next burst still
+   * starts at the actual end of transmission below. */
+  uint64_t now = quic_now(c->ep);
   while (*budget && sent < quantum) {
-    uint64_t     now = xMonoNs();
-    ngtcp2_ssize n   = quic_write_packet(c, now);
+    ngtcp2_ssize n = quic_write_packet(c, now);
     if (n < 0) {
       quic_fail(c, (int)n);
       return;
@@ -473,5 +673,5 @@ void quic_send(xQuicConn c, unsigned *budget) {
       return;
     }
   }
-  ngtcp2_conn_update_pkt_tx_time(c->quic, xMonoNs());
+  ngtcp2_conn_update_pkt_tx_time(c->quic, quic_now(c->ep));
 }

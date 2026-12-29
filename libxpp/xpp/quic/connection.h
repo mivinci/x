@@ -33,11 +33,15 @@ namespace xpp {
 namespace quic {
 namespace _ {
 
+// Native QUIC streams already retain their connection. A layered protocol
+// can attach a lease here, once the item has left the owner's queues.
+template <class Owner, class Item> void claim(const Ref<Owner> &, Item &) {}
+
 // A dropped next() leaves its item for the following one, even when the
 // loop had already accepted it.
-template <class T, class Owner> struct Incoming final : xpp::_::StreamSource<Result<T>> {
-  Incoming(Ref<Owner> owner, xQuicDirection direction)
-      : owner(std::move(owner)), direction(direction) {}
+template <class T, class Owner, class Input>
+struct Incoming final : xpp::_::StreamSource<Result<T>> {
+  Incoming(Ref<Owner> owner, Input input) : owner(std::move(owner)), input(input) {}
   ~Incoming() {
     detach();
   }
@@ -45,28 +49,28 @@ template <class T, class Owner> struct Incoming final : xpp::_::StreamSource<Res
   void detach() noexcept override {
     Option<PromiseWaker> dropped;
     Lock                 lock(owner->state->gate);
-    dropped = owner->state->incoming[direction].detach(this);
+    dropped = input.queue(*owner->state).detach(this);
   }
 
   xpp::_::StreamStep<Result<T>> poll_next(const PromiseContext &cx,
                                           xpp::_::StreamBudget &budget) override {
     if (done) return Option<Result<T>>(none);
     auto &state  = *owner->state;
-    auto &intake = state.incoming[direction];
+    auto &intake = input.queue(state);
     {
       Lock lock(state.gate);
       intake.check(this);
     }
     if (!budget.allow(cx) || !state.reach(cx)) return none;
     using Item = typename std::remove_reference<decltype(intake)>::type::Entry;
-    Option<Ref<Item>> item;
-    xErrno            status  = xErrno_Again;
-    auto              attempt = [&](bool here) {
+    Option<Item> item;
+    xErrno       status  = xErrno_Again;
+    auto         attempt = [&](bool here) {
       intake.check(this);
       if (state.dead())
         status = xErrno_Cancelled;
       else
-        status = here ? intake.accept(state, direction, item) : intake.take(item);
+        status = here ? intake.accept(state, input, item) : intake.take(item);
       return status != xErrno_Again;
     };
     if (!settle(state, cx, attempt, [&](PromiseWaker waker, bool remote) {
@@ -75,8 +79,10 @@ template <class T, class Owner> struct Incoming final : xpp::_::StreamSource<Res
       return none;
     detach();
     if (!status) {
+      auto value = std::move(item).unwrap();
+      claim(owner, value);
       budget.consumed(cx);
-      return Option<Result<T>>(Result<T>(ok, T(item.take())));
+      return Option<Result<T>>(Result<T>(ok, T(std::move(value))));
     }
     done     = true;
     auto why = state.terminal(cx, status);
@@ -86,13 +92,13 @@ template <class T, class Owner> struct Incoming final : xpp::_::StreamSource<Res
     return Option<Result<T>>(Result<T>(err, why.unwrap()));
   }
 
-  Ref<Owner>     owner;
-  xQuicDirection direction;
-  bool           done = false;
+  Ref<Owner> owner;
+  Input      input;
+  bool       done = false;
 };
 
-template <class T> struct Open final : xpp::_::PromiseNode<Result<T>>, OpenRequest {
-  Open(const Ref<Session> &session, xQuicDirection direction)
+template <class T, class Owner> struct Open final : xpp::_::PromiseNode<Result<T>>, OpenRequest {
+  Open(const Ref<Owner> &session, xQuicDirection direction)
       : OpenRequest(direction), session(session) {}
 
   ~Open() {
@@ -100,7 +106,7 @@ template <class T> struct Open final : xpp::_::PromiseNode<Result<T>>, OpenReque
     auto                &state = *session->state;
     Lock                 lock(state.gate);
     dropped = this->unlink();
-    if (this->stream) state.recycle(this->direction, this->stream);
+    if (this->stream) state.cancel_open(lock, this->direction, this->stream);
   }
 
   Option<Result<T>> poll(const PromiseContext &cx) override {
@@ -129,10 +135,55 @@ template <class T> struct Open final : xpp::_::PromiseNode<Result<T>>, OpenReque
     }
     if (this->status == xErrno_Cancelled) return cx.cancel();
     if (this->status) return Result<T>(err, state.error_of(this->status));
-    return Result<T>(ok, T(opened.take()));
+    auto stream = opened.take();
+    claim(session, stream);
+    return Result<T>(ok, T(std::move(stream)));
   }
 
-  Ref<Session> session;
+  Ref<Owner> session;
+};
+
+template <class State> class SessionHandle {
+public:
+  /// The first poll requests stream credit. Dropping an open cancels it.
+  /// Only a reservation still invisible to the peer can be reused.
+  Promise<Result<BiStream>> open_bi() const {
+    return open<BiStream>(xQuicDirection_Bidi);
+  }
+  Promise<Result<SendStream>> open_uni() const {
+    return open<SendStream>(xQuicDirection_Uni);
+  }
+
+  /// Each direction has one pending reader. Dropping a next() releases it
+  /// and preserves any stream the loop has already accepted.
+  Stream<Result<BiStream>> incoming_bi() const {
+    return incoming<BiStream>(xQuicDirection_Bidi);
+  }
+  Stream<Result<RecvStream>> incoming_uni() const {
+    return incoming<RecvStream>(xQuicDirection_Uni);
+  }
+
+  Error error() const noexcept {
+    return m_session ? m_session->state->error_of(xErrno_Ok) : _::error(xErrno_InvalidState);
+  }
+
+protected:
+  explicit SessionHandle(Ref<State> session) : m_session(std::move(session)) {}
+  SessionHandle(SessionHandle &&) noexcept            = default;
+  SessionHandle &operator=(SessionHandle &&) noexcept = default;
+
+  Ref<State> m_session;
+
+private:
+  template <class T> Promise<Result<T>> open(xQuicDirection dir) const {
+    if (!m_session) return xpp::resolve(Result<T>(err, _::error(xErrno_InvalidState)));
+    return io::_::operation<Result<T>, Open<T, State>>(m_session, dir);
+  }
+
+  template <class T> Stream<Result<T>> incoming(xQuicDirection dir) const {
+    if (!m_session) XPP_THROW_AS(std::logic_error, "QUIC connection was moved");
+    return xpp::_::make_stream<Result<T>, Incoming<T, State>>(m_session, dir);
+  }
 };
 
 struct Connect;
@@ -141,26 +192,12 @@ struct Connect;
 
 /// A move-only authenticated session. Streams retain the shared UDP socket.
 /// Like its streams it can move between workers with the task that owns it.
-class Connection {
+class Connection : public _::SessionHandle<_::Session> {
 public:
   Connection(Connection &&) noexcept            = default;
   Connection &operator=(Connection &&) noexcept = default;
   Connection(const Connection &)                = delete;
   Connection &operator=(const Connection &)     = delete;
-
-  Promise<Result<BiStream>> open_bi() const {
-    return open<BiStream>(xQuicDirection_Bidi);
-  }
-  Promise<Result<SendStream>> open_uni() const {
-    return open<SendStream>(xQuicDirection_Uni);
-  }
-
-  Stream<Result<BiStream>> incoming_bi() const {
-    return incoming<BiStream>(xQuicDirection_Bidi);
-  }
-  Stream<Result<RecvStream>> incoming_uni() const {
-    return incoming<RecvStream>(xQuicDirection_Uni);
-  }
 
   /// The returned ALPN pointer is valid for the lifetime of this session.
   const char *alpn() const noexcept {
@@ -168,9 +205,6 @@ public:
   }
   size_t buffered() const noexcept {
     return m_session ? m_session->state->buffered() : 0;
-  }
-  Error error() const noexcept {
-    return m_session ? m_session->state->error_of(xErrno_Ok) : _::error(xErrno_InvalidState);
   }
   /// On another loop's thread this queues the close and returns at once.
   Result<void> close(uint64_t code = 0, const char *reason = nullptr) const {
@@ -182,21 +216,9 @@ public:
 
 private:
   friend struct _::Connect;
-  template <class T, class Owner> friend struct _::Incoming;
+  template <class T, class Owner, class Input> friend struct _::Incoming;
 
-  explicit Connection(_::Ref<_::Session> session) : m_session(std::move(session)) {}
-
-  template <class T> Promise<Result<T>> open(xQuicDirection dir) const {
-    if (!m_session) return xpp::resolve(Result<T>(err, _::error(xErrno_InvalidState)));
-    return io::_::operation<Result<T>, _::Open<T>>(m_session, dir);
-  }
-
-  template <class T> Stream<Result<T>> incoming(xQuicDirection dir) const {
-    if (!m_session) XPP_THROW_AS(std::logic_error, "QUIC connection was moved");
-    return xpp::_::make_stream<Result<T>, _::Incoming<T, _::Session>>(m_session, dir);
-  }
-
-  _::Ref<_::Session> m_session;
+  explicit Connection(_::Ref<_::Session> session) : SessionHandle(std::move(session)) {}
 };
 
 } // namespace quic

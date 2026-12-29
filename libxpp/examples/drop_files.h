@@ -188,20 +188,38 @@ public:
     });
   }
 
+  bool has_upload() const {
+    return m_writer.is_some();
+  }
+
   bool published() {
     return m_writer && m_writer.as_deref()->lock()->published;
+  }
+
+  enum class CancelResult {
+    NoMatch,
+    Cancelled,
+    Published
+  };
+
+  // The server loop owns the writer slot. Check the ID and invalidate queued
+  // writes under the same lock that decides whether finish() can publish.
+  CancelResult cancel(xpp::Str id) {
+    if (!m_writer) return CancelResult::NoMatch;
+    {
+      auto guard = m_writer.as_deref()->lock();
+      if (guard->id.as_str() != id) return CancelResult::NoMatch;
+      if (guard->published) return CancelResult::Published;
+      guard->invalidate();
+    }
+    m_writer = xpp::none;
+    return CancelResult::Cancelled;
   }
 
   void reset() {
     if (!m_writer) return;
     auto writer = m_writer.take();
-    auto guard  = writer->lock();
-    ++guard->epoch;
-    if (!guard->temp.empty()) {
-      ::unlink(guard->temp.data());
-      guard->temp.clear();
-    }
-    guard->file = xpp::fs::File();
+    writer->lock()->invalidate();
   }
 
 private:
@@ -222,6 +240,15 @@ private:
           declared_size(size) {}
     ~WriterState() {
       if (!temp.empty()) ::unlink(temp.data());
+    }
+
+    void invalidate() {
+      ++epoch;
+      if (!temp.empty()) {
+        ::unlink(temp.data());
+        temp.clear();
+      }
+      file = xpp::fs::File();
     }
 
     xpp::fs::File  file;

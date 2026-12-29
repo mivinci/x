@@ -18,9 +18,19 @@
 
 #include <x/base/time.h>
 
+#ifdef X_HAS_WEBTRANSPORT
+#include "webtransport_private.h"
+
+#include <x/http/client_pool.h>
+#endif
+
 enum {
-  H3_REQUESTS         = 64,
-  H3_UNI_STREAMS      = 8,
+  H3_REQUESTS = 64,
+#ifdef X_HAS_WEBTRANSPORT
+  H3_UNI_STREAMS = 8 + X_WT_PENDING,
+#else
+  H3_UNI_STREAMS = 8,
+#endif
   H3_STREAM_WINDOW    = 64 * 1024,
   H3_SEND_WINDOW      = 1024 * 1024,
   H3_STREAM_SPANS     = 64,
@@ -48,9 +58,26 @@ struct H3Stream {
   bool      closed;
   bool      cancelled;
   bool      omit_body;
+#ifdef X_HAS_WEBTRANSPORT
+  xWtProbe  probe;
+  xWtInput *early;
+  size_t    origin_offset, origin_len;
+  size_t    authority_offset, authority_len;
+  bool      webtransport;
+  bool      https;
+  bool      version_seen;
+  bool      draft02;
+  bool      resolve_connect;
+  bool      origin_seen;
+  bool      invalid_origin;
+#endif
 };
 
 typedef struct {
+#ifdef X_HAS_WEBTRANSPORT
+  xWtPeer wt;
+  bool    had_connect;
+#endif
   nghttp3_conn *session;
   xQuicConn     quic;
   H3Stream     *streams;
@@ -79,6 +106,9 @@ static int protocol_error(H3Connection *h3, int rc) {
 }
 
 static void free_stream(H3Connection *h3, H3Stream *s) {
+#ifdef X_HAS_WEBTRANSPORT
+  free(s->early);
+#endif
   h3->buffered -= xIOBufferLen(&s->body);
   xQuicStreamDestroy(s->quic);
   xIOBufferDeinit(&s->body);
@@ -86,19 +116,21 @@ static void free_stream(H3Connection *h3, H3Stream *s) {
   free(s);
 }
 
-static H3Stream *add_stream(struct xHttpConn_ *conn, xQuicStream stream, bool request) {
+static int start_request(H3Stream *s) {
+  struct xHttpConn_ *conn = s->conn;
+  s->request              = xHttpStreamCreate(conn, xQuicStreamId(s->quic));
+  if (!s->request) return -1;
+  s->request->proto_data = s;
+  ++conn->active_requests;
+  if (conn->server->draining || conn->active_requests > H3_REQUESTS)
+    s->error = NGHTTP3_H3_REQUEST_REJECTED;
+  return 0;
+}
+
+static H3Stream *add_stream(struct xHttpConn_ *conn, xQuicStream stream) {
   H3Connection *h3 = conn->proto.state;
   H3Stream     *s  = calloc(1, sizeof(*s));
   if (!s) return NULL;
-  if (request) {
-    s->request = xHttpStreamCreate(conn, xQuicStreamId(stream));
-    if (!s->request) {
-      free(s);
-      return NULL;
-    }
-    s->request->proto_data = s;
-    ++conn->active_requests;
-  }
   s->quic = stream;
   s->conn = conn;
   xIOBufferInit(&s->body);
@@ -107,6 +139,110 @@ static H3Stream *add_stream(struct xHttpConn_ *conn, xQuicStream stream, bool re
   xQuicStreamSetNotify(stream, stream_event, s);
   return s;
 }
+
+#ifdef X_HAS_WEBTRANSPORT
+/* Store offsets rather than pointers because the header buffer can grow. */
+static void wt_header(H3Stream *s, nghttp3_vec key, nghttp3_vec val) {
+  if (xWtFieldEquals(key, ":protocol")) {
+    s->webtransport = xWtFieldEquals(val, "webtransport");
+  } else if (xWtFieldEquals(key, ":scheme")) {
+    s->https = xWtFieldEquals(val, "https");
+  } else if (xWtFieldEquals(key, ":authority")) {
+    s->authority_offset = xBufferLen(s->request->headers_raw) - val.len - 2;
+    s->authority_len    = val.len;
+  } else if (s->webtransport && xWtFieldEquals(key, "origin")) {
+    if (s->origin_seen) s->invalid_origin = true;
+    s->origin_seen   = true;
+    s->origin_offset = xBufferLen(s->request->headers_raw) - val.len - 2;
+    s->origin_len    = val.len;
+  } else if (s->webtransport && xWtFieldEquals(key, "sec-webtransport-http3-draft02")) {
+    s->draft02      = !s->version_seen && xWtFieldEquals(val, "1");
+    s->version_seen = true;
+  }
+}
+
+static bool wt_origin(H3Stream *s, const char *allowed_origin) {
+  if (!s->origin_seen || s->invalid_origin || !s->origin_len) return false;
+  const char *headers = s->request->ctx.headers;
+  const char *origin  = headers + s->origin_offset;
+  if (allowed_origin)
+    return strlen(allowed_origin) == s->origin_len &&
+           !memcmp(origin, allowed_origin, s->origin_len) && xHttpClientValidOrigin(allowed_origin);
+  return s->origin_len == 8 + s->authority_len && !memcmp(origin, "https://", 8) &&
+         !memcmp(origin + 8, headers + s->authority_offset, s->authority_len);
+}
+
+static xErrno wt_shutdown(xWtPeer *peer, const uint8_t *buf, size_t len) {
+  H3Connection *h3 = (H3Connection *)peer;
+  H3Stream     *s  = find_stream(h3, (int64_t)xWtSessionId(peer));
+  if (!s || s->error || s->conn->closed) return xErrno_InvalidState;
+  struct xHttpConn_ *conn = s->conn;
+  xHttpCtx          *ctx  = &s->request->ctx;
+  /* A flush may close the request. Queue the capsule and FIN together. */
+  ++conn->dispatch_depth;
+  xErrno err = len ? xHttpCtxWrite(ctx, (const char *)buf, len) : xErrno_Ok;
+  if (!err) err = xHttpCtxEndStream(ctx);
+  int rc = !err && conn->dispatch_depth == 1 ? h3_flush(conn) : 0;
+  xHttpConnFinishDispatch(conn, rc);
+  return rc < 0 ? xErrno_SysError : err;
+}
+
+static xErrno wt_reject(xHttpCtx *ctx, int status, xErrno error) {
+  xHttpCtxSetStatus(ctx, status);
+  xErrno err = xHttpCtxSend(ctx, NULL, 0);
+  return err ? err : error;
+}
+
+static void wt_unassociated(xWtPeer *peer, uint64_t id) {
+  H3Connection *h3 = (H3Connection *)peer;
+  H3Stream     *s  = find_stream(h3, (int64_t)id);
+  if (!s || !s->request || !s->request->route_info || s->webtransport || s->eof || s->error) return;
+  /* RFC 9297 section 2 scopes a datagram on an ordinary open request
+   * to that request. The stream notification drives cancellation. */
+  s->error = X_WT_DATAGRAM_ERROR;
+  xQuicStreamStop(s->quic, s->error);
+}
+
+xErrno xWebTransportAccept(xHttpCtx *ctx, const char *allowed_origin, xWebTransport *out) {
+  if (!out) return xErrno_InvalidArg;
+  *out = NULL;
+  if (!ctx || !ctx->internal_) return xErrno_InvalidArg;
+  struct xHttpStream_ *request = ctx->internal_;
+  struct xHttpConn_   *conn    = request->conn;
+  if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  if (conn->closed || request->writer.sent || request->writer.streaming) return xErrno_InvalidState;
+  if (ctx->http_version != xHttpVersion_H3) return wt_reject(ctx, 400, xErrno_NotSupported);
+  H3Stream     *s    = request->proto_data;
+  H3Connection *h3   = conn->proto.state;
+  xWtPeer      *peer = &h3->wt;
+  if (!s->webtransport || !s->https || !s->authority_len || !s->draft02 ||
+      strcmp(ctx->method, "CONNECT") || !peer->settings.webtransport || !peer->settings.datagram ||
+      !xQuicConnMaxDatagramSize(h3->quic))
+    return wt_reject(ctx, 400, xErrno_NotSupported);
+  if (!wt_origin(s, allowed_origin)) return wt_reject(ctx, 403, xErrno_InvalidArg);
+  if (peer->session || h3->draining) return wt_reject(ctx, 503, xErrno_Busy);
+  if (s->eof || s->error || (s->early && s->early->parser.closed))
+    return wt_reject(ctx, 400, xErrno_InvalidState);
+  xErrno err = xHttpCtxSetHeader(ctx, "sec-webtransport-http3-draft", "draft02");
+  if (err) return wt_reject(ctx, 500, err);
+  xWebTransport session = xWtAttach(peer, (uint64_t)request->stream_id);
+  if (!session) return wt_reject(ctx, 500, xErrno_NoMemory);
+  if (s->early) {
+    xWtResumeInput(peer, s->early);
+    free(s->early);
+    s->early = NULL;
+  }
+  xHttpCtxSetStatus(ctx, 200);
+  xWtReady(peer);
+  err = xHttpCtxWrite(ctx, NULL, 0);
+  if (err) {
+    xWebTransportDestroy(session);
+    return err;
+  }
+  *out = session;
+  return xErrno_Ok;
+}
+#endif
 
 /* nghttp3 can unblock another request while reading a QPACK stream. Always
  * charge DATA and deferred consumption to the stream named by the callback. */
@@ -130,6 +266,9 @@ static int recv_header(nghttp3_conn *session, int64_t id, int32_t token, nghttp3
   nghttp3_vec val = nghttp3_rcbuf_get_buf(value);
   if (xHttpStreamAddField(s->request, key.base, key.len, val.base, val.len) < 0)
     return NGHTTP3_ERR_CALLBACK_FAILURE;
+#ifdef X_HAS_WEBTRANSPORT
+  if (!s->request->pending_error) wt_header(s, key, val);
+#endif
   return 0;
 }
 
@@ -157,6 +296,16 @@ static int end_headers(nghttp3_conn *session, int64_t id, int fin, void *user, v
     s->error = NGHTTP3_H3_REQUEST_REJECTED;
     return 0;
   }
+#ifdef X_HAS_WEBTRANSPORT
+  if (s->webtransport) {
+    /* CONNECT and the peer's control stream can arrive in either order.
+     * Run the route outside nghttp3 once both header sections are known. */
+    H3Connection *h3   = user;
+    h3->had_connect    = true;
+    s->resolve_connect = true;
+    return 0;
+  }
+#endif
   if (!s->request->pending_error) xHttpStreamResolve(s->request);
   return s->conn->closed || s->conn->write_failed ? NGHTTP3_ERR_CALLBACK_FAILURE : 0;
 }
@@ -168,6 +317,22 @@ static int recv_data(nghttp3_conn *session, int64_t id, const uint8_t *buf, size
   (void)user;
   H3Stream *s = data;
   if (s->error) return 0;
+#ifdef X_HAS_WEBTRANSPORT
+  if (s->webtransport) {
+    H3Connection *h3 = user;
+    if (xWtSessionId(&h3->wt) == (uint64_t)id) {
+      if (!xWtCapsules(&h3->wt, buf, len, false)) s->error = NGHTTP3_H3_MESSAGE_ERROR;
+    } else {
+      /* Chromium sends padding capsules in the same flight as CONNECT.
+       * Retain only parser state while the asynchronous route decides. */
+      if (!s->early) s->early = calloc(1, sizeof(*s->early));
+      if (!s->early) return NGHTTP3_ERR_CALLBACK_FAILURE;
+      if (!xWtFeed(s->early, buf, len)) s->error = NGHTTP3_H3_MESSAGE_ERROR;
+    }
+    s->credit += len;
+    return 0;
+  }
+#endif
   if (xHttpStreamReceiveBody(s->request, (const char *)buf, len) < 0)
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   if (s->request->body_paused)
@@ -190,6 +355,14 @@ static int end_request(nghttp3_conn *session, int64_t id, void *user, void *data
   (void)id;
   (void)user;
   H3Stream *s = data;
+#ifdef X_HAS_WEBTRANSPORT
+  if (s && s->webtransport) {
+    H3Connection *h3 = user;
+    if (xWtSessionId(&h3->wt) == (uint64_t)id && !xWtCapsules(&h3->wt, NULL, 0, true))
+      s->error = NGHTTP3_H3_MESSAGE_ERROR;
+    return 0;
+  }
+#endif
   if (s) s->request->request_complete = 1;
   return 0;
 }
@@ -205,6 +378,22 @@ static int reject_stream(nghttp3_conn *session, int64_t id, uint64_t code, void 
 
 static int read_stream(H3Stream *s) {
   H3Connection *h3 = s->conn->proto.state;
+#ifdef X_HAS_WEBTRANSPORT
+  if (!s->probe.classified) {
+    bool bidi = !(xQuicStreamId(s->quic) & 2);
+    int  rc   = xWtClassify(&h3->wt, &s->probe, s->quic);
+    if (rc == X_WT_MORE) return 0;
+    if (rc < 0 && rc != X_WT_OTHER) return protocol_error(h3, rc);
+    if (rc != X_WT_OTHER) {
+      /* nghttp3 only observes request streams, but its stream ID limit
+       * covers every bidirectional stream including those we demultiplex. */
+      if (bidi) nghttp3_conn_set_max_client_streams_bidi(h3->session, ++h3->max_requests);
+      s->quic = NULL;
+      return 0;
+    }
+    if (bidi && start_request(s) < 0) return -1;
+  }
+#endif
   while (!s->eof && !s->error && (!s->request || !s->request->body_paused)) {
     const uint8_t *buf;
     size_t         len;
@@ -215,12 +404,17 @@ static int read_stream(H3Stream *s) {
       break;
     }
     s->eof = len == 0;
+#ifdef X_HAS_WEBTRANSPORT
+    int status = xWtReadH3(&h3->wt, &s->probe, s->quic, buf, len);
+    if (status) return protocol_error(h3, status);
+#else
     nghttp3_ssize consumed =
       nghttp3_conn_read_stream2(h3->session, xQuicStreamId(s->quic), buf, len, s->eof, xMonoNs());
     if (consumed < 0) return protocol_error(h3, (int)consumed);
     /* nghttp3 accepted the entire span. Its return value covers only the
      * immediately consumed framing, excluding DATA and blocked fields. */
     if (xQuicStreamAdvance(s->quic, len, (size_t)consumed) != xErrno_Ok) return -1;
+#endif
   }
   return 0;
 }
@@ -457,7 +651,15 @@ static int finish_streams(struct xHttpConn_ *conn) {
   H3Connection *h3   = conn->proto.state;
   H3Stream    **link = &h3->streams;
   while (*link) {
-    H3Stream            *s       = *link;
+    H3Stream *s = *link;
+#ifdef X_HAS_WEBTRANSPORT
+    if (!s->quic) {
+      /* The application stream now belongs to the session's accept queue. */
+      *link = s->next;
+      free_stream(h3, s);
+      continue;
+    }
+#endif
     int64_t              id      = xQuicStreamId(s->quic);
     struct xHttpStream_ *request = s->request;
     if (!s->error) {
@@ -472,6 +674,20 @@ static int finish_streams(struct xHttpConn_ *conn) {
       if (xQuicStreamAdvance(s->quic, 0, s->credit) != xErrno_Ok) return -1;
       s->credit = 0;
     }
+#ifdef X_HAS_WEBTRANSPORT
+    if (!s->error && s->resolve_connect && h3->wt.settings.done) {
+      s->resolve_connect = false;
+      if (!request->pending_error) xHttpStreamResolve(request);
+      if (conn->closed || conn->write_failed) return -1;
+      /* End the application request body now. Subsequent DATA belongs to
+       * the capsule parser and CONNECT stays open for the session. */
+      request->request_complete = 1;
+    }
+    if (s->error && xWtSessionId(&h3->wt) == (uint64_t)id) {
+      xQuicError error = {.kind = xQuicError_Reset, .code = s->error, .remote = true};
+      xWtDetach(&h3->wt, error);
+    }
+#endif
     if (!s->error && request && request->request_complete && !request->body_paused) {
       request->request_complete = 0;
       conn->stream              = request;
@@ -483,6 +699,12 @@ static int finish_streams(struct xHttpConn_ *conn) {
       if (cancel_stream(h3, s) < 0 || conn->closed) return -1;
     }
     bool complete = s->eof && (!request || (s->closed && !request->body_paused));
+#ifdef X_HAS_WEBTRANSPORT
+    /* The peer may retire its dedicated connection without acknowledging
+     * a final, empty FIN. Once all borrowed spans are gone, QUIC can finish
+     * that FIN independently of the CONNECT request and its session slot. */
+    if (s->webtransport && s->eof && s->fin) complete = true;
+#endif
     if (s->borrowed || (!s->cancelled && !complete)) {
       link = &s->next;
       continue;
@@ -494,6 +716,12 @@ static int finish_streams(struct xHttpConn_ *conn) {
       nghttp3_conn_set_max_client_streams_bidi(h3->session, ++h3->max_requests);
     }
     *link = s->next;
+#ifdef X_HAS_WEBTRANSPORT
+    if (xWtSessionId(&h3->wt) == (uint64_t)id) {
+      xQuicError error = {.kind = xQuicError_Application, .remote = true};
+      xWtDetach(&h3->wt, error);
+    }
+#endif
     xHttpStreamNotifyClose(request);
     free_stream(h3, s);
     if (conn->closed || conn->write_failed) return -1;
@@ -503,7 +731,11 @@ static int finish_streams(struct xHttpConn_ *conn) {
 
 static int h3_flush(struct xHttpConn_ *conn) {
   H3Connection *h3 = conn->proto.state;
-  bool          notified;
+#ifdef X_HAS_WEBTRANSPORT
+  xWtDispatch(&h3->wt);
+  if (conn->closed || conn->write_failed) return -1;
+#endif
+  bool notified;
   do {
     /* A handler can abort a sibling that finish_streams already visited.
      * Deliver those resets before offering more output to QUIC. */
@@ -511,6 +743,15 @@ static int h3_flush(struct xHttpConn_ *conn) {
       h3->pending_abort = false;
       if (finish_streams(conn) < 0) return -1;
     } while (h3->pending_abort);
+#ifdef X_HAS_WEBTRANSPORT
+    if (h3->draining && h3->had_connect && !conn->active_requests) {
+      /* No response needs draining. A browser that has left the session
+       * may never acknowledge QPACK instructions or a new GOAWAY. */
+      h3->close_code = NGHTTP3_H3_NO_ERROR;
+      xHttpConnClose(conn);
+      return 0;
+    }
+#endif
     if (h3->draining && !h3->goaway) {
       int rc = nghttp3_conn_shutdown(h3->session);
       if (rc) return protocol_error(h3, rc);
@@ -544,8 +785,12 @@ static void stream_event(void *arg, unsigned events) {
   int rc = 0;
   if (events & xQuicEvent_Closed) s->closed = true;
   if (events & xQuicEvent_Acked) {
-    rc = nghttp3_conn_update_ack_offset(h3->session, xQuicStreamId(s->quic),
-                                        xQuicStreamAcked(s->quic));
+#ifdef X_HAS_WEBTRANSPORT
+    uint64_t ack = xWtAckOffset(&h3->wt, s->quic);
+#else
+    uint64_t ack = xQuicStreamAcked(s->quic);
+#endif
+    rc = nghttp3_conn_update_ack_offset(h3->session, xQuicStreamId(s->quic), ack);
     if (rc) rc = protocol_error(h3, rc);
   }
   if (!rc && (events & xQuicEvent_Readable)) rc = read_stream(s);
@@ -560,17 +805,17 @@ static int accept_streams(struct xHttpConn_ *conn, xQuicDirection dir) {
     xErrno      rc = xQuicConnAccept(h3->quic, dir, &stream);
     if (rc == xErrno_Again) return 0;
     if (rc != xErrno_Ok) return -1;
-    H3Stream *s = add_stream(conn, stream, dir == xQuicDirection_Bidi);
+    H3Stream *s = add_stream(conn, stream);
     if (!s) {
       xQuicStreamDestroy(stream);
       return -1;
     }
     /* Drain bytes received before the observer was installed. Count
      * requests with paused input even after an early reply closed QUIC. */
-    if (s->request && (conn->server->draining || conn->active_requests > H3_REQUESTS))
-      s->error = NGHTTP3_H3_REQUEST_REJECTED;
-    else if (read_stream(s) < 0 || conn->closed)
-      return -1;
+#ifndef X_HAS_WEBTRANSPORT
+    if (dir == xQuicDirection_Bidi && start_request(s) < 0) return -1;
+#endif
+    if (read_stream(s) < 0 || conn->closed) return -1;
   }
 }
 
@@ -581,6 +826,14 @@ static void connection_event(void *arg, unsigned events) {
     return;
   }
   ++conn->dispatch_depth;
+#ifdef X_HAS_WEBTRANSPORT
+  H3Connection *h3 = conn->proto.state;
+  xWtSignal(&h3->wt, events & (xQuicEvent_Writable | xQuicEvent_Datagram));
+  if (!(events & xQuicEvent_Readable)) {
+    xHttpConnFinishDispatch(conn, 0);
+    return;
+  }
+#endif
   int rc = accept_streams(conn, xQuicDirection_Uni);
   if (!rc) rc = accept_streams(conn, xQuicDirection_Bidi);
   if (!rc) rc = h3_flush(conn);
@@ -598,13 +851,28 @@ static void drain_timeout(void *arg) {
 static int h3_shutdown(struct xHttpConn_ *conn) {
   H3Connection *h3 = conn->proto.state;
   h3->draining     = true;
-  h3->deadline     = xTimerStart(drain_timeout, conn, drain_timeout, H3_DRAIN_TIMEOUT_MS, 0);
+#ifdef X_HAS_WEBTRANSPORT
+  if (h3->wt.session && !xWebTransportStatus(h3->wt.session)) {
+    H3Stream *s = find_stream(h3, (int64_t)xWtSessionId(&h3->wt));
+    uint8_t   drain[X_WT_DRAIN_SIZE];
+    size_t    n = xWtDrainWrite(drain, sizeof(drain));
+    if (!s || xHttpCtxWrite(&s->request->ctx, (const char *)drain, n) ||
+        xWebTransportClose(h3->wt.session, 0, NULL, 0))
+      return -1;
+  }
+#endif
+  h3->deadline = xTimerStart(drain_timeout, conn, drain_timeout, H3_DRAIN_TIMEOUT_MS, 0);
   if (!h3->deadline) return -1;
   return conn->dispatch_depth > 1 ? 0 : h3_flush(conn);
 }
 
 static void h3_close_streams(struct xHttpConn_ *conn) {
   H3Connection *h3 = conn->proto.state;
+#ifdef X_HAS_WEBTRANSPORT
+  xQuicError error = xQuicConnError(h3->quic);
+  if (!error.status) error.kind = xQuicError_Local;
+  xWtDetach(&h3->wt, error);
+#endif
   for (H3Stream *s = h3->streams; s; s = s->next)
     xHttpStreamNotifyClose(s->request);
 }
@@ -633,13 +901,17 @@ static int open_control_streams(struct xHttpConn_ *conn) {
     xQuicStream stream;
     if (xQuicConnOpen(h3->quic, xQuicDirection_Uni, &stream) != xErrno_Ok)
       return protocol_error(h3, NGHTTP3_ERR_H3_STREAM_CREATION_ERROR);
-    if (!add_stream(conn, stream, false)) {
+    if (!add_stream(conn, stream)) {
       xQuicStreamDestroy(stream);
       return -1;
     }
     ids[i] = xQuicStreamId(stream);
   }
+#ifdef X_HAS_WEBTRANSPORT
+  int rc = xWtBindControl(&h3->wt, find_stream(h3, ids[0])->quic);
+#else
   int rc = nghttp3_conn_bind_control_stream(h3->session, ids[0]);
+#endif
   if (!rc) rc = nghttp3_conn_bind_qpack_streams(h3->session, ids[1], ids[2]);
   return rc ? protocol_error(h3, rc) : 0;
 }
@@ -665,6 +937,10 @@ static void accept_connection(struct xHttpServer_ *server, xQuicConn quic) {
     settings.max_field_section_size = server->max_header_size;
   settings.qpack_max_dtable_capacity = 4096;
   settings.qpack_blocked_streams     = 8;
+#ifdef X_HAS_WEBTRANSPORT
+  settings.enable_connect_protocol = 1;
+  settings.h3_datagram             = 1;
+#endif
   if (!conn || !h3 || nghttp3_conn_server_new(&h3->session, &callbacks, &settings, NULL, h3)) {
     free(conn);
     free(h3);
@@ -672,7 +948,13 @@ static void accept_connection(struct xHttpServer_ *server, xQuicConn quic) {
     xQuicConnDestroy(quic);
     return;
   }
-  h3->quic         = quic;
+  h3->quic = quic;
+#ifdef X_HAS_WEBTRANSPORT
+  h3->wt.quic         = quic;
+  h3->wt.h3           = h3->session;
+  h3->wt.unassociated = wt_unassociated;
+  h3->wt.shutdown     = wt_shutdown;
+#endif
   h3->close_code   = NGHTTP3_H3_INTERNAL_ERROR;
   h3->max_requests = H3_REQUESTS;
   nghttp3_conn_set_max_client_streams_bidi(h3->session, h3->max_requests);
@@ -728,6 +1010,9 @@ xErrno xHttpProtoH3Listen(struct xHttpServer_ *server, const char *host, uint16_
   options.receive_window        = (H3_REQUESTS + H3_UNI_STREAMS) * H3_STREAM_WINDOW;
   options.stream_send_buffer    = XHTTP_WRITE_HIGH_WATER;
   options.send_buffer           = H3_SEND_WINDOW;
+#ifdef X_HAS_WEBTRANSPORT
+  options.datagram_queue = X_WT_DATAGRAMS;
+#endif
   xErrno rc =
     dispatcher
       ? xQuicEndpointJoin(dispatcher, worker, &tls, &options, &server->h3_endpoint)

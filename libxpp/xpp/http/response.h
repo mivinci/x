@@ -36,6 +36,13 @@ Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status);
 // A route can defer a protocol switch through the same middleware and
 // asynchronous response path as a normal HTTP response.
 struct Upgrade {
+  enum class Mode {
+    Hijack,
+    Connect
+  };
+  explicit Upgrade(Mode mode = Mode::Hijack) : mode(mode) {}
+
+  const Mode mode;
   using Owner                                = Own<Upgrade, xpp::_::PromiseNodeAllocator>;
   virtual ~Upgrade()                         = default;
   virtual Promise<void> start(xHttpCtx *ctx) = 0;
@@ -317,7 +324,8 @@ private:
 
 inline Response _::Upgrade::response(Owner operation) {
   Response response;
-  response.m_status  = StatusCode::SwitchingProtocols;
+  response.m_status =
+    operation->mode == Mode::Connect ? StatusCode::Ok : StatusCode::SwitchingProtocols;
   response.m_upgrade = std::move(operation);
   return response;
 }

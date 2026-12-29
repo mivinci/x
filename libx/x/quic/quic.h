@@ -35,6 +35,7 @@ XDEF_STRUCT(xQuicOptions) {
   size_t   send_buffer;             /**< Connection bytes retained until ACK (1 MiB). */
   uint64_t handshake_timeout_ms;    /**< Handshake deadline (10 seconds). */
   uint64_t idle_timeout_ms;         /**< Advertised idle timeout (30 seconds). */
+  size_t   datagram_queue;          /**< DATAGRAMs per direction per connection (0 disables). */
 };
 
 /** Per-worker counters. Queued Initials reserve active and pending slots. */
@@ -54,8 +55,9 @@ XDEF_STRUCT(xQuicWorkerStats) {
 };
 
 XDEF_ENUM(xQuicErrorKind){
-  xQuicError_None, xQuicError_Local, xQuicError_Transport, xQuicError_Application,
-  xQuicError_Tls,  xQuicError_Reset, xQuicError_Stopped,
+  xQuicError_None,        xQuicError_Local,    xQuicError_Transport,
+  xQuicError_Application, xQuicError_Tls,      xQuicError_Reset,
+  xQuicError_Stopped,     xQuicError_Protocol, /**< A layered protocol's reserved wire error. */
 };
 
 /** Snapshot. The peer's reason is byte counted and may contain embedded NULs. */
@@ -76,9 +78,10 @@ XDEF_STRUCT(xQuicError) {
  */
 XDEF_ENUM(xQuicEvent){
   xQuicEvent_Readable  = 1 << 0, /**< Accept connections/streams or read bytes. */
-  xQuicEvent_Writable  = 1 << 1, /**< Retry opening a stream or writing bytes. */
+  xQuicEvent_Writable  = 1 << 1, /**< Retry stream opens, writes or DATAGRAM sends. */
   xQuicEvent_Connected = 1 << 2, xQuicEvent_Acked = 1 << 3,
-  xQuicEvent_Closed = 1 << 4, /**< Retry all pending operations. */
+  xQuicEvent_Closed   = 1 << 4, /**< Retry all pending operations. */
+  xQuicEvent_Datagram = 1 << 5, /**< Receive queued DATAGRAMs on the connection. */
 };
 
 typedef void (*xQuicNotifyFunc)(void *arg, unsigned events);
@@ -149,16 +152,47 @@ XCAPI(xQuicError) xQuicConnError(xQuicConn conn);
 /** Negotiated protocol, borrowed until destruction. NULL before negotiation. */
 XCAPI(const char *) xQuicConnAlpn(xQuicConn conn);
 XCAPI(size_t)       xQuicConnBuffered(xQuicConn conn);
+/** Safe DATAGRAM payload bound for the current path and peer, or zero
+ * before connection, after closure or when sending is unsupported. */
+XCAPI(size_t) xQuicConnMaxDatagramSize(xQuicConn conn);
+/** Copy one unreliable message, including an empty one, on the owner loop.
+ * Return xErrno_NotSupported if either side disabled DATAGRAMs, xErrno_InvalidArg
+ * for an oversized payload or xErrno_Again while connecting or full. Success
+ * queues the entire message. Closing or dropping the handle discards queued messages. */
+XCAPI(xErrno) xQuicConnSendDatagram(xQuicConn conn, const void *src, size_t len);
+/** Inspect a whole message without copying or dequeuing it. The borrowed
+ * view expires on dequeue, connection close or the next loop step. */
+XCAPI(xErrno) xQuicConnPeekDatagram(xQuicConn conn, const uint8_t **data, size_t *len);
+/** Discard the first message, or return xErrno_Again if none is queued. */
+XCAPI(xErrno) xQuicConnConsumeDatagram(xQuicConn conn);
+/** Take one message in arrival order on the owner loop. Return xErrno_Again
+ * while empty or xErrno_NotSupported if locally disabled. A short buffer returns
+ * xErrno_InvalidArg and the required size in *nread, keeping the message queued.
+ * An empty message succeeds with *nread = 0. New arrivals drop when full. */
+XCAPI(xErrno) xQuicConnRecvDatagram(xQuicConn conn, void *dst, size_t len, size_t *nread);
 /** Open or accept a stream, or return xErrno_Again if waiting for credit/data. */
 XCAPI(xErrno) xQuicConnOpen(xQuicConn conn, xQuicDirection dir, xQuicStream *out);
 XCAPI(xErrno) xQuicConnAccept(xQuicConn conn, xQuicDirection dir, xQuicStream *out);
+/** On the owner loop, stop unfinished reads and reset unfinished writes of
+ * streams in a nonzero local group. The wire error code must fit in 62 bits.
+ * Received FINs retain their buffered data. Repeating the abort is safe.
+ * Callers retain their stream handles and receive the usual notifications. */
+XCAPI(xErrno) xQuicConnAbortGroup(xQuicConn conn, uint64_t group, uint64_t code);
 /** Initiate CONNECTION_CLOSE. The reason is an optional UTF-8 C string
  * of at most 255 bytes. The application code must fit in 62 bits. */
 XCAPI(xErrno) xQuicConnClose(xQuicConn conn, uint64_t code, const char *reason);
 /** Release the handle. Active streams retain their connection. */
 XCAPI(void) xQuicConnDestroy(xQuicConn conn);
 
-XCAPI(void)       xQuicStreamSetNotify(xQuicStream stream, xQuicNotifyFunc fn, void *arg);
+XCAPI(void) xQuicStreamSetNotify(xQuicStream stream, xQuicNotifyFunc fn, void *arg);
+/** Set the stream's connection-local group on its owner loop. Zero clears
+ * the assignment and is the default. The group is never sent to the peer. */
+XCAPI(xErrno) xQuicStreamSetGroup(xQuicStream stream, uint64_t group);
+/** Hand a stream from a framing layer to its consumer. Bytes already written
+ * form the preface and are excluded from subsequent Buffered/Acked samples.
+ * An unread receiver sends stop_code on destruction. Call on the owner loop
+ * before sharing the handle. Flow control continues to cover every byte. */
+XCAPI(xErrno)     xQuicStreamBeginPayload(xQuicStream stream, uint64_t stop_code);
 XCAPI(int64_t)    xQuicStreamId(xQuicStream stream);
 XCAPI(xQuicError) xQuicStreamReadError(xQuicStream stream);
 XCAPI(xQuicError) xQuicStreamWriteError(xQuicStream stream);

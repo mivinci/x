@@ -12,6 +12,7 @@
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 
 #include <x/base/atomic.h>
+#include <x/base/heap.h>
 #include <x/base/list.h>
 #include <x/base/map.h>
 #include <x/base/socket.h>
@@ -36,10 +37,18 @@ typedef struct {
 
 typedef struct QuicWorker QuicWorker;
 
+typedef enum {
+  QUIC_FLUSH_DIRECT,
+  QUIC_FLUSH_IDLE,
+  QUIC_FLUSH_NOTIFIED,
+  QUIC_FLUSH_YIELDED
+} QuicFlush;
+
 struct xQuicEndpoint_ {
   QuicWorker             *worker;
   bool                    packets_ready;
   xEventLoop              loop;
+  xTestClock              clock;
   xSocket                 socket;
   struct sockaddr_storage local;
   socklen_t               local_len;
@@ -50,9 +59,15 @@ struct xQuicEndpoint_ {
   bool                    server;
   bool                    owned;
   bool                    driving;
+  QuicFlush               flush;
   xErrno                  error;
   xMap                    routes;
-  xList                   connections;
+  xList                   connections; /**< Active, including handshakes. */
+  xList                   closing;
+  uint64_t                next_retire;
+  xHeap                   deadlines;
+  xList                   runnable;
+  xList                   blocked;
   xList                   incoming;
   size_t                  count;
   size_t                  active;
@@ -72,17 +87,33 @@ typedef struct QuicRoute {
 } QuicRoute;
 
 typedef struct {
-  struct sockaddr_storage peer;
-  socklen_t               peer_len;
-  ngtcp2_cid              dcid;
-  QuicRoute              *reservation;
-  uint8_t                *data;
-  size_t                  size;
+  ngtcp2_sockaddr_union peer;
+  socklen_t             peer_len;
+  ngtcp2_cid            dcid;
+  QuicRoute            *reservation;
+  uint8_t              *data;
+  size_t                size;
 } QuicDatagram;
+
+/* Application DATAGRAMs have independent send and receive rings. Allocate
+ * each ring on first use and reuse its slots, including for empty frames. */
+typedef struct {
+  size_t  len;
+  uint8_t data[QUIC_PACKET_SIZE];
+} QuicDatagramFrame;
+
+typedef struct {
+  size_t            first;
+  size_t            count;
+  QuicDatagramFrame frames[];
+} QuicDatagramQueue;
 
 struct xQuicConn_ {
   xQuicEndpoint           ep;
   xList                   link;
+  xList                   work; /**< At most one of runnable and blocked. */
+  uint64_t                expiry;
+  size_t                  heap_index;
   xList                   incoming;
   bool                    pending;
   bool                    owned;
@@ -99,6 +130,9 @@ struct xQuicConn_ {
   xList                   streams;
   xList                   accepted[2];
   xList                   sending;
+  xList                   datagram_sender; /**< In sending while the send ring is nonempty. */
+  QuicDatagramQueue      *datagram_tx;
+  QuicDatagramQueue      *datagram_rx;
   size_t                  users;
   size_t                  buffered;
 
@@ -149,6 +183,9 @@ struct xQuicStream_ {
   size_t     buffered;
   uint64_t   written;
   uint64_t   acked;
+  uint64_t   group;
+  uint64_t   payload_start;
+  uint64_t   stop_code;
 };
 
 XCAPI_LOCAL(xMap) quic_routes_create(void);
@@ -156,6 +193,7 @@ XCAPI_LOCAL(xErrno)
 quic_bind_socket(const char *host, uint16_t port, xEventMask mask, xSocketFunc fn, void *arg,
                  xSocket *socket, struct sockaddr_storage *local, socklen_t *len, uint16_t *bound);
 XCAPI_LOCAL(bool) quic_read_datagram(xSocket socket, QuicDatagram *packet, uint8_t *buffer);
+XCAPI_LOCAL(void) quic_decode_datagram(QuicDatagram *packet, uint8_t *buffer, size_t size);
 XCAPI_LOCAL(bool) quic_initial(const QuicDatagram *packet, ngtcp2_pkt_hd *initial);
 XCAPI_LOCAL(void) quic_dispatch_ready(xQuicEndpoint ep);
 XCAPI_LOCAL(void) quic_dispatch_receive(xQuicEndpoint ep);
@@ -177,6 +215,11 @@ XCAPI_LOCAL(void) quic_notify(xQuicEndpoint ep, QuicSignal *signal, unsigned eve
 XCAPI_LOCAL(void) quic_schedule(xQuicEndpoint ep);
 XCAPI_LOCAL(void) quic_collect(xQuicEndpoint ep);
 XCAPI_LOCAL(xErrno) quic_endpoint_status(xQuicEndpoint ep);
+/* ngtcp2 and the loop's absolute timers must use the same time domain. */
+static inline uint64_t quic_now(xQuicEndpoint ep) {
+  return xTestClockNowNs(ep->clock);
+}
+
 /* Destruction can follow a scope exit on the owner thread. Once the loop
  * is gone, cancellation has already closed the socket and detached it. */
 static inline bool quic_enter(xQuicEndpoint ep) {
@@ -196,6 +239,7 @@ XCAPI_LOCAL(void) quic_release(xQuicConn c);
 XCAPI_LOCAL(void) quic_close_unused(xQuicConn c);
 XCAPI_LOCAL(void) quic_send(xQuicConn c, unsigned *budget);
 XCAPI_LOCAL(void) quic_flush(xQuicConn c);
+XCAPI_LOCAL(ngtcp2_ssize) quic_write_datagram(xQuicConn c, uint64_t now);
 
 XCAPI_LOCAL(void) quic_stream_callbacks(ngtcp2_callbacks *callbacks);
 XCAPI_LOCAL(ngtcp2_ssize) quic_write_packet(xQuicConn c, uint64_t now);

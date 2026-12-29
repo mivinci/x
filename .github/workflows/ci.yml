@@ -143,6 +143,7 @@ jobs:
           CMAKE_CXX_STANDARD: ${{ matrix.cxx_std }}
           X_QUIC: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
           X_HTTP3: ${{ matrix.tls == 'openssl' && 'ON' || 'OFF' }}
+          X_WEBTRANSPORT: ${{ matrix.tls == 'openssl' && matrix.cxx_std == '11' && 'ON' || 'OFF' }}
           X_TRACING: ${{ matrix.cxx_std == '11' && 'ON' || 'OFF' }}
 
         run: |
@@ -165,20 +166,21 @@ jobs:
             libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev libusrsctp-dev \
             libnghttp2-dev libnghttp3-dev libllhttp-dev zlib1g-dev
       - uses: actions/checkout@v4
-      - name: Build and test xpp QUIC and HTTP/3
+      - name: Build and test xpp QUIC, HTTP/3 and WebTransport
         run: |
-          cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_TLS_BACKEND=openssl \
+          cmake -B build -G Ninja -DX_QUIC=ON -DX_HTTP3=ON -DX_WEBTRANSPORT=ON -DX_TLS_BACKEND=openssl \
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
           cmake --build build --target quic_async_test quic_migration_test xpp_quic_echo \
-            http_http3_test http_http3_workers_test http_client_runtime_test xpp_http3 -j 3
-          ctest --test-dir build -L '^xpp$' -R 'quic|http_http3(_workers)?_test|http_client_runtime_test' \
+            http_http3_test http_http3_workers_test http_client_runtime_test xpp_http3 \
+            webtransport_session_test webtransport_coroutine_test xpp_webtransport_echo xpp_drop -j 3
+          ctest --test-dir build -L '^xpp$' -R 'quic|http_http3(_workers)?_test|http_client_runtime_test|^webtransport_' \
             --output-on-failure --no-tests=error --timeout 120
       - name: Test libx QUIC, HTTP/3 and shared ABI
         if: needs.scope.outputs.target == 'all'
         run: |
           cmake --build build --target xquic_test xhttp_test -j 3
           ctest --test-dir build -R '^xquic_test$' --output-on-failure --no-tests=error --timeout 120
-          build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*'
+          build/libx/x/http/xhttp_test --gtest_filter='*H3*:*Http3*:*WebTransport*'
           ./scripts/check-exports.sh build/libx/x/quic/libxquic.so scripts/export-allowlist.txt
           ./scripts/check-exports.sh build/libx/x/http/libxhttp.so scripts/export-allowlist.txt
           ./scripts/check-exports.sh build/libx/x/base/libxbase.so scripts/export-allowlist.txt
@@ -243,6 +245,7 @@ jobs:
         env:
           X_QUIC: 'ON'
           X_HTTP3: 'ON'
+          X_WEBTRANSPORT: 'ON'
           X_TRACING: 'ON'
         run: |
           rm -f build-tsan/CMakeCache.txt

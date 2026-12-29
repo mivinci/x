@@ -26,6 +26,10 @@
 
 #ifdef X_HAS_EPOLL
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "event_private.h"
 #include "event_signal.h"
 
@@ -55,6 +59,9 @@ static uint32_t mask_to_epoll(xEventMask mask, int level_triggered) {
 struct xEventLoopEpoll_ {
   struct xEventLoop_ base;
   int                epfd;
+#ifdef X_HAS_EPOLL_PWAIT2
+  bool legacy_wait;
+#endif
   /* Self-pipe trick for signal delivery */
   int signal_pipe_r[X_SIGNAL_MAX]; /* read end, -1 = unused */
   int signal_pipe_w[X_SIGNAL_MAX]; /* write end, -1 = unused */
@@ -140,12 +147,24 @@ static void ep_destroy(struct xEventLoop_ *loop) {
   source_array_free(&loop->sources);
 }
 
+static int wait_events(struct xEventLoopEpoll_ *el, struct epoll_event *events, int timeout_ms) {
+#ifdef X_HAS_EPOLL_PWAIT2
+  if (timeout_ms > 0 && !el->legacy_wait) {
+    struct timespec ts = loop_poll_interval(&el->base, timeout_ms);
+    int             n  = epoll_pwait2(el->epfd, events, X_EVENT_IO_BATCH_MAX, &ts, NULL);
+    if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return n;
+    /* A new libc can run on an older kernel. Probe once per loop. */
+    el->legacy_wait = true;
+  }
+#endif
+  return epoll_wait(el->epfd, events, X_EVENT_IO_BATCH_MAX, timeout_ms);
+}
+
 static int ep_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max_events,
                    int timeout_ms) {
   struct xEventLoopEpoll_ *el = (struct xEventLoopEpoll_ *)loop;
-
   struct epoll_event epevents[X_EVENT_IO_BATCH_MAX];
-  int                n = epoll_wait(el->epfd, epevents, X_EVENT_IO_BATCH_MAX, timeout_ms);
+  int                      n = wait_events(el, epevents, timeout_ms);
   if (n < 0) n = 0;
 
   int count = 0;

@@ -1,0 +1,3 @@
+# Python 3.10+. Pin the experimental HTTP/3 WebTransport stream API.
+aioquic==1.10.0
+cryptography>=48.0.0

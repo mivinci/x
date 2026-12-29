@@ -147,6 +147,7 @@ struct ReqState : xpp::_::ReadyTask {
   Option<PromiseWaker> group;
   Option<Response>     reply;
   bool                 closed = false;
+  bool                 tunnel = false;
 
   // Independent references held by the C stream and the ready queue.
   // on_close releases the first. Only the completion producer touches
@@ -446,13 +447,16 @@ struct UpgradeSession final : xpp::_::PromiseNode<void> {
   Option<Void> poll(const PromiseContext &cx) override {
     if (!session) {
       if (conn->closed) return Void{};
-      // The protocol switch closes the HTTP stream synchronously. The
-      // upgraded protocol now determines when its task group should end.
-      conn->group = none;
-      session     = xpp::_::_extract_node(upgrade->start(conn->ctx));
+      // Hijacking closes the HTTP stream synchronously. CONNECT keeps it
+      // until the tunnel ends, including when the server drains.
+      if (upgrade->mode == Upgrade::Mode::Hijack) conn->group = none;
+      session      = xpp::_::_extract_node(upgrade->start(conn->ctx));
+      conn->tunnel = upgrade->mode == Upgrade::Mode::Connect;
+      if (conn->tunnel && conn->closed) return Void{};
     }
     auto result = session->poll(cx);
-    if (result && conn->closed) xpp::_::TaskState::request_local(cx.waker(), true);
+    if (result && (conn->closed || conn->tunnel))
+      xpp::_::TaskState::request_local(cx.waker(), true);
     return result;
   }
   Arc<ReqState>                conn;
@@ -492,7 +496,8 @@ struct RequestOutput {
   static void deliver(xpp::_::ReadyTask *entry, bool closing) {
     auto conn   = static_cast<ReqState *>(entry)->queued.take();
     conn->group = none;
-    if (!closing && !conn->closed) {
+    // CONNECT has already sent either the handshake or a rejection.
+    if (!closing && !conn->closed && !conn->tunnel) {
       XPP_TRY {
         if (conn->failed) {
           fail_request(*conn);
@@ -613,8 +618,8 @@ inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
       xpp::some(Error(Error::Kind::Body, String::from_utf8("request body interrupted").unwrap()));
     state.input.finish();
   }
-  if (state.server->cancel_handlers &&
-      (state.server->destroyed || !state.waiter || !*state.input.error)) {
+  if (state.tunnel || (state.server->cancel_handlers &&
+                       (state.server->destroyed || !state.waiter || !*state.input.error))) {
     XPP_IF_SOME(group, state.group) {
       xpp::_::TaskState::request_local(*group, true);
       return;

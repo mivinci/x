@@ -218,12 +218,12 @@ public:
   // rest to the loop, and its task joins once the C handle is released.
   void retire() noexcept {
     if (owner->is_owner()) {
-      {
-        Lock lock(gate);
-        if (!handle) return;
-        Binding binding(loop);
-        self_ref().commands(lock);
-      }
+      Lock lock(gate);
+      if (!handle) return;
+      // Destruction, like a posted command, can run from a nested loop.
+      Binding binding(loop);
+      self_ref().commands(lock);
+      lock.unlock();
       release();
       return;
     }

@@ -40,6 +40,21 @@ if(NOT XQUIC_BACKEND_LINKS)
 endif()
 
 add_library(xquic ${X_LIB_TYPE} connection.c dispatcher.c endpoint.c stream.c tls.c quic.h quic_private.h)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+  check_c_source_compiles([=[
+    #include <sys/socket.h>
+    int main(void) {
+      struct mmsghdr msg = {0};
+      return recvmmsg(-1, &msg, 1, MSG_DONTWAIT, 0) + sendmmsg(-1, &msg, 1, MSG_DONTWAIT);
+    }
+  ]=] XQUIC_HAS_MMSG)
+  cmake_pop_check_state()
+  if(XQUIC_HAS_MMSG)
+    target_compile_definitions(xquic PRIVATE XQUIC_HAS_MMSG=1)
+  endif()
+endif()
 target_compile_features(xquic PRIVATE c_std_99)
 target_compile_definitions(xquic PUBLIC X_HAS_QUIC)
 target_include_directories(xquic PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../..")
