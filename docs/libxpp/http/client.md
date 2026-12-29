@@ -102,10 +102,15 @@ Check `response.status_code()` on success. Connection errors and failures while 
 
 Use `Request::builder()` to set individual headers. Calling `body()` finishes the request and returns `xpp::http::Result<xpp::http::Request>`. A null URL, invalid UTF-8 or an embedded NUL in a length-delimited URL produces `InvalidUrl`. Invalid header text produces `Protocol`. The same header checks apply to defaults passed to `ClientBuilder::header` when building the client.
 
+`RequestBuilder::timeout(ms)` overrides the total timeout for one transfer in milliseconds. The timer starts at submission and keeps running while the request is queued or the body reader is idle. Zero inherits the client setting.
+
+An empty request header suppresses the matching client default. Call `preserve_empty_headers()` on the request builder to send explicit zero-length values, including empty binary metadata.
+
 ```cpp
 auto request = xpp::http::Request::builder()
     .method(xpp::http::Method::Post)
     .url(url)
+    .timeout(2000)
     .header("Content-Type", "application/json")
     .header("Accept", "application/json")
     .body(R"({"k":"v"})");
@@ -153,6 +158,8 @@ if (text.is_err() || text.unwrap() != "hello") return 1;
 
 `response.url()` holds the effective URL after redirects when available. `response.url()` and `response.headers()` borrow the response. Use `bytes()` for binary data, `text()` for UTF-8, or `into_body()` to keep a reader for incremental reads. Each choice transfers the body once. The [HTTP introduction](./) shows how to propagate errors from both the request and the body.
 
+Read the body to a successful EOF before calling `response.trailers()` for the [HTTP/2 trailers](server.md#response-trailers). The returned `const HeaderMap &` borrows the response, so keep the response alive even after `into_body()`. Use `get_all("x-note")` for repeated fields. The map is empty while the transfer is pending or when trailers are absent. Initial fields stay in `response.headers()`.
+
 The client publishes a response on the first body chunk, or on completion for an empty body. It keeps the first chunk directly and opens a 256-slot channel when a second chunk arrives or the reader starts before EOF. When the queue fills, the client retains the current chunk and pauses delivery until a slot becomes available. Other HTTP/2 and HTTP/3 streams can continue on the same connection. The reader receives the pending bytes once, in order. A transfer failure after publication reaches the body reader after the buffered bytes.
 
 The send promise owns the transfer until the caller takes the response. Its body then takes over, including while `bytes()` or `text()` is pending. Dropping the current owner cancels an unfinished transfer on the connection's loop, even if the drop occurs on another thread. A paused sender wakes when its receiver goes away. Dropping the last client handle aborts unfinished requests. A completed, buffered response can still be read.
@@ -170,7 +177,7 @@ auto a = client.post(url, "abc");
 auto b = client.post(url, xpp::Bytes::copy("abc", 3));
 ```
 
-For a stream of unknown length, pass the receiving end of an mpsc channel to `Body::from_channel`. Include `<xpp/task.h>` and use either [body producer](body.md#streaming-response-bodies) to define `make_stream(group)`. The scope keeps the producer running during the upload.
+For an upload of unknown length, pass a [pull stream](body.md#pull-streams) to `Body::from_stream` or an mpsc receiver to `Body::from_channel`. For the channel example, include `<xpp/task.h>` and use either [body producer](body.md#streaming-response-bodies) to define `make_stream(group)`. The scope keeps the producer running during the upload.
 
 ```cpp
 auto result = xpp::task::scope([&](xpp::task::Scope group) {
@@ -189,9 +196,11 @@ The client reads ahead into one 8 KiB buffer on its event loop. If the producer 
 
 Let the client choose HTTP/1.1 chunked framing or HTTP/2 and HTTP/3 DATA frames. Supplying `Content-Length` or `Transfer-Encoding` in the request or client defaults produces `Error::Kind::Body`. A failed source also produces a body error.
 
-The client can replay an in-memory `Bytes` body across redirects such as 307 and 308. Channel uploads are single-pass. If a redirect requires replay, the client returns `Error::Kind::Body` before sending the next request. This includes a producer still waiting to send its first byte. A channel that has already reached EOF without producing bytes can follow. To retry a channel upload, supply a fresh body. Use `.redirect(0)` to inspect the redirect response yourself.
+The client can replay an in-memory `Bytes` body across redirects such as 307 and 308. Streaming uploads are single-pass. If a redirect requires replay, the client returns `Error::Kind::Body` before sending the next request. This includes a producer still waiting to send its first byte. A stream that has already reached EOF without producing bytes can follow. To retry a streaming upload, supply a fresh body. Use `.redirect(0)` to inspect the redirect response yourself.
 
 ## Error types
+
+For an interrupted HTTP/2 response, `error.h2_reset_code()` returns the peer's reset code when available. The [gRPC channel](../grpc.md) uses this value to distinguish cancellation from overload.
 
 Connection, DNS and timeout errors can fail the request before a response is available. A later transfer failure reaches the body reader. `Error::Kind` covers connection, DNS, timeout, URL, protocol, body and TLS failures. Inspect it before reading the message or status.
 

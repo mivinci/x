@@ -22,6 +22,7 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
+#include <xpp/http/version.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/select.h>
@@ -216,8 +217,9 @@ public:
     url.push_str(request.url());
     request.m_url = std::move(url);
     request.body().prefer_buffered();
+    const bool forward_trailers = request.version() == Version::H2;
     return m_pool->client.submit(std::move(request), Client::Mode::Proxy)
-      .then(Forward{std::move(lease)});
+      .then(Forward{std::move(lease), forward_trailers});
   }
 
 private:
@@ -230,6 +232,7 @@ private:
 
   struct Forward {
     _::ProxyLease    lease;
+    bool             forward_trailers;
     Result<Response> operator()(Result<Response> result) {
       if (!result) {
         auto status =
@@ -238,6 +241,9 @@ private:
       }
       auto &response = result.unwrap();
       _::strip_response_headers(response.m_headers);
+      // Only the HTTP/2 writer supports a trailing field block. The upstream
+      // producer can still publish it after we hand the body to the server.
+      if (!forward_trailers) response.m_trailers = none;
       response.body().prefer_buffered();
       if (lease.tracked() || response.body().is_channel()) response.body().hold(std::move(lease));
       return result;

@@ -77,6 +77,11 @@ if(XPP_BUILD_BENCHMARKS OR X_BUILD_BENCHMARKS)
   add_subdirectory(bench)
 endif()
 
+option(XPP_BUILD_GRPC_INTEROP "Build generated gRPC interoperability and benchmark programs" OFF)
+if(XPP_BUILD_GRPC_INTEROP)
+  add_subdirectory(bench/grpc)
+endif()
+
 # ── Aggregated target ───────────────────────────────────────────────
 #xpp is defined in xpp / CMakeLists.txt as an INTERFACE library.
 #No separate aggregated target needed — just include the subdirectory.

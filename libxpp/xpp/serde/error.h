@@ -47,6 +47,7 @@ enum class ErrorKind {
   MissingField, ///< Required struct field absent on deserialize.
   UnknownField, ///< Input contains a field not declared on the type.
   Custom,       ///< Backend- or user-defined error via `Error::custom`.
+  ResourceExhausted, ///< A configured size limit or an allocation prevented the operation.
 };
 
 /**

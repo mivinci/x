@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+# Copyright 2026 The libx++ Authors. All rights reserved.
+# Use of this source code is governed by a MIT license that can be
+# found in the LICENSE file.
+
+"""Generate header-only XPP bindings from a protoc CodeGeneratorRequest."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+from google.protobuf.compiler import plugin_pb2
+
+import messages
+import services
+
+
+def generate(request):
+    response = plugin_pb2.CodeGeneratorResponse()
+    response.supported_features = response.FEATURE_PROTO3_OPTIONAL
+    files = {}
+    symbols = {}
+    try:
+        # Validate the whole import graph. Visit importers first so a custom
+        # option is diagnosed at its declaration before descriptor.proto.
+        for file in reversed(request.proto_file):
+            name = file.name
+            files[name] = file, messages.declarations(file, symbols)
+        for name in request.file_to_generate:
+            file, schema = files[name]
+            content = messages.generate(file, schema)
+            response.file.add(name=messages.header_name(name), content=content)
+            if file.service:
+                header, content = services.generate(file)
+                response.file.add(name=header, content=content)
+    except ValueError as error:
+        response.ClearField("file")
+        response.error = f"{name}: {error}"
+    return response
+
+
+if __name__ == "__main__":
+    request = plugin_pb2.CodeGeneratorRequest.FromString(sys.stdin.buffer.read())
+    sys.stdout.buffer.write(generate(request).SerializeToString())

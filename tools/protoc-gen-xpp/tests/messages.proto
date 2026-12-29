@@ -1,0 +1,44 @@
+// Copyright 2026 The libx++ Authors. All rights reserved.
+// Use of this source code is governed by a MIT license that can be
+// found in the LICENSE file.
+
+syntax = "proto3";
+
+package example.v1;
+
+import "types.proto";
+
+message Record {
+  optional bool ready = 1;
+  example.types.Scalars item = 2;
+  repeated example.types.Scalars history = 3;
+  repeated sint32 changes = 4;
+  repeated fixed64 sizes = 5 [packed = false];
+  repeated example.types.State states = 6;
+  repeated string labels = 7;
+  repeated bytes blobs = 8;
+  optional string title = 9;
+  optional bytes content = 10;
+  optional example.types.State state = 11;
+  repeated double samples = 12;
+  repeated bool flags = 13;
+  Metadata meta = 14;
+  optional int64 class = 15;
+  Empty empty = 16;
+  uint32 high = 536870911;
+
+  message Metadata {
+    enum Source {
+      UNSPECIFIED = 0;
+      REMOTE = 1;
+    }
+    Source source = 1;
+    string name = 2;
+  }
+}
+
+message Empty {}
+
+service Store {
+  rpc Get(Empty) returns (Record);
+}

@@ -49,6 +49,7 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/router.h>
+#include <xpp/http/trailers.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/accept_queue.h>
 #include <xpp/net/addr.h>
@@ -57,6 +58,7 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/promise/adapter/timer.h>
 #include <xpp/promise/context.h>
 #include <xpp/promise/error.h>
 #include <xpp/result.h>
@@ -116,7 +118,9 @@ struct ServerLifetime {
   Option<PromiseResolver<Result<void>>> stop_resolver;
 
   void stop() {
-    if (stop_resolver) stop_resolver.take().unwrap().resolve(Result<void>(xpp::ok));
+    XPP_IF_SOME(resolver, stop_resolver.take()) {
+      resolver->resolve(Result<void>(xpp::ok));
+    }
   }
 
   void finish_session() {
@@ -126,7 +130,9 @@ struct ServerLifetime {
 
   void notify() {
     if (!drained || sessions) return;
-    if (waiter) waiter.take().unwrap().wake();
+    XPP_IF_SOME(ready, waiter.take()) {
+      ready->wake();
+    }
     stop();
   }
 };
@@ -210,23 +216,53 @@ public:
 
 /* ── Response writing (handler completed) ──────────────────────────── */
 
+inline bool write_fields(xHttpCtx *ctx, const HeaderMap &fields,
+                         xErrno (*append)(xHttpCtx *, const char *, const char *)) {
+  HeaderBuffer text;
+  for (auto kv : fields) {
+    if (has_nul(kv.first) || has_nul(kv.second)) return false;
+    char *name                            = text.space(kv.first.len() + kv.second.len() + 2);
+    char *value                           = HeaderBuffer::copy(name, kv.first);
+    *value++                              = '\0';
+    *HeaderBuffer::copy(value, kv.second) = '\0';
+    if (append(ctx, name, value) != xErrno_Ok) return false;
+  }
+  return true;
+}
+
+inline bool write_headers(xHttpCtx *ctx, const Response &resp) {
+  xHttpCtxSetStatus(ctx, resp.status_code());
+  return write_fields(ctx, resp.headers(), xHttpCtxSetHeader);
+}
+
+inline bool write_trailers(xHttpCtx *ctx, const HeaderMap &fields) {
+  return fields.empty() || write_fields(ctx, fields, xHttpCtxSetTrailer);
+}
+
 // Borrow directly from the current chunk. TryWrite copies synchronously
 // on success and takes no bytes on backpressure. Bound each submission
 // so a multi-megabyte producer chunk cannot bypass the write watermark.
 struct StreamResponse final : xpp::_::PromiseNode<void> {
-  StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Body body, bool end_on_shutdown)
-      : ctx(ctx), conn(std::move(conn)), source(std::move(body)) {
-    if (end_on_shutdown) shutdown = xpp::_::_extract_node(this->conn->server->shutdown.cancelled());
+  StreamResponse(xHttpCtx *ctx, Arc<ReqState> conn, Response response)
+      : ctx(ctx), conn(std::move(conn)), source(response.into_body()),
+        trailers(std::move(response.m_trailers)) {
+    if (response.ends_on_shutdown())
+      shutdown = xpp::_::_extract_node(this->conn->server->shutdown.cancelled());
   }
 
   // The C request owns ReqState through on_close, even if the task ends
   // before a queued write can resume.
   static void writable(xHttpCtx *, void *arg) {
     auto &request = *static_cast<ReqState *>(arg);
-    if (request.waiter) request.waiter.unwrap().wake();
+    XPP_IF_SOME(waiter, request.waiter) {
+      waiter->wake();
+    }
   }
 
   void finish(bool failed) {
+    XPP_IF_SOME(fields, trailers) {
+      if (!failed) failed = !write_trailers(ctx, fields->get());
+    }
     if (!started) {
       if (failed) xHttpCtxSetStatus(ctx, 500);
       xHttpCtxSend(ctx, nullptr, 0);
@@ -237,8 +273,24 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
     }
   }
 
+  // While the transport owns the next wake, the producer cannot poll
+  // its own deadline. Only a stalled, timed stream needs this alarm.
+  bool write_expired(const PromiseContext &cx) {
+    if (!write_alarm) {
+      const auto *stream = source.body.stream_source();
+      if (!stream || stream->write_deadline_ns == UINT64_MAX) return false;
+      write_alarm = xpp::_::_extract_node(xpp::_::adapt_on_loop<void, TimerAdapter>(
+        xpp::_::TimerDeadline{stream->write_deadline_ns}));
+    }
+    return write_alarm->poll(cx).is_some();
+  }
+
   Option<Void> poll(const PromiseContext &cx) override {
     conn->waiter = none;
+    if (!conn->closed && write_alarm && write_expired(cx)) {
+      xHttpCtxAbortStream(ctx);
+      return Void{};
+    }
     while (!conn->closed) {
       if (shutdown && shutdown->poll(cx)) {
         if (!chunk.empty())
@@ -267,12 +319,17 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
           conn->waiter = cx.waker();
           return none;
         }
-        auto &item = next.unwrap();
-        if (!item || !item.unwrap()) {
-          finish(item.is_some());
+        XPP_IF_SOME(item, next.unwrap()) {
+          if (item->is_err()) {
+            finish(true);
+            break;
+          }
+          chunk = std::move(**item);
+        }
+        else {
+          finish(false);
           break;
         }
-        chunk = std::move(item).unwrap().unwrap();
       } else if (!cx.consume_budget()) {
         return none;
       }
@@ -284,10 +341,15 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
       if (rc == xErrno_Again || rc == xErrno_Busy) {
         // An unrelated wake can repoll this task while the same callback
         // is armed. Retain these bytes until the writer accepts them.
+        if (!write_alarm && write_expired(cx)) {
+          xHttpCtxAbortStream(ctx);
+          break;
+        }
         conn->waiter = cx.waker();
         return none;
       }
       if (rc != xErrno_Ok) break;
+      write_alarm.reset();
       offset += count;
       if (offset == chunk.size()) {
         chunk  = Bytes();
@@ -300,12 +362,14 @@ struct StreamResponse final : xpp::_::PromiseNode<void> {
 
   xHttpCtx        *ctx;
   Arc<ReqState>    conn;
-  Body::ChunkSource            source;
+  BodyChunks                   source;
+  Option<Trailers>             trailers;
   xpp::_::StreamBudget         budget;
   Bytes                        chunk;
   size_t                       offset  = 0;
   bool             started = false;
   xpp::_::OwnPromiseNode<void> shutdown;
+  xpp::_::OwnPromiseNode<void> write_alarm;
 };
 
 inline void fail_request(ReqState &request) {
@@ -316,18 +380,6 @@ inline void fail_request(ReqState &request) {
   if (rc == xErrno_Ok || request.closed) return;
   xHttpCtxSetStatus(request.ctx, 500);
   xHttpCtxSend(request.ctx, "Internal Server Error", 21);
-}
-
-inline void write_headers(xHttpCtx *ctx, const Response &resp) {
-  xHttpCtxSetStatus(ctx, resp.status_code());
-  HeaderBuffer text;
-  for (auto kv : resp.headers()) {
-    char *name                            = text.space(kv.first.len() + kv.second.len() + 2);
-    char *value                           = HeaderBuffer::copy(name, kv.first);
-    *value++                              = '\0';
-    *HeaderBuffer::copy(value, kv.second) = '\0';
-    xHttpCtxSetHeader(ctx, name, value);
-  }
 }
 
 // A channel must be consumed while its producers can still run. A regular
@@ -358,20 +410,23 @@ struct ServerHandler final : xpp::_::PromiseNode<void> {
     }
     if (!result) return none;
     if (conn->closed) return Void{};
-    if (!result.unwrap()) {
+    auto &reply = result.unwrap();
+    if (!reply) {
       xHttpCtxSetStatus(conn->ctx, 500);
       xHttpCtxSend(conn->ctx, "Internal Server Error", 21);
       return Void{};
     }
-    auto response = std::move(result).unwrap().unwrap();
+    auto &response = *reply;
     if (!response.body().is_channel()) {
       conn->reply = std::move(response);
       return Void{};
     }
-    write_headers(conn->ctx, response);
-    bool end = response.ends_on_shutdown();
-    stream   = xpp::_::_extract_node(io::_::operation<void, StreamResponse>(
-      conn->ctx, conn, std::move(response).into_body(), end));
+    if (!write_headers(conn->ctx, response)) {
+      fail_request(*conn);
+      return Void{};
+    }
+    stream = xpp::_::_extract_node(
+      io::_::operation<void, StreamResponse>(conn->ctx, conn, std::move(response)));
     return stream->poll(cx);
   }
 
@@ -441,14 +496,17 @@ struct RequestOutput {
       XPP_TRY {
         if (conn->failed) {
           fail_request(*conn);
-        } else if (conn->reply) {
-          auto response = conn->reply.take().unwrap();
-          if (auto upgrade = Upgrade::take(response)) {
-            start(conn, io::_::operation<void, UpgradeSession>(conn, std::move(upgrade)));
-          } else {
-            write_headers(conn->ctx, response);
-            Bytes bytes = std::move(response).into_body().into_once_bytes();
-            xHttpCtxSend(conn->ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        } else {
+          XPP_IF_SOME(response, conn->reply.take()) {
+            if (auto upgrade = Upgrade::take(*response)) {
+              start(conn, io::_::operation<void, UpgradeSession>(conn, std::move(upgrade)));
+            } else if (write_headers(conn->ctx, *response) &&
+                       write_trailers(conn->ctx, response->trailers())) {
+              Bytes bytes = response->into_body().into_once_bytes();
+              xHttpCtxSend(conn->ctx, reinterpret_cast<const char *>(bytes.data()), bytes.size());
+            } else {
+              fail_request(*conn);
+            }
           }
         }
       }
@@ -464,15 +522,19 @@ struct RequestOutput {
 
 inline Result<Request> make_request(xHttpCtx *ctx) {
   auto builder = Request::builder();
-  auto method  = Method::from_string(ctx->method);
-  if (!method)
+  XPP_IF_SOME(method, Method::from_string(ctx->method)) {
+    builder.method(*method);
+  }
+  else {
     return err(Error(Error::Kind::Protocol, String::from_utf8("invalid request method").unwrap()));
-  builder.method(method.unwrap());
+  }
   builder.url(ctx->url ? ctx->url : "/");
   if (!parse_header_lines(builder, ctx->headers, ctx->headers_len))
     return err(Error(Error::Kind::Protocol, String::from_utf8("invalid request header").unwrap()));
   auto request = builder.body();
-  if (request) request.unwrap().m_version = negotiated_version(ctx->http_version);
+  XPP_IF_OK(parsed, request) {
+    parsed->m_version = negotiated_version(ctx->http_version);
+  }
   return request;
 }
 
@@ -487,11 +549,11 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
       xHttpCtxSend(ctx, nullptr, 0);
       return 1;
     }
-    auto req      = std::move(parsed).unwrap();
     auto conn     = Arc<ReqState>::make(ctx, impl->lifetime);
-    auto endpoint = impl->m_router.compose(req);
+    auto endpoint = impl->m_router.compose(*parsed);
     if (conn->server->destroyed) return 1;
-    auto handler = io::_::operation<void, ServerHandler>(std::move(endpoint), std::move(req), conn);
+    auto handler =
+      io::_::operation<void, ServerHandler>(std::move(endpoint), std::move(*parsed), conn);
     RequestOutput::start(conn, std::move(handler));
     // The first poll and final delivery are queued, even on this loop.
     conn->upload = conn;
@@ -551,11 +613,15 @@ inline void srv_on_close_cb(xHttpCtx *ctx, void *) {
       xpp::some(Error(Error::Kind::Body, String::from_utf8("request body interrupted").unwrap()));
     state.input.finish();
   }
-  if (state.server->cancel_handlers && state.group &&
+  if (state.server->cancel_handlers &&
       (state.server->destroyed || !state.waiter || !*state.input.error)) {
-    xpp::_::TaskState::request_local(state.group.unwrap(), true);
-  } else if (state.waiter) {
-    state.waiter.unwrap().wake();
+    XPP_IF_SOME(group, state.group) {
+      xpp::_::TaskState::request_local(*group, true);
+      return;
+    }
+  }
+  XPP_IF_SOME(waiter, state.waiter) {
+    waiter->wake();
   }
 }
 

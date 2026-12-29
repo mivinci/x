@@ -10,6 +10,7 @@
 #define XPP_HTTP_REQUEST_H
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
@@ -37,6 +38,7 @@ class RequestBuilder;
 namespace _ {
 
 struct ServerHandler;
+struct Submission;
 template <class Handler> struct DispatchHandler;
 Result<Request> make_request(xHttpCtx *ctx);
 
@@ -53,8 +55,8 @@ inline bool insert_text_header(HeaderMap &headers, const char *key, const char *
   if (!key || !value) return false;
   auto name  = String::from_utf8(key);
   auto field = String::from_utf8(value);
-  if (name.is_err() || field.is_err() || !valid_header(name.unwrap(), field.unwrap())) return false;
-  headers.insert(std::move(name).unwrap(), std::move(field).unwrap());
+  if (!name || !field || !valid_header(*name, *field)) return false;
+  headers.insert(std::move(*name), std::move(*field));
   return true;
 }
 
@@ -77,7 +79,7 @@ template <class Builder> bool parse_header_lines(Builder &builder, const char *p
       auto key   = String::from_utf8(p, static_cast<size_t>(colon - p));
       auto value = String::from_utf8(start, static_cast<size_t>(line_end - start));
       if (key.is_err() || value.is_err()) return false;
-      builder.header(std::move(key).unwrap(), std::move(value).unwrap());
+      builder.header(std::move(*key), std::move(*value));
     }
     p = line_end;
     if (p < end && *p == '\r') ++p;
@@ -146,8 +148,10 @@ public:
   /// Join work to this server request, including a producer that must run
   /// while its response body is being sent. Call from the request handler.
   task::Scope scope() const {
-    if (!m_owner) XPP_THROW_AS(std::logic_error, "request has no server task");
-    return xpp::_::root_scope(m_owner.unwrap());
+    XPP_IF_SOME(owner, m_owner) {
+      return xpp::_::root_scope(*owner);
+    }
+    XPP_THROW_AS(std::logic_error, "request has no server task");
   }
 
   /* ── Path parameters (populated by the server's Router) ────────── */
@@ -175,6 +179,7 @@ private:
   template <class Handler> friend struct _::DispatchHandler;
   friend class Router;
   friend struct _::ServerHandler;
+  friend struct _::Submission;
   friend Result<Request> _::make_request(xHttpCtx *ctx);
 
   void add_path_param(String name, String value) {
@@ -188,6 +193,8 @@ private:
   Version::Value                 m_version    = Version::Unknown;
   xHttpVersion                   m_preference = xHttpVersion_Default;
   bool                           m_contended  = false;
+  bool                           m_preserve_empty = false;
+  uint64_t                       m_timeout_ms     = 0;
   Vec<Pair<String, String>>      m_path_params;
   Option<PromiseWaker>           m_owner;
 };
@@ -229,8 +236,10 @@ public:
 
   RequestBuilder &url(const char *u) {
     if (u) {
-      auto text = String::from_utf8(u);
-      if (text.is_ok()) return url(std::move(text).unwrap());
+      auto parsed = String::from_utf8(u);
+      XPP_IF_OK(text, parsed) {
+        return url(std::move(*text));
+      }
     }
     m_invalid_url = true;
     return *this;
@@ -244,6 +253,13 @@ public:
 
   RequestBuilder &header(const char *key, const char *value) {
     if (!_::insert_text_header(m_headers, key, value)) m_invalid_header = true;
+    return *this;
+  }
+
+  /// Transmit zero-length request values, including binary RPC metadata.
+  /// By default an empty value just suppresses a client-wide default.
+  RequestBuilder &preserve_empty_headers() noexcept {
+    m_preserve_empty = true;
     return *this;
   }
 
@@ -283,6 +299,13 @@ public:
     return *this;
   }
 
+  /// Limit the entire transfer, including queuing, even while the body
+  /// reader is idle. Zero inherits the client setting.
+  RequestBuilder &timeout(uint64_t ms) noexcept {
+    m_timeout_ms = ms;
+    return *this;
+  }
+
   /// Prefer HTTP/3 for HTTPS, allowing fallback to HTTP/2 or HTTP/1.1.
   RequestBuilder &http3() noexcept {
     m_preference = xHttpVersion_H3;
@@ -309,6 +332,8 @@ public:
     r.m_headers = std::move(m_headers);
     r.m_body    = std::move(b);
     r.m_preference = m_preference;
+    r.m_timeout_ms     = m_timeout_ms;
+    r.m_preserve_empty = m_preserve_empty;
     return Result<Request>(xpp::ok, std::move(r));
   }
 
@@ -335,9 +360,11 @@ private:
   Method::Value m_method = Method::Get;
   bool          m_invalid_url    = false;
   bool          m_invalid_header = false;
+  bool          m_preserve_empty = false;
   String        m_url;
   HeaderMap     m_headers;
   xHttpVersion  m_preference = xHttpVersion_Default;
+  uint64_t      m_timeout_ms = 0;
 };
 
 inline RequestBuilder Request::builder() {

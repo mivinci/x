@@ -15,6 +15,7 @@
 #ifndef XPP_HTTP_ERROR_H
 #define XPP_HTTP_ERROR_H
 
+#include <cstdint>
 #include <cstdio>
 
 #include <xpp/http/status.h>
@@ -54,6 +55,17 @@ public:
 
   /** @brief Construct an error with @p kind and a human-readable @p message. */
   Error(Kind kind, String message) : m_kind(kind), m_message(std::move(message)) {}
+
+  /// Preserve the peer's numeric HTTP/2 stream error, including NO_ERROR.
+  static Error h2_reset(uint32_t code, String message) {
+    Error error(Kind::Protocol, std::move(message));
+    error.m_h2_reset = code;
+    return error;
+  }
+
+  Option<uint32_t> h2_reset_code() const noexcept {
+    return m_h2_reset;
+  }
 
   /**
    * @brief Construct a status error.
@@ -168,6 +180,7 @@ private:
   Kind                      m_kind = Kind::Io;
   String                    m_message;
   Option<StatusCode::Value> m_status;
+  Option<uint32_t>          m_h2_reset;
 };
 
 /**

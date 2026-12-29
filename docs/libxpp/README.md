@@ -179,6 +179,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Custom Adapters](promise/adapter.md) — `adapt()`, `work()`, Adapter contract
   - [Internals](promise/internals.md) — PromiseNode hierarchy, poll-based model
 - [Stream](stream.md) — Pull messages, connections, frames and body chunks, combine streams and bound concurrent processing
+- [gRPC and Protobuf](grpc.md) — Generate typed clients and handlers for unary, server-streaming, client-streaming and bidirectional calls over HTTP/2
 - [Synchronization](channels/) — [asynchronous mutexes and read/write locks](channels/locks.md), [cancellation](channels/cancellation_token.md) and [bounded channel reservations](channels/mpsc.md#reserve-capacity-before-building-a-message)
 - [Allocator](allocator.md) — Allocator protocol, GlobalAllocator, custom allocators
 - [Arena](arena.md) — Bump allocator for short-lived objects (`Arena<N>`)

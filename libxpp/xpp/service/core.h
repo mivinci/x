@@ -285,12 +285,17 @@ private:
 
 /// Share a policy across distinct handlers, routes or service copies.
 class ServicePolicy : public _::ServiceBuilder<ServicePolicy> {
+  friend class _::ServiceCall;
+
 public:
   template <class Handler> Service<typename std::decay<Handler>::type> wrap(Handler &&fn) const {
     using F = typename std::decay<Handler>::type;
     return Service<F>(Arc<F>::make(std::forward<Handler>(fn)), m_config, _::NoRetry{});
   }
 };
+
+// A streaming adapter can keep admission and deadlines active until its final item.
+inline _::ServiceCall::ServiceCall(const ServicePolicy &policy) : m_config(policy.m_config) {}
 
 /// Wrap a synchronous or asynchronous handler, optionally returning Result.
 template <class Handler> Service<typename std::decay<Handler>::type> service(Handler &&fn) {

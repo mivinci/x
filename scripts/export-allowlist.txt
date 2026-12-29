@@ -224,6 +224,7 @@ xHttpCtxParam
 xHttpCtxSend
 xHttpCtxSetHeader
 xHttpCtxSetStatus
+xHttpCtxSetTrailer
 xHttpCtxTryWrite
 xHttpCtxWrite
 xHttpMuxCreate

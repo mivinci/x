@@ -11,7 +11,11 @@
 #include <fcntl.h>
 #include <poll.h>
 
+#include <atomic>
+#include <cstring>
 #include <map>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <nghttp2/nghttp2.h>
@@ -26,6 +30,8 @@
  */
 class H2Client {
 public:
+  using Fields = std::vector<std::pair<std::string, std::string>>;
+
   H2Client() : session_(nullptr), fd_(-1) {}
 
   ~H2Client() {
@@ -140,6 +146,13 @@ public:
     }
   }
 
+  void receive(xEventLoop loop, int32_t id) {
+    for (int i = 0; i < 50 && !stream_closed(id); ++i) {
+      run_for(loop, 5);
+      perform_io();
+    }
+  }
+
   /* Response data accessors */
   int response_status(int32_t stream_id) const {
     auto it = responses_.find(stream_id);
@@ -189,11 +202,23 @@ public:
     return "";
   }
 
+  std::string frames(int32_t stream_id) const {
+    auto it = responses_.find(stream_id);
+    return it != responses_.end() ? it->second.frames : "";
+  }
+
+  Fields trailers(int32_t stream_id) const {
+    auto it = responses_.find(stream_id);
+    return it != responses_.end() ? it->second.trailers : Fields{};
+  }
+
 private:
   struct Response {
     int                                status = 0;
     std::string                        body;
     std::map<std::string, std::string> headers;
+    Fields                             trailers;
+    std::string                        frames;
   };
 
   nghttp2_session            *session_;
@@ -245,8 +270,17 @@ private:
   static int on_frame_recv_cb(nghttp2_session *session, const nghttp2_frame *frame,
                               void *user_data) {
     (void)session;
-    if (frame->hd.type == NGHTTP2_GOAWAY)
-      static_cast<H2Client *>(user_data)->goaway_last_stream_ = frame->goaway.last_stream_id;
+    auto *self = static_cast<H2Client *>(user_data);
+    if (frame->hd.type == NGHTTP2_GOAWAY) self->goaway_last_stream_ = frame->goaway.last_stream_id;
+    if (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) {
+      auto &frames = self->responses_[frame->hd.stream_id].frames;
+      if (!frames.empty()) frames += " ";
+      if (frame->hd.type == NGHTTP2_DATA)
+        frames += "DATA";
+      else
+        frames += frame->headers.cat == NGHTTP2_HCAT_HEADERS ? "TRAILERS" : "HEADERS";
+      if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) frames += " END_STREAM";
+    }
     return 0;
   }
 
@@ -273,10 +307,13 @@ private:
     std::string n(reinterpret_cast<const char *>(name), namelen);
     std::string v(reinterpret_cast<const char *>(value), valuelen);
 
-    if (n == ":status") {
-      self->responses_[frame->hd.stream_id].status = std::stoi(v);
+    auto &response = self->responses_[frame->hd.stream_id];
+    if (frame->headers.cat == NGHTTP2_HCAT_HEADERS) {
+      response.trailers.emplace_back(n, v);
+    } else if (n == ":status") {
+      response.status = std::stoi(v);
     } else {
-      self->responses_[frame->hd.stream_id].headers[n] = v;
+      response.headers[n] = v;
     }
     return 0;
   }
@@ -402,6 +439,176 @@ TEST_F(HttpServerH2Test, PriorKnowledgeGetRequest) {
   EXPECT_EQ(client.response_header(stream_id, "content-type"), "text/plain");
 }
 
+TEST_F(HttpServerH2Test, FixedResponseTrailersAreCopiedAndPreserveDuplicates) {
+  route("GET /fixed", [](xHttpCtx *ctx, void *) {
+    char name[]  = "X-Result";
+    char value[] = "first";
+    EXPECT_EQ(xHttpCtxSetHeader(ctx, name, "initial"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, name, value), xErrno_Ok);
+    name[0]  = 'y';
+    value[0] = 'z';
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-empty", ""), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-result", "second"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-info", "a\tb c"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "grpc-status", "0"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSend(ctx, "hello", 5), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-late", "bad"), xErrno_InvalidState);
+  });
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_get("/fixed");
+  client.receive(loop, id);
+  ASSERT_TRUE(client.stream_closed(id));
+  EXPECT_EQ(client.stream_error(id), NGHTTP2_NO_ERROR);
+  EXPECT_EQ(client.frames(id), "HEADERS DATA TRAILERS END_STREAM");
+  EXPECT_EQ(client.response_status(id), 200);
+  EXPECT_EQ(client.response_header(id, "x-result"), "initial");
+  EXPECT_EQ(client.response_header(id, "content-length"), "5");
+  EXPECT_EQ(client.response_body(id), "hello");
+  H2Client::Fields expected = {{"x-result", "first"},
+                               {"x-empty", ""},
+                               {"x-result", "second"},
+                               {"x-info", "a\tb c"},
+                               {"grpc-status", "0"}};
+  EXPECT_EQ(client.trailers(id), expected);
+}
+
+TEST_F(HttpServerH2Test, EmptyResponsesFinishWithoutDataCredit) {
+  route("GET /headers", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxSetHeader(ctx, "grpc-status", "7"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSend(ctx, nullptr, 0), xErrno_Ok);
+  });
+  route("GET /empty", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "grpc-status", "0"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSend(ctx, nullptr, 0), xErrno_Ok);
+  });
+  route("GET /stream", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxWrite(ctx, nullptr, 0), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "grpc-status", "0"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-late", "bad"), xErrno_InvalidState);
+  });
+  route("GET /end", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "grpc-status", "0"), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
+  });
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port, 0));
+  auto headers = client.submit_get("/headers");
+  auto empty   = client.submit_get("/empty");
+  auto stream  = client.submit_get("/stream");
+  auto end     = client.submit_get("/end");
+  client.receive(loop, headers);
+  EXPECT_EQ(client.frames(headers), "HEADERS END_STREAM");
+  EXPECT_EQ(client.response_header(headers, "grpc-status"), "7");
+  EXPECT_TRUE(client.trailers(headers).empty());
+  for (auto id : {empty, stream, end}) {
+    client.receive(loop, id);
+    ASSERT_TRUE(client.stream_closed(id));
+    EXPECT_EQ(client.stream_error(id), NGHTTP2_NO_ERROR);
+    EXPECT_EQ(client.frames(id), "HEADERS TRAILERS END_STREAM");
+    EXPECT_TRUE(client.response_header(id, "grpc-status").empty());
+    EXPECT_EQ(client.trailers(id), (H2Client::Fields{{"grpc-status", "0"}}));
+  }
+}
+
+TEST_F(HttpServerH2Test, InvalidTrailersLeaveTheResponseUsable) {
+  xHttpCtx unused = {};
+  EXPECT_EQ(xHttpCtxSetTrailer(nullptr, "x", "y"), xErrno_InvalidArg);
+  EXPECT_EQ(xHttpCtxSetTrailer(&unused, "x", "y"), xErrno_InvalidArg);
+  route("GET /validate", [](xHttpCtx *ctx, void *) {
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, nullptr, "v"), xErrno_InvalidArg);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "key", nullptr), xErrno_InvalidArg);
+    for (const char *name :
+         {"", ":status", "bad:name", "a b", "a\n", "\xff", "Content-Length", "Transfer-Encoding",
+          "TE", "tRaiLer", "Host", "Connection", "Keep-Alive", "Upgrade", "proxy-connection",
+          "HTTP2-Settings", "Proxy-Authenticate", "Proxy-Authorization", "Alt-Svc"})
+      EXPECT_EQ(xHttpCtxSetTrailer(ctx, name, "0"), xErrno_InvalidArg) << name;
+    for (const char *value : {"a\rb", "a\nb", "\x01", "\x7f", " a", "\ta", "a ", "a\t"})
+      EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x", value), xErrno_InvalidArg);
+    EXPECT_EQ(xHttpCtxSend(ctx, "ok", 2), xErrno_Ok);
+  });
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_get("/validate");
+  client.receive(loop, id);
+  EXPECT_EQ(client.frames(id), "HEADERS DATA END_STREAM");
+  EXPECT_EQ(client.response_body(id), "ok");
+  EXPECT_TRUE(client.trailers(id).empty());
+}
+
+TEST_F(HttpServerH2Test, DeferredTrailersAfterDrainingDataCanCloseTheServer) {
+  struct Pending {
+    xHttpCtx        *ctx = nullptr;
+    xHttpServer     *server;
+    std::atomic<int> started{0};
+  } pending;
+  pending.server      = &server;
+  xHttpRouteConf conf = {};
+  conf.pattern        = "GET /later";
+  conf.arg            = &pending;
+  conf.on_done        = [](xHttpCtx *ctx, void *arg) {
+    auto &state = *static_cast<Pending *>(arg);
+    state.ctx   = ctx;
+    EXPECT_EQ(xHttpCtxWrite(ctx, "data", 4), xErrno_Ok);
+    ++state.started;
+  };
+  conf.on_close = [](xHttpCtx *ctx, void *arg) {
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-late", "bad"), xErrno_InvalidState);
+    auto &state = *static_cast<Pending *>(arg);
+    state.ctx   = nullptr;
+    xHttpServerDestroy(*state.server);
+    *state.server = nullptr;
+  };
+  ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port, 4));
+  auto id = client.submit_get("/later");
+  run_until_count(loop, pending.started, 1, 1000);
+  client.perform_io();
+  EXPECT_EQ(client.frames(id), "HEADERS DATA");
+  EXPECT_EQ(client.response_body(id), "data");
+  // No server reads between using the entire window and finishing the stream.
+  EXPECT_EQ(xHttpCtxSetTrailer(pending.ctx, "grpc-status", "0"), xErrno_Ok);
+  EXPECT_EQ(xHttpCtxEndStream(pending.ctx), xErrno_Ok);
+  EXPECT_EQ(pending.ctx, nullptr);
+  EXPECT_EQ(server, nullptr);
+  // Also release the route while its argument is alive if finalization failed.
+  if (server) {
+    auto old = server;
+    server   = nullptr;
+    xHttpServerDestroy(old);
+  }
+  client.perform_io();
+  EXPECT_EQ(client.frames(id), "HEADERS DATA TRAILERS END_STREAM");
+  EXPECT_EQ(client.trailers(id), (H2Client::Fields{{"grpc-status", "0"}}));
+}
+
+TEST_F(HttpServerH2Test, OversizedTrailersResetOnlyTheirStream) {
+  route("GET /large", [](xHttpCtx *ctx, void *) {
+    std::string value(32 * 1024, 'x');
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-large", value.c_str()), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-large", value.c_str()), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSend(ctx, "data", 4), xErrno_Ok);
+  });
+  route("GET /ok", h2_hello_handler);
+  listen_and_pump();
+  H2Client client;
+  ASSERT_TRUE(client.connect(port));
+  auto id = client.submit_get("/large");
+  client.receive(loop, id);
+  ASSERT_TRUE(client.stream_closed(id));
+  EXPECT_EQ(client.stream_error(id), NGHTTP2_INTERNAL_ERROR);
+  EXPECT_EQ(client.frames(id), "HEADERS DATA");
+  auto next = client.submit_get("/ok");
+  client.receive(loop, next);
+  EXPECT_EQ(client.response_body(next), "hello h2");
+}
+
 TEST_F(HttpServerH2Test, DeferredResponsesCompleteWithoutAnotherRead) {
   struct Requests {
     xHttpCtx        *first  = nullptr;
@@ -451,6 +658,7 @@ TEST_F(HttpServerH2Test, WriteWaitsForStreamCreditAndRetriesOnlyTheUnacceptedChu
     static void resume(xHttpCtx *ctx, void *arg) {
       ++static_cast<Writer *>(arg)->ready;
       EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, resume, arg), xErrno_Ok);
+      EXPECT_EQ(xHttpCtxSetTrailer(ctx, "grpc-status", "0"), xErrno_Ok);
       EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
     }
   } writer;
@@ -463,6 +671,7 @@ TEST_F(HttpServerH2Test, WriteWaitsForStreamCreditAndRetriesOnlyTheUnacceptedChu
         xHttpCtxTryWrite(ctx, state.payload.data(), state.payload.size(), Writer::resume, arg),
         xErrno_Ok);
       EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, Writer::resume, arg), xErrno_Again);
+      EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-meta", "waiting"), xErrno_Ok);
       EXPECT_EQ(xHttpCtxTryWrite(ctx, "end", 3, Writer::resume, arg), xErrno_Busy);
       EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Busy);
     },
@@ -482,6 +691,8 @@ TEST_F(HttpServerH2Test, WriteWaitsForStreamCreditAndRetriesOnlyTheUnacceptedChu
   EXPECT_EQ(client.stream_error(id), NGHTTP2_NO_ERROR);
   EXPECT_EQ(writer.ready, 1);
   EXPECT_EQ(client.response_body(id), writer.payload + "end");
+  EXPECT_EQ(client.trailers(id), (H2Client::Fields{{"x-meta", "waiting"}, {"grpc-status", "0"}}));
+  EXPECT_NE(client.frames(id).find("DATA TRAILERS END_STREAM"), std::string::npos);
 }
 
 TEST_F(HttpServerH2Test, ResetReleasesSharedDataBudgetAndDisarmsOnlyItsOwnWait) {
@@ -523,12 +734,14 @@ TEST_F(HttpServerH2Test, ResetReleasesSharedDataBudgetAndDisarmsOnlyItsOwnWait) 
   auto *first = writers.requests.front();
   auto *last  = writers.requests.back();
   EXPECT_EQ(xHttpCtxTryWrite(first, "x", 1, Writers::resume, &writers), xErrno_Again);
+  EXPECT_EQ(xHttpCtxSetTrailer(first, "x-cancelled", "discard"), xErrno_Ok);
   ASSERT_EQ(xHttpCtxTryWrite(last, "last", 4, Writers::resume, &writers), xErrno_Again);
   EXPECT_EQ(xHttpCtxTryWrite(last, "last", 4, Writers::resume, &writers), xErrno_Busy);
   client.cancel(ids.front());
   run_until_count(loop, writers.ready, 1, 2000);
   ASSERT_EQ(writers.ready, 1);
   client.perform_io(); // Process the SETTINGS acknowledgment before enlarging the zero window.
+  EXPECT_TRUE(client.trailers(ids.front()).empty());
   ASSERT_EQ(client.response_status(ids.back()), 200);
   client.grant(ids.back(), 16);
   for (int i = 0; i < 50 && !client.stream_closed(ids.back()); ++i) {
@@ -566,6 +779,7 @@ TEST_F(HttpServerH2Test, SocketBackpressureBoundsFramesAndResumesWithoutAnApplic
     return -1;
   };
   std::string body(160 * 1024, 'b');
+  ASSERT_EQ(xHttpCtxSetTrailer(state.ctx, "x-final", "done"), xErrno_Ok);
   ASSERT_EQ(xHttpCtxSend(state.ctx, body.data(), body.size()), xErrno_Ok);
   EXPECT_EQ(xIOBufferLen(&conn->write_buf), 64u * 1024);
   conn->transport.writev = write;
@@ -577,6 +791,7 @@ TEST_F(HttpServerH2Test, SocketBackpressureBoundsFramesAndResumesWithoutAnApplic
   }
   ASSERT_TRUE(client.stream_closed(id));
   EXPECT_EQ(client.response_body(id), body);
+  EXPECT_EQ(client.trailers(id), (H2Client::Fields{{"x-final", "done"}}));
 }
 
 TEST_F(HttpServerH2Test, AbortingAWaitingWriterDisarmsItAndPreservesTheConnection) {
@@ -986,8 +1201,12 @@ TEST_F(HttpServerH2Test, CancellationClosesOnlyTheResetStream) {
     auto &pending = *static_cast<Requests *>(arg);
     if (++pending.started == 2) pending.second = ctx;
     EXPECT_EQ(xHttpCtxWrite(ctx, "part", 4), xErrno_Ok);
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-final", "done"), xErrno_Ok);
   };
-  conf.on_close = [](xHttpCtx *, void *arg) { ++static_cast<Requests *>(arg)->closed; };
+  conf.on_close = [](xHttpCtx *ctx, void *arg) {
+    EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-invalid", "late"), xErrno_InvalidState);
+    ++static_cast<Requests *>(arg)->closed;
+  };
   conf.arg      = &requests;
   ASSERT_EQ(xHttpMuxHandle(mux, &conf), xErrno_Ok);
   listen_and_pump();
@@ -1008,6 +1227,8 @@ TEST_F(HttpServerH2Test, CancellationClosesOnlyTheResetStream) {
   }
   EXPECT_TRUE(client.stream_closed(second));
   EXPECT_EQ(client.response_body(second), "part two");
+  EXPECT_EQ(client.frames(second), "HEADERS DATA DATA TRAILERS END_STREAM");
+  EXPECT_EQ(client.trailers(second), (H2Client::Fields{{"x-final", "done"}}));
   EXPECT_EQ(requests.closed, 2);
   xHttpServerDestroy(server);
   server = nullptr;
@@ -1056,7 +1277,11 @@ TEST_F(HttpServerH2Test, H2NotFoundReturns404) {
 }
 
 TEST_F(HttpServerH2Test, H1AndH2Coexist) {
-  route("GET /hello", h2_hello_handler);
+  route("GET /hello", [](xHttpCtx *ctx, void *arg) {
+    if (ctx->http_version == xHttpVersion_H1)
+      EXPECT_EQ(xHttpCtxSetTrailer(ctx, "x-final", "invalid"), xErrno_NotSupported);
+    h2_hello_handler(ctx, arg);
+  });
   listen_and_pump();
 
   /* First: H1 request */
@@ -1071,6 +1296,7 @@ TEST_F(HttpServerH2Test, H1AndH2Coexist) {
     close(fd);
     EXPECT_NE(response.find("200 OK"), std::string::npos);
     EXPECT_NE(response.find("hello h2"), std::string::npos);
+    EXPECT_EQ(response.find("x-final"), std::string::npos);
   }
 
   /* Second: H2 request on the same port */

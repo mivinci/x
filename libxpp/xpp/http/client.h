@@ -34,6 +34,7 @@
 #include <xpp/http/request.h>
 #include <xpp/http/response.h>
 #include <xpp/http/status.h>
+#include <xpp/http/trailers.h>
 #include <xpp/net/tls.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
@@ -179,9 +180,10 @@ private:
   template <class Url>
   Promise<http::Result<Response>> simple(Method::Value m, Url &&url, Body body) const {
     auto req = Request::builder().method(m).url(std::forward<Url>(url)).body(std::move(body));
-    if (req.is_err())
-      return xpp::resolve(http::Result<Response>(xpp::err, std::move(req).unwrap_err()));
-    return send(std::move(req).unwrap());
+    XPP_IF_OK(request, req) {
+      return send(std::move(*request));
+    }
+    return xpp::resolve(http::Result<Response>(xpp::err, std::move(req).unwrap_err()));
   }
 
   friend class ClientBuilder;
@@ -424,11 +426,14 @@ public:
       return err(Error(Error::Kind::Protocol, String::from_utf8("invalid client option").unwrap()));
     auto state     = Arc<_::ClientState>::make();
     state->headers = m_default_headers;
-    if (m_user_agent.value && !m_user_agent.value.unwrap().empty())
-      state->user_agent = m_user_agent.value;
+    XPP_IF_SOME(agent, m_user_agent.value) {
+      if (!agent->empty()) state->user_agent = m_user_agent.value;
+    }
     state->proxy    = m_proxy.value;
     state->no_proxy = m_no_proxy.value;
-    if (m_tls_ca.value && !m_tls_ca.value.unwrap().empty()) state->ca = m_tls_ca.value;
+    XPP_IF_SOME(ca, m_tls_ca.value) {
+      if (!ca->empty()) state->ca = m_tls_ca.value;
+    }
     state->error_for_status = m_error_for_status;
 
     auto &conf              = state->config;
@@ -455,6 +460,7 @@ public:
   }
 
 private:
+  friend class Client;
   // An unset proxy consults the environment. An explicit empty proxy disables it.
   // Keep conversion errors until build(), allowing a later setter to replace them.
   struct TextOption {
@@ -474,8 +480,11 @@ private:
       invalid = !value;
     }
     bool valid() const {
-      return !invalid &&
-             (!value || xHttpValidFieldValue(value.unwrap().c_str(), value.unwrap().len()));
+      if (invalid) return false;
+      XPP_IF_SOME(text, value) {
+        return xHttpValidFieldValue(text->c_str(), text->len());
+      }
+      return true;
     }
   };
 
@@ -601,11 +610,16 @@ struct SendResult final : xpp::_::PromiseNode<Result<Response>> {
   Option<Result<Response>> poll(const PromiseContext &cx) override {
     auto response = result->poll(cx);
     if (!response) return none;
-    if (response.unwrap().is_ok()) {
+    XPP_IF_OK(reply, response.unwrap()) {
       auto        &producer = *consumer.unwrap().producer;
-      auto        &body     = response.unwrap().unwrap().body();
+      auto        &body     = reply->body();
       sys::_::Lock guard(producer.mutex);
       body = producer.input.take_body();
+      // Most small responses finish before this poll. A completed response
+      // without trailers needs no additional allocation.
+      if (reply->version() == Version::H2 && !producer.input.finished && !producer.trailers)
+        producer.trailers = Trailers();
+      reply->m_trailers = producer.trailers;
       if (!producer.input.finished) body.m_consumer = std::move(consumer);
     }
     consumer = none;
@@ -792,7 +806,7 @@ inline Result<Response> make_response(const xHttpCtx &ctx, bool error_for_status
     if (url.is_err())
       return err(
         Error(Error::Kind::InvalidUrl, String::from_utf8("invalid effective URL").unwrap()));
-    builder.url(std::move(url).unwrap());
+    builder.url(std::move(*url));
   }
   if (!parse_raw_headers(builder, ctx.headers, ctx.headers_len))
     return err(Error(Error::Kind::Protocol, String::from_utf8("invalid response header").unwrap()));
@@ -861,21 +875,43 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
       return Error(Error::Kind::Body, String::from_utf8("request body read failed").unwrap());
     if (ctx->curl_code == xHttpClientError_Replay)
       return Error(Error::Kind::Body, String::from_utf8("cannot replay a channel upload").unwrap());
+    if (ctx->h2_reset)
+      return Error::h2_reset(ctx->h2_reset_code, String::from_utf8_lossy(ctx->curl_error));
     return transfer_error(ctx->curl_code, ctx->status_code, ctx->curl_error);
   };
 
-  // The scheduler is unavailable while its owning loop tears down the client.
-  if (adapter->resolver && !xEventLoopGetScheduler(xEventLoopCurrent())) {
-    adapter->resolver.unwrap().reject(AsyncError::Cancelled);
-  } else if (adapter->resolver.is_some()) {
-    // on_response never ran — the request failed before headers arrived
-    // (connect/DNS/timeout). Resolve the promise with the error.
-    adapter->resolver.unwrap().resolve(http::Result<Response>(xpp::err, failure()));
-  } else if (ctx->curl_code != 0) {
+  XPP_IF_SOME(resolver, adapter->resolver) {
+    // The request failed before headers arrived. The scheduler may
+    // already be unavailable if the owning loop is tearing down.
+    if (xEventLoopGetScheduler(xEventLoopCurrent()))
+      resolver->resolve(http::Result<Response>(xpp::err, failure()));
+    else
+      resolver->reject(AsyncError::Cancelled);
+  }
+  else if (ctx->curl_code != 0) {
     // Headers arrived (promise resolved Ok) but the body transfer failed
     // midway (e.g. connection reset). Surface the error to the body
     // consumer instead of a silent truncated EOF.
     *adapter->producer->input.error = xpp::some(failure());
+  }
+  else if (ctx->trailers_len) {
+    struct Fields {
+      HeaderMap map;
+      void      header(String key, String value) {
+        map.insert(std::move(key), std::move(value));
+      }
+    } fields;
+    auto &producer = *adapter->producer;
+    if (!parse_header_lines(fields, ctx->trailers, ctx->trailers_len)) {
+      *producer.input.error =
+        Error(Error::Kind::Protocol, String::from_utf8("invalid response trailer").unwrap());
+      return;
+    }
+    // SendResult may attach the body on another executor at this instant.
+    // Publish before releasing the sender so EOF always observes the fields.
+    sys::_::Lock guard(producer.mutex);
+    if (!producer.trailers) producer.trailers = Trailers();
+    producer.trailers.unwrap().publish(std::move(fields.map));
   }
 
   // Releasing the last sender closes the channel after publishing the error.
@@ -972,19 +1008,23 @@ struct Submission {
     const size_t      count = defaults.size() + headers.size();
     if (count) {
       fields.reserve(count + 1);
-      auto append = [&](const String &key, const String &value) {
+      auto append = [&](const String &key, const String &value, bool preserve_empty) {
         fields.push(next);
         next    = HeaderBuffer::copy(next, key);
-        *next++ = ':';
-        *next++ = ' ';
-        next    = HeaderBuffer::copy(next, value);
+        if (value.empty() && preserve_empty) {
+          *next++ = ';';
+        } else {
+          *next++ = ':';
+          *next++ = ' ';
+          next    = HeaderBuffer::copy(next, value);
+        }
         *next++ = '\0';
       };
       for (auto kv : defaults) {
-        if (!headers.contains(kv.first)) append(kv.first, kv.second);
+        if (!headers.contains(kv.first)) append(kv.first, kv.second, false);
       }
       for (auto kv : headers)
-        append(kv.first, kv.second);
+        append(kv.first, kv.second, req.m_preserve_empty);
       fields.push(nullptr);
     }
 
@@ -1104,7 +1144,9 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
   void stop(bool expired) {
     auto previous = phase.exchange(Stopped, std::memory_order_acq_rel);
     if (previous == Stopped) return;
-    if (timer) timer.unwrap().stop();
+    XPP_IF_SOME(active, timer) {
+      active->stop();
+    }
     if (previous != Dispatching) request = none;
     if (previous == Waiting) source->signal(ClientPool::Retry);
     if (expired) result.resolve(request_error(Error::Kind::Timeout, "Request timed out in queue"));
@@ -1168,10 +1210,12 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
         submission.admission.forwarding.as_deref()->cost.fetch_add(xMonoNs() - posted,
                                                                    std::memory_order_relaxed);
         auto response = submission.start(*target.as_deref(), *state.as_deref(), generation);
-        if (response)
-          result.resolve(std::move(response).unwrap());
-        else
+        XPP_IF_SOME(reply, response) {
+          result.resolve(std::move(*reply));
+        }
+        else {
           return_to_source(self);
+        }
         return;
       }
       // A stale hint is retried locally exactly once. A waiter awakened by
@@ -1225,7 +1269,9 @@ inline Promise<http::Result<Response>> Client::submit(Request req, Mode mode) co
 
   auto version =
     req.m_preference != xHttpVersion_Default ? req.m_preference : state->config.http_version;
-  _::Submission request(std::move(req), version, state->config.timeout_ms);
+  long timeout =
+    req.m_timeout_ms ? ClientBuilder::milliseconds(req.m_timeout_ms) : state->config.timeout_ms;
+  _::Submission request(std::move(req), version, timeout);
   request.forward     = mode == Mode::Proxy;
   const auto   &loop  = xpp::_::LoopState::get(xEventLoopCurrent());
   auto          local = _::ClientPool::get(state, loop, &_::SendAdapter::stop_upload);

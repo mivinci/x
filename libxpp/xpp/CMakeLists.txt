@@ -153,6 +153,7 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
   )
   set(xpp_cxx20_tests
     fs/file_coroutine_test.cpp
+    grpc/coroutine_test.cpp
     http/body_test.cpp
     io/buf_reader_test.cpp
     io/buf_writer_test.cpp

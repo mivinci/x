@@ -80,7 +80,7 @@ struct xHttpStream_;
 /* ───────────────────── Response header entry ───────────────────── */
 
 XDEF_STRUCT(xHttpHeader_) {
-  char                *key;
+  char                *key; /* Both strings follow the node in the same allocation. */
   char                *value;
   struct xHttpHeader_ *next;
 };
@@ -91,6 +91,8 @@ XDEF_STRUCT(xHttpResponseWriter_) {
   int                  status_code;  /**< HTTP status code (default 200)  */
   struct xHttpHeader_ *headers;      /**< Response header linked list     */
   struct xHttpHeader_ *headers_tail; /**< Tail for O(1) append            */
+  struct xHttpHeader_ *trailers;     /**< Final HTTP/2 fields in insertion order */
+  struct xHttpHeader_ *trailers_tail;
   int                  sent;         /**< Whether response has been sent  */
   int                  streaming;    /**< Whether in streaming mode       */
   int                  framed;       /**< xHttpCtxTryWrite owns response framing */

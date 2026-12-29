@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <utility>
@@ -31,6 +32,12 @@ constexpr char post_body[] = "post bytes";
 int wait_for_count(std::atomic<int> &count, int target) {
   run_until_count(xEventLoopCurrent(), count, target, 3000);
   return count.load();
+}
+
+nghttp2_nv field(const char *name, const char *value) {
+  return {reinterpret_cast<uint8_t *>(const_cast<char *>(name)),
+          reinterpret_cast<uint8_t *>(const_cast<char *>(value)), std::strlen(name),
+          std::strlen(value), NGHTTP2_NV_FLAG_NONE};
 }
 
 // The same socket can start with the H2 preface or one HTTP/1.1 Upgrade offer.
@@ -159,11 +166,17 @@ struct Peer {
     flush();
   }
 
-  void reply(int32_t id, std::string status, nghttp2_data_provider *body = nullptr) {
-    uint8_t    name[] = ":status";
-    nghttp2_nv field  = {name, reinterpret_cast<uint8_t *>(&status[0]), sizeof(name) - 1,
-                         status.size(), NGHTTP2_NV_FLAG_NONE};
-    ASSERT_EQ(nghttp2_submit_response(session, id, &field, 1, body), 0);
+  void headers(int32_t id, std::initializer_list<nghttp2_nv> fields, bool end_stream = true) {
+    uint8_t flags = end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
+    ASSERT_EQ(
+      nghttp2_submit_headers(session, flags, id, nullptr, fields.begin(), fields.size(), nullptr),
+      0);
+    flush();
+  }
+
+  void reply(int32_t id, const char *status, nghttp2_data_provider *body = nullptr) {
+    auto code = field(":status", status);
+    ASSERT_EQ(nghttp2_submit_response(session, id, &code, 1, body), 0);
     flush();
   }
 
@@ -194,9 +207,10 @@ struct Result {
   std::atomic<bool> paused{false};
   int               responses = 0;
   int               error     = -1;
+  int64_t           reset_code = -1;
   long              status    = 0;
   xHttpVersion      version   = xHttpVersion_Default;
-  std::string       body, paused_chunk;
+  std::string       headers, body, paused_chunk, trailers;
   size_t            pause_after = std::string::npos;
 };
 
@@ -248,6 +262,7 @@ struct HttpClientH2Test : testing::Test {
   void create_client(unsigned connection_limit = 1, unsigned stream_limit = 2) {
     xHttpClientConf conf            = {};
     conf.http_version               = xHttpVersion_H2C;
+    conf.follow_location            = 1;
     conf.no_proxy                   = "*";
     conf.timeout_ms                 = 5000;
     conf.max_connections            = connection_limit;
@@ -266,6 +281,9 @@ struct HttpClientH2Test : testing::Test {
     conf.on_response      = [](xHttpCtx *ctx, void *arg) {
       auto &r = *static_cast<Result *>(arg);
       EXPECT_EQ(++r.responses, 1);
+      EXPECT_EQ(ctx->trailers, nullptr);
+      EXPECT_EQ(ctx->trailers_len, 0u);
+      r.headers.assign(ctx->headers, ctx->headers_len);
       r.version = ctx->http_version;
       r.status  = ctx->status_code;
       return 0;
@@ -290,6 +308,17 @@ struct HttpClientH2Test : testing::Test {
       EXPECT_EQ(r.responses, 1);
       EXPECT_EQ(++r.done, 1);
       EXPECT_EQ(ctx->http_version, r.version);
+      if (ctx->h2_reset) r.reset_code = ctx->h2_reset_code;
+      EXPECT_EQ(std::string(ctx->headers, ctx->headers_len), r.headers);
+      EXPECT_EQ(ctx->headers[ctx->headers_len], '\0');
+      if (!ctx->curl_code && ctx->trailers_len) {
+        ASSERT_NE(ctx->trailers, nullptr);
+        EXPECT_EQ(ctx->trailers[ctx->trailers_len], '\0');
+        r.trailers.assign(ctx->trailers, ctx->trailers_len);
+      } else {
+        EXPECT_EQ(ctx->trailers, nullptr);
+        EXPECT_EQ(ctx->trailers_len, 0u);
+      }
       if (!ctx->curl_code) EXPECT_EQ(ctx->status_code, r.status);
       r.error  = ctx->curl_code;
       r.status = ctx->status_code;
@@ -475,6 +504,132 @@ TEST_F(HttpClientH2Test, PeerSettingsReleaseQueuedStreamWhileSiblingStaysOpen) {
   peer.reply(3, "200");
   expect_done(second, 200);
   EXPECT_EQ(connections, 1);
+}
+
+TEST_F(HttpClientH2Test, TrailersSurviveStreamCloseUntilAllPausedDataIsAccepted) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  first.pause_after = 0;
+  ASSERT_EQ(submit("/paused", first), xErrno_Ok);
+  ASSERT_EQ(submit("/sibling", second), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 2), 2);
+
+  peer.headers(1, {field(":status", "103"), field("x-hint", "early")}, false);
+  peer.reply_data(1, std::string(32769, 'a'), false);
+  peer.headers(1, {field("x-tag", "one"), field("x-empty", ""), field("x-tag", "two")});
+  // The sibling completes after the first stream's END_STREAM, before its DATA is replayed.
+  peer.headers(3, {field(":status", "200"), field("x-tag", "initial")}, false);
+  peer.headers(3, {field("x-tag", "sibling")});
+  expect_done(second, 200);
+  EXPECT_EQ(second.headers, "HTTP/2 200\r\nx-tag: initial\r\n\r\n");
+  EXPECT_EQ(second.trailers, "x-tag: sibling\r\n");
+  ASSERT_TRUE(first.paused.load());
+  EXPECT_EQ(first.done.load(), 0);
+  EXPECT_EQ(first.headers, "HTTP/2 200\r\n\r\n");
+
+  first.paused      = false;
+  first.pause_after = 1;
+  ASSERT_EQ(xHttpClientResume(client, &first), xErrno_Ok);
+  ASSERT_TRUE(first.paused.load());
+  EXPECT_EQ(first.done.load(), 0);
+  first.pause_after = std::string::npos;
+  ASSERT_EQ(xHttpClientResume(client, &first), xErrno_Ok);
+  expect_done(first, 200);
+  EXPECT_EQ(first.body, peer.streams.at(1).response);
+  EXPECT_EQ(first.trailers, "x-tag: one\r\nx-empty: \r\nx-tag: two\r\n");
+}
+
+TEST_F(HttpClientH2Test, TrailersOnlyResponseKeepsAllFieldsInInitialHeaders) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  ASSERT_EQ(submit("/denied", first, xHttpMethod_POST), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 1), 1);
+  peer.headers(1, {field(":status", "200"), field("content-type", "application/grpc"),
+                   field("grpc-status", "7"), field("grpc-message", "denied")});
+  expect_done(first, 200);
+  EXPECT_EQ(first.headers, "HTTP/2 200\r\ncontent-type: application/grpc\r\n"
+                           "grpc-status: 7\r\ngrpc-message: denied\r\n\r\n");
+  EXPECT_TRUE(first.body.empty());
+  EXPECT_TRUE(first.trailers.empty());
+}
+
+TEST_F(HttpClientH2Test, OnlyInitialLocationCanRedirect) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  ASSERT_EQ(submit("/start", first), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 1), 1);
+  peer.headers(1, {field(":status", "302"), field("location", "/next")}, false);
+  peer.headers(1, {field("location", "/ignored")});
+  ASSERT_EQ(wait_for_count(peer.requests, 2), 2);
+  ASSERT_EQ(peer.streams.at(3).path, "/next");
+  peer.headers(3, {field(":status", "302")}, false);
+  peer.headers(3, {field("location", "/last")});
+  expect_done(first, 302);
+  EXPECT_EQ(first.headers, "HTTP/2 302\r\n\r\n");
+  EXPECT_EQ(first.trailers, "location: /last\r\n");
+  EXPECT_EQ(peer.requests.load(), 2);
+}
+
+TEST_F(HttpClientH2Test, CancelAfterTrailersAndResetBeforeEndDiscardPausedData) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  first.pause_after = second.pause_after = 0;
+  ASSERT_EQ(submit("/cancel", first), xErrno_Ok);
+  ASSERT_EQ(submit("/reset", second), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 2), 2);
+  peer.reply_data(1, "a", false);
+  peer.headers(1, {field("x-end", "received")});
+  peer.reply_data(3, "b", false);
+  ASSERT_EQ(nghttp2_submit_rst_stream(peer.session, NGHTTP2_FLAG_NONE, 3, NGHTTP2_CANCEL), 0);
+  peer.flush();
+  expect_done(second, 0, xHttpClientError_H2);
+  EXPECT_EQ(second.reset_code, NGHTTP2_CANCEL);
+  EXPECT_TRUE(second.paused.load());
+  ASSERT_TRUE(first.paused.load());
+  EXPECT_EQ(first.done.load(), 0);
+  ASSERT_EQ(xHttpClientCancel(client, &first), xErrno_Ok);
+  expect_done(first, 0, xHttpClientError_Aborted);
+  EXPECT_EQ(first.reset_code, -1);
+  EXPECT_EQ(xHttpClientResume(client, &first), xErrno_Unknown);
+  EXPECT_EQ(xHttpClientResume(client, &second), xErrno_Unknown);
+}
+
+TEST_F(HttpClientH2Test, InvalidTrailerRejectsTheWholeBlock) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  ASSERT_EQ(submit("/invalid", first), xErrno_Ok);
+  ASSERT_EQ(submit("/framing", second), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 2), 2);
+  peer.reply_data(1, "data", false);
+  peer.headers(1, {field("x-good", "one"), field("x-bad", "two\r\ninjected: three")});
+  // A first Content-Length in trailers can pass nghttp2's duplicate-field checks.
+  peer.headers(3, {field(":status", "200")}, false);
+  peer.headers(3, {field("x-good", "two"), field("content-length", "0")});
+  expect_done(first, 0, xHttpClientError_Protocol);
+  EXPECT_EQ(first.body, "data");
+  expect_done(second, 0, xHttpClientError_Protocol);
+  EXPECT_EQ(second.headers, "HTTP/2 200\r\n\r\n");
+}
+
+TEST_F(HttpClientH2Test, TrailerLimitCountsDecodedBytesIndependentlyOfInitialHeaders) {
+  ASSERT_NO_FATAL_FAILURE(create_client());
+  ASSERT_EQ(submit("/limit", first), xErrno_Ok);
+  ASSERT_EQ(submit("/oversized", second), xErrno_Ok);
+  auto &peer = peers[0];
+  ASSERT_EQ(wait_for_count(peer.requests, 2), 2);
+  auto limit =
+    nghttp2_session_get_remote_settings(peer.session, NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE);
+  ASSERT_EQ(limit, 65536u);
+  // Each field costs its one-byte name, the value and 32 bytes of HTTP/2 overhead.
+  std::string value(limit / 2 - 1 - 32, 'v');
+  peer.headers(1, {field(":status", "200")}, false);
+  peer.headers(1, {field("x", value.c_str()), field("y", value.c_str())});
+  expect_done(first, 200);
+  EXPECT_TRUE(first.trailers == "x: " + value + "\r\ny: " + value + "\r\n");
+
+  peer.headers(3, {field(":status", "200")}, false);
+  peer.headers(3, {field("x", value.c_str()), field("y", (value + "v").c_str())});
+  expect_done(second, 0, xHttpClientError_Protocol);
 }
 
 TEST_F(HttpClientH2Test, AdaptiveReceiveWindowReplaysPausedBodiesAfterFastSibling) {
