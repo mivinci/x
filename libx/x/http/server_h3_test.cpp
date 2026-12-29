@@ -622,10 +622,10 @@ struct WebTransportH3Test : HttpServerH3Test {
     fields += "\xcf\xd7\x50\x09localhost\xc1";
     fields += "\x27\x02:protocol\x0cwebtransport";
     const std::string draft = "sec-webtransport-http3-draft02";
-    fields += std::string("\x27") + char(draft.size() - 7) + draft + "\x01\x31";
+    fields += std::string("\x27") + static_cast<char>(draft.size() - 7) + draft + "\x01\x31";
     fields += "\x26origin\x11https://localhost";
     if (duplicate_origin) fields += "\x26origin\x11https://localhost";
-    return std::string("\x01\x40") + char(fields.size()) + fields;
+    return std::string("\x01\x40") + static_cast<char>(fields.size()) + fields;
   }
 };
 

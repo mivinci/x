@@ -4,6 +4,8 @@
  * found in the LICENSE file.
  */
 
+#ifdef X_HAS_WEBTRANSPORT
+
 #include <cstring>
 #include <string>
 
@@ -239,3 +241,5 @@ TEST_F(WebTransportTest, DroppingTheObserverFromItsCallbackIsSafe) {
 }
 
 } // namespace
+
+#endif // X_HAS_WEBTRANSPORT
