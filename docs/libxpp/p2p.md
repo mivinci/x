@@ -16,7 +16,9 @@ Open the complete printed link in a WebRTC browser. **Download** transfers the s
 
 The default listener uses `127.0.0.1` and an OS-assigned port. To reach the page from another device on a trusted LAN, pass `--listen 192.168.1.10:8080` with the host's actual IPv4 address. The address in the link must be reachable from the browser, including when TURN carries the file data.
 
-The link fragment is a random bearer token. The browser sends it in the first WebSocket message. Anyone with the link can use the share while the process runs. One browser session is active at a time. Stop the host with Ctrl+C to retire the link. The example serves HTTP and WS. Use HTTPS and WSS through a trusted proxy on an untrusted network so the page, token and SDP fingerprints are authenticated in transit.
+The link fragment is a random bearer token. The browser sends it in the first WebSocket message. Anyone with the link can use the share while the process runs. One browser session is active at a time. Stop the host with Ctrl+C to retire the link. The WebRTC mode serves HTTP and WS. Use HTTPS and WSS through a trusted proxy on an untrusted network so the page, token and SDP fingerprints are authenticated in transit.
+
+For a directly reachable HTTPS host, [Drop over WebTransport](webtransport.md#share-files-with-drop) uses a single HTTP/3 session for control, file ranges and progress.
 
 ### Direct connections and TURN
 

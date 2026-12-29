@@ -113,7 +113,7 @@ The network examples parse [command-line arguments](cli.md) before starting the 
 - [`xpp_tracing [--log FILE] [--trace FILE] [--sample RATE]`](tracing.md#run-the-example) emits typed events and spans on a two-worker Runtime. Console and JSON file filters are independent; optional Perfetto output records complete spans and native scheduler events when full native tracing is enabled.
 - [`xpp_flight_recorder OUTPUT.json`](tracing.md#flight-recorder) captures a four-worker task group for inspection in Perfetto or the offline task report. Build with `X_TRACING=ON`.
 
-With the optional protocol backends enabled, build [`xpp_quic_echo`](quic.md) for bidirectional QUIC streams or [`xpp_http3`](http/server.md#http3) for a router serving HTTPS over TCP and QUIC on the same port.
+With the optional protocol backends enabled, build [`xpp_quic_echo`](quic.md) for bidirectional QUIC streams, [`xpp_http3`](http/server.md#http3) for a router serving HTTPS over TCP and QUIC on the same port, or [`xpp_webtransport_echo`](webtransport.md) for reliable streams and datagrams on a browser session.
 
 Start the echo server in one terminal and run the client in another from the repository root. The client uses [`io::copy_counted<65536>`](io/utils.md#byte-counts-and-limits) to send frames of up to 64 KiB. An empty input verifies zero bytes. The two builds use the same wire format.
 
@@ -205,6 +205,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [I/O](io/) — Reactive async I/O for non-blocking fds (`AsyncFd`, `read`, `write`, `Error`)
 - [Net](net/) — Async TCP/UDP/DNS/URL/TLS (`TcpStream`, `TcpListener`, `UdpSocket`, `lookup_host`, `Url`, `TlsContext`)
 - [QUIC streams](quic.md) — Open and accept bidirectional and unidirectional byte streams on a shared UDP socket
+- [WebTransport](webtransport.md) — Accept HTTP/3 CONNECT sessions, open reliable streams and exchange unreliable datagrams
 - [HTTP](http/) — Serve a router on a bound TCP listener, stream bodies and send client requests
   - [Reverse proxy](http/proxy.md) — Share a client and admission policy across workers
   - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages

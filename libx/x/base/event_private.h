@@ -343,6 +343,26 @@ static inline uint64_t loop_now_ns(const struct xEventLoop_ *loop) {
   return loop->test_clock ? xAtomicLoad(&loop->test_clock->now_ns, xAtomicRelaxed) : xMonoNs();
 }
 
+#ifndef _WIN32
+/* Backends accepting a timespec can preserve a fractional millisecond.
+ * Recheck after parking the worker, keeping the caller's wait as a cap. */
+static inline struct timespec loop_poll_interval(struct xEventLoop_ *loop, int timeout_ms) {
+  uint64_t ns = (uint64_t)timeout_ms * TIMER_NS_PER_MS;
+  if (timeout_ms > 0) {
+    const struct xTimer_ *first = (const struct xTimer_ *)xHeapPeek(loop->timer_heap);
+    if (first && first->deadline_ns != UINT64_MAX) {
+      uint64_t now  = loop_now_ns(loop);
+      uint64_t left = first->deadline_ns > now ? first->deadline_ns - now : 0;
+      if (left < ns) ns = left;
+    }
+  }
+  struct timespec ts;
+  ts.tv_sec  = (time_t)(ns / 1000000000u);
+  ts.tv_nsec = (long)(ns % 1000000000u);
+  return ts;
+}
+#endif
+
 static inline bool loop_closing(struct xEventLoop_ *loop) {
   return xAtomicLoad(&loop->closing, xAtomicAcquire) != 0;
 }

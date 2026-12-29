@@ -298,16 +298,41 @@ void xQuicStreamSetNotify(xQuicStream s, xQuicNotifyFunc fn, void *arg) {
   if (s) quic_observe(&s->signal, fn, arg);
 }
 
+xErrno xQuicStreamSetGroup(xQuicStream s, uint64_t group) {
+  if (!s) return xErrno_InvalidArg;
+  xErrno err = xQuicConnStatus(s->conn);
+  if (err) return err;
+  s->group = group;
+  return xErrno_Ok;
+}
+
+xErrno xQuicStreamBeginPayload(xQuicStream s, uint64_t stop_code) {
+  if (!s || stop_code > NGTCP2_MAX_VARINT) return xErrno_InvalidArg;
+  xErrno err = xQuicConnStatus(s->conn);
+  if (err) return err;
+  s->payload_start = s->written;
+  s->stop_code     = stop_code;
+  return xErrno_Ok;
+}
+
 int64_t xQuicStreamId(xQuicStream s) {
   return s ? s->id : -1;
 }
 
 size_t xQuicStreamBuffered(xQuicStream s) {
-  return s ? xAtomicLoad(&s->buffered, xAtomicRelaxed) : 0;
+  if (!s) return 0;
+  size_t retained = xAtomicLoad(&s->buffered, xAtomicRelaxed);
+  if (!s->payload_start || !retained) return retained;
+  /* Retained writes form a suffix, even when a partial ACK still pins an
+   * entire allocation. Intersect that suffix with the payload range. */
+  uint64_t payload = xAtomicLoad(&s->written, xAtomicRelaxed) - s->payload_start;
+  return payload < retained ? (size_t)payload : retained;
 }
 
 uint64_t xQuicStreamAcked(xQuicStream s) {
-  return s ? xAtomicLoad(&s->acked, xAtomicRelaxed) : 0;
+  if (!s) return 0;
+  uint64_t acked = xAtomicLoad(&s->acked, xAtomicRelaxed);
+  return acked > s->payload_start ? acked - s->payload_start : 0;
 }
 
 xQuicError xQuicStreamReadError(xQuicStream s) {
@@ -418,7 +443,7 @@ static xErrno write_data(xQuicStream s, const void *src, size_t len, void (*rele
   if (!s->unsent) s->unsent = w;
   s->tail = w;
   charge(s, len);
-  s->written += len;
+  xAtomicStore(&s->written, w->end, xAtomicRelaxed);
   *nwritten = len;
   queue_send(s);
   return xErrno_Ok;
@@ -446,21 +471,32 @@ xErrno xQuicStreamFinish(xQuicStream s) {
   return xErrno_Ok;
 }
 
-static xErrno shutdown_side(xQuicStream s, uint64_t code, bool read) {
-  if (code > NGTCP2_MAX_VARINT) return xErrno_InvalidArg;
-  xErrno err = check_stream(s, read);
-  if (err) return err;
+static xErrno shutdown_stream(xQuicStream s, uint64_t code, bool read, bool write) {
   xQuicConn c = s->conn;
   if (!c->quic) return c->error.status;
-  int rv = read ? ngtcp2_conn_shutdown_stream_read(c->quic, 0, s->id, code)
-                : ngtcp2_conn_shutdown_stream_write(c->quic, 0, s->id, code);
+  int rv;
+  if (read && write)
+    rv = ngtcp2_conn_shutdown_stream(c->quic, 0, s->id, code);
+  else if (read)
+    rv = ngtcp2_conn_shutdown_stream_read(c->quic, 0, s->id, code);
+  else
+    rv = ngtcp2_conn_shutdown_stream_write(c->quic, 0, s->id, code);
   if (rv) {
     quic_fail(c, rv);
     return c->error.status;
   }
-  stream_error(s, read ? xQuicError_Stopped : xQuicError_Reset, code, false);
+  /* ngtcp2 retains the stream until acknowledgement. Publish both errors
+   * before dispatching any queued notifications to the application. */
+  if (read) stream_error(s, xQuicError_Stopped, code, false);
+  if (write) stream_error(s, xQuicError_Reset, code, false);
   quic_flush(c);
   return xErrno_Ok;
+}
+
+static xErrno shutdown_side(xQuicStream s, uint64_t code, bool read) {
+  if (code > NGTCP2_MAX_VARINT) return xErrno_InvalidArg;
+  xErrno err = check_stream(s, read);
+  return err ? err : shutdown_stream(s, code, read, !read);
 }
 
 xErrno xQuicStreamReset(xQuicStream s, uint64_t code) {
@@ -469,6 +505,27 @@ xErrno xQuicStreamReset(xQuicStream s, uint64_t code) {
 
 xErrno xQuicStreamStop(xQuicStream s, uint64_t code) {
   return shutdown_side(s, code, true);
+}
+
+xErrno xQuicConnAbortGroup(xQuicConn c, uint64_t group, uint64_t code) {
+  if (!group || code > NGTCP2_MAX_VARINT) return xErrno_InvalidArg;
+  xErrno err = xQuicConnStatus(c);
+  if (err) return err;
+  xList *it, *next;
+  xListForEachSafe(it, next, &c->streams) {
+    xQuicStream s = xContainerOf(it, struct xQuicStream_, link);
+    if (s->group != group || s->closed) continue;
+    /* Keep received bytes through FIN. A locally queued FIN can still
+     * have a flow-controlled tail, even after its owner dropped it. */
+    bool read = s->readable && !s->fin_received && !s->read_error.status;
+    bool write =
+      s->writable && !s->write_error.status && (!s->finishing || !xListEmpty(&s->sending));
+    if (!read && !write) continue;
+    err = shutdown_stream(s, code, read, write);
+    /* A protocol failure tears down all unowned streams, including next. */
+    if (err) return err;
+  }
+  return xErrno_Ok;
 }
 
 void xQuicStreamDestroy(xQuicStream s) {
@@ -481,7 +538,7 @@ void xQuicStreamDestroy(xQuicStream s) {
       discard_received(s);
       quic_flush(c);
     } else {
-      xQuicStreamStop(s, 0);
+      xQuicStreamStop(s, s->stop_code);
     }
   }
   if (s->writable && !s->finishing && !s->write_error.status) xQuicStreamFinish(s);
@@ -526,18 +583,23 @@ static ngtcp2_ssize write_stream(xQuicStream s, uint64_t now) {
 }
 
 ngtcp2_ssize quic_write_packet(xQuicConn c, uint64_t now) {
-  /* One datagram per turn. Skip flow-controlled senders without starving
-   * another stream, the handshake, ACKs or retransmissions. */
+  /* The DATAGRAM queue takes one turn alongside each stream. Skip
+   * flow-controlled senders so the other senders can still progress. */
   xList *last = c->sending.prev;
   while (!xListEmpty(&c->sending)) {
-    xList      *item = c->sending.next;
-    xQuicStream s    = xContainerOf(item, struct xQuicStream_, sending);
+    xList *item = c->sending.next;
     xListDel(item);
     xListAddTail(&c->sending, item);
-    if (!s->unsent || (ngtcp2_conn_get_max_data_left2(c->quic) &&
-                       ngtcp2_conn_get_max_stream_data_left2(c->quic, s->id))) {
-      ngtcp2_ssize n = write_stream(s, now);
-      if (n != NGTCP2_ERR_STREAM_DATA_BLOCKED) return n;
+    if (item == &c->datagram_sender) {
+      ngtcp2_ssize n = quic_write_datagram(c, now);
+      if (n || c->datagram_tx->count) return n;
+    } else {
+      xQuicStream s = xContainerOf(item, struct xQuicStream_, sending);
+      if (!s->unsent || (ngtcp2_conn_get_max_data_left2(c->quic) &&
+                         ngtcp2_conn_get_max_stream_data_left2(c->quic, s->id))) {
+        ngtcp2_ssize n = write_stream(s, now);
+        if (n != NGTCP2_ERR_STREAM_DATA_BLOCKED) return n;
+      }
     }
     if (item == last) break;
   }

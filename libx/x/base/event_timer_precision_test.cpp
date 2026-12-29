@@ -88,6 +88,31 @@ TEST(BuiltinTimerPrecision, PollTimeoutRoundsOnlyRemainingNanoseconds) {
   EXPECT_EQ(timer_timeout_ms(UINT64_MAX, 0), INT_MAX);
 }
 
+#ifndef _WIN32
+TEST(BuiltinTimerPrecision, TimespecPreservesTheRemainingFractionWithoutExtendingTheWait) {
+  auto loop = xEventLoopCreatePaused();
+  ASSERT_NE(loop, nullptr);
+  xEventLoopEnter(loop);
+  auto *impl  = static_cast<struct xEventLoop_ *>(loop);
+  auto  timer = xTimerStartManagedAt([](void *) {}, nullptr, nullptr, 1000123456);
+  ASSERT_NE(timer, nullptr);
+
+  auto full = loop_poll_interval(impl, xEventLoopNextTimeout(loop));
+  EXPECT_EQ(full.tv_sec, 1);
+  EXPECT_EQ(full.tv_nsec, 123456);
+  EXPECT_EQ(loop_poll_interval(impl, 0).tv_nsec, 0);
+  EXPECT_EQ(loop_poll_interval(impl, 2).tv_nsec, 2000000);
+  xTestClockAdvanceNs(xEventLoopTestClock(loop), 1000123455);
+  EXPECT_EQ(xEventLoopNextTimeout(loop), 1);
+  EXPECT_EQ(loop_poll_interval(impl, 1).tv_nsec, 1);
+  xTestClockAdvanceNs(xEventLoopTestClock(loop), 1);
+  EXPECT_EQ(loop_poll_interval(impl, 1).tv_nsec, 0);
+  EXPECT_EQ(xTimerStop(timer), xErrno_Ok);
+  xEventLoopLeave();
+  xEventLoopDestroy(loop);
+}
+#endif
+
 TEST(BuiltinTimerPrecision, PollUsesTimeAfterReadinessChecks) {
   auto loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);

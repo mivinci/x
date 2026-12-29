@@ -14,6 +14,9 @@
 
 #include <x/base/event.h>
 #include <x/http/server.h>
+#ifdef X_HAS_WEBTRANSPORT
+#include <x/http/webtransport.h>
+#endif
 #include <x/quic/quic.h>
 #include <x/quic/test_cert.h>
 
@@ -140,6 +143,15 @@ struct HttpServerH3Test : ::testing::Test {
   }
 
   void SetUp() override {
+    start(nullptr, 64);
+    if (HasFatalFailure()) return;
+    send(open(xQuicDirection_Uni), std::string("\x00\x04\x00", 3), false); // SETTINGS
+    encoder = open(xQuicDirection_Uni);
+    send(encoder, "\x02", false);
+    send(open(xQuicDirection_Uni), "\x03", false);
+  }
+
+  void start(const xQuicOptions *options, size_t header_limit) {
     ASSERT_TRUE(certificate.create());
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
@@ -148,7 +160,7 @@ struct HttpServerH3Test : ::testing::Test {
     route.on_done        = reply;
     route.on_close       = [](xHttpCtx *, void *arg) { ++self(arg).closed; };
     xHttpServerConf conf = {};
-    conf.max_header_size = 64;
+    conf.max_header_size = header_limit;
     conf.router          = this;
     conf.resolve         = [](void *arg, xHttpCtx *ctx) -> const xHttpRouteInfo         *{
       EXPECT_EQ(ctx->http_version, xHttpVersion_H3);
@@ -166,16 +178,12 @@ struct HttpServerH3Test : ::testing::Test {
     tls.ca             = certificate.cert;
     const char *alpn[] = {"h3", nullptr};
     tls.alpn           = alpn;
-    ASSERT_EQ(xQuicEndpointBind(host, 0, xQuicRole_Client, &tls, nullptr, &client), xErrno_Ok);
+    ASSERT_EQ(xQuicEndpointBind(host, 0, xQuicRole_Client, &tls, options, &client), xErrno_Ok);
     ASSERT_EQ(xQuicEndpointConnect(client, host, xHttpServerPort(server), "localhost", &conn),
               xErrno_Ok);
     ASSERT_TRUE(wait([&] { return xQuicConnStatus(conn) != xErrno_Again; }));
     ASSERT_EQ(xQuicConnStatus(conn), xErrno_Ok);
     ASSERT_STREQ(xQuicConnAlpn(conn), "h3");
-    send(open(xQuicDirection_Uni), std::string("\x00\x04\x00", 3), false); // SETTINGS
-    encoder = open(xQuicDirection_Uni);
-    send(encoder, "\x02", false);
-    send(open(xQuicDirection_Uni), "\x03", false);
   }
 
   void TearDown() override {
@@ -565,6 +573,215 @@ TEST_F(HttpServerH3Test, DestroyFromCloseCallbackDoesNotReenterIt) {
   EXPECT_EQ(completed, 1);
   EXPECT_EQ(closed, 1);
 }
+
+#ifdef X_HAS_WEBTRANSPORT
+struct WebTransportH3Test : HttpServerH3Test {
+  xWebTransport session   = nullptr;
+  xErrno        admission = xErrno_Again;
+
+  void SetUp() override {
+    xQuicOptions options   = {};
+    options.datagram_queue = 8;
+    start(&options, 1024);
+    if (HasFatalFailure()) return;
+    route.on_done = [](xHttpCtx *ctx, void *arg) {
+      auto &test = static_cast<WebTransportH3Test &>(self(arg));
+      if (std::strcmp(ctx->method, "CONNECT")) return reply(ctx, arg);
+      xWebTransport handle;
+      test.admission = xWebTransportAccept(ctx, nullptr, &handle);
+      if (!test.admission) {
+        EXPECT_EQ(test.session, nullptr);
+        test.session = handle;
+      }
+    };
+  }
+
+  void TearDown() override {
+    xWebTransportDestroy(session);
+    HttpServerH3Test::TearDown();
+  }
+
+  // ACK barriers force a separate receive block even on loopback.
+  void fragment(xQuicStream stream, const std::string &part) {
+    uint64_t end = xQuicStreamAcked(stream) + part.size();
+    send(stream, part, false);
+    ASSERT_TRUE(wait([&] { return xQuicStreamAcked(stream) >= end; }));
+  }
+
+  void settings() {
+    auto control = open(xQuicDirection_Uni);
+    // Non-minimal encoding of stream type 0, then H3_DATAGRAM and draft02.
+    fragment(control, "\x40");
+    fragment(control, std::string("\0\x04\x07\x33\x01\xab", 6));
+    send(control, "\x60\x37\x42\x01", false);
+  }
+
+  static std::string connect_headers(bool duplicate_origin = false) {
+    // Static QPACK CONNECT, https, :authority and :path. Other fields are literals.
+    std::string fields(2, '\0');
+    fields += "\xcf\xd7\x50\x09localhost\xc1";
+    fields += "\x27\x02:protocol\x0cwebtransport";
+    const std::string draft = "sec-webtransport-http3-draft02";
+    fields += std::string("\x27") + char(draft.size() - 7) + draft + "\x01\x31";
+    fields += "\x26origin\x11https://localhost";
+    if (duplicate_origin) fields += "\x26origin\x11https://localhost";
+    return std::string("\x01\x40") + char(fields.size()) + fields;
+  }
+};
+
+TEST_F(WebTransportH3Test, OutOfOrderSettingsStreamsAndBrowserPaddingKeepHttpRequestsIndependent) {
+  auto first = open();
+  auto get   = headers();
+  fragment(first, "\x40");
+  send(first, get);
+  expect_body(first, "ok");
+
+  auto connect = open();
+  ASSERT_EQ(xQuicStreamId(connect), 4);
+  auto bidi = open();
+  auto uni  = open(xQuicDirection_Uni);
+  fragment(bidi, "\x40");
+  fragment(bidi, "\x41\x40");
+  send(bidi, "\x04hello");
+  send(uni, "\x40\x54\x04world");
+  // Chromium can send an unknown padding capsule in the CONNECT flight.
+  fragment(connect, connect_headers() + data_frame("\x17\x04test"));
+  EXPECT_EQ(admission, xErrno_Again);
+  settings();
+  ASSERT_TRUE(wait([&] { return admission != xErrno_Again; }));
+  ASSERT_EQ(admission, xErrno_Ok);
+  for (auto dir : {xQuicDirection_Bidi, xQuicDirection_Uni}) {
+    xQuicStream stream = nullptr;
+    ASSERT_TRUE(
+      wait([&] { return xWebTransportAcceptStream(session, dir, &stream) != xErrno_Again; }));
+    ASSERT_NE(stream, nullptr);
+    streams.push_back(stream);
+    char   payload[5];
+    size_t n;
+    ASSERT_EQ(xQuicStreamRead(stream, payload, sizeof(payload), &n), xErrno_Ok);
+    EXPECT_EQ(std::string(payload, n), dir == xQuicDirection_Bidi ? "hello" : "world");
+  }
+
+  ASSERT_EQ(xQuicConnSendDatagram(conn, "\x00wrong", 6), xErrno_Ok);
+  ASSERT_EQ(xQuicConnSendDatagram(conn, "\x01right", 6), xErrno_Ok);
+  char   buf[16];
+  size_t n;
+  ASSERT_TRUE(
+    wait([&] { return xWebTransportRecvDatagram(session, buf, sizeof(buf), &n) == xErrno_Ok; }));
+  EXPECT_EQ(std::string(buf, n), "right");
+  ASSERT_EQ(xWebTransportSendDatagram(session, "ack", 3), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return xQuicConnRecvDatagram(conn, buf, sizeof(buf), &n) == xErrno_Ok; }));
+  EXPECT_EQ(std::string(buf, n), "\x01"
+                                 "ack");
+
+  admission = xErrno_Again;
+  send(open(), connect_headers(), false);
+  ASSERT_TRUE(wait([&] { return admission != xErrno_Again; }));
+  EXPECT_EQ(admission, xErrno_Busy);
+  EXPECT_EQ(xWebTransportStatus(session), xErrno_Ok);
+  // The close capsule spans two DATA frames, including an embedded NUL.
+  fragment(connect, data_frame(std::string("\x68\x43\x07\0", 4)));
+  send(connect, data_frame(std::string("\0\0\x25x\0y", 6)));
+  ASSERT_TRUE(wait([&] { return xWebTransportStatus(session) != xErrno_Ok; }));
+  auto error = xWebTransportError(session);
+  EXPECT_EQ(error.kind, xQuicError_Application);
+  EXPECT_TRUE(error.remote);
+  EXPECT_EQ(error.code, 37u);
+  ASSERT_EQ(error.reason_len, 3u);
+  EXPECT_EQ(std::string(error.reason, 3), std::string("x\0y", 3));
+  auto next = open();
+  send(next, headers());
+  expect_body(next, "ok");
+  EXPECT_EQ(completed, 2);
+}
+
+TEST_F(WebTransportH3Test, DuplicateOriginIsRejectedBeforeAdmission) {
+  settings();
+  send(open(), connect_headers(true), false);
+  ASSERT_TRUE(wait([&] { return admission != xErrno_Again; }));
+  EXPECT_EQ(admission, xErrno_InvalidArg);
+  EXPECT_EQ(session, nullptr);
+}
+
+TEST_F(WebTransportH3Test, TruncatedCapsuleCancelsOnlyConnect) {
+  settings();
+  auto connect = open();
+  send(connect, connect_headers(), false);
+  ASSERT_TRUE(wait([&] { return session; }));
+  send(connect, data_frame("\x68\x43\x04\x01"));
+  ASSERT_TRUE(wait([&] { return xWebTransportStatus(session) != xErrno_Ok; }));
+  EXPECT_EQ(xWebTransportError(session).kind, xQuicError_Reset);
+  auto other = open();
+  send(other, headers());
+  expect_body(other, "ok");
+}
+
+TEST_F(WebTransportH3Test, InvalidDatagramPrefixEndsConnectionEvenWithoutAReader) {
+  settings();
+  send(open(), connect_headers(), false);
+  ASSERT_TRUE(wait([&] { return session; }));
+  ASSERT_EQ(xQuicConnSendDatagram(conn, "\x80", 1), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return xQuicConnStatus(conn) != xErrno_Ok; }));
+  EXPECT_EQ(xQuicConnError(conn).code, 0x33u);
+}
+
+TEST_F(WebTransportH3Test, FinishedSessionCanDrainWithoutAnotherPeerRoundTrip) {
+  settings();
+  auto connect = open();
+  send(connect, connect_headers(), false);
+  ASSERT_TRUE(wait([&] { return session; }));
+  send(connect, data_frame(std::string("\x68\x43\x04\0\0\0\0", 7)));
+  ASSERT_TRUE(wait([&] { return closed == 1; }));
+  ASSERT_EQ(xHttpServerShutdown(server, [](void *arg) { ++self(arg).drained; }, this), xErrno_Ok);
+  EXPECT_EQ(drained, 1);
+}
+
+TEST_F(WebTransportH3Test, DatagramOnOrdinaryRequestResetsOnlyThatRequest) {
+  settings();
+  route.on_request = [](xHttpCtx *ctx, void *arg) {
+    self(arg).pending = ctx;
+    return 0;
+  };
+  auto request = open();
+  send(request, headers(20), false); // POST with an open request body.
+  ASSERT_TRUE(wait([&] { return pending; }));
+  ASSERT_EQ(xQuicConnSendDatagram(conn, "\0data", 5), xErrno_Ok);
+  ASSERT_TRUE(wait([&] { return xQuicStreamReadError(request).status != xErrno_Ok; }));
+  EXPECT_EQ(xQuicStreamReadError(request).code, 0x33u);
+  auto other = open();
+  send(other, headers());
+  expect_body(other, "ok");
+}
+
+TEST_F(WebTransportH3Test, SessionIdMustDenoteAClientBidirectionalStream) {
+  settings();
+  send(open(xQuicDirection_Uni), "\x40\x54\x03");
+  ASSERT_TRUE(wait([&] { return xQuicConnStatus(conn) != xErrno_Ok; }));
+  EXPECT_EQ(xQuicConnError(conn).code, 0x108u);
+}
+
+TEST_F(WebTransportH3Test, RequestIdLimitAdvancesPastApplicationStreams) {
+  settings();
+  send(open(), connect_headers(), false);
+  ASSERT_TRUE(wait([&] { return session; }));
+  for (int i = 0; i < 70; ++i) {
+    auto stream = open();
+    send(stream, std::string("\x40\x41\0", 3));
+    xQuicStream accepted = nullptr;
+    ASSERT_TRUE(wait([&] {
+      return xWebTransportAcceptStream(session, xQuicDirection_Bidi, &accepted) == xErrno_Ok;
+    }));
+    xQuicStreamDestroy(accepted);
+    char   byte;
+    size_t n;
+    ASSERT_TRUE(wait([&] { return xQuicStreamRead(stream, &byte, 1, &n) == xErrno_Ok; }));
+    ASSERT_EQ(n, 0u);
+  }
+  auto request = open();
+  send(request, headers());
+  expect_body(request, "ok");
+}
+#endif
 
 } // namespace
 

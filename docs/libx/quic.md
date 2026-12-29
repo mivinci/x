@@ -82,15 +82,33 @@ a handshake slot before the first packet leaves the listener. Retransmissions
 and newly issued IDs route to that worker, including after a peer port change.
 The transport still applies its own path validation.
 
+The listener routes packets in bounded batches. A worker on the listener loop
+can consume its batch directly after routing. Other workers receive a coalesced
+notification. On Linux, builds with `recvmmsg` and `sendmmsg` use them for
+batched reads and queued writes. A partial send leaves the suffix in FIFO order.
+
 Each worker has `capacity` receive slots and the same number of send credits.
 A full receive queue drops the assigned datagram. A full send queue keeps the
-pending packet on its connection for a retry. A notification can deliver a
-batch of up to 64 datagrams. `xQuicDispatcherGetStats` reads a worker's active
+pending packet on its connection for a retry. Returning credit wakes the writer
+even while the worker is processing its current receive batch. A notification
+can deliver up to 64 datagrams. `xQuicDispatcherGetStats` reads a worker's active
 and pending sessions, registered IDs, queue occupancy, peaks, notifications
 and losses while the dispatcher is alive. Queued Initials count against both
 admission limits. Use stream acknowledgements for delivery confirmation.
 
 ## Drive a connection
+
+The endpoint queues connections with pending writes and tracks protocol
+deadlines on the owning loop's monotonic clock. Idle connections only need
+attention at their deadline or when new data arrives. The endpoint arms
+one timer for the earliest deadline. On a paused loop, advancing the test
+clock drives protocol timeouts while UDP I/O still uses real sockets.
+
+A server with a task scheduler can give readers one turn to include an ACK
+in their response. When several connections are active, the endpoint serves
+those replies before processing another batch of incoming packets. The ready
+queue has a budget of 64 datagrams per turn, with at most 8 per connection.
+Socket backpressure keeps the encoded packet until the next writable retry.
 
 Use and destroy handles on the loop's thread. Register one observer with `xQuicEndpointSetNotify`, `xQuicConnSetNotify` or `xQuicStreamSetNotify`. Try each operation immediately. When it returns `xErrno_Again`, wait for the relevant event and retry. Multiple notifications may arrive in one bitmask.
 
@@ -99,7 +117,8 @@ Use and destroy handles on the loop's thread. Register one observer with `xQuicE
 | Server endpoint | `xQuicEvent_Readable` | `xQuicEndpointAccept` |
 | Connecting session | `xQuicEvent_Connected` | `xQuicConnStatus` |
 | Connection | `xQuicEvent_Readable` | `xQuicConnAccept` for each direction |
-| Connection | `xQuicEvent_Writable` | `xQuicConnOpen` when peer stream credit increases |
+| Connection | `xQuicEvent_Writable` | `xQuicConnOpen` or `xQuicConnSendDatagram` after backpressure |
+| Connection | `xQuicEvent_Datagram` | `xQuicConnRecvDatagram` |
 | Stream | `xQuicEvent_Readable` | `xQuicStreamRead` or `xQuicStreamPeek` |
 | Stream | `xQuicEvent_Writable` | `xQuicStreamWrite` or `xQuicStreamWriteRef` |
 | Stream | `xQuicEvent_Acked` | Query `xQuicStreamAcked` for the acknowledged offset |
@@ -118,6 +137,16 @@ Open or accept with `xQuicDirection_Bidi` or `xQuicDirection_Uni`. Opening alloc
 - A parser can use `xQuicStreamAdvance(stream, len, consumed)` to remove `len` bytes from the receive buffer while returning credit for only `consumed` bytes. For example, the [HTTP/3 server](http/server.md#http3) can process frame headers while an upload is paused. Call `xQuicStreamAdvance(stream, 0, n)` when the application takes another `n` bytes. Credit can cover the current prefix plus previously deferred bytes. An invalid count returns `xErrno_InvalidArg` and preserves both counts. Stopping or destroying the receiver returns any remaining connection credit.
 - `xQuicStreamFinish` queues FIN after accepted bytes. `xQuicStreamReset` aborts sending. `xQuicStreamStop` abandons reading and asks the peer to stop. Each operation affects one direction.
 
+## Unreliable datagrams
+
+Set `xQuicOptions.datagram_queue` to a positive number on each endpoint before connecting. Each connection allocates its send and receive rings on first use. The queues preserve message boundaries, including empty payloads. A full receive queue drops new arrivals.
+
+After the handshake, `xQuicConnMaxDatagramSize` gives the current payload limit. A zero limit indicates that sending is unavailable. `xQuicConnSendDatagram` copies the whole message and returns `xErrno_Again` when the send ring is full. Success means local admission. Delivery, order and retransmission are application concerns.
+
+`xQuicConnRecvDatagram` reports the required length with `xErrno_InvalidArg` on a short buffer. The message stays queued. A parser can instead borrow a complete message with `xQuicConnPeekDatagram` and dequeue it with `xQuicConnConsumeDatagram`. The borrow ends on dequeue, connection close or the next loop step.
+
+A protocol can tag its streams with `xQuicStreamSetGroup` and cancel the unfinished halves of an entire group with `xQuicConnAbortGroup`. Zero removes a stream from its group. Before handing a stream to the application, `xQuicStreamBeginPayload` sets the default STOP_SENDING code and makes the current send offset the start of the payload for `Buffered` and `Acked`. Flow control still counts the preface. [WebTransport](../libxpp/webtransport.md#c-api) uses these calls to manage a session on a shared HTTP/3 connection.
+
 ## Limits and shutdown
 
 Pass `NULL` for default options. Zero fields in `xQuicOptions` select their defaults independently.
@@ -128,6 +157,7 @@ Pass `NULL` for default options. Zero fields in `xQuicOptions` select their defa
 | `max_streams_bidi`, `max_streams_uni` | 64 each | Peer-initiated streams per connection, including streams awaiting acceptance |
 | `stream_receive_window`, `receive_window` | 64 KiB, 1 MiB | Receive windows for a stream and its connection |
 | `stream_send_buffer`, `send_buffer` | 64 KiB, 1 MiB | Retained payload per stream and connection |
+| `datagram_queue` | 0 | Messages per connection in each direction. Zero disables DATAGRAM negotiation |
 | `handshake_timeout_ms`, `idle_timeout_ms` | 10000, 30000 | Handshake deadline and advertised idle timeout in milliseconds |
 
 Destroy each returned handle once. Destroying a stream finishes its sender and stops an unread receiver. Streams retain their connection, and connections retain the endpoint socket. Destroying the endpoint handle stops new accepts. To close all sessions immediately, call `xQuicEndpointClose`. Use `xQuicConnClose` for one session, with a 62-bit application code and an optional UTF-8 reason of at most 255 bytes. Wait for any required reply or delivery acknowledgement before closing.

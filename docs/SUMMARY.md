@@ -84,6 +84,7 @@
     - [URL](libxpp/net/url.md)
     - [TLS](libxpp/net/tls.md)
   - [QUIC streams](libxpp/quic.md)
+  - [WebTransport](libxpp/webtransport.md)
   - [HTTP](libxpp/http/README.md)
     - [Client](libxpp/http/client.md)
     - [Server](libxpp/http/server.md)

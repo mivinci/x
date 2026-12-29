@@ -146,15 +146,14 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
   struct timespec *tsp = NULL;
 
   if (timeout_ms >= 0) {
-    ts.tv_sec  = timeout_ms / 1000;
-    ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-    tsp        = &ts;
+    ts  = loop_poll_interval(loop, timeout_ms);
+    tsp = &ts;
   }
 
   XDEBUGL1("kq: poll timeout=%d", timeout_ms);
 
 #ifdef X_KQUEUE_64
-  unsigned int flags = timeout_ms == 0 ? KEVENT_FLAG_IMMEDIATE : 0;
+  unsigned int flags = tsp && !ts.tv_sec && !ts.tv_nsec ? KEVENT_FLAG_IMMEDIATE : 0;
   int          n     = kevent64(kl->kqfd, NULL, 0, kevents, X_EVENT_IO_BATCH_MAX, flags, tsp);
 #else
   int n = kevent(kl->kqfd, NULL, 0, kevents, X_EVENT_IO_BATCH_MAX, tsp);

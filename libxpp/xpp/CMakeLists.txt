@@ -173,6 +173,7 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
     sync/oneshot_test.cpp
     sync/watch_test.cpp
     tracing/coroutine_test.cpp
+    webtransport/coroutine_test.cpp
     ws/coroutine_test.cpp
   )
 
@@ -189,6 +190,12 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
       continue()
     endif()
     if(test_src MATCHES "^quic/" AND NOT TARGET xquic)
+      continue()
+    endif()
+    if(test_src MATCHES "^webtransport/" AND NOT X_WEBTRANSPORT)
+      continue()
+    endif()
+    if(test_src STREQUAL "test/drop_files_test.cpp" AND (WIN32 OR NOT TARGET xp2p))
       continue()
     endif()
     if(test_src MATCHES "^p2p/" AND NOT TARGET xp2p)

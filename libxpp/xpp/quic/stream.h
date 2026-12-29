@@ -17,6 +17,9 @@
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/compiler.h>
+#ifdef X_HAS_WEBTRANSPORT
+#include <xpp/http/callback.h>
+#endif
 #include <xpp/io/utils.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
@@ -44,8 +47,9 @@ inline Error error(xErrno status) {
   return detail;
 }
 
-template <class T, class Owner> struct Incoming;
-template <class T> struct Open;
+struct StreamInput;
+template <class T, class Owner, class Input = StreamInput> struct Incoming;
+template <class T, class Owner> struct Open;
 
 // ngtcp2 rejects application error codes beyond a 62-bit varint.
 constexpr uint64_t kMaxCode = (UINT64_C(1) << 62) - 1;
@@ -88,10 +92,12 @@ struct StreamState final : Resident<StreamState, xQuicStream> {
 
   // Everything below needs the gate.
 
-  void snapshot() {
-    if (!errors[Read].status) errors[Read] = xQuicStreamReadError(handle);
-    if (!errors[Write].status) errors[Write] = xQuicStreamWriteError(handle);
-    last_acked = xQuicStreamAcked(handle);
+  void snapshot(unsigned events = ~0u) {
+    if ((events & (xQuicEvent_Readable | xQuicEvent_Closed)) && !errors[Read].status)
+      errors[Read] = xQuicStreamReadError(handle);
+    if ((events & (xQuicEvent_Writable | xQuicEvent_Closed)) && !errors[Write].status)
+      errors[Write] = xQuicStreamWriteError(handle);
+    if (events & xQuicEvent_Closed) last_acked = xQuicStreamAcked(handle);
   }
 
   void commands(Lock &) {
@@ -112,7 +118,7 @@ struct StreamState final : Resident<StreamState, xQuicStream> {
 
   void serve(Lock &lock, unsigned events) {
     if (!dead()) flush();
-    if (events & ~unsigned(xQuicEvent_Acked)) snapshot();
+    snapshot(events);
     auto reading = advance(reader, events, xQuicEvent_Readable);
     auto writing = advance(writer, events, xQuicEvent_Writable);
     lock.unlock();
@@ -168,6 +174,9 @@ struct StreamState final : Resident<StreamState, xQuicStream> {
   }
 
   xErrno command(Command what, uint64_t code) {
+#ifdef X_HAS_WEBTRANSPORT
+    if (what != Finish && map_code && !map_code(Code::Encode, code)) return xErrno_InvalidArg;
+#endif
     Lock lock(gate);
     if (!handle) return xErrno_Cancelled;
     const Side side = what == Stop ? Read : Write;
@@ -223,6 +232,15 @@ struct StreamState final : Resident<StreamState, xQuicStream> {
   }
 
   const Arc<Staging> staging;
+#ifdef X_HAS_WEBTRANSPORT
+  // Only delivered WebTransport streams hold this inline lease. Snapshots
+  // and queued commands always use the wire code, including on other loops.
+  enum class Code {
+    Encode,
+    Decode
+  };
+  http::Callback<bool(Code, uint64_t &)> map_code;
+#endif
 
   int64_t  id   = -1;
   size_t   room = 0; // Free send space when the loop last looked.
@@ -260,6 +278,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
   }
 
   ~Transfer() {
+    if (!registered && !staged) return;
     Option<PromiseWaker> dropped;
     Lock                 lock(stream->state->gate);
     dropped = slot.detach(this);
@@ -269,6 +288,9 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
   Option<io::Result<size_t>> poll(const PromiseContext &cx) override {
     auto &state = *stream->state;
     if (!state.reach(cx)) return none;
+    // Detach under the same lock that observed completion. A waker may
+    // reenter the stream and must be released after settle drops the gate.
+    Option<PromiseWaker> dropped;
     auto attempt = [&](bool here) {
       slot.check(this);
       if (!done && state.dead()) finish(xErrno_Cancelled);
@@ -282,6 +304,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
       }
       if (!done) {
         slot.active = this;
+        registered  = true;
         return false;
       }
       if (is_read() && !status && !count) {
@@ -291,17 +314,16 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
         else if (fills_buffer() && state.has_bytes())
           count = state.take(dst, len);
       }
+      if (registered) {
+        dropped    = slot.detach(this);
+        registered = false;
+      }
       return true;
     };
     if (!settle(state, cx, attempt, [&](PromiseWaker waker, bool remote) {
           return state.park(slot, this, std::move(waker), remote);
         }))
       return none;
-    Option<PromiseWaker> dropped;
-    {
-      Lock lock(state.gate);
-      dropped = slot.detach(this);
-    }
     storage.reset();
     if (status == xErrno_Cancelled) return cx.cancel();
     if (!status) return io::Result<size_t>(ok, count);
@@ -403,6 +425,7 @@ struct Transfer final : xpp::_::PromiseNode<io::Result<size_t>> {
   Own<Bytes>       storage;        // The caller's Bytes or a staged copy.
   bool             owned  = false; // The former.
   size_t           staged = 0;     // Charge for the latter.
+  bool             registered = false; // Only the polling task attaches and detaches the slot.
   bool             done   = false;
   xErrno           status = xErrno_Ok;
   size_t           count  = 0;
@@ -481,7 +504,15 @@ protected:
 
 private:
   Error error_of(StreamState::Side side) const {
-    return m_stream ? m_stream->state->error_of(side) : error(xErrno_InvalidArg);
+    if (!m_stream) return error(xErrno_InvalidArg);
+    auto &state  = *m_stream->state;
+    auto  detail = state.error_of(side);
+#ifdef X_HAS_WEBTRANSPORT
+    if (state.map_code && (detail.kind == xQuicError_Reset || detail.kind == xQuicError_Stopped) &&
+        !state.map_code(StreamState::Code::Decode, detail.code))
+      detail.kind = xQuicError_Protocol;
+#endif
+    return detail;
   }
 
   Result<void> command(StreamState::Command what, uint64_t code = 0) const {
@@ -515,7 +546,7 @@ public:
   using StreamHandle::write_error;
 
 private:
-  template <class T> friend struct _::Open;
+  template <class T, class Owner> friend struct _::Open;
   explicit SendStream(_::Ref<_::StreamState> stream) : StreamHandle(std::move(stream)) {}
 };
 
@@ -526,7 +557,7 @@ public:
   using StreamHandle::stop;
 
 private:
-  template <class T, class Owner> friend struct _::Incoming;
+  template <class T, class Owner, class Input> friend struct _::Incoming;
   explicit RecvStream(_::Ref<_::StreamState> stream) : StreamHandle(std::move(stream)) {}
 };
 
@@ -543,8 +574,8 @@ public:
   using StreamHandle::write_error;
 
 private:
-  template <class T> friend struct _::Open;
-  template <class T, class Owner> friend struct _::Incoming;
+  template <class T, class Owner> friend struct _::Open;
+  template <class T, class Owner, class Input> friend struct _::Incoming;
   explicit BiStream(_::Ref<_::StreamState> stream) : StreamHandle(std::move(stream)) {}
 };
 

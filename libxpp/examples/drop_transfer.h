@@ -16,8 +16,11 @@
 
 #include <xpp/arc.h>
 #include <xpp/p2p.h>
+#include <xpp/result.h>
+#include <xpp/serde/error.h>
 #include <xpp/serde/json.h>
 #include <xpp/serde/macros.h>
+#include <xpp/span.h>
 
 namespace example {
 
@@ -37,6 +40,14 @@ struct Share {
   DropFiles files;
   DropInfo  info;
   bool      busy = false;
+
+  xpp::Result<xpp::String, xpp::serde::Error> hello() {
+    // A fresh tab should not offer another upload to an occupied path.
+    // A reconnect with the original upload ID may still need its final ack.
+    auto available = info;
+    if (files.published()) available.receive = false;
+    return xpp::serde::json::to_string(available);
+  }
 };
 
 // One ordered channel, one request at a time. The browser retains the
@@ -87,8 +98,7 @@ public:
     }
     // Bind every upload to a random ID for this exact File object. Neither
     // the command nor any data frame carries a destination path.
-    if (command.starts_with("put ") && share->info.receive && valid_id(command) &&
-        number(command, 37, offset)) {
+    if (share->info.receive && parse_put(command, offset)) {
       auto start = share->files.begin(command.substr(4, 32), offset);
       uploading  = start.is_ok();
       if (!uploading) return reply("error Cannot start upload. Cancel to discard a partial file.");
@@ -116,6 +126,7 @@ private:
     }
   };
 
+public:
   static bool number(const xpp::String &line, size_t first, uint64_t &value) {
     if (line.len() <= first || line.len() - first > 16) return false;
     auto bytes = line.as_bytes();
@@ -126,16 +137,21 @@ private:
     return value <= max_size;
   }
 
-  static bool valid_id(const xpp::String &line) {
+  static bool parse_put(const xpp::String &line, uint64_t &size) {
     auto bytes = line.as_bytes();
-    if (bytes.size() < 38 || bytes[36] != ' ') return false;
-    for (size_t i = 4; i < 36; ++i) {
-      const auto c = bytes[i];
+    return line.starts_with("put ") && bytes.size() >= 38 && bytes[36] == ' ' &&
+           valid_id(bytes.subspan(4, 32)) && number(line, 37, size);
+  }
+
+  static bool valid_id(xpp::Span<const uint8_t> id) {
+    if (id.size() != 32) return false;
+    for (const auto c : id) {
       if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
     }
     return true;
   }
 
+private:
   xpp::Promise<xpp::p2p::Result<void>> reply(const char *text) const {
     return channel.send(xpp::p2p::Message::text(text));
   }
@@ -146,11 +162,7 @@ private:
 };
 
 inline xpp::Promise<void> transfer(xpp::Arc<Share> share, xpp::p2p::DataChannel channel) {
-  // A fresh tab should not offer another upload to an occupied path.
-  // A reconnect with the original upload ID may still need its final ack.
-  auto info = share->info;
-  if (share->files.published()) info.receive = false;
-  auto hello = xpp::serde::json::to_string(info);
+  auto hello = share->hello();
   if (!hello) return xpp::resolve();
   return channel.send(xpp::p2p::Message::text(std::move(hello).unwrap()))
     .and_then([share, channel]() { return channel.messages().for_each(Transfer(share, channel)); })

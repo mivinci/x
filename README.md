@@ -43,7 +43,7 @@ In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also suppor
 
 | Library | Language | Description |
 |---------|----------|-------------|
-| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, [Service](docs/libxpp/service.md), channels, I/O, [QUIC streams](docs/libxpp/quic.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
+| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, [Service](docs/libxpp/service.md), channels, I/O, [QUIC streams](docs/libxpp/quic.md), [WebTransport](docs/libxpp/webtransport.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
 | **libx** | C99 | Event loop, async I/O, [QUIC v1](docs/libx/quic.md), HTTP/1.1, HTTP/2, [HTTP/3](docs/libx/http/server.md#http3), WebSocket, WebRTC, P2P, DNS, filesystem |
 
 ## Quick Start
@@ -69,6 +69,7 @@ cd build && ctest
 | `X_BUILD_TESTS` | `ON` | Build tests |
 | `X_QUIC` | `OFF` | Build [standalone QUIC](docs/libx/quic.md#build) with OpenSSL 3.5+ and ngtcp2 1.24+ on Linux and macOS |
 | `X_HTTP3` | `OFF` | Enable the [HTTP/3 client](docs/libxpp/http/client.md#http3) and [paired HTTPS and HTTP/3 listener](docs/libxpp/http/server.md#http3) with `X_QUIC=ON`, TCP TLS and nghttp3 1.12+. |
+| `X_WEBTRANSPORT` | `OFF` | Enable [WebTransport](docs/libxpp/webtransport.md) over HTTP/3 with `X_HTTP3=ON` and `X_QUIC=ON`. Includes the draft02 handshake, reliable streams and HTTP Datagrams. |
 | `X_TLS_BACKEND` | `auto` | Select `auto`, `openssl`, `mbedtls` or `none`. The `none` build supports plaintext HTTP/1.1 and h2c and omits DTLS-dependent P2P. |
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
 | `XPP_BUILD_CHECK` | `OFF` | Build [xpp-check](tools/xpp-check/README.md) to check supported task submissions with Clang |

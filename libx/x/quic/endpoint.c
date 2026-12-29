@@ -23,6 +23,22 @@ static void on_timer(void *arg);
 static void on_cancel(void *arg);
 static void on_socket(xSocket socket, xEventMask mask, void *arg);
 
+static int compare_expiry(const void *a, const void *b) {
+  const struct xQuicConn_ *left = a, *right = b;
+  return (left->expiry > right->expiry) - (left->expiry < right->expiry);
+}
+
+static void set_heap_index(void *item, size_t index) {
+  xQuicConn c   = item;
+  c->heap_index = index;
+}
+
+static void set_expiry(xQuicConn c, uint64_t expiry) {
+  if (c->expiry == expiry) return;
+  c->expiry = expiry;
+  xHeapUpdate(c->ep->deadlines, c->heap_index);
+}
+
 static uint64_t cid_hash(const void *key) {
   const ngtcp2_cid *cid  = key;
   uint64_t          hash = UINT64_C(14695981039346656037);
@@ -70,6 +86,7 @@ static xErrno configure(xQuicOptions *o, const xQuicOptions *options) {
   if (o->max_streams_bidi > (UINT64_C(1) << 60) || o->max_streams_uni > (UINT64_C(1) << 60) ||
       o->stream_receive_window > NGTCP2_MAX_VARINT || o->receive_window > NGTCP2_MAX_VARINT ||
       o->stream_send_buffer > NGTCP2_MAX_VARINT || o->send_buffer > NGTCP2_MAX_VARINT ||
+      o->datagram_queue > (SIZE_MAX - sizeof(QuicDatagramQueue)) / sizeof(QuicDatagramFrame) ||
       o->handshake_timeout_ms > NGTCP2_MAX_VARINT / NGTCP2_MILLISECONDS ||
       o->idle_timeout_ms > NGTCP2_MAX_VARINT / NGTCP2_MILLISECONDS)
     return xErrno_InvalidArg;
@@ -95,11 +112,16 @@ xErrno quic_bind_socket(const char *host, uint16_t port, xEventMask mask, xSocke
   return xErrno_Ok;
 }
 
+static void disarm(xQuicEndpoint ep) {
+  /* A managed stop calls on_cancel synchronously. Only loop teardown
+   * should observe a live registration there. */
+  xTimer timer = ep->timer;
+  ep->timer    = NULL;
+  if (timer) xTimerStop(timer);
+}
+
 static void stop_io(xQuicEndpoint ep) {
-  if (ep->timer) {
-    xTimerStop(ep->timer);
-    ep->timer = NULL;
-  }
+  disarm(ep);
   if (ep->worker) quic_dispatch_stop(ep, true);
   if (ep->socket) {
     xSocketDestroy(ep->socket);
@@ -110,6 +132,7 @@ static void stop_io(xQuicEndpoint ep) {
 static void free_endpoint(xQuicEndpoint ep) {
   stop_io(ep);
   if (ep->worker) quic_dispatch_release(ep->worker);
+  xHeapDestroy(ep->deadlines);
   xMapDestroy(ep->routes);
   SSL_CTX_free(ep->tls);
   free(ep->alpn);
@@ -120,12 +143,9 @@ static void free_endpoint(xQuicEndpoint ep) {
  * are active. Install the new deadline before retiring the old one. */
 static bool arm(xQuicEndpoint ep, uint64_t deadline) {
   if (ep->timer && ep->deadline == deadline) return true;
-  uint64_t now   = xMonoNs();
-  uint64_t delay = deadline > now ? deadline - now : 0;
-  uint64_t ms    = delay / NGTCP2_MILLISECONDS + (delay % NGTCP2_MILLISECONDS != 0);
-  xTimer   timer = xTimerStart(on_timer, ep, on_cancel, ms, 0);
+  xTimer timer = xTimerStartManagedAt(on_timer, ep, on_cancel, deadline ? deadline : quic_now(ep));
   if (!timer) return false;
-  if (ep->timer) xTimerStop(ep->timer);
+  disarm(ep);
   ep->timer    = timer;
   ep->deadline = deadline;
   return true;
@@ -137,17 +157,25 @@ static xErrno create_endpoint(const char *host, uint16_t port, xQuicRole role, c
   if (!out) return xErrno_InvalidArg;
   *out = NULL;
   if (role != xQuicRole_Client && role != xQuicRole_Server) return xErrno_InvalidArg;
-  if (!xEventLoopGetScheduler(xEventLoopCurrent())) return xErrno_InvalidContext;
+  xEventLoopScheduler *scheduler = xEventLoopGetScheduler(xEventLoopCurrent());
+  if (!scheduler) return xErrno_InvalidContext;
   xQuicEndpoint ep = calloc(1, sizeof(*ep));
   if (!ep) return xErrno_NoMemory;
   ep->loop   = xEventLoopCurrent();
+  ep->clock  = xEventLoopTestClock(ep->loop);
   ep->owned  = true;
   ep->server = role == xQuicRole_Server;
+  ep->flush  = ep->server && scheduler->ready ? QUIC_FLUSH_IDLE : QUIC_FLUSH_DIRECT;
   xListInit(&ep->connections);
+  xListInit(&ep->closing);
+  xListInit(&ep->runnable);
+  xListInit(&ep->blocked);
   xListInit(&ep->incoming);
   xListInit(&ep->ready);
-  ep->routes = quic_routes_create();
-  xErrno err = ep->routes ? configure(&ep->options, options) : xErrno_NoMemory;
+  ep->next_retire = UINT64_MAX;
+  ep->deadlines   = xHeapCreate(compare_expiry, set_heap_index, 0);
+  ep->routes      = quic_routes_create();
+  xErrno err = ep->routes && ep->deadlines ? configure(&ep->options, options) : xErrno_NoMemory;
   if (!err) err = quic_tls_init(ep, tls);
   if (!err) {
     err = dispatcher ? quic_dispatch_join(dispatcher, index, ep)
@@ -272,16 +300,22 @@ static void dispatch(xQuicEndpoint ep) {
  * of short connections cannot crowd out new handshakes or grow the table
  * indefinitely. Snapshots held by the application no longer consume slots. */
 static void retire_connections(xQuicEndpoint ep) {
-  uint64_t now = xMonoNs();
+  if (xListEmpty(&ep->closing)) return;
+  uint64_t now = quic_now(ep);
+  if (ep->owned && !ep->error && ep->next_retire > now &&
+      ep->count - ep->active <= ep->options.max_connections)
+    return;
+  ep->next_retire = UINT64_MAX;
   xList   *it, *next;
-  xListForEachSafe(it, next, &ep->connections) {
+  xListForEachSafe(it, next, &ep->closing) {
     xQuicConn c = xContainerOf(it, struct xQuicConn_, link);
-    if (!c->error.status) continue;
     /* Even the last handle can leave a CONNECTION_CLOSE queued on EAGAIN.
      * Keep its socket through the writable retry, bounded by the close timer. */
-    if ((!ep->owned && !c->blocked) || c->retire_at <= now ||
+    if (ep->error || (!ep->owned && !c->blocked) || c->retire_at <= now ||
         ep->count - ep->active > ep->options.max_connections)
       quic_retire(c);
+    else if (c->retire_at < ep->next_retire)
+      ep->next_retire = c->retire_at;
   }
 }
 
@@ -296,12 +330,12 @@ void quic_collect(xQuicEndpoint ep) {
 static void shutdown_endpoint(xQuicEndpoint ep, xErrno error) {
   if (ep->error) return;
   ep->error = error;
-  stop_io(ep);
-  xList *it;
-  xListForEach(it, &ep->connections) {
+  xList *it, *next;
+  xListForEachSafe(it, next, &ep->connections) {
     xQuicConn c = xContainerOf(it, struct xQuicConn_, link);
     quic_shutdown(c, error);
   }
+  stop_io(ep);
   quic_notify(ep, &ep->signal, xQuicEvent_Closed);
   if (!ep->driving) {
     ep->driving = true;
@@ -324,8 +358,8 @@ void xQuicEndpointDestroy(xQuicEndpoint ep) {
   quic_observe(&ep->signal, NULL, NULL);
   ep->owned = false;
   if (ep->worker) quic_dispatch_stop(ep, false);
-  xList *it;
-  xListForEach(it, &ep->connections) {
+  xList *it, *next;
+  xListForEachSafe(it, next, &ep->connections) {
     xQuicConn c = xContainerOf(it, struct xQuicConn_, link);
     if (c->pending) quic_shutdown(c, xErrno_InvalidState);
   }
@@ -348,19 +382,26 @@ void quic_schedule(xQuicEndpoint ep) {
  * return ends the batch, an empty packet simply advances to the next. */
 bool quic_read_datagram(xSocket socket, QuicDatagram *packet, uint8_t *buffer) {
   packet->peer_len = sizeof(packet->peer);
-  packet->size     = 0;
-  ssize_t n =
-    xSocketRecvFrom(socket, buffer, 65536, (struct sockaddr *)&packet->peer, &packet->peer_len);
-  if (n < 0) return errno == EINTR;
+  ssize_t n        = xSocketRecvFrom(socket, buffer, 65536, &packet->peer.sa, &packet->peer_len);
+  if (n < 0) {
+    packet->size = 0;
+    return errno == EINTR;
+  }
+  quic_decode_datagram(packet, buffer, (size_t)n);
+  return true;
+}
+
+void quic_decode_datagram(QuicDatagram *packet, uint8_t *buffer, size_t size) {
+  packet->size = 0;
+  if (!size || packet->peer_len > sizeof(packet->peer)) return;
   ngtcp2_version_cid header;
-  if (n && !ngtcp2_pkt_decode_version_cid(&header, buffer, (size_t)n, QUIC_CID_LEN) &&
-      header.dcidlen && header.dcidlen <= NGTCP2_MAX_CIDLEN) {
+  if (!ngtcp2_pkt_decode_version_cid(&header, buffer, size, QUIC_CID_LEN) && header.dcidlen &&
+      header.dcidlen <= NGTCP2_MAX_CIDLEN) {
     ngtcp2_cid_init(&packet->dcid, header.dcid, header.dcidlen);
     packet->data        = buffer;
-    packet->size        = (size_t)n;
+    packet->size        = size;
     packet->reservation = NULL;
   }
-  return true;
 }
 
 static void receive_batch(xQuicEndpoint ep) {
@@ -372,50 +413,74 @@ static void receive_batch(xQuicEndpoint ep) {
   }
 }
 
-static void drive_connections(xQuicEndpoint ep, bool writable) {
-  unsigned budget = QUIC_WRITE_BUDGET;
-  size_t   count  = ep->count;
-  while (count-- && budget) {
-    xQuicConn c = xContainerOf(ep->connections.next, struct xQuicConn_, link);
-    xListDel(&c->link);
-    xListAddTail(&ep->connections, &c->link);
-    uint64_t now = xMonoNs();
-    if (c->quic && ngtcp2_conn_get_expiry2(c->quic) <= now) {
+static void drive_connection(xQuicConn c, unsigned *budget) {
+  if (c->quic) {
+    uint64_t now = quic_now(c->ep);
+    if (ngtcp2_conn_get_expiry2(c->quic) <= now) {
       int rv = ngtcp2_conn_handle_expiry(c->quic, now);
-      if (rv)
+      if (rv) {
         quic_fail(c, rv);
-      else
-        c->needs_send = true;
+        return;
+      }
     }
-    if (c->blocked && !writable) continue;
-    if (!c->blocked && !c->needs_send) continue;
+  }
+  quic_send(c, budget);
+  quic_close_unused(c);
+  if (!c->quic) return;
+  if (c->needs_send && !c->blocked)
+    xListAddTail(&c->ep->runnable, &c->work);
+  else
+    set_expiry(c, ngtcp2_conn_get_expiry2(c->quic));
+}
+
+static void drive_connections(xQuicEndpoint ep, bool writable) {
+  if (ep->flush != QUIC_FLUSH_DIRECT) ep->flush = QUIC_FLUSH_IDLE;
+  if (writable) {
+    while (!xListEmpty(&ep->blocked)) {
+      xList *item = ep->blocked.next;
+      xListDel(item);
+      xListAddTail(&ep->runnable, item);
+    }
+  }
+  /* Snapshot due timers before sending. A received packet can have moved
+   * its deadline, so recheck ngtcp2 when the connection gets its turn. */
+  uint64_t  now = quic_now(ep);
+  xQuicConn c;
+  while ((c = xHeapPeek(ep->deadlines)) && c->expiry != UINT64_MAX && c->expiry <= now) {
+    set_expiry(c, UINT64_MAX);
+    c->needs_send = true;
+    if (c->blocked || xListEmpty(&c->work)) {
+      xListDel(&c->work);
+      xListAddTail(&ep->runnable, &c->work);
+    }
+  }
+  /* One turn per ready connection. An unfinished sender goes behind
+   * every other sender, even if this round consumes the whole budget. */
+  unsigned budget = QUIC_WRITE_BUDGET;
+  xList   *last   = ep->runnable.prev;
+  while (budget && !xListEmpty(&ep->runnable)) {
+    c = xContainerOf(ep->runnable.next, struct xQuicConn_, work);
+    xListDel(&c->work);
+    xListInit(&c->work);
     unsigned turn = budget < CONNECTION_BUDGET ? budget : CONNECTION_BUDGET;
     budget -= turn;
-    quic_send(c, &turn);
+    drive_connection(c, &turn);
     budget += turn;
+    if (&c->work == last) break;
   }
 }
 
 static void set_deadline(xQuicEndpoint ep) {
-  uint64_t deadline = ep->packets_ready ? 0 : UINT64_MAX;
-  bool     blocked  = false;
-  xList   *it;
-  xListForEach(it, &ep->connections) {
-    xQuicConn c = xContainerOf(it, struct xQuicConn_, link);
-    if (c->blocked) blocked = true;
-    if (c->quic) {
-      uint64_t expiry = ngtcp2_conn_get_expiry2(c->quic);
-      if (c->needs_send && !c->blocked) expiry = 0;
-      if (expiry < deadline) deadline = expiry;
-    } else if (c->retire_at < deadline) {
-      deadline = c->retire_at;
-    }
-  }
+  uint64_t  deadline = ep->next_retire;
+  xQuicConn first    = xHeapPeek(ep->deadlines);
+  if (first && first->expiry < deadline) deadline = first->expiry;
+  if (ep->packets_ready || !xListEmpty(&ep->runnable)) deadline = 0;
+  bool blocked = !xListEmpty(&ep->blocked);
   if (ep->worker) {
     /* Releasing a full send queue normally wakes us. Retain a fallback
      * deadline in case posting that wake ran out of memory. */
     if (blocked) {
-      uint64_t retry = xMonoNs() + 10 * NGTCP2_MILLISECONDS;
+      uint64_t retry = quic_now(ep) + 10 * NGTCP2_MILLISECONDS;
       if (deadline > retry) deadline = retry;
     }
   } else {
@@ -432,16 +497,26 @@ static void set_deadline(xQuicEndpoint ep) {
 static void drive(xQuicEndpoint ep, xEventMask mask) {
   if (ep->driving) return;
   ep->driving = true;
+  bool received = ep->packets_ready || (mask & xEvent_Read);
+  bool writable = ep->worker || (mask & xEvent_Write) != 0;
+  /* Once readers have had their turn, flush replies before processing
+   * another connection's input. With a single connection, first take
+   * any new ACKs and credit. Spend the write budget only once per turn. */
+  bool sent_first =
+    received && ep->flush == QUIC_FLUSH_YIELDED && ep->active > 1 && !xListEmpty(&ep->runnable);
+  if (sent_first) drive_connections(ep, writable);
   if (ep->packets_ready) {
     ep->packets_ready = false;
     quic_dispatch_receive(ep);
   } else if (!ep->worker && (mask & xEvent_Read)) {
     receive_batch(ep);
   }
-  drive_connections(ep, ep->worker || (mask & xEvent_Write) != 0);
-  xList *it;
-  xListForEach(it, &ep->connections) {
-    quic_close_unused(xContainerOf(it, struct xQuicConn_, link));
+  /* A new batch may defer its ACKs once, even under continuous input. */
+  if (received && ep->flush == QUIC_FLUSH_IDLE && !xListEmpty(&ep->ready) &&
+      !xListEmpty(&ep->runnable) && xListEmpty(&ep->blocked)) {
+    ep->flush = QUIC_FLUSH_NOTIFIED;
+  } else if (!sent_first && !ep->error) {
+    drive_connections(ep, writable);
   }
   dispatch(ep);
   retire_connections(ep);
@@ -471,11 +546,26 @@ static void on_socket(xSocket socket, xEventMask mask, void *arg) {
 static void on_timer(void *arg) {
   xQuicEndpoint ep = arg;
   ep->timer        = NULL;
+  if (ep->driving) return;
+  if (ep->flush == QUIC_FLUSH_NOTIFIED && !xListEmpty(&ep->runnable)) {
+    /* The loop has dispatched I/O and posts, including WebTransport
+     * notifications. Give runnable readers one turn to combine the ACK
+     * with their reply. The next timer pass runs even for a silent app. */
+    xEventLoopScheduler *scheduler = xEventLoopGetScheduler(ep->loop);
+    ep->driving                    = true;
+    bool ready  = scheduler && scheduler->ready && scheduler->ready(scheduler->context);
+    ep->driving = false;
+    if (ready && !ep->error && arm(ep, 0)) {
+      ep->flush = QUIC_FLUSH_YIELDED;
+      return;
+    }
+  }
   drive(ep, 0);
 }
 
 static void on_cancel(void *arg) {
   xQuicEndpoint ep = arg;
+  if (!ep->timer) return;
   ep->timer        = NULL;
   shutdown_endpoint(ep, xErrno_Cancelled);
 }
