@@ -28,7 +28,7 @@ class HttpDispatch : public ::testing::Test {
 protected:
   EventLoop               loop;
   WaitScope               scope{loop};
-  Runtime                 runtime{3};
+  Runtime                 runtime  = Runtime::builder().workers(3).build().expect("runtime setup");
   net::TcpListener        listener = net::TcpListener::bind("127.0.0.1:0").await().unwrap();
   uint16_t                port     = listener.local_addr().unwrap().port();
   sync::CancellationToken stop;

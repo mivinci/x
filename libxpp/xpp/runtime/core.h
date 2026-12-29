@@ -12,11 +12,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <new>
 #include <utility>
 
-#include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/compiler.h>
 #include <xpp/event.h>
@@ -24,23 +22,20 @@
 #include <xpp/panic.h>
 #include <xpp/promise/context.h>
 #include <xpp/promise/waker.h>
+#include <xpp/result.h>
+#include <xpp/runtime/error.h>
 #include <xpp/runtime/executor.h>
 #include <xpp/scheduler.h>
 #include <xpp/sys/internal.h>
-#include <xpp/sys/mutex.h>
 #include <xpp/task/blocking.h>
 #include <xpp/task/join.h>
 #include <xpp/task/result.h>
 #include <xpp/task/spawn.h>
-#include <xpp/task/work_group.h>
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/subscriber.h>
 #include <xpp/vec.h>
 
-#if XPP_HAS_EXCEPTIONS
-#include <system_error>
-#endif
-
+#include <x/base/error.h>
 #include <x/base/event.h>
 #include <x/base/thread.h>
 #if X_SIMULATION
@@ -59,41 +54,36 @@ namespace task {
 template <class T> class JoinSet;
 }
 
+class RuntimeBuilder;
+
 /// Workers share runnable tasks. Each poll has a single owner. A later
 /// poll or cancellation can run on another worker. Use executor() to pin.
 class Runtime {
 public:
-  /// A caller-driven runtime. Its creator drives the loop in block_on()
-  /// and during shutdown. No pool or worker thread is allocated.
-  Runtime() : Runtime(tracing::Subscriber()) {}
-
-  /// A caller-driven runtime with an explicit default tracing subscriber.
-  explicit Runtime(const tracing::Subscriber &subscriber) : Runtime(EventLoop(), subscriber) {}
-
-  /// Caller-driven event loop with an independent, bounded blocking pool.
-  explicit Runtime(Blocking blocking, const tracing::Subscriber &subscriber = {})
-      : Runtime(EventLoop(), subscriber) {
-    m_state->blocking_limits = _::work_limits(blocking);
-  }
-
-  /// Start a pool, including a separate worker for Runtime(1).
-  explicit Runtime(size_t threads) : Runtime(threads, tracing::Subscriber()) {}
-
-  /// Start a pool with an explicit default tracing subscriber.
-  explicit Runtime(size_t threads, const tracing::Subscriber &subscriber)
-      : Runtime(threads, Blocking{threads, Blocking::kDefaultQueueCapacity}, subscriber) {}
-
-  /// Blocking threads are additional to the event-loop workers. They
-  /// start on demand, up to the specified limit.
-  Runtime(size_t threads, Blocking blocking, const tracing::Subscriber &subscriber = {}) {
-    m_state->blocking_limits = _::work_limits(blocking);
-    initialize_pool(threads, subscriber);
-  }
+  /// Configure a runtime. Only build() allocates the loop or starts workers.
+  static RuntimeBuilder builder() noexcept;
 
   Runtime(const Runtime &)            = delete;
   Runtime &operator=(const Runtime &) = delete;
 
+  /// Moving transfers shutdown responsibility. A caller-driven loop stays
+  /// bound to its creating thread. Move only with exclusive access.
+  Runtime(Runtime &&) noexcept = default;
+  Runtime &operator=(Runtime &&other) noexcept {
+    if (this != &other) {
+      Runtime previous(std::move(*this));
+      m_state     = std::move(other.m_state);
+      m_loop      = std::move(other.m_loop);
+      m_executors = std::move(other.m_executors);
+#if X_SIMULATION
+      m_sim = other.m_sim;
+#endif
+    }
+    return *this;
+  }
+
   ~Runtime() {
+    if (!m_state) return;
 #if X_SIMULATION
     if (m_sim) {
       // The world owns these loops. Teardown must not advance the clock or
@@ -105,14 +95,14 @@ public:
     shutdown();
     // A task can own the last reference to its runtime. No worker accesses
     // this object after startup, so it is safe to finish shutdown on exit.
-    auto workers = m_workers.lock();
+    auto workers = m_state->threads.lock();
     while (auto thread = workers->pop())
       xThreadDetach(thread.unwrap());
   }
 
   /// Choose a loop round-robin. Keep a copy to pin related tasks together.
   Executor executor() const {
-    const size_t index = m_next.fetch_add(1, std::memory_order_relaxed);
+    const size_t index = m_state->next_executor.fetch_add(1, std::memory_order_relaxed);
     return m_executors[index % m_executors.len()];
   }
 
@@ -181,13 +171,14 @@ public:
 
   /// Close admission and wake every worker. Safe from inside a task.
   void request_stop() const {
-    m_state->request_stop();
+    if (m_state) m_state->request_stop();
   }
 
   /// On a worker this only requests stop, avoiding self-join and cycles.
   /// Other callers join the workers. A task's join also covers cleanup
   /// registered on event loops driven independently of this Runtime.
   void shutdown(uint64_t grace_ms = 0) {
+    if (!m_state) return;
     m_state->request_stop(grace_ms);
     if (_::BlockingRun::contains(m_state.get())) return;
 #if X_SIMULATION
@@ -208,8 +199,9 @@ public:
     }
 #endif
     if (!m_state->scheduler) {
+      if (!m_loop || xEventLoopRunDepth()) return;
       auto &owner = m_executors[0].m_loop;
-      if (!owner->is_owner() || !m_loop || xEventLoopRunDepth()) return;
+      if (!owner->is_owner()) return;
       {
         WaitScope                  scope(m_loop.unwrap());
         tracing::_::RuntimeDefault runtime_default(default_subscriber());
@@ -224,7 +216,7 @@ public:
       if (executor.m_loop->is_owner()) return;
     }
     {
-      auto workers = m_workers.lock();
+      auto workers = m_state->threads.lock();
       while (auto thread = workers->pop())
         xThreadJoin(thread.unwrap());
     }
@@ -233,22 +225,26 @@ public:
   }
 
 private:
+  friend class RuntimeBuilder;
   friend class test::Runtime;
+  explicit Runtime(_::RuntimeRef state) noexcept : m_state(std::move(state)) {}
+
 #if X_SIMULATION
   friend class test::Node;
   Runtime(xSim sim, _::RuntimeRef state, Vec<Executor> workers,
           const tracing::Subscriber &subscriber)
       : m_sim(sim), m_state(std::move(state)), m_executors(std::move(workers)) {
-    install_trace(subscriber);
+    if (!install_trace(subscriber)) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+    if (m_state->trace) m_state->trace->started();
   }
   xSim m_sim = nullptr;
 #endif
 
   Runtime(EventLoop loop, const tracing::Subscriber &subscriber)
-      : m_state(_::RuntimeState::create(false, xEventLoopTestClock(loop.handle()))),
-        m_loop(std::move(loop)) {
-    initialize_local();
-    install_trace(subscriber);
+      : Runtime(_::RuntimeState::create(false, xEventLoopTestClock(loop.handle()))) {
+    if (!install_trace(subscriber)) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+    auto result = initialize_local(std::move(loop));
+    if (!result) XPP_THROW_AS(std::runtime_error, runtime_error_message(result.unwrap_err()));
   }
 
   struct ActiveWorker {
@@ -280,13 +276,36 @@ private:
     tracing::Subscriber m_subscriber;
   };
 
-  void initialize_local() {
-    if (!m_loop.unwrap()) XPP_THROW_AS(std::runtime_error, "event loop setup failed");
-    WaitScope scope(m_loop.unwrap());
-    auto      executor = Executor::current();
-    executor.m_loop->attach(m_state);
-    m_state->workers.push(ArcWeak<_::LoopState>(executor.m_loop));
-    m_executors.push(std::move(executor));
+  using StartupResult = Result<Executor, RuntimeError>;
+
+  static StartupResult attach_loop(const _::RuntimeRef &runtime, xEventLoop loop) {
+    _::LoopRef *owner = nullptr;
+    auto        rc    = _::LoopState::install(loop, owner);
+    if (rc == xErrno_Ok) rc = (*owner)->try_attach(runtime);
+    if (rc == xErrno_NoMemory) return err(RuntimeError::OutOfMemory);
+    if (rc != xErrno_Ok) return err(RuntimeError::EventLoopFailed);
+    return ok(Executor(*owner));
+  }
+
+  bool reserve_executors(size_t count) {
+    return m_executors.try_reserve(count).is_ok() && m_state->workers.try_reserve(count).is_ok();
+  }
+
+  void add_executor(Executor executor) {
+    m_state->workers.push_unchecked(ArcWeak<_::LoopState>(executor.m_loop));
+    m_executors.push_unchecked(std::move(executor));
+  }
+
+  Result<void, RuntimeError> initialize_local(EventLoop loop) {
+    if (!loop) return err(RuntimeError::EventLoopFailed);
+    if (!reserve_executors(1)) return err(RuntimeError::OutOfMemory);
+    WaitScope scope(loop);
+    auto      executor = attach_loop(m_state, loop.handle());
+    if (!executor) return err(executor.unwrap_err());
+    add_executor(std::move(*executor));
+    m_loop = std::move(loop);
+    if (m_state->trace) m_state->trace->started();
+    return ok;
   }
 
   // The creator waits for each worker before starting the next one. Keep
@@ -295,59 +314,41 @@ private:
   struct Startup {
     explicit Startup(const _::RuntimeRef &runtime) : runtime(runtime) {}
 
-    void publish() {
+    void publish(StartupResult result) {
       sys::_::Lock lock(waiter.mutex);
-      ready = true;
+      outcome = std::move(result);
       waiter.changed.notify_one();
     }
 
-    Executor wait() {
+    StartupResult wait() {
       sys::_::Lock lock(waiter.mutex);
-      waiter.changed.wait(lock, [this] { return ready; });
-#if XPP_HAS_EXCEPTIONS
-      if (failure) std::rethrow_exception(failure);
-#endif
-      if (!executor) XPP_THROW_AS(std::runtime_error, "event loop setup failed");
-      return std::move(executor).unwrap();
+      waiter.changed.wait(lock, [this] { return outcome.is_some(); });
+      return std::move(outcome).unwrap();
     }
 
     const _::RuntimeRef &runtime;
     _::ThreadWait        waiter;
-    bool                 ready = false;
-    Option<Executor>     executor;
-#if XPP_HAS_EXCEPTIONS
-    std::exception_ptr failure;
-#endif
+    Option<StartupResult> outcome;
   };
 
-  void initialize_pool(size_t threads, const tracing::Subscriber &subscriber) {
-    if (!threads) XPP_THROW_AS(std::invalid_argument, "Runtime requires at least one thread");
-    const size_t max = std::numeric_limits<size_t>::max();
-    if (threads > max / sizeof(xThread) || threads > max / sizeof(Executor))
-      XPP_THROW_AS(std::length_error, "Runtime thread count exceeds storage capacity");
-    install_trace(subscriber);
-    XPP_TRY {
-      auto workers = m_workers.lock();
-      if (workers->try_reserve(threads).is_err() || m_executors.try_reserve(threads).is_err() ||
-          m_state->workers.try_reserve(threads).is_err())
-        XPP_THROW(std::bad_alloc(), "xpp out of memory");
-      for (size_t i = 0; i < threads; ++i) {
-        Startup startup(m_state);
-        xThread thread;
-        if (xThreadCreate(&thread, &Runtime::worker, &startup) != 0)
-          XPP_THROW(
-            std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
-                              "worker startup failed"),
-            "worker startup failed");
-        workers->push_unchecked(std::move(thread));
-        m_executors.push_unchecked(startup.wait());
-        m_state->workers.push_unchecked(ArcWeak<_::LoopState>(m_executors[i].m_loop));
-      }
+  Result<void, RuntimeError> initialize_pool(size_t threads) {
+    auto workers = m_state->threads.lock();
+    if (!reserve_executors(threads) || workers->try_reserve(threads).is_err())
+      return err(RuntimeError::OutOfMemory);
+    for (size_t i = 0; i < threads; ++i) {
+      Startup startup(m_state);
+      xThread thread;
+      if (xThreadCreate(&thread, &Runtime::worker, &startup) != 0)
+        return err(RuntimeError::ThreadStartFailed);
+      // Even a worker that fails to attach must be joined. On failure
+      // the builder's local Runtime rolls back after this guard unlocks.
+      workers->push_unchecked(std::move(thread));
+      auto executor = startup.wait();
+      if (!executor) return err(executor.unwrap_err());
+      add_executor(std::move(*executor));
     }
-    XPP_CATCH(...) {
-      shutdown();
-      XPP_RETHROW();
-    }
+    if (m_state->trace) m_state->trace->started();
+    return ok;
   }
 
   static void *worker(void *arg) {
@@ -356,27 +357,21 @@ private:
     _::PoolWorker worker;
     EventLoop     loop;
     if (!loop) {
-      startup.publish();
+      startup.publish(err(RuntimeError::EventLoopFailed));
       return nullptr;
     }
-    WaitScope    scope(loop);
-    auto        *trace = runtime->trace.get();
-    ActiveWorker active(trace);
-    XPP_TRY {
-      auto executor = Executor::current();
-      executor.m_loop->attach(runtime);
-      startup.executor = std::move(executor);
-    }
-    XPP_CATCH(...) {
-#if XPP_HAS_EXCEPTIONS
-      startup.failure = std::current_exception();
-#endif
-      startup.publish();
+    WaitScope scope(loop);
+    auto      executor = attach_loop(runtime, loop.handle());
+    if (!executor) {
+      startup.publish(std::move(executor));
       return nullptr;
     }
-    startup.publish();
-    const auto                &state = _::LoopState::get(loop.handle());
+    auto                      *trace = runtime->trace.get();
+    ActiveWorker               active(trace);
     tracing::_::RuntimeDefault runtime_default(trace ? trace->subscriber() : tracing::Subscriber());
+    // The pinned queue owns the loop reference until loop destruction.
+    auto *state = executor->m_loop.get();
+    startup.publish(std::move(executor));
     state->run_worker();
     return nullptr;
   }
@@ -385,17 +380,16 @@ private:
     return m_state->trace ? m_state->trace->subscriber() : tracing::Subscriber();
   }
 
-  void install_trace(const tracing::Subscriber &subscriber) {
+  bool install_trace(const tracing::Subscriber &subscriber) {
     tracing::Subscriber selected = subscriber ? subscriber : tracing::global_default();
-    if (!selected) return;
-    m_state->trace.reset(_::new_object<TraceHandle>(selected));
+    if (!selected) return true;
+    m_state->trace.reset(new (std::nothrow) TraceHandle(selected));
+    return static_cast<bool>(m_state->trace);
   }
 
-  _::RuntimeRef                m_state = _::RuntimeState::create();
-  Option<EventLoop>            m_loop;
-  sys::Mutex<Vec<xThread>>     m_workers;
-  Vec<Executor>                m_executors;
-  mutable std::atomic<size_t>  m_next{0};
+  _::RuntimeRef     m_state;
+  Option<EventLoop> m_loop;
+  Vec<Executor>     m_executors;
   template <class T> friend class task::JoinSet;
 };
 

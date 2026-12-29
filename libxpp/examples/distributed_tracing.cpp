@@ -179,17 +179,22 @@ int main(int argc, char **argv) {
   if (!args->collector.empty()) registry.with(tr::otlp(args->collector));
   auto built = registry.build();
   if (!built) return example::fail(built.unwrap_err().message());
-  auto         subscriber = std::move(*built);
-  xpp::Runtime runtime(subscriber);
-  auto         done   = runtime.block_on([&] {
+  auto subscriber = std::move(*built);
+  auto runtime    = xpp::Runtime::builder().subscriber(subscriber).build();
+  if (!runtime) {
+    auto closed = subscriber.close().await();
+    if (!closed) example::fail(closed.unwrap_err().message());
+    return example::fail(xpp::runtime_error_message(runtime.unwrap_err()));
+  }
+  auto done   = runtime->block_on([&] {
     return example::listen(0)
       .then([&](xpp::io::Result<xpp::net::TcpListener> listener) {
         return serve(*args, std::move(listener));
       })
       .into_result();
   });
-  auto         saved  = recorder.snapshot(args->output).await();
-  auto         closed = subscriber.close().await();
+  auto saved  = recorder.snapshot(args->output).await();
+  auto closed = subscriber.close().await();
   if (!done) return example::fail("Server task failed");
   if (!saved) return example::fail(saved.unwrap_err().message());
   if (!closed) return example::fail(closed.unwrap_err().message());

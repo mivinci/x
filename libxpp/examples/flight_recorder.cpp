@@ -56,9 +56,15 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Cannot open recorder: %s\n", built.unwrap_err().message());
     return 1;
   }
-  auto         subscriber = std::move(built).unwrap();
-  xpp::Runtime runtime(4, subscriber);
-  runtime.block_on(run_batch);
+  auto subscriber = std::move(built).unwrap();
+  auto runtime    = xpp::Runtime::builder().workers(4).subscriber(subscriber).build();
+  if (!runtime) {
+    std::fprintf(stderr, "runtime: %s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+    auto closed = subscriber.close().await();
+    if (!closed) std::fprintf(stderr, "Cannot close recorder: %s\n", closed.unwrap_err().message());
+    return 1;
+  }
+  runtime->block_on(run_batch);
 
   // The caller can start more work before waiting for the export.
   auto saved  = recorder.snapshot(args->output).await();

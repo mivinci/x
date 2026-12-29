@@ -1,6 +1,6 @@
 # Filesystem
 
-Include `<xpp/fs/file.h>` and link `xfs`. Submit work through `xpp::Runtime::block_on`. It drives a root task on the runtime's event loop. `xpp::EventLoop` with `xpp::WaitScope` remains the lower-level entry for driving a loop directly.
+Include `<xpp/fs/file.h>` and link `xfs`. After [starting a runtime](promise/executor.md#start-a-runtime), use `runtime->block_on` to drive a root task on its event loop. `xpp::EventLoop` with `xpp::WaitScope` remains the lower-level entry for driving a loop directly.
 
 Use `xpp::PathBuf` to own a native path and `xpp::Path` to borrow one. Unix preserves the original bytes, including non-UTF-8 names. Windows submits native UTF-16 units. The wrapper copies each path during the call, including both names in `rename`. See [path operations](#path-operations) for accepted arguments and validation.
 
@@ -25,9 +25,10 @@ int main(int argc, char **argv) {
 #endif
     if (argc != 2) return 2;
     xpp::PathBuf path(argv[1]);
-    xpp::Runtime runtime;
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
 
-    auto outcome = runtime.block_on([&path] {
+    auto outcome = runtime->block_on([&path] {
         return xpp::fs::File::open(path.as_path())
             .and_then([](xpp::fs::File file) { return file.read_to_string(); })
             .map_ok([](xpp::String text) { return text.len(); })
@@ -48,7 +49,7 @@ The outer result reports a runtime failure such as cancellation. The inner `io::
 
 ## Copy a file with C++20
 
-This program opens a new destination with `O_EXCL`. It submits the copy task through `runtime.block_on`. The coroutine keeps both files in place across every suspension. `io::copy` uses a bounded buffer, retries short writes and propagates a failure from either endpoint. The explicit `close()` makes a final close error observable.
+This program opens a new destination with `O_EXCL`. It submits the copy task through `runtime->block_on`. The coroutine keeps both files in place across every suspension. `io::copy` uses a bounded buffer, retries short writes and propagates a failure from either endpoint. The explicit `close()` makes a final close error observable.
 
 ```cpp
 #include <fcntl.h>
@@ -79,8 +80,9 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     xpp::PathBuf source(argv[1]);
     xpp::PathBuf destination(argv[2]);
-    xpp::Runtime runtime;
-    auto result = runtime.block_on([&] {
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    auto result = runtime->block_on([&] {
         return copy_new(std::move(source), std::move(destination));
     });
     if (!result) {

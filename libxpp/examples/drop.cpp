@@ -280,6 +280,9 @@ int main(int argc, char **argv) {
     if (share->info.size > example::Transfer::max_size) return example::fail("File too large");
   }
   share->info.receive = args->destination.is_some();
-  xpp::Runtime runtime;
-  return runtime.block_on(run, xpp::net::SocketAddr::from(args->address), config, std::move(share));
+
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return example::fail(xpp::runtime_error_message(runtime.unwrap_err()));
+  return runtime->block_on(run, xpp::net::SocketAddr::from(args->address), config,
+                           std::move(share));
 }

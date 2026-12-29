@@ -60,7 +60,7 @@ protected:
   net::TcpListener        listener = net::TcpListener::bind("127.0.0.1:0").await().unwrap();
   net::SocketAddr         address  = listener.local_addr().unwrap();
   sync::CancellationToken stop;
-  Runtime                 runtime{2};
+  Runtime                 runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   Vec<Executor>           workers = runtime.executors();
 
   Promise<Result<void>> start(std::function<Router()> factory) {
@@ -363,7 +363,8 @@ TEST_F(ServeWorkersTest, HttpsWorkerTlsRecordsUseConnectionSubjects) {
     tracing::registry().emplace<Layer>(Layer{trace_mutex, records}).runtime_buffer(1, 2048).build();
   ASSERT_TRUE(built.is_ok());
   tracing::Subscriber subscriber = std::move(built).unwrap();
-  Runtime             traced_runtime{1, subscriber};
+  auto                traced_runtime =
+    Runtime::builder().workers(1).subscriber(subscriber).build().expect("runtime setup");
   Vec<Executor>       traced_workers = traced_runtime.executors();
 
   auto         ready = Arc<sync::Notify>::make();

@@ -74,7 +74,12 @@ BENCHMARK_CAPTURE(BM_ServiceReady, protected, Protected)->UseRealTime();
 
 template <class F> void batch(benchmark::State &state, F call) {
   constexpr int kBatch = 256;
-  xpp::Runtime  rt(static_cast<size_t>(state.range(0)));
+  auto runtime = xpp::Runtime::builder().workers(static_cast<size_t>(state.range(0))).build();
+  if (!runtime) {
+    state.SkipWithError(xpp::runtime_error_message(runtime.unwrap_err()));
+    return;
+  }
+  auto &rt  = *runtime;
   using Job = decltype(rt.spawn(call, 0));
   xpp::Vec<Job> jobs(kBatch);
   rt.spawn([] {}).join().await();

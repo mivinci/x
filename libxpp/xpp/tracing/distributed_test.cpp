@@ -84,7 +84,13 @@ TEST(DistributedTracing, RemoteSamplingSurvivesYieldAndBlockingWorkWhenLocalRoot
   auto           metrics = tr::metrics();
   auto           built   = tr::registry().distributed("worker").sample(0).with(metrics).build();
   ASSERT_TRUE(built);
-  xpp::Runtime runtime(2, xpp::Blocking{1, 8}, *built);
+  auto runtime = xpp::Runtime::builder()
+                   .workers(2)
+                   .blocking_threads(1)
+                   .blocking_queue_capacity(8)
+                   .subscriber(*built)
+                   .build()
+                   .expect("runtime setup");
   auto         server = tr::Span::from_remote(*built, {77, 55, 1, 1}, "a=b", "server");
   auto         check  = [server]() {
     const auto wire = tr::current_context().trace_context();

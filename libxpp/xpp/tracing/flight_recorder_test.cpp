@@ -182,7 +182,7 @@ TEST_F(FlightOutput, SharedRuntimeTasksCarryParentsAndBudgets) {
   auto built    = tr::registry().with(recorder).build();
   ASSERT_TRUE(built.is_ok());
   auto         sub = std::move(built).unwrap();
-  xpp::Runtime runtime(2, sub);
+  auto runtime = xpp::Runtime::builder().workers(2).subscriber(sub).build().expect("runtime setup");
   runtime.block_on([] {
     return xpp::task::scope([](xpp::task::Scope group) {
       group.spawn([] { return xpp::task::yield_now(); }).detach();
@@ -224,7 +224,13 @@ TEST_F(FlightOutput, BlockingJobsCarryParentsThroughExecutionAndQueuedCancellati
   auto               entered = started.get_future();
   auto               gate    = release.get_future();
   xTraceContext      parent{};
-  xpp::Runtime       runtime(3, xpp::Blocking{1, 64}, built.unwrap());
+  auto               runtime = xpp::Runtime::builder()
+                   .workers(3)
+                   .blocking_threads(1)
+                   .blocking_queue_capacity(64)
+                   .subscriber(built.unwrap())
+                   .build()
+                   .expect("runtime setup");
   auto               running = runtime.block_on([&] {
     auto span = tr::span("root").in_scope([] { return tr::span("parent"); });
     return span.in_scope([&] {
@@ -407,7 +413,7 @@ TEST_F(FlightOutput, SnapshotFromAnActiveCoroutine) {
   auto built    = tr::registry().with(recorder).build();
   ASSERT_TRUE(built);
   auto         sub = std::move(built).unwrap();
-  xpp::Runtime runtime(1, sub);
+  auto runtime = xpp::Runtime::builder().workers(1).subscriber(sub).build().expect("runtime setup");
   auto         job   = runtime.spawn(save_from_worker, recorder, xpp::PathBuf(path.c_str()));
   auto         saved = job.join().await();
   ASSERT_TRUE(saved);
@@ -547,7 +553,7 @@ TEST_F(FlightOutput, SlowResponseTriggersOnTheServingWorker) {
   auto built    = tr::registry().with(recorder).build();
   ASSERT_TRUE(built);
   auto           sub = std::move(built).unwrap();
-  xpp::Runtime   runtime(2, sub);
+  auto runtime = xpp::Runtime::builder().workers(2).subscriber(sub).build().expect("runtime setup");
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
   auto           bound = xpp::net::TcpListener::bind("127.0.0.1:0").await();

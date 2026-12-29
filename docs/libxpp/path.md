@@ -82,7 +82,7 @@ int main() {
 }
 ```
 
-Inside a task, pass `Path` or `PathBuf` to the asynchronous [filesystem](fs.md) functions. They copy the native path during submission. The caller need not keep it alive until the operation completes. An interior NUL is rejected with `io::ErrorKind::InvalidInput`. On Windows the filesystem layer submits wide native units, including characters outside the active ANSI code page. The example uses `Runtime` and compiles as both C++11 and C++20.
+Inside a task, pass `Path` or `PathBuf` to the asynchronous [filesystem](fs.md) functions. They copy the native path during submission. The caller need not keep it alive until the operation completes. An interior NUL is rejected with `io::ErrorKind::InvalidInput`. On Windows the filesystem layer submits wide native units, including characters outside the active ANSI code page. The example uses a [caller-driven runtime](promise/executor.md#start-a-runtime) in both C++11 and C++20.
 
 ```cpp
 #include <xpp/fs/file.h>
@@ -94,8 +94,9 @@ int main() {
   auto text = xpp::String::from_utf8("CMakeLists.txt");
   if (!text) return 2;
   auto path = xpp::PathBuf::from_string(text.unwrap());
-  xpp::Runtime runtime;
-  auto result = runtime.block_on([&path] {
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return 1;
+  auto result = runtime->block_on([&path] {
     return xpp::fs::exists(path.as_path());
   });
   if (!result) return 3;

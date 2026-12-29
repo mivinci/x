@@ -18,6 +18,7 @@
 #include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/result.h>
 #include <xpp/runtime.h>
 #include <xpp/task/join_set.h>
 #include <xpp/timer.h>
@@ -182,13 +183,21 @@ void BM_LocalExecutor(benchmark::State &state) {
 }
 BENCHMARK(BM_LocalExecutor)->UseRealTime();
 
+xpp::Result<xpp::Runtime, xpp::RuntimeError> start_runtime(benchmark::State &state,
+                                                           size_t            workers) {
+  auto runtime = xpp::Runtime::builder().workers(workers).build();
+  if (!runtime) state.SkipWithError(xpp::runtime_error_message(runtime.unwrap_err()));
+  return runtime;
+}
+
 // Remote cases submit to a separate worker. Keep a loop bound on the calling
 // thread so a pending join exercises the loop's wakeup path.
 void BM_RemoteExecutor(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  xpp::Runtime   runtime(1);
-  submit_and_join(state, runtime.executor());
+  auto           runtime = start_runtime(state, 1);
+  if (!runtime) return;
+  submit_and_join(state, runtime->executor());
 }
 BENCHMARK(BM_RemoteExecutor)->UseRealTime();
 
@@ -228,8 +237,9 @@ BENCHMARK(BM_LocalWake)->UseManualTime();
 void BM_RemoteWake(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  xpp::Runtime   runtime(1);
-  wake_latency(state, runtime.executor(), wake_then);
+  auto           runtime = start_runtime(state, 1);
+  if (!runtime) return;
+  wake_latency(state, runtime->executor(), wake_then);
 }
 BENCHMARK(BM_RemoteWake)->UseManualTime();
 
@@ -249,8 +259,9 @@ BENCHMARK(BM_LocalCoroutineWake)->UseManualTime();
 void BM_RemoteCoroutineWake(benchmark::State &state) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  xpp::Runtime   runtime(1);
-  wake_latency(state, runtime.executor(), wake_coroutine);
+  auto           runtime = start_runtime(state, 1);
+  if (!runtime) return;
+  wake_latency(state, runtime->executor(), wake_coroutine);
 }
 BENCHMARK(BM_RemoteCoroutineWake)->UseManualTime();
 #endif
@@ -297,10 +308,13 @@ struct ComputeTask {
 };
 
 void BM_RuntimeSubmit(benchmark::State &state, bool mixed) {
-  constexpr int                       batch = 256;
-  Samples                             queue(state.max_iterations + batch);
-  Samples                             drift;
-  xpp::Runtime                        runtime(state.range(0));
+  constexpr int batch = 256;
+  Samples       queue(state.max_iterations + batch);
+  Samples       drift;
+  auto          built = start_runtime(state, state.range(0));
+  if (!built) return;
+  auto &runtime = *built;
+
   xpp::Vec<xpp::Promise<Nanoseconds>> tasks(batch);
 
   // Sample a worker's event loop under the same load as the tasks.
@@ -337,8 +351,10 @@ BENCHMARK_CAPTURE(BM_RuntimeSubmit, Mixed, true)->Arg(1)->Arg(4)->UseRealTime();
 void BM_RuntimeChildren(benchmark::State &state, int rounds) {
   constexpr int producers    = 8;
   constexpr int per_producer = 32;
-  xpp::Runtime  runtime(state.range(0));
-  auto          owner = runtime.executor();
+  auto          built        = start_runtime(state, state.range(0));
+  if (!built) return;
+  auto &runtime = *built;
+  auto  owner   = runtime.executor();
   owner.spawn([] {}).join().await();
   Samples queue;
   size_t  local   = 0;
@@ -389,7 +405,10 @@ struct RuntimeWaiter {
 };
 
 void BM_RuntimeWake(benchmark::State &state, int batch) {
-  xpp::Runtime                                runtime(state.range(0));
+  auto built = start_runtime(state, state.range(0));
+  if (!built) return;
+  auto &runtime = *built;
+
   Samples                                     queue(state.max_iterations + batch);
   xpp::Vec<xpp::Promise<Nanoseconds>>         tasks(batch);
   xpp::Vec<xpp::Promise<void>>                ready(batch);
@@ -427,8 +446,9 @@ BENCHMARK_CAPTURE(BM_RuntimeWake, Idle, 1)->Arg(1)->Arg(4)->Iterations(512)->Use
 
 // CPU / real time is the fraction of one core used by the entire idle process.
 void BM_RuntimeIdleCPU(benchmark::State &state) {
-  xpp::Runtime runtime(state.range(0));
-  runtime.spawn([] {}).join().await();
+  auto runtime = start_runtime(state, state.range(0));
+  if (!runtime) return;
+  runtime->spawn([] {}).join().await();
   for (auto _ : state)
     sleep_ms(100);
 }
@@ -489,7 +509,9 @@ void BM_RuntimeScaling(benchmark::State &state) {
   const int64_t     total_tasks  = total_rounds / rounds;
   const size_t      window       = static_cast<size_t>(64 / producers);
 
-  xpp::Runtime runtime(static_cast<size_t>(workers));
+  auto built = start_runtime(state, static_cast<size_t>(workers));
+  if (!built) return;
+  auto &runtime = *built;
   for (auto _ : state) {
     const size_t per_producer = static_cast<size_t>(total_tasks / producers);
     Samples      queue;
@@ -602,7 +624,9 @@ void run_pool_batch(benchmark::State &state, decltype(&pool_producer) produce, s
   const size_t per_producer = total_tasks / producers;
   const size_t window       = 64 / producers;
 
-  xpp::Runtime runtime(workers);
+  auto built = start_runtime(state, workers);
+  if (!built) return;
+  auto &runtime = *built;
   runtime.spawn([] {}).join().await();
   xpp::Vec<uint64_t> results;
   results.resize(total_tasks, 0);
@@ -680,8 +704,10 @@ xpp::Promise<void> mixed_producer(xpp::Runtime &pool, size_t period, Samples &de
 }
 
 void BM_RuntimeMixedQueue(benchmark::State &state) {
-  const auto   period = static_cast<size_t>(state.range(0));
-  xpp::Runtime pool(4);
+  const auto period  = static_cast<size_t>(state.range(0));
+  auto       runtime = start_runtime(state, 4);
+  if (!runtime) return;
+  auto &pool = *runtime;
   pool.spawn([] {}).join().await();
   Samples delays;
   delays.resize(kFixedPoolTasks, Nanoseconds{});

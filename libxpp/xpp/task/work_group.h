@@ -13,6 +13,8 @@
 
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
+#include <xpp/result.h>
+#include <xpp/runtime/error.h>
 #include <xpp/sys/internal.h>
 
 #include <x/base/error.h>
@@ -33,13 +35,12 @@ struct Blocking {
 
 namespace _ {
 
-inline xTaskGroupConf work_limits(Blocking limits) {
-  if (!limits.threads || !limits.queue_capacity)
-    XPP_THROW_AS(std::invalid_argument, "blocking work requires positive worker and queue limits");
+inline Result<xTaskGroupConf, RuntimeError> work_limits(Blocking limits) noexcept {
+  if (!limits.threads || !limits.queue_capacity) return err(RuntimeError::InvalidArgument);
   const size_t max = std::numeric_limits<long>::max();
   if (limits.threads > max || limits.queue_capacity > max - limits.threads)
-    XPP_THROW_AS(std::length_error, "blocking work exceeds the pending task limit");
-  return xTaskGroupConf{limits.threads, limits.queue_capacity};
+    return err(RuntimeError::CapacityOverflow);
+  return ok(xTaskGroupConf{limits.threads, limits.queue_capacity});
 }
 
 inline Failure work_failure(xErrno error) {

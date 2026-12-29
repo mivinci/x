@@ -104,7 +104,7 @@ struct LocalValue {
 };
 
 TEST(ExecutorTest, OnlyPinnedConsumersOnTheProducingLoopCanTakeLocalValues) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner = runtime.executor();
   auto    job   = owner.spawn([] { return Option<Rc<int>>(Rc<int>::make(42)); });
   owner.spawn([] {}).join().await();
@@ -123,7 +123,7 @@ TEST(ExecutorTest, OnlyPinnedConsumersOnTheProducingLoopCanTakeLocalValues) {
 
 TEST(ExecutorTest, RemoteFinalCleanupAndAbandonmentReleaseLocalValuesOnTheOwner) {
   std::atomic<unsigned> destroyed{0};
-  Runtime               runtime(2);
+  auto                  runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto                  owner = runtime.executor();
   auto                  peer  = runtime.executor();
   for (bool abort : {false, true}) {
@@ -147,7 +147,7 @@ TEST(ExecutorTest, RemoteFinalCleanupAndAbandonmentReleaseLocalValuesOnTheOwner)
 
 TEST(ExecutorTest, OwnerExitInvalidatesUnreadLocalResultsBeforeLateCleanup) {
   std::atomic<unsigned> destroyed{0};
-  Runtime               runtime(1);
+  auto                  runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto                  owner = runtime.executor();
   _::TaskCleanup        cleanup;
   auto                  unfinished = owner.spawn([&] {
@@ -167,7 +167,7 @@ TEST(ExecutorTest, OwnerExitInvalidatesUnreadLocalResultsBeforeLateCleanup) {
 
 TEST(ExecutorTest, DroppingALockResultOnAnotherThreadUnlocksOnTheOwner) {
   sys::Mutex<int> mutex(7);
-  Runtime         runtime(1);
+  auto            runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto            owner = runtime.executor();
   auto            guard = owner.spawn([&] { return mutex.lock(); });
   owner.spawn([] {}).join().await();
@@ -486,7 +486,7 @@ TEST(ExecutorTest, MoveOnlyCallableStaysAliveUntilItsArcResultIsPublished) {
   EXPECT_FALSE(job.input);
   auto value = task.join().await();
   EXPECT_EQ(*value, 42);
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    remote = runtime.spawn(Job{Own<int>(new int(17))});
   auto    result = remote.join().await();
   EXPECT_EQ(*result, 17);
@@ -506,7 +506,7 @@ TEST(ExecutorTest, FailedResultMoveSettlesThePromise) {
 }
 
 TEST(ExecutorTest, RemoteSubmissionAndNestedLocalSpawnStayOnOwner) {
-  Runtime    runtime(2);
+  auto       runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto       a      = runtime.executor();
   auto       b      = runtime.executor();
   auto       first  = a.spawn([a] {
@@ -530,7 +530,7 @@ TEST(ExecutorTest, RemoteSubmissionAndNestedLocalSpawnStayOnOwner) {
 TEST(ExecutorTest, ExecutorSnapshotPreservesOrderAndRoundRobinAcrossThreads) {
   Vec<Executor> handles;
   {
-    Runtime runtime(2);
+    auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     auto    first = runtime.executor();
     handles       = runtime.executors();
     ASSERT_EQ(handles.len(), 2u);
@@ -555,7 +555,7 @@ TEST(ExecutorTest, ExecutorSnapshotPreservesOrderAndRoundRobinAcrossThreads) {
 TEST(ExecutorTest, RemoteJoinWakesLoopAndPropagatesFailure) {
   EventLoop loop;
   WaitScope scope(loop);
-  Runtime   runtime(1);
+  auto      runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto task  = runtime.spawn([] { return after(2).then([] { return Own<int>(new int(17)); }); });
   auto value = task.join().await();
   ASSERT_TRUE(value);
@@ -568,7 +568,7 @@ TEST(ExecutorTest, RemoteJoinWakesLoopAndPropagatesFailure) {
 }
 
 TEST(ExecutorTest, DropDetachesAndCopiesLvalueCallable) {
-  Runtime           runtime(1);
+  auto              runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   std::promise<int> signal;
   auto              done = signal.get_future();
   {
@@ -579,7 +579,7 @@ TEST(ExecutorTest, DropDetachesAndCopiesLvalueCallable) {
 }
 
 TEST(ExecutorTest, BlockingAwaitErrorPropagatesThroughJoin) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    task = runtime.spawn([] { return resolve(42).await(); });
   EXPECT_THROW(task.join().await(), BlockingAwaitError);
   EXPECT_EQ(runtime.spawn([] { return resolve(7); }).join().await(), 7);
@@ -587,7 +587,7 @@ TEST(ExecutorTest, BlockingAwaitErrorPropagatesThroughJoin) {
 
 TEST(ExecutorTest, StandaloneTimerFailureIsReportedAndWorkerKeepsRunning) {
   int     reports = 0;
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    task = runtime.spawn([&reports] {
     xLogSetCallback([](const char *, const char *, void *arg) { ++*static_cast<int *>(arg); },
                     &reports);
@@ -605,7 +605,7 @@ TEST(ExecutorTest, StandaloneTimerFailureIsReportedAndWorkerKeepsRunning) {
 }
 
 TEST(ExecutorTest, AbortWakesPendingTask) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   std::promise<void> entered;
   auto               ready = entered.get_future();
   auto               task  = runtime.spawn([&] {
@@ -620,7 +620,7 @@ TEST(ExecutorTest, AbortWakesPendingTask) {
 }
 
 TEST(ExecutorTest, ShutdownReleasesPendingChainOnItsOwner) {
-  Runtime            runtime(1);
+  auto               runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto               executor = runtime.executor();
   std::promise<void> entered;
   auto               ready = entered.get_future();
@@ -648,7 +648,7 @@ TEST(ExecutorTest, ShutdownReleasesPendingChainOnItsOwner) {
 }
 
 TEST(ExecutorTest, WorkerCanRequestShutdown) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    task = runtime.spawn([&] {
     runtime.shutdown();
     return 5;
@@ -660,7 +660,7 @@ TEST(ExecutorTest, WorkerCanRequestShutdown) {
 
 TEST(ExecutorTest, ConcurrentSubmissionAndShutdownSettleEveryJoin) {
   for (int round = 0; round < 5; ++round) {
-    Runtime          runtime(2);
+    auto             runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     std::atomic<int> started{0};
     Vec<std::thread> submitters;
     for (int i = 0; i < 4; ++i) {
@@ -690,7 +690,7 @@ TEST(ExecutorTest, ConcurrentSubmissionAndShutdownSettleEveryJoin) {
 
 #if XPP_FIBER
 TEST(ExecutorTest, ShutdownUnwindsParkedFiberBeforeReleasingCaptures) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   std::promise<void> entered;
   ArcWeak<int>       capture;
   auto               owner = runtime.executor();
@@ -711,7 +711,7 @@ TEST(ExecutorTest, ShutdownUnwindsParkedFiberBeforeReleasingCaptures) {
 }
 
 TEST(ExecutorTest, FiberJoinAcrossLoops) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    first  = runtime.executor();
   auto    second = runtime.executor();
   auto    task   = first.spawn([=] {

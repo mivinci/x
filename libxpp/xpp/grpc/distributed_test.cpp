@@ -121,7 +121,7 @@ class GrpcDistributed : public ::testing::Test {
 protected:
   // The caller-driven runtime runs both endpoints and all span callbacks on this thread.
   Vec<RpcSpan>       spans;
-  Runtime            runtime{observe(spans)};
+  Runtime runtime = Runtime::builder().subscriber(observe(spans)).build().expect("runtime setup");
   http::test::Server h2;
   tr::Span           caller;
 

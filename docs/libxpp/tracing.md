@@ -15,7 +15,9 @@ are empty no-ops and the native scheduler hooks are absent. In particular,
 ## Build a subscriber
 
 `registry()` returns a move-only fluent builder. Layers have independent level
-filters, and `unwrap_err().message()` gives an `io::Error`'s display message:
+filters. Include `<xpp/runtime.h>`, `<cstdio>` and `<utility>` to build the
+subscriber and [start two workers](promise/executor.md#start-a-runtime) in `main()`.
+On a registry error, `unwrap_err().message()` gives the `io::Error` message.
 
 ```cpp
 auto built = xpp::tracing::registry()
@@ -30,7 +32,8 @@ if (!built) {
   return 1;
 }
 auto subscriber = std::move(built).unwrap();
-xpp::Runtime runtime(2, subscriber);
+auto runtime = xpp::Runtime::builder().workers(2).subscriber(subscriber).build();
+if (!runtime) return 1;
 ```
 
 `Registry::with()` copies an lvalue or moves an rvalue Layer. `Output` is
@@ -100,8 +103,9 @@ IDs, parent, name, and Subscriber. Its `record(...)` methods update fields,
 `in_scope(fn)` establishes synchronous scope, and `current()`, `current_span()`,
 and `current_context()` inspect the effective binding.
 
-This is the example's structure. The Span is created on `Runtime::block_on`,
-inside the Runtime's default Subscriber, before the lazy Promise is returned:
+In `main()`, call `int value = runtime->block_on(run);` with the
+[runtime above](#build-a-subscriber). The worker calls `run` under the runtime's
+default Subscriber, so the Span exists before `run` returns the lazy Promise.
 
 ```cpp
 xpp::Promise<int> run() {
@@ -117,8 +121,6 @@ xpp::Promise<int> run() {
     })
     .instrument(span);
 }
-
-int value = runtime.block_on(run);
 ```
 
 `Promise<T>::instrument(span)` enters the Span around each poll and promise
@@ -129,9 +131,9 @@ Subscriber and Span that were active when the work was created, including when
 it runs later on a work-pool thread and during its cleanup. With
 `X_TRACING=OFF`, no Span is installed around the work callable.
 
-`Runtime(subscriber)` and `Runtime(threads, subscriber)` install an explicit
-Subscriber default. A Runtime created without a non-empty explicit Subscriber
-adopts the process default from `set_global_default(subscriber)`. `block_on`
+Use `.subscriber(subscriber)` on the runtime builder to install a default for
+either execution mode. An omitted or empty Subscriber selects the process
+default from `set_global_default(subscriber)`. `block_on`
 takes the callable plus optional arguments and returns the Promise's result.
 Structured child tasks capture active bindings at submission; independent root
 tasks use their target Runtime default. A synchronous `in_scope(subscriber, fn)`
@@ -149,7 +151,7 @@ override and IDs return when that run exits.
 
 Build with `-DX_TRACING=ON` and opt in per subscriber with
 `registry().distributed(service)`. Use a nonempty UTF-8 service name without
-embedded NULs. Pass the subscriber to the Runtime that runs the
+embedded NULs. Set `.subscriber(subscriber)` on the runtime builder for the
 [HTTP server](http/server.md#tracing), [HTTP client](http/client.md#tracing)
 or [gRPC calls](grpc.md#tracing). The [three-process example](#follow-a-request-across-processes)
 uses propagation and Flight Recorder without an exporter.
@@ -198,8 +200,9 @@ int main() {
       .build();
   if (!built) return 1;
   const auto &subscriber = *built;
-  xpp::Runtime runtime(subscriber);
-  auto reply = runtime.block_on([&] {
+  auto runtime = xpp::Runtime::builder().subscriber(subscriber).build();
+  if (!runtime) return 1;
+  auto reply = runtime->block_on([&] {
     return client->get("http://127.0.0.1:8080/health")
         .and_then([](xpp::http::Response response) { return response.bytes(); })
         .into_result();
@@ -307,8 +310,9 @@ int main() {
     auto built = xpp::tracing::registry().with(recorder).build();
     if (!built) return 1;
     auto subscriber = std::move(built).unwrap();
-    xpp::Runtime runtime(4, subscriber);
-    runtime.block_on([] { return 42; });
+    auto runtime = xpp::Runtime::builder().workers(4).subscriber(subscriber).build();
+    if (!runtime) return 1;
+    runtime->block_on([] { return 42; });
 
     auto writing = recorder.snapshot("recent.json");
     auto saved = writing.await();
@@ -485,12 +489,13 @@ preserving each record's monotonic timestamp and thread ID. An
 ## Flush, close, and custom Layers
 
 `subscriber.flush()` and `subscriber.close()` each return
-`Promise<io::Result<void>>`; drive these through a Runtime and inspect the
-result. Do not block on them from a worker:
+`Promise<io::Result<void>>`. In `main()`, use the [runtime built above](#build-a-subscriber)
+to wait for completion and check the result. Inside a task, return the promise
+or use `co_await`.
 
 ```cpp
 auto flushed = subscriber.flush();
-auto done = runtime.block_on([&] { return std::move(flushed); });
+auto done = runtime->block_on([&] { return std::move(flushed); });
 if (!done) {
   std::fprintf(stderr, "flush failed: %s\n", done.unwrap_err().message());
   return 1;
@@ -502,7 +507,7 @@ and resolves to the `io::Result<void>` value. A successful flush dispatches all
 previously accepted native records and writes output already admitted. Close
 first stops admission, then drains and closes outputs. Both are safe as
 operations on shared Subscriber handles. Runtime shutdown initiates one flush of
-the Subscriber it selected at construction, does not wait for that flush's
+the Subscriber it selected at startup, does not wait for that flush's
 result, and never closes any Subscriber. Await your own `subscriber.flush()` or
 `subscriber.close()` to confirm completion or observe errors. Writer errors are
 sticky and observed by subsequent barriers. Dropping one waiting Promise does

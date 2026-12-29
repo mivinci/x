@@ -57,7 +57,7 @@ protected:
 };
 
 TEST_F(TlsIoTest, OwnerDrivesBothDirectionsForRemoteWorkers) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   char    out[4]{}, reply[3]{};
   auto    reading = runtime.spawn([&] { return client.read(reply, sizeof(reply)); });
   auto    sending = runtime.spawn([&] { return client.write("ping", 4); });

@@ -130,7 +130,7 @@ protected:
 
   EventLoop                      loop;
   WaitScope                      scope{loop};
-  Runtime                        runtime{2};
+  Runtime runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   Executor                       owner = runtime.executor();
   Executor                       other = runtime.executor();
   Option<SocketAddr>             address;

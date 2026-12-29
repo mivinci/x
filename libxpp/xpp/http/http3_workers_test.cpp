@@ -35,7 +35,7 @@ class Http3WorkersTest : public ::testing::Test {
 protected:
   EventLoop               loop;
   WaitScope               scope{loop};
-  Runtime                 runtime{2};
+  Runtime                 runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   Vec<Executor>           workers  = runtime.executors();
   net::TcpListener        listener = wait_for(net::TcpListener::bind("127.0.0.1:0")).unwrap();
   net::SocketAddr         address  = listener.local_addr().unwrap();

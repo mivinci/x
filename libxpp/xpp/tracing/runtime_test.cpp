@@ -130,7 +130,13 @@ inline Promise<int> make_pending_probe(Proof *proof) {
 
 TEST(TracingInstrumentTest, BlockingJobSeesItsRuntimeSubscriber) {
   auto    subscriber = make_subscriber();
-  Runtime runtime(1, Blocking{1, 1}, subscriber);
+  auto    runtime    = Runtime::builder()
+                   .workers(1)
+                   .blocking_threads(1)
+                   .blocking_queue_capacity(1)
+                   .subscriber(subscriber)
+                   .build()
+                   .expect("runtime setup");
   auto    job = runtime.spawn_blocking([] { return tracing::current().id(); });
   EXPECT_EQ(job.join().await(), subscriber.id());
 }
@@ -161,7 +167,9 @@ TEST(TracingInstrumentTest, BlockingWorkerRestoresContextWithoutNativeSink) {
                        tracing::current_span().id()};
   };
 
-  Runtime runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_threads(1).blocking_queue_capacity(1).build().expect(
+      "runtime setup");
   auto    scoped = runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
       return span.in_scope([&] { return group.spawn_blocking(inspect).join(); });
@@ -178,7 +186,7 @@ TEST(TracingInstrumentTest, BlockingWorkerRestoresContextWithoutNativeSink) {
 
 TEST(TracingInstrumentTest, PollErrorAndDropRestoreOuterSubscriber) {
 #if X_TRACING
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   auto    outer  = make_subscriber();
   auto    span   = in_scope(source, [] { return tracing::span("poll"); });
@@ -204,7 +212,7 @@ TEST(TracingInstrumentTest, PollErrorAndDropRestoreOuterSubscriber) {
 }
 
 TEST(TracingInstrumentTest, MovedValueAndVoidRetainTheirResultTypes) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   Proof   proof(source.id());
   auto    pending = tracing::with_default(source, [&proof] {
@@ -223,7 +231,7 @@ TEST(TracingInstrumentTest, MovedValueAndVoidRetainTheirResultTypes) {
 }
 
 TEST(TracingInstrumentTest, ExplicitPromiseOverloadSurvivesSafeMigration) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    source = make_subscriber();
   Proof   proof(source.id());
   auto pending = tracing::with_default(source, task::yield_now().then([&proof] { proof.check(); }));
@@ -233,7 +241,7 @@ TEST(TracingInstrumentTest, ExplicitPromiseOverloadSurvivesSafeMigration) {
 }
 
 TEST(TracingInstrumentTest, CancellingRaceDestroysPendingBodyUnderDefault) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   Proof   proof(source.id());
   auto    pending = tracing::with_default(source, [&proof] { return make_pending_probe(&proof); });
@@ -251,7 +259,7 @@ TEST(TracingInstrumentTest, CancellingRaceDestroysPendingBodyUnderDefault) {
 }
 
 TEST(TracingInstrumentTest, EmptyDefaultDoesNothingAndEmptySpanKeepsAbi) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   Proof   proof(tracing::current().id());
   auto    task = tracing::with_default(Subscriber(), [&proof] { proof.check(); });
   static_assert(std::is_same<decltype(task), Promise<void>>::value, "void result");
@@ -360,7 +368,7 @@ TEST(TracingInstrumentTest, NestedEventLoopCallbackUsesRuntimeDefaultAndRestores
   };
   Probe probe = {sub_a.id(), native_a.sink};
 
-  Runtime runtime(sub_a);
+  auto runtime = Runtime::builder().subscriber(sub_a).build().expect("runtime setup");
   runtime.block_on([&] {
     tracing::in_scope(sub_b, [&] {
       tracing::Span outer = tracing::span("outer");

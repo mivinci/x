@@ -154,6 +154,7 @@
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/panic.h>
+#include <xpp/result.h>
 
 namespace xpp {
 
@@ -434,6 +435,15 @@ public:
             class = typename std::enable_if<!_::FirstIsAlloc<Allocator, Args...>::value>::type>
   static Arc make(Args &&...args) {
     return make_in(Allocator{}, std::forward<Args>(args)...);
+  }
+
+  /// Construct with a default allocator, reporting control-block allocation
+  /// failure before invoking T's constructor.
+  template <class... Args> static Result<Arc, AllocError> try_make(Args &&...args) {
+    using Block = _::SharedBlock<_::ArcInner<T, Allocator>, Allocator>;
+    auto *inner = Block::try_make(Allocator{}, std::forward<Args>(args)...);
+    if (!inner) return err(AllocError{});
+    return ok(Arc(inner));
   }
 
   /** @brief Overload that accepts an Allocator instance as the first argument. */

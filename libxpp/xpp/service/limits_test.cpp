@@ -259,7 +259,7 @@ TEST(ServiceLimits, CooperativeCancellationReachesRunningHandler) {
 TEST(ServiceLimits, ContendedWorkersRespectTheSharedLimitAndReturnAllPermits) {
   constexpr int    kCount = 1000;
   constexpr int    kLimit = 3;
-  Runtime          rt(4);
+  auto             rt     = Runtime::builder().workers(4).build().expect("runtime setup");
   std::atomic<int> active{0};
   std::atomic<int> peak{0};
   auto             run = service([&](int input) {

@@ -6,7 +6,7 @@ Include `<xpp/process.h>` and link `xpp`. Start a command from a member of a [ta
 
 `Command` owns the program, arguments, working directory and environment overrides. Each `arg` supplies one argument, including an empty string. The executable receives arguments directly. To interpret shell syntax, explicitly run a shell and pass it a script.
 
-This C++11 program runs a command with a five-second deadline and a 250 ms shutdown grace period. The examples on this page use POSIX programs.
+This C++11 program uses a [caller-driven runtime](promise/executor.md#start-a-runtime) to run a command with a five-second deadline and a 250 ms shutdown grace period. The examples on this page use POSIX programs.
 
 ```cpp
 #include <cstdio>
@@ -15,8 +15,9 @@ This C++11 program runs a command with a five-second deadline and a 250 ms shutd
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime runtime;
-    auto result = runtime.block_on([] {
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    auto result = runtime->block_on([] {
         return xpp::task::scope_for(5000, [](xpp::task::Scope group) {
             return xpp::process::Command("printf")
                 .arg("%s\n")
@@ -95,8 +96,9 @@ xpp::Promise<xpp::io::Result<xpp::process::Output>> echo(xpp::task::Scope group)
 }
 
 int main() {
-    xpp::Runtime runtime(2);
-    auto output = runtime.block_on([] { return xpp::task::scope(echo); });
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
+    auto output = runtime->block_on([] { return xpp::task::scope(echo); });
     XPP_ASSERT(output && output->status.success(), "cat should exit successfully");
     XPP_ASSERT(output->out == xpp::Bytes::from("hello"), "unexpected echo from cat");
 }

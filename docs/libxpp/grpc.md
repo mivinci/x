@@ -37,7 +37,8 @@ known to the generated type.
 ## Make a unary call
 
 Build this C++11 program with `-fno-exceptions`. Run `./echo 2000 order-42`
-to send a request ID with a two-second timeout. One caller-driven runtime
+to send a request ID with a two-second timeout. One
+[caller-driven runtime](promise/executor.md#start-a-runtime)
 binds a loopback port, runs both peers and drains the server after the call.
 
 ```cpp
@@ -69,8 +70,9 @@ int main(int argc, char **argv) {
   call.timeout_ms = timeout_ms;
   if (!call.metadata.insert("x-request-id", argv[2])) return 1;
 
-  xpp::Runtime runtime;
-  auto         bound = runtime.block_on([] { return xpp::net::TcpListener::bind("127.0.0.1:0"); });
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return 1;
+  auto bound = runtime->block_on([] { return xpp::net::TcpListener::bind("127.0.0.1:0"); });
   if (!bound) return 1;
   char origin[64];
   XPP_IF_SOME(address, bound->local_addr()) {
@@ -95,13 +97,13 @@ int main(int argc, char **argv) {
   xpp::http::ServeOptions options;
   options.shutdown = std::move(stop.first);
   auto server =
-    runtime.spawn(grpc::serve, std::move(*bound), std::move(service), std::move(options));
+    runtime->spawn(grpc::serve, std::move(*bound), std::move(service), std::move(options));
 
   echo::Packet packet(xpp::Bytes::from("hello"), 7);
   auto         result =
-    runtime.block_on([&] { return client->unary(packet, std::move(call)).into_result(); });
+    runtime->block_on([&] { return client->unary(packet, std::move(call)).into_result(); });
   stop.second.resolve();
-  auto served = runtime.block_on([&] { return server.join().into_result(); });
+  auto served = runtime->block_on([&] { return server.join().into_result(); });
   if (!served || !*served || !result) return 1;
   const auto &reply = *result;
   if (!reply) return static_cast<int>(reply.unwrap_err().code());

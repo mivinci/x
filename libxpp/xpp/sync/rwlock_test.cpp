@@ -122,7 +122,7 @@ TEST(AsyncRwLockTest, ConcurrentReadersAndWritersKeepTheValueConsistent) {
     int y = 0;
   };
   using Shared = sync::RwLock<Pair>;
-  Runtime                     runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Shared                      lock;
   Vec<task::JoinHandle<void>> jobs;
   for (int i = 0; i < 128; ++i) {
@@ -239,7 +239,7 @@ TEST(AsyncRwLockTest, ContendedCancellationKeepsOwnershipExclusive) {
     int y = 0;
   };
   using Shared = sync::RwLock<Pair>;
-  Runtime                     runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Shared                      lock;
   std::atomic<int>            writes{0};
   Vec<task::JoinHandle<void>> jobs;

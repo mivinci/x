@@ -60,7 +60,7 @@ For each [checkpoint](structured.md#cooperative-scheduling), a probe manually po
 | `xpp::task::consume_budget()` | 18.904 | 3.007 |
 | `xpp::task::yield_now()` | 24.614 | 9.565 |
 
-On `Runtime(4)`, four tasks each ran 67,108,864 rounds with a 5 ms timer pending. `yield_now()` requests another turn at every checkpoint. `consume_budget()` spends one of 128 credits per call, so a check every 128 rounds allows roughly 16,384 rounds per turn.
+On a [four-worker runtime](executor.md#start-a-runtime), four tasks each ran 67,108,864 rounds with a 5 ms timer pending. `yield_now()` requests another turn at every checkpoint. `consume_budget()` spends one of 128 credits per call, so a check every 128 rounds allows roughly 16,384 rounds per turn.
 
 | Checkpoint | Rounds per check | `68cb4e9` overhead | `5ba7ac5` overhead |
 | --- | ---: | ---: | ---: |
@@ -85,7 +85,7 @@ The probe armed a timer before starting four tasks. Each cell gives the median t
 
 On `68cb4e9`, 60 of 150 waits ended early, covering every sample in both yielding cases. On `5ba7ac5`, all 150 waits lasted at least 5,000,000 ns. A synchronous call can still occupy a worker until it returns, even past the [scheduler's batch target](internals.md#wait-steps-and-fairness).
 
-For a call you cannot split, such as `std::sort`, [`xpp::WorkPool`](executor.md#isolate-synchronous-work) can free the runtime workers. A separate `5ba7ac5` probe repeated the longest uninterrupted case 30 times per mode. Moving the four jobs from `Runtime(4)` to a dedicated pool with **four additional workers** and 16 queue slots cut the timer wait from 102.37 to 6.31 ms. The last job finished at 102.44 ms on the runtime and 102.45 ms on the pool.
+For a call you cannot split, such as `std::sort`, [`xpp::WorkPool`](executor.md#isolate-synchronous-work) can free the runtime workers. A separate `5ba7ac5` probe repeated the longest uninterrupted case 30 times per mode. Moving the four jobs from the four runtime workers to a dedicated pool with **four additional workers** and 16 queue slots cut the timer wait from 102.37 to 6.31 ms. The last job finished at 102.44 ms on the runtime and 102.45 ms on the pool.
 
 ## Mixed load on the event loops
 
@@ -264,11 +264,11 @@ Each case waits for one result before submitting the next, except `LocalBatch`, 
 
 ### Allocations at submission
 
-A separate probe blocked the only worker of `Runtime(1)` and preallocated space for 16,384 join handles. An outside thread submitted `[i] { return i + 1; }` with a `uint64_t` capture. The probe counted `operator new` and scheduler `malloc` calls on the submitting thread, adding up both the requested sizes and the usable sizes reported by macOS `malloc_size()`. After counting stopped, the probe released the worker and checked every result.
+A separate probe blocked the runtime's single dedicated worker and preallocated space for 16,384 join handles. An outside thread submitted `[i] { return i + 1; }` with a `uint64_t` capture. The probe counted `operator new` and scheduler `malloc` calls on the submitting thread, adding up both the requested sizes and the usable sizes reported by macOS `malloc_size()`. After counting stopped, the probe released the worker and checked every result.
 
 | Submission | Calls/task | Requested bytes/task | Usable bytes/task |
 | --- | ---: | ---: | ---: |
-| Shared (`runtime.spawn`) | 3 → 1 | 640 → 632 | 688 → 640 |
+| Shared (`Runtime::spawn`) | 3 → 1 | 640 → 632 | 688 → 640 |
 | Pinned (`executor.spawn`) | 2 → 1 | 568 → 560 | 608 → 640 |
 
 The [combined allocation](internals.md#ready-tasks-and-loop-ownership) saved 48 usable bytes per queued shared task. For pinned tasks, the allocator rounded the single block up to a size class that cost 32 extra bytes per task. A delayed join or stale waker can retain the block after the callable is destroyed. Each pool worker limits its cache of released task blocks to 16 KiB in requested sizes.

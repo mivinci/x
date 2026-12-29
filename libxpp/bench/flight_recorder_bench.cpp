@@ -132,7 +132,13 @@ uint64_t compute(uint64_t value) {
 void BM_FlightRecorderRuntime(benchmark::State &state, double rate) {
   const auto subscriber = subscriber_for(state, rate);
   if (rate >= 0 && !subscriber) return;
-  xpp::Runtime           runtime(4, subscriber);
+  auto built = xpp::Runtime::builder().workers(4).subscriber(subscriber).build();
+  if (!built) {
+    state.SkipWithError(xpp::runtime_error_message(built.unwrap_err()));
+    return;
+  }
+  auto &runtime = *built;
+
   constexpr size_t       kTasks  = 4096;
   constexpr size_t       kWindow = 64;
   xpp::Promise<uint64_t> pending[kWindow];

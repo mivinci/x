@@ -20,7 +20,9 @@
 #include <xpp/own.h>
 #include <xpp/panic.h>
 #include <xpp/promise/error.h>
+#include <xpp/result.h>
 #include <xpp/sys/internal.h>
+#include <xpp/sys/mutex.h>
 #include <xpp/task/work_group.h>
 #include <xpp/vec.h>
 
@@ -28,6 +30,7 @@
 #include <x/base/memory.h>
 #include <x/base/scheduler.h>
 #include <x/base/task.h>
+#include <x/base/thread.h>
 #include <x/base/time.h>
 #if X_SIMULATION
 #include <x/sim/simulation.h>
@@ -60,15 +63,18 @@ public:
     if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) flush_once();
   }
 
+  // Rollback must not run user hooks or allocate a flush barrier, especially
+  // when lack of memory is what prevented startup.
+  void started() noexcept {
+    flush_pending.store(true, std::memory_order_release);
+  }
+
   void flush_once() noexcept {
-    bool expected = false;
-    if (flushed.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
-                                        std::memory_order_acquire))
-      flush();
+    if (flush_pending.exchange(false, std::memory_order_acq_rel)) flush();
   }
 
 private:
-  std::atomic<bool>   flushed{false};
+  std::atomic<bool>   flush_pending{false};
   std::atomic<size_t> active_workers{0};
 };
 
@@ -120,15 +126,21 @@ struct SimulationClockScope {
 // Admission and final teardown are separate. Tasks that were already
 // accepted can still enqueue wakes and owner-thread cleanup while closing.
 struct RuntimeState {
-  static Arc<RuntimeState> create(bool pooled = true, xTestClock clock = nullptr) {
-    auto state  = Arc<RuntimeState>::make(pooled, clock);
-    state->self = ArcWeak<RuntimeState>(state);
+  static Result<Arc<RuntimeState>, AllocError> try_create(bool pooled, xTestClock clock = nullptr) {
+    auto state = Arc<RuntimeState>::try_make(pooled, clock);
+    if (!state || (pooled && !(*state)->scheduler)) return err(AllocError{});
+    (*state)->self = ArcWeak<RuntimeState>(*state);
     return state;
+  }
+
+  static Arc<RuntimeState> create(bool pooled = true, xTestClock clock = nullptr) {
+    auto state = try_create(pooled, clock);
+    if (!state) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+    return std::move(*state);
   }
 
   explicit RuntimeState(bool pooled = true, xTestClock test_clock = nullptr)
       : scheduler(pooled ? xSchedulerCreate() : nullptr), clock(test_clock) {
-    if (pooled && !scheduler) XPP_THROW(std::bad_alloc(), "xpp out of memory");
     xListInit(&tasks);
     xListInit(&cancelling);
   }
@@ -183,6 +195,11 @@ struct RuntimeState {
   Vec<ArcWeak<LoopState>> workers;
   xTaskGroupConf          blocking_limits{1, Blocking::kDefaultQueueCapacity};
   std::atomic<xTaskGroup> blocking_group{nullptr};
+
+  // Keep synchronization at a stable address when the owning handle moves.
+  // Only the Runtime owns the strong loop references, avoiding a cycle.
+  sys::Mutex<Vec<xThread>> threads;
+  std::atomic<size_t>      next_executor{0};
 };
 
 using RuntimeRef = Arc<RuntimeState>;
@@ -270,13 +287,24 @@ public:
     auto *ref = static_cast<LoopRef *>(xSchedulerPinnedContext(loop, &destroy));
     if (!ref) {
       if (!xEventLoopGetScheduler(loop)) XPP_THROW(ExecutorClosed(), "xpp executor closed");
-      Own<LoopRef> owner(new_object<LoopRef>(LoopRef::make(loop)));
-      auto         rc = xSchedulerInstallPinned(loop, owner.get(), &destroy);
+      auto rc = install(loop, ref);
+      if (rc == xErrno_NoMemory) XPP_THROW(std::bad_alloc(), "xpp out of memory");
       XPP_ASSERT(rc == xErrno_Ok, "event loop already has a scheduler or is not current");
-      ref = owner.release();
     }
     XPP_ASSERT((*ref)->is_owner(), "event loop is owned by another thread");
     return *ref;
+  }
+
+  // A newly created loop has no pinned queue. Transfer its reference
+  // only after libx accepts the destruction callback.
+  static xErrno install(xEventLoop loop, LoopRef *&ref) {
+    auto state = LoopRef::try_make(loop);
+    if (!state) return xErrno_NoMemory;
+    Own<LoopRef> owner(new (std::nothrow) LoopRef(std::move(*state)));
+    if (!owner) return xErrno_NoMemory;
+    auto rc = xSchedulerInstallPinned(loop, owner.get(), &destroy);
+    if (rc == xErrno_Ok) ref = owner.release();
+    return rc;
   }
 
   bool is_owner() const {
@@ -307,13 +335,19 @@ public:
            (m_runtime && m_runtime.as_deref()->closed.load(std::memory_order_acquire));
   }
 
-  void attach(const RuntimeRef &runtime) {
+  xErrno try_attach(const RuntimeRef &runtime) {
     if (runtime->scheduler) {
       xErrno rc = xSchedulerAttach(runtime->scheduler, m_loop, &m_worker);
-      if (rc == xErrno_NoMemory) XPP_THROW(std::bad_alloc(), "xpp out of memory");
-      if (rc != xErrno_Ok) XPP_THROW(ExecutorClosed(), "xpp executor closed");
+      if (rc != xErrno_Ok) return rc;
     }
     m_runtime = runtime;
+    return xErrno_Ok;
+  }
+
+  void attach(const RuntimeRef &runtime) {
+    const auto rc = try_attach(runtime);
+    if (rc == xErrno_NoMemory) XPP_THROW(std::bad_alloc(), "xpp out of memory");
+    if (rc != xErrno_Ok) XPP_THROW(ExecutorClosed(), "xpp executor closed");
   }
 
   Option<RuntimeRef> runtime() const {

@@ -231,7 +231,12 @@ void BM_Runtime(benchmark::State &state, RuntimeMode mode) {
     }
     subscriber = std::move(built).unwrap();
   }
-  xpp::Runtime runtime(subscriber);
+  auto built = xpp::Runtime::builder().subscriber(subscriber).build();
+  if (!built) {
+    state.SkipWithError(xpp::runtime_error_message(built.unwrap_err()));
+    return;
+  }
+  auto &runtime = *built;
   runtime.block_on([] { return 42; });
   for (auto _ : state) {
     int result = runtime.block_on([] { return 42; });

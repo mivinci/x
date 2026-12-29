@@ -45,6 +45,7 @@
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
 #include <xpp/rc.h>
+#include <xpp/result.h>
 #include <xpp/runtime.h>
 #include <xpp/string.h>
 #include <xpp/tracing.h>
@@ -300,14 +301,24 @@ int main(int argc, char *argv[]) {
     auto proxy = std::move(built).unwrap();
     factory    = [proxy] { return xpp::http::Router().fallback(proxy); };
   }
-  const char *cert    = argc == 5 ? argv[3] : nullptr;
-  const char *key     = argc == 5 ? argv[4] : nullptr;
-  auto        start   = [&] {
+  const char *cert  = argc == 5 ? argv[3] : nullptr;
+  const char *key   = argc == 5 ? argv[4] : nullptr;
+  auto        start = [&] {
     return run_server(port, workers == 0, cert, key, std::move(factory)).into_result();
   };
-  // Bind and accept on a runtime worker so the listener counts towards the CPU budget.
-  auto result =
-    workers ? xpp::Runtime(workers, subscriber).block_on(start) : xpp::Runtime().block_on(start);
+  // Stop the runtime and flush tracing before taking the flight snapshot.
+  xpp::Result<int, xpp::AsyncError> result = xpp::ok(1);
+  {
+    auto runtime = workers ? xpp::Runtime::builder().workers(workers).subscriber(subscriber).build()
+                           : xpp::Runtime::builder().build();
+    if (!runtime) {
+      std::fprintf(stderr, "Runtime startup failed: %s\n",
+                   xpp::runtime_error_message(runtime.unwrap_err()));
+      return 1;
+    }
+    // Bind and accept on a runtime worker so the listener counts towards the CPU budget.
+    result = runtime->block_on(start);
+  }
   if (subscriber) {
     if (snapshot) {
       auto saved = recorder.unwrap().snapshot(xpp::Path(snapshot)).await();

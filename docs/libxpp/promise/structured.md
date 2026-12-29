@@ -6,18 +6,20 @@ Include `<xpp/task.h>`. A task has two independent properties. Its [submission A
 
 ## Joining a subtree
 
-`xpp::spawn`, `xpp::spawn_local`, `executor.spawn` and `runtime.spawn` create independent roots. To join a subtree, call `xpp::task::scope(fn)`. Its first poll starts the body on the current loop and passes a copyable `xpp::task::Scope` by value. Return an owned value, `void` or a promise. The result becomes ready after the body, all admitted descendants and registered cleanup finish.
+`xpp::spawn`, `xpp::spawn_local`, `executor.spawn` and [`runtime->spawn`](executor.md#start-a-runtime) create independent roots. To join a subtree, call `xpp::task::scope(fn)`. Its first poll starts the body on the current loop and passes a copyable `xpp::task::Scope` by value. Return an owned value, `void` or a promise. The result becomes ready after the body, all admitted descendants and registered cleanup finish.
 
 ```cpp
 #include <xpp/arc.h>
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task.h>
 
 int main() {
-    xpp::Runtime runtime(2);
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
     auto completed = xpp::Arc<xpp::sys::Mutex<int>>::make(0);
-    runtime.block_on([completed] {
+    runtime->block_on([completed] {
         return xpp::task::scope([completed](xpp::task::Scope group) {
             for (int i = 0; i < 8; ++i) {
                 group.spawn([completed] { ++*completed->lock(); }).detach();
@@ -60,13 +62,15 @@ Signal readiness explicitly when ordinary work depends on startup. Here the body
 
 #include <xpp/arc.h>
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/sys/mutex.h>
 #include <xpp/task.h>
 
 int main() {
-    xpp::Runtime runtime(2);
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
     auto stopped = xpp::Arc<xpp::sys::Mutex<bool>>::make(false);
-    int result = runtime.block_on([stopped] {
+    int result = runtime->block_on([stopped] {
         return xpp::task::scope([stopped](xpp::task::Scope group) {
             auto ready = xpp::async<void>();
             group.spawn_service([stopped](xpp::PromiseResolver<void> notify) {
@@ -93,11 +97,13 @@ A pending read, lock or receive keeps its own completion conditions. To respond 
 
 ```cpp
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/task.h>
 
 int main() {
-    xpp::Runtime runtime(2);
-    auto job = runtime.spawn([] {
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
+    auto job = runtime->spawn([] {
         return xpp::task::cancelled().then([] {
             return xpp::task::yield_now().then([] { return 42; });
         });
@@ -138,12 +144,14 @@ Use a [paused clock](timers.md#test-with-a-paused-clock) to test expiry before a
 
 ```cpp
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/task.h>
 
 int main() {
-    xpp::Runtime runtime(2);
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
     xpp::task::Local<int> request;
-    auto job = runtime.spawn([request] {
+    auto job = runtime->spawn([request] {
         return request.with(81, [request] {
             return xpp::task::scope([request](xpp::task::Scope group) {
                 return group.spawn([request] { return request.get().unwrap_or(-1); }).join();
@@ -171,6 +179,7 @@ This C++20 loop checks the budget before scanning each chunk of up to 4096 bytes
 #include <cstddef>
 
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/string.h>
 #include <xpp/task.h>
 
@@ -187,9 +196,10 @@ xpp::Promise<std::size_t> count_newlines(xpp::String text) {
 }
 
 int main() {
-    xpp::Runtime runtime;
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
     auto line = xpp::String::from_utf8("example\n").unwrap();
-    auto count = runtime.block_on(count_newlines, line.repeat(1000000));
+    auto count = runtime->block_on(count_newlines, line.repeat(1000000));
     XPP_ASSERT(count == 1000000, "every input line should contribute one newline");
 }
 ```

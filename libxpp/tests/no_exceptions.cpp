@@ -14,6 +14,7 @@
 #include <xpp/process/command.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/runtime.h>
 #include <xpp/stream/core.h>
 #include <xpp/string.h>
 #include <xpp/sync/once.h>
@@ -209,8 +210,13 @@ void check_tasks(xpp::test::Runtime &runtime) {
 }
 
 void check_workers() {
-  xpp::Runtime runtime(2);
-  auto         job = runtime.spawn([] {
+  auto builder = xpp::Runtime::builder();
+  auto invalid = builder.workers(0).build();
+  XPP_ASSERT(!invalid && invalid.unwrap_err() == xpp::RuntimeError::InvalidArgument,
+             "invalid worker count must be recoverable");
+  auto runtime = builder.workers(2).build();
+  XPP_ASSERT(runtime, "runtime setup");
+  auto job = runtime->spawn([] {
     return xpp::task::yield_now().then([] {
       auto result = xpp::async<int>();
       result.second.reject(xpp::AsyncError::Cancelled);
@@ -218,8 +224,8 @@ void check_workers() {
     });
   });
   expect_error(job.join(), xpp::AsyncError::Cancelled);
-  runtime.shutdown();
-  expect_error(runtime.spawn([] {}).join(), xpp::AsyncError::ExecutorClosed);
+  runtime->shutdown();
+  expect_error(runtime->spawn([] {}).join(), xpp::AsyncError::ExecutorClosed);
 }
 
 void check_deadline(xpp::test::Runtime &runtime) {

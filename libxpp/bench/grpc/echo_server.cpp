@@ -139,9 +139,14 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Usage: %s PORT WORKERS\n", argv[0]);
     return 1;
   }
-  auto         address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), port);
-  xpp::Runtime runtime(workers);
-  auto         result = runtime.block_on([address] {
+  auto address = xpp::net::SocketAddrV4::from(xpp::net::Ipv4Addr::localhost(), port);
+  auto runtime = xpp::Runtime::builder().workers(workers).build();
+  if (!runtime) {
+    std::fprintf(stderr, "Runtime startup failed: %s\n",
+                 xpp::runtime_error_message(runtime.unwrap_err()));
+    return 1;
+  }
+  auto result = runtime->block_on([address] {
     return xpp::net::TcpListener::bind(xpp::net::SocketAddr::from(address))
       .then(serve)
       .into_result();

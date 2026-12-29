@@ -115,7 +115,7 @@ void expect_equal_observation(const Observation &actual, const Observation &expe
 }
 
 TEST(TracingFiberTest, InterleavedFibersRestoreTheirSpanAcrossYields) {
-  Runtime    runtime;
+  auto       runtime = Runtime::builder().build().expect("runtime setup");
   auto       state1 = std::make_shared<TraceState>();
   auto       state2 = std::make_shared<TraceState>();
   Subscriber first  = make_subscriber(state1);
@@ -172,7 +172,7 @@ TEST(TracingFiberTest, InterleavedFibersRestoreTheirSpanAcrossYields) {
 }
 
 TEST(TracingFiberTest, AbortedFiberUnwindsWithoutCrossContaminatingSiblings) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   std::promise<void> entered;
   auto               entered_future = entered.get_future();
   auto               first_state    = std::make_shared<TraceState>();
@@ -248,7 +248,7 @@ TEST(TracingWorkTest, CapturedInheritsSpanAndNativeTaskAcrossWorkerAndCleanup) {
     bool                active = true;
   };
 
-  Runtime            runtime(2);
+  auto               runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto               state  = std::make_shared<TraceState>();
   auto               sub    = make_subscriber(state);
   const auto         before = xTraceCurrent();

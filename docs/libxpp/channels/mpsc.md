@@ -268,6 +268,9 @@ The headers and their `.await()`/callback APIs are C++11-compatible.
 
 ## Complete example
 
+A [dedicated worker](../promise/executor.md#start-a-runtime) sends three values
+through a two-slot channel while the caller drains it.
+
 ```cpp
 #include <utility>
 
@@ -313,9 +316,10 @@ int main() {
   auto got = pending_rx.recv().await();
   XPP_ASSERT(got.is_some() && got.unwrap() == 10, "expected the reserved message");
 
-  xpp::Runtime runtime(1);
+  auto runtime = xpp::Runtime::builder().workers(1).build();
+  if (!runtime) return 1;
   auto ch = xpp::sync::mpsc::channel<int>(2);
-  auto producer = runtime.spawn([](xpp::sync::mpsc::Sender<int> tx) {
+  auto producer = runtime->spawn([](xpp::sync::mpsc::Sender<int> tx) {
     auto sends = xpp::all(tx.send(0), tx.send(1), tx.send(2));
     // Keep the sender alive until all three messages are queued.
     return sends.then([tx]() mutable { tx.close(); });

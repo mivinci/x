@@ -30,11 +30,12 @@ Use `proxy` for an HTTP, SOCKS5 or SOCKS5h proxy and `no_proxy` for a comma-sepa
 
 Each `build()` creates an independent client. Copies share its configuration and limits within a Runtime. Each standalone event loop and each additional Runtime has its own connections and limits. Submitting outside an active loop returns `Error::Kind::Io`.
 
-With `#include <xpp/runtime.h>`, a synchronous entry point can submit on two workers and consume both results. Keep the runtime and a client handle alive until both bodies finish.
+Include `<xpp/runtime.h>` and [start two workers](../promise/executor.md#start-a-runtime) to fetch both responses from a synchronous entry point. Keep the runtime and a client handle alive until both bodies finish.
 
 ```cpp
-xpp::Runtime runtime(2);
-auto workers = runtime.executors();
+auto runtime = xpp::Runtime::builder().workers(2).build();
+if (!runtime) return 1;
+auto workers = runtime->executors();
 auto fetch = [](const xpp::http::Client &http, xpp::String target) {
     return http.get(std::move(target));
 };

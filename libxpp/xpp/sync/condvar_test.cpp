@@ -415,7 +415,7 @@ TEST(CondvarTest, BoundedQueueSurvivesCancellationAcrossWorkers) {
     }
   };
 
-  Runtime                     runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Queue                       queue;
   Shared                      shared(queue);
   Vec<task::JoinHandle<void>> writers, readers;

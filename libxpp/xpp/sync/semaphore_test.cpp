@@ -137,7 +137,7 @@ TEST(SemaphoreTest, MoveOnlyFactoryAndResult) {
 }
 
 TEST(SemaphoreTest, CapacityIsSharedAcrossWorkerLoops) {
-  Runtime                    runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Semaphore                  limit(2);
   std::atomic<int>           running{0};
   Vec<task::JoinHandle<int>> jobs;
@@ -202,7 +202,7 @@ TEST(SemaphoreTest, RaceBranchesKeepSeparatePlacesInTheQueue) {
 }
 
 TEST(SemaphoreTest, ContendedCancellationReturnsEveryPermit) {
-  Runtime                     runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Semaphore                   limit(3);
   std::atomic<int>            running{0};
   Vec<task::JoinHandle<void>> jobs;

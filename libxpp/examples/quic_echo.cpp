@@ -139,13 +139,14 @@ int main(int argc, char **argv) {
                 .parse(argc, argv);
   if (!args) return args.unwrap_err().report();
 
-  xpp::Runtime runtime;
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return example::fail(xpp::runtime_error_message(runtime.unwrap_err()));
   return xpp::match(
     *args,
     [&runtime](const example::TlsServerArgs &server) {
-      return runtime.block_on(serve, server.cert, server.key, server.port);
+      return runtime->block_on(serve, server.cert, server.key, server.port);
     },
     [&runtime](const ClientArgs &client) {
-      return runtime.block_on(request, client.ca, client.port, client.text);
+      return runtime->block_on(request, client.ca, client.port, client.text);
     });
 }

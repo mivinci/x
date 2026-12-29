@@ -613,7 +613,7 @@ TEST(BarrierTest, RuntimeWorkersSynchronizePublishDataAndChooseOneLeader) {
     for (auto &leaders_for_phase : leaders)
       leaders_for_phase.store(0, std::memory_order_relaxed);
 
-    Runtime runtime(workers);
+    auto    runtime = Runtime::builder().workers(workers).build().expect("runtime setup");
     auto    first  = runtime.spawn(RuntimeTask(
       RuntimeStep(std::move(participants[0]), 0, kRuntimeRounds, published, leaders, &valid)));
     auto    second = runtime.spawn(RuntimeTask(
@@ -715,7 +715,7 @@ TEST(BarrierTest, ActiveExitTransitionsPreservePublicationAndLeaderCount) {
         std::atomic<bool> valid{true};
         auto              participants = Barrier::participants(3);
 
-        Runtime runtime(workers);
+        auto    runtime = Runtime::builder().workers(workers).build().expect("runtime setup");
         auto    first =
           runtime.spawn(DropTask(DropStep(std::move(participants[0]), 0, &report, &valid)));
         auto second =

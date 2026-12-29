@@ -43,7 +43,7 @@ static_assert(std::is_nothrow_move_constructible<Child>::value, "transferable pr
 static_assert(!std::is_copy_constructible<ChildReader>::value, "one owner per pipe");
 
 TEST(CommandTest, InvalidNativeInputsAndMissingProgramFailAtSpawn) {
-  Runtime runtime;
+  auto runtime = Runtime::builder().build().expect("runtime setup");
   runtime.block_on([] {
     return task::scope([](task::Scope group) {
       const OsChar units[] = {'a', 0, 'b'};
@@ -64,7 +64,7 @@ TEST(CommandTest, InvalidNativeInputsAndMissingProgramFailAtSpawn) {
 }
 
 TEST(CommandTest, AdmissionClosesBeforeLaunchingAnOsProcess) {
-  Runtime runtime;
+  auto runtime = Runtime::builder().build().expect("runtime setup");
   runtime.block_on([] {
     return task::scope([](task::Scope group) {
       group.cancel();
@@ -75,7 +75,7 @@ TEST(CommandTest, AdmissionClosesBeforeLaunchingAnOsProcess) {
 
 #ifndef _WIN32
 TEST(CommandTest, Exit127AndStartupFailureAreDistinct) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope(
       [](task::Scope group) { return Command("/bin/sh").arg("-c").arg("exit 127").status(group); });
@@ -107,7 +107,7 @@ TEST(CommandTest, OwnsNativeArgumentsAndSeparatesEnvironmentAndWorkingDirectory)
     .env_clear()
     .env("XPP_ARG", "a")
     .env("XPP_ARG", "b");
-  Runtime runtime;
+  auto runtime = Runtime::builder().build().expect("runtime setup");
   for (int i = 0; i < 2; ++i) {
     auto output = runtime.block_on(
       [&] { return task::scope([&](task::Scope group) { return command.output(group); }); });
@@ -119,7 +119,7 @@ TEST(CommandTest, OwnsNativeArgumentsAndSeparatesEnvironmentAndWorkingDirectory)
 }
 
 TEST(CommandTest, EnvironmentOverlayPreservesParentAndMatchesWholeNames) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope([](task::Scope group) {
       return Command("sh")
@@ -135,7 +135,7 @@ TEST(CommandTest, EnvironmentOverlayPreservesParentAndMatchesWholeNames) {
 }
 
 TEST(CommandTest, DrainsBothPipesAndPreservesBinaryOutput) {
-  Runtime      runtime(2);
+  auto         runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   const size_t count  = 512 * 1024;
   auto         result = runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -155,7 +155,7 @@ TEST(CommandTest, DrainsBothPipesAndPreservesBinaryOutput) {
 }
 
 TEST(CommandTest, CombinedLimitRejectsTheFirstExcessByteAndStopsAnEndlessWriter) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    capture = [&](const char *script, size_t limit) {
     return runtime.block_on([&] {
       return task::scope([&](task::Scope group) {
@@ -174,7 +174,7 @@ TEST(CommandTest, CombinedLimitRejectsTheFirstExcessByteAndStopsAnEndlessWriter)
 }
 
 TEST(CommandTest, InheritedWriterCannotDelayDirectChildExitOrEof) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope_for(2000, [](task::Scope group) {
       return Command("/bin/sh").arg("-c").arg("printf tail; sleep 3 &").output(group);
@@ -211,7 +211,7 @@ TEST(CommandTest, WindowsNativeArgumentsEnvironmentDirectoryAndExitStatus) {
     .current_dir(directory)
     .env(L"\u00c4_XPP", "old")
     .env(L"\u00e4_xpp", L"\u96ea 2");
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    output = runtime.block_on(
     [&] { return task::scope([&](task::Scope group) { return command.output(group); }); });
   ASSERT_TRUE(output);
@@ -222,7 +222,7 @@ TEST(CommandTest, WindowsNativeArgumentsEnvironmentDirectoryAndExitStatus) {
 }
 
 TEST(CommandTest, WindowsBinaryPipesPreserveBytesAcrossShortTransfers) {
-  Runtime      runtime(2);
+  auto         runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   Vec<uint8_t> input;
   input.resize(256 * 1024, 0);
   for (size_t i = 0; i < input.len(); ++i)
@@ -254,7 +254,7 @@ TEST(CommandTest, WindowsBinaryPipesPreserveBytesAcrossShortTransfers) {
 }
 
 TEST(CommandTest, WindowsServiceStopsBeforeScopeReturns) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    child = runtime.block_on([] {
     return task::scope_for(
       5000, [](task::Scope group) { return helper(L"--xpp-wait").spawn_service(group).unwrap(); });

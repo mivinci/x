@@ -63,6 +63,7 @@ xpp::Promise<int> run(const xpp::PathBuf &cert, const xpp::PathBuf &key, uint16_
 int main(int argc, char **argv) {
   auto args = example::TlsServerArgs::parse(argc, argv);
   if (!args) return args.unwrap_err().report();
-  xpp::Runtime runtime;
-  return runtime.block_on(run, args->cert, args->key, args->port);
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return example::fail(xpp::runtime_error_message(runtime.unwrap_err()));
+  return runtime->block_on(run, args->cert, args->key, args->port);
 }

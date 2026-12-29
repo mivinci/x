@@ -132,7 +132,7 @@ protected:
   Socket    socket, peer;
   EventLoop loop;
   WaitScope scope{loop};
-  Runtime   runtime{2};
+  Runtime   runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   Executor  owner = runtime.executor();
   Executor  other = runtime.executor();
 };
@@ -188,7 +188,7 @@ TYPED_TEST(SocketMigrationTest, RemoteContendersCannotTakeTheOwnersReadSlot) {
 
 TYPED_TEST(SocketMigrationTest, ReadStartsOnOneWorkerAndResumesOnAnotherAfterLateArm) {
   sync::Notify started;
-  Runtime      workers(2);
+  auto         workers = Runtime::builder().workers(2).build().expect("runtime setup");
   auto         first = workers.executor();
   auto         next  = workers.executor();
   Own<Hold>    held_owner(new Hold(this->owner)), held_next(new Hold(next));

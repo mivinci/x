@@ -14,7 +14,7 @@ namespace xpp {
 namespace {
 
 TEST(TaskTest, JoinSetIsolatesFailuresWithinEachSubtree) {
-  Runtime            runtime(2);
+  auto               runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   task::JoinSet<int> set;
   auto               gate = async<int>();
   set.spawn_on(runtime, [&] { return std::move(gate.first); });

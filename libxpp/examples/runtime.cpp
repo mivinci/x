@@ -29,7 +29,11 @@ size_t count_lines(xpp::Vec<char> block) {
 } // namespace
 
 int main() {
-  xpp::Runtime               runtime(2);
+  auto runtime = xpp::Runtime::builder().workers(2).build();
+  if (!runtime) {
+    std::fprintf(stderr, "runtime: %s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+    return 1;
+  }
   xpp::task::JoinSet<size_t> jobs;
   uint64_t                   lines = 0;
 
@@ -45,7 +49,7 @@ int main() {
     }
     if (!bytes) break;
     block.truncate(bytes);
-    jobs.spawn_on(runtime, count_lines, std::move(block));
+    jobs.spawn_on(*runtime, count_lines, std::move(block));
   }
   while (auto result = jobs.join_next().await())
     lines += result.unwrap();

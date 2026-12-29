@@ -209,7 +209,7 @@ protected:
 
 TEST_P(ClientRuntimeTest, SimultaneousColdRequestsShareOneConnection) {
   ASSERT_NO_FATAL_FAILURE(start());
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers = runtime.executors();
   // Neither loop can drive its first handshake until both get() calls have returned.
   auto submit_cold = [](const Client &copy, std::string url, std::promise<void> sent,
@@ -232,7 +232,7 @@ TEST_P(ClientRuntimeTest, SimultaneousColdRequestsShareOneConnection) {
 
 TEST_P(ClientRuntimeTest, OtherWorkerReusesConnectionAndDropsUnfinishedBody) {
   ASSERT_NO_FATAL_FAILURE(start());
-  Runtime runtime(2);
+  auto    runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers  = runtime.executors();
   auto    response = hold(workers[0]);
   expect_reply(get(workers[1], "/fast"), "/fast");
@@ -246,7 +246,7 @@ TEST_P(ClientRuntimeTest, OtherWorkerReusesConnectionAndDropsUnfinishedBody) {
 
 TEST_P(ClientRuntimeTest, QueuedStreamCountsAgainstSharedRequestLimit) {
   ASSERT_NO_FATAL_FAILURE(start(1, 2));
-  Runtime runtime(2);
+  auto    runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers  = runtime.executors();
   auto    response = hold(workers[0]);
   auto    queued   = submit(workers[1], "/queued");
@@ -263,7 +263,7 @@ TEST_P(ClientRuntimeTest, QueuedStreamCountsAgainstSharedRequestLimit) {
 
 TEST_P(ClientRuntimeTest, DropBeforeRemoteAcceptanceReturnsSharedRequestSlot) {
   ASSERT_NO_FATAL_FAILURE(start(1, 1));
-  Runtime runtime(3);
+  auto    runtime = Runtime::builder().workers(3).build().expect("runtime setup");
   auto    workers = runtime.executors();
   expect_reply(get(workers[0], "/warm"), "/warm");
   Promise<Result<Response>> replacement;
@@ -290,7 +290,7 @@ TEST_P(ClientRuntimeTest, DropBeforeRemoteAcceptanceReturnsSharedRequestSlot) {
 TEST_P(ClientRuntimeTest, DeadlineExpiresOnSourceBeforeRemoteAcceptance) {
   const uint64_t timeout_ms = 500;
   ASSERT_NO_FATAL_FAILURE(start(1, 1, 1, timeout_ms));
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers = runtime.executors();
   expect_reply(get(workers[0], "/warm"), "/warm");
   {
@@ -309,7 +309,7 @@ TEST_P(ClientRuntimeTest, DeadlineExpiresOnSourceBeforeRemoteAcceptance) {
 
 TEST_P(ClientRuntimeTest, StaleSessionHintFallsBackOnceWhileLastStreamIsBusy) {
   ASSERT_NO_FATAL_FAILURE(start(1, 2, 2));
-  Runtime runtime(3);
+  auto    runtime = Runtime::builder().workers(3).build().expect("runtime setup");
   auto    workers = runtime.executors();
   expect_reply(get(workers[0], "/warm"), "/warm");
   Promise<Result<Response>> first, fallback;
@@ -331,7 +331,8 @@ TEST_P(ClientRuntimeTest, StaleSessionHintFallsBackOnceWhileLastStreamIsBusy) {
 
 TEST_P(ClientRuntimeTest, SeparateRuntimesHaveIndependentLimitsAndShutdown) {
   ASSERT_NO_FATAL_FAILURE(start(1, 1));
-  Runtime first(2), second(2);
+  auto    first    = Runtime::builder().workers(2).build().expect("runtime setup");
+  auto    second   = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers  = second.executors();
   auto    response = hold(first.executor());
   expect_reply(get(workers[0], "/independent"), "/independent");
@@ -348,7 +349,7 @@ TEST_P(ClientRuntimeTest, FullSessionReclaimsAnIdleConnectionOnAnotherOrigin) {
   ASSERT_NO_FATAL_FAILURE(start(1, 2, 2));
   std::string other;
   ASSERT_NO_FATAL_FAILURE(listen(other_server, other));
-  Runtime runtime(3);
+  auto    runtime  = Runtime::builder().workers(3).build().expect("runtime setup");
   auto    workers  = runtime.executors();
   auto    response = hold(workers[0]);
   auto    warm =

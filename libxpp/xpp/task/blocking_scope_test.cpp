@@ -91,7 +91,8 @@ TEST(BlockingScope, ExpiredQueuedJobNeverRuns) {
 
 TEST(BlockingScope, FullQueueCanBeHandledWithoutFailingTheScope) {
   std::promise<void> entered;
-  Runtime            runtime(1, Blocking{1, 1});
+  auto               runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   std::promise<void> release;
   auto               gate = release.get_future().share();
   auto               busy = runtime.spawn_blocking([&, gate] {
@@ -117,7 +118,7 @@ TEST(BlockingScope, FullQueueCanBeHandledWithoutFailingTheScope) {
 }
 
 TEST(BlockingScope, WorkerCanInitiateShutdownWithoutJoiningItself) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    job    = runtime.spawn_blocking([&] {
     runtime.shutdown();
     EXPECT_TRUE(task::is_cancelled());

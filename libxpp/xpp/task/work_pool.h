@@ -19,6 +19,7 @@
 #include <xpp/promise.h>
 #include <xpp/promise/adapter/work.h>
 #include <xpp/promise/error.h>
+#include <xpp/runtime/error.h>
 #include <xpp/task/result.h>
 #include <xpp/task/work_group.h>
 
@@ -87,7 +88,13 @@ public:
   /// Start workers on demand. Both limits must be positive.
   WorkPool(size_t threads, size_t queue_capacity) {
     const auto conf = _::work_limits(Blocking{threads, queue_capacity});
-    m_group         = xTaskGroupCreate(&conf);
+    if (!conf) {
+      if (conf.unwrap_err() == RuntimeError::InvalidArgument)
+        XPP_THROW_AS(std::invalid_argument,
+                     "blocking work requires positive worker and queue limits");
+      XPP_THROW_AS(std::length_error, "blocking work exceeds the pending task limit");
+    }
+    m_group = xTaskGroupCreate(&*conf);
     if (!m_group) XPP_THROW(std::bad_alloc(), "xpp out of memory");
   }
 

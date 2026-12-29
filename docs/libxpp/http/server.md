@@ -67,24 +67,29 @@ Dropping the service promise directly closes its listener and connections. This 
 
 ## Running on a Runtime
 
-Use `runtime.block_on` to bind and serve on the same loop. Passing a router factory selects the workers of the runtime driving the listener. Each worker calls the factory once and owns its router. In this C++11 example another thread holds a copy of the cancellation token and can call `stop.cancel()` to drain the server.
+After [starting the runtime](../promise/executor.md#start-a-runtime), use `runtime->block_on` to bind and serve on the same loop. Passing a router factory selects the workers of the runtime driving the listener. Each worker calls the factory once and owns its router. In this C++11 example another thread holds a copy of the cancellation token and can call `stop.cancel()` to drain the server.
 
 ```cpp
 #include <utility>
+
+#include <xpp/http/error.h>
 #include <xpp/http/server.h>
 #include <xpp/runtime.h>
+#include <xpp/string.h>
+
+xpp::http::Result<void> server_error(const char *message) {
+    auto msg = xpp::String::from_utf8(message).unwrap();
+    return xpp::err(xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg)));
+}
 
 xpp::http::Result<void> run_until_stopped(xpp::sync::CancellationToken stop) {
-    xpp::Runtime runtime(2);
-    return runtime.block_on([stop] {
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return server_error(xpp::runtime_error_message(runtime.unwrap_err()));
+    return runtime->block_on([stop] {
         return xpp::net::TcpListener::bind("127.0.0.1:8080").then(
             [stop](xpp::io::Result<xpp::net::TcpListener> bound)
                 -> xpp::Promise<xpp::http::Result<void>> {
-                if (bound.is_err()) {
-                    auto msg = xpp::String::from_utf8(bound.unwrap_err().message()).unwrap();
-                    return xpp::resolve(xpp::http::Result<void>(
-                        xpp::err, xpp::http::Error(xpp::http::Error::Kind::Io, std::move(msg))));
-                }
+                if (!bound) return xpp::resolve(server_error(bound.unwrap_err().message()));
                 xpp::http::ServeOptions options;
                 options.shutdown = stop.cancelled();
                 return xpp::http::serve(std::move(bound).unwrap(), [] {
@@ -120,7 +125,8 @@ int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
     auto listener = std::move(bound).unwrap();
     auto port = listener.local_addr().unwrap().port();
 
-    xpp::Runtime runtime(4);
+    auto runtime = xpp::Runtime::builder().workers(4).build();
+    if (!runtime) return 1;
     xpp::http::ServeOptions options;
     options.tls = xpp::net::TlsConfig::server(cert, key).with_skip_verify(true);
     options.shutdown = std::move(stop);
@@ -128,7 +134,7 @@ int run_https(const char *cert, const char *key, xpp::Promise<void> stop) {
         std::printf("Listening on https://127.0.0.1:%u\n", static_cast<unsigned>(port));
         std::fflush(stdout);
     };
-    auto service = xpp::http::serve(std::move(listener), runtime.executors(), [] {
+    auto service = xpp::http::serve(std::move(listener), runtime->executors(), [] {
         return xpp::http::Router().route("/", [](xpp::http::Request) {
             return xpp::http::Response::ok("ready");
         });

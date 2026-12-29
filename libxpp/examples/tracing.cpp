@@ -119,17 +119,24 @@ int main(int argc, char **argv) {
   }
   auto subscriber = std::move(built).unwrap();
 
-  xpp::Runtime runtime(2, subscriber);
-  int          value = runtime.block_on(run);
+  auto runtime = xpp::Runtime::builder().workers(2).subscriber(subscriber).build();
+  if (!runtime) {
+    std::fprintf(stderr, "runtime: %s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+    auto closed = subscriber.close().await();
+    if (!closed)
+      std::fprintf(stderr, "cannot close tracing output: %s\n", closed.unwrap_err().message());
+    return 1;
+  }
+  int value = runtime->block_on(run);
 
   auto flushed = subscriber.flush();
-  auto done    = runtime.block_on([&] { return std::move(flushed); });
+  auto done    = runtime->block_on([&] { return std::move(flushed); });
   if (!done) {
     std::fprintf(stderr, "cannot flush tracing output: %s\n", done.unwrap_err().message());
     return 1;
   }
   auto closed = subscriber.close();
-  auto stop   = runtime.block_on([&] { return std::move(closed); });
+  auto stop   = runtime->block_on([&] { return std::move(closed); });
   if (!stop) {
     std::fprintf(stderr, "cannot close tracing output: %s\n", stop.unwrap_err().message());
     return 1;

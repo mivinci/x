@@ -64,8 +64,12 @@ int main(int argc, char **argv) {
   for (const auto &arg : args->arguments)
     command.arg(arg);
 
-  xpp::Runtime runtime;
-  auto         result = runtime.block_on([&] {
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) {
+    std::fprintf(stderr, "runtime: %s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+    return 1;
+  }
+  auto result = runtime->block_on([&] {
     return xpp::task::scope_for(
       args->timeout_ms,
       [&](xpp::task::Scope group) { return command.output(group, args->max_bytes); }, 250);

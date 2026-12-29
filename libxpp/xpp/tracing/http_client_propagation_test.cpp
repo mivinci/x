@@ -304,7 +304,7 @@ TEST_F(ClientPropagation, RemoteHttp2SessionUsesTheSubmittingWorkersParent) {
     seen = request.headers();
     return Response::ok();
   });
-  Runtime      runtime(2);
+  auto         runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto         workers = runtime.executors();
   auto         client  = Client::builder()
                   .proxy("")

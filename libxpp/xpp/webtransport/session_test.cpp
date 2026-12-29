@@ -150,7 +150,7 @@ protected:
 };
 
 TEST_F(WebTransportTest, ClientLoopExitReleasesAnIdleHandlerOnAnotherLoop) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    client = wait_for(spawn_on(runtime.executor(), connect()).join());
   ASSERT_TRUE(client);
   auto peer = wait_for(std::move(accepted.first));
@@ -162,7 +162,7 @@ TEST_F(WebTransportTest, ClientLoopExitReleasesAnIdleHandlerOnAnotherLoop) {
 }
 
 TEST_F(WebTransportTest, AbortedRemoteAndDroppedLocalReceivesPreserveDatagrams) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    workers = runtime.executors();
   auto    client  = wait_for(spawn_on(workers[0], connect()).join());
   ASSERT_TRUE(client);
@@ -248,7 +248,7 @@ TEST_F(WebTransportTest, LastReadRetainsTheStreamAndDisconnectReleasesTheHandler
 }
 
 TEST_F(WebTransportTest, CancelledVisibleOpensResetStreamsAndNeverReuseThem) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    client = wait_for(spawn_on(runtime.executor(), connect()).join());
   ASSERT_TRUE(client);
   auto peer = wait_for(std::move(accepted.first));
