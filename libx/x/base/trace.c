@@ -14,12 +14,16 @@
 
 #include <errno.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 
 #include <x/base/atomic.h>
+#include <x/base/random.h>
 #include <x/base/time.h>
 #if X_SIMULATION
 #include <x/sim/simulation.h>
@@ -46,6 +50,7 @@ static const char *const kTraceKindNames[xTraceKind_Count] = {
 #if X_SIMULATION
   "sim.step",           "sim.packet",
 #endif
+  "trace.bind",         "span.begin",       "span.end",
 };
 
 static uint64_t gTraceNextId;
@@ -80,6 +85,44 @@ uint64_t xTraceNextId(void) {
   return trace_next_nonzero(&gTraceNextId);
 }
 
+uint64_t xTraceNewSpanId(uint64_t trace_id[2]) {
+  /* Ten roots fit in one getentropy call. Every word comes from the OS
+   * and is consumed at most once, even when root and child spans mix. */
+  enum {
+    WORDS = 30
+  };
+  static X_TRACE_TLS struct {
+    uint64_t words[WORDS];
+    size_t   remaining;
+#ifndef _WIN32
+    pid_t pid;
+#endif
+  } batch;
+#ifndef _WIN32
+  /* A fork copies the calling thread's unconsumed IDs into the child. */
+  const pid_t pid = getpid();
+  if (batch.pid != pid) {
+    batch.pid       = pid;
+    batch.remaining = 0;
+  }
+#endif
+  const size_t needed = trace_id ? 3 : 1;
+  if (batch.remaining < needed) {
+    batch.remaining = 0;
+    if (xRandomBytes(batch.words, sizeof(batch.words)) != xErrno_Ok) return 0;
+    batch.remaining = WORDS;
+  }
+  batch.remaining -= needed;
+  const uint64_t *ids = batch.words + batch.remaining;
+  if (!ids[0]) return 0;
+  if (trace_id) {
+    if (!(ids[1] | ids[2])) return 0;
+    trace_id[0] = ids[1];
+    trace_id[1] = ids[2];
+  }
+  return ids[0];
+}
+
 uint64_t xTraceThreadId(void) {
 #if X_SIMULATION
   uint64_t worker = xSimWorkerId();
@@ -107,7 +150,8 @@ void xTraceRelease(xTraceContext context) {
   if (context.sink && context.sink->release) context.sink->release(context.sink);
 }
 
-void xTraceRecordAt(xTraceContext context, xTraceKind kind, uint64_t subject, uint64_t value) {
+static inline void record_at(xTraceContext context, xTraceKind kind, uint64_t subject,
+                             uint64_t value, const char *label, size_t size) {
   int saved_errno = errno;
   if (kind >= 0 && kind < xTraceKind_Count && xTraceSinkAccepts(context.sink, kind) &&
       context.sink->record) {
@@ -120,9 +164,21 @@ void xTraceRecordAt(xTraceContext context, xTraceKind kind, uint64_t subject, ui
     record.subject      = subject;
     record.value        = value;
     record.kind         = kind;
-    context.sink->record(context.sink, &record);
+    if (label && size && context.sink->span_begin)
+      context.sink->span_begin(context.sink, &record, label, size);
+    else
+      context.sink->record(context.sink, &record);
   }
   errno = saved_errno;
+}
+
+void xTraceRecordAt(xTraceContext context, xTraceKind kind, uint64_t subject, uint64_t value) {
+  record_at(context, kind, subject, value, NULL, 0);
+}
+
+void xTraceSpanBegin(xTraceContext context, uint64_t parent, uint64_t role, const char *label,
+                     size_t size) {
+  record_at(context, xTraceKind_SpanBegin, parent, role, label, size);
 }
 
 bool xTraceSample(uint64_t id, double rate) {

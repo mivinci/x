@@ -353,7 +353,7 @@ TEST(PromiseCoroutineTest, EmptyPromiseRejectedAtCoAwaitBeforeCodeRuns) {
 }
 
 TEST(PromiseCoroutineTest, AbortDestroysSuspendedFrameBeforeItsClosureOnOwner) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto               owner   = runtime.executor();
   auto               gate    = xpp::async<void>();
   auto               token   = Arc<int>::make(42);

@@ -157,12 +157,12 @@ TEST(GrpcTracing, RejectionAndDroppedStreamLeaveTheNextCallClean) {
   Rpc  calls[6];
   auto built = tracing::registry().with(Layer{calls, 0}).with(recorder).build();
   ASSERT_TRUE(built);
-  Runtime runtime(*built);
+  auto runtime = Runtime::builder().subscriber(*built).build().expect("runtime setup");
 #else
   auto built = tracing::registry().with(recorder).build();
   ASSERT_TRUE(built.is_err());
   EXPECT_EQ(built.unwrap_err().raw_xerrno(), xErrno_NotSupported);
-  Runtime runtime;
+  auto runtime = Runtime::builder().build().expect("runtime setup");
 #endif
   Server server;
   server.method<Message, Message, false, false>(kMethod, [](Message request) {

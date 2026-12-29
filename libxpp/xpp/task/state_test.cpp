@@ -191,7 +191,7 @@ TEST(TaskTest, DroppedHandlesKeepTheSubtreeAndCleanupInTheJoin) {
 
 #if XPP_FIBER
 TEST(TaskTest, ShutdownUnwindsParkedFiberAfterSharedRunnableHasFinished) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   bool    unwound = false;
   auto    job     = runtime.spawn([&] {
     fiber([&] {
@@ -254,7 +254,7 @@ TEST(TaskTest, FactoryOutlivesASeparatelyParkedFiberOnReturnAndAbort) {
 }
 
 TEST(TaskTest, AbortUnwindsFiberAndReleasesItsCapturesBeforeJoin) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   std::promise<void> entered;
   std::atomic<bool>  unwound{false};
   task::Local<int>   id;

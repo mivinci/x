@@ -145,5 +145,7 @@ int main(int argc, char **argv) {
   if (!args) return args.unwrap_err().report();
   size_t workers = args->workers;
   if (workers > SIZE_MAX / sizeof(xpp::Executor)) return example::fail("worker count out of range");
-  return xpp::Runtime(workers).block_on(run, std::move(*args));
+  auto runtime = xpp::Runtime::builder().workers(workers).build();
+  if (!runtime) return example::fail(xpp::runtime_error_message(runtime.unwrap_err()));
+  return runtime->block_on(run, std::move(*args));
 }

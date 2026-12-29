@@ -41,7 +41,7 @@ Rust 的 `Future` trait 是蓝图：一个异步操作就是一个状态机，�
 
 在 libxpp 里，`Promise<T>` 持有一个类型擦除的节点。协程帧、适配器和回调链都通过节点的 `poll(context)` 推进。`context` 提供可复制的 `PromiseWaker`。节点在等待期间保存它，等 I/O 完成、定时器触发或通道收到消息后再通知调用方。
 
-默认构造的 `Runtime` 在调用线程上驱动一个事件循环。`Runtime(2)` 会启动两个工作线程，每个线程驱动自己的循环。用 `Executor` 可以把任务提交到指定循环。详见 [执行器与任务](libxpp/promise/executor.md)。
+[运行时构建器](libxpp/promise/executor.md#start-a-runtime) 默认在调用线程上创建一个事件循环。在 `.build()` 前加上 `.workers(2)` 就会启动两个工作线程，每个线程驱动自己的循环。用 `Executor` 可以把任务提交到指定循环。
 
 ## 如何使用
 
@@ -63,8 +63,9 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] { return compute(fetch_value()); });
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] { return compute(fetch_value()); });
     XPP_ASSERT(result == 42, "结果应为读取值的两倍");
 }
 ```
@@ -90,8 +91,9 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] { return compute(fetch_value()); });
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] { return compute(fetch_value()); });
     XPP_ASSERT(result == 42, "结果应为读取值的两倍");
 }
 ```
@@ -100,7 +102,7 @@ int main() {
 
 ### 同步入口和 fiber 中的 `.await()`
 
-上面两个例子都在 `main()` 里把函数传给 `runtime.block_on`。运行时在事件循环中调用这个函数，驱动它返回的 Promise 直到完成。普通任务、事件回调、线程池工作函数、`.then()` 回调和协程调用同步 `.await()` 时，即使结果已经就绪，也会在首次轮询前抛出 `xpp::BlockingAwaitError`，具名 Promise 仍可交给合法的调用方等待。详见 [等待 Promise](libxpp/promise/await.md)。
+上面两个例子都在 `main()` 里检查运行时是否启动成功，再把函数传给 `runtime->block_on`。运行时在事件循环中调用这个函数，驱动它返回的 Promise 直到完成。普通任务、事件回调、线程池工作函数、`.then()` 回调和协程调用同步 `.await()` 时，默认会终止程序，启用 xpp 异常后则会抛出 `xpp::BlockingAwaitError`。即使结果已经就绪，检查也会在首次轮询前执行，具名 Promise 仍可交给合法的调用方等待。详见 [等待 Promise](libxpp/promise/await.md)。
 
 启用 `XPP_FIBER` 后，`xpp::fiber()` 会在独立的栈上立即开始执行。遇到挂起的 `.await()` 时，控制权交还给本次恢复它的调用方。生产者发出唤醒通知后，归属循环会从就绪队列中取出这个 fiber，继续执行原来的栈。
 
@@ -110,8 +112,9 @@ int main() {
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] {
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] {
         return xpp::fiber([] {
             int a = xpp::after(1).then([] { return 20; }).await();
             int b = xpp::after(1).then([] { return 22; }).await();

@@ -20,6 +20,7 @@
 #include <xpp/panic.h>
 #include <xpp/span.h>
 #include <xpp/tracing/field.h>
+#include <xpp/tracing/trace_context.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -27,6 +28,15 @@ namespace tracing {
 
 using SpanId  = uint64_t;
 using TraceId = uint64_t;
+
+/// The numeric values are also stored in Flight Recorder span.begin events.
+enum class SpanRole : uint8_t {
+  Internal,
+  HttpClient,
+  HttpServer,
+  GrpcClient,
+  GrpcServer
+};
 
 struct Metadata {
   Metadata(Level level_, Text target_ = Text(), const char *file_ = nullptr,
@@ -46,6 +56,59 @@ struct Context {
   TraceId trace_id;
   SpanId  span_id;
   SpanId  parent_id;
+
+  /// Native records use trace_id as a process-local key. Only this full
+  /// identifier and the current span ID cross a service boundary.
+  TraceContext trace_context() const noexcept {
+#if X_TRACING
+    if (distributed()) return TraceContext(m_high, m_low, span_id, m_flags);
+#endif
+    return {};
+  }
+
+  bool distributed() const noexcept {
+#if X_TRACING
+    return (m_high | m_low) != 0;
+#else
+    return false;
+#endif
+  }
+
+  bool sampled() const noexcept {
+#if X_TRACING
+    return distributed() && (m_flags & 1);
+#else
+    return false;
+#endif
+  }
+
+  SpanRole role() const noexcept {
+#if X_TRACING
+    return m_role;
+#else
+    return SpanRole::Internal;
+#endif
+  }
+  bool remote_parent() const noexcept {
+#if X_TRACING
+    return m_remote_parent;
+#else
+    return false;
+#endif
+  }
+
+#if X_TRACING
+  Context(TraceId local, TraceContext wire, SpanId parent, bool remote, SpanRole kind) noexcept
+      : trace_id(local), span_id(wire.span_id), parent_id(parent), m_high(wire.trace_id_high),
+        m_low(wire.trace_id_low), m_flags(wire.flags), m_role(kind), m_remote_parent(remote) {}
+
+private:
+  uint64_t m_high          = 0;
+  uint64_t m_low           = 0;
+  uint8_t  m_flags         = 0;
+  SpanRole m_role          = SpanRole::Internal;
+  bool     m_remote_parent = false;
+#endif
 };
 
 class Event {
@@ -84,13 +147,17 @@ private:
 };
 
 struct SpanData {
-  SpanData(Context context_, Text name_, Fields fields_, uint64_t started_ns_) noexcept
-      : context(context_), name(name_), fields(fields_), started_ns(started_ns_) {}
+  SpanData(Context context_, Text name_, Fields fields_, uint64_t started_ns_, Text service_ = {},
+           Text tracestate_ = {}) noexcept
+      : context(context_), name(name_), fields(fields_), started_ns(started_ns_), service(service_),
+        tracestate(tracestate_) {}
 
   Context  context;
   Text     name;
   Fields   fields;
   uint64_t started_ns;
+  Text     service;
+  Text     tracestate;
 };
 
 namespace _ {

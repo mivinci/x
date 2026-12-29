@@ -14,6 +14,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/c_string.h>
 #include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/tracing/barrier_batch.h>
@@ -34,7 +35,9 @@ private:
   xTracer               m_tracer;
 #if X_TRACING
   xFlightRecorder m_recorder = nullptr;
+  xTraceContext   m_default  = {};
 #endif
+  const double          m_root_rate;
   std::atomic<uint64_t> m_gate;
   double                m_native_rate;
 
@@ -73,14 +76,18 @@ private:
 #endif
 
 public:
-  RegistryState(Vec<Layer> &&input, double rate)
+  RegistryState(Vec<Layer> &&input, double rate, CString name = {})
       : m_set(Arc<LayerSet>::make(std::move(input))), m_close(Arc<BarrierBatch>::make(m_set)),
-        m_tracer(nullptr), m_gate(0), m_native_rate(0.0), layers(m_set->layers) {
-    m_set->rate = rate;
+        m_tracer(nullptr), m_root_rate(rate), m_gate(0), m_native_rate(0.0), layers(m_set->layers),
+        service(std::move(name)) {
+    // A sampled remote parent can arrive even when this service samples
+    // zero local roots. Leave native consumers available for that request.
+    m_set->rate = service.empty() ? rate : 1.0;
   }
 
   ~RegistryState() {
 #if X_TRACING
+    xTraceRelease(m_default);
     if (m_recorder) xFlightRecorderDestroy(m_recorder);
     if (m_tracer != nullptr) xTracerDestroy(m_tracer);
 #endif
@@ -130,10 +137,14 @@ public:
       const auto   bind      = recorder->recorder();
       const double requested = recorder->sample_rate();
       const double rate      = requested < m_set->rate ? requested : m_set->rate;
-      const int    error =
-        bind(recorder->identity(), shards, rate, xTracerContext(m_tracer), &m_recorder);
+      const int    error     = bind(recorder->identity(), shards, rate, xTracerContext(m_tracer),
+                                    service.c_str(), &m_recorder);
       if (error) return io::Result<void>(xpp::err, io::Error::from_errno(error));
       if (rate > m_native_rate) m_native_rate = rate;
+    }
+    if (!service.empty() && m_native_rate > 0) {
+      const int error = xTraceFilterOpen(native_context(true), m_root_rate, &m_default);
+      if (error) return io::Result<void>(xpp::err, io::Error::from_errno(error));
     }
 #else
     (void)shards;
@@ -146,12 +157,15 @@ public:
     return m_native_rate;
   }
 
-  xTraceContext native_context() const {
+  xTraceContext native_context(bool distributed = false) const {
     xTraceContext context = xTraceContext();
 #if X_TRACING
     if (!closed() && m_native_rate > 0.0) {
+      if (!distributed && !service.empty()) return m_default;
       context = m_recorder ? xFlightRecorderContext(m_recorder) : xTracerContext(m_tracer);
     }
+#else
+    (void)distributed;
 #endif
     return context;
   }
@@ -166,9 +180,9 @@ public:
     return total;
   }
 
-  bool enter() {
+  bool enter(bool completing = false) {
     uint64_t current = m_gate.load(std::memory_order_acquire);
-    while ((current & 1u) == 0) {
+    while (!(current & 1u) || (completing && current != 1u)) {
       if (m_gate.compare_exchange_weak(current, current + 2u, std::memory_order_acq_rel,
                                        std::memory_order_acquire))
         return true;
@@ -207,6 +221,7 @@ public:
   }
 
   Vec<Layer> &layers;
+  const CString service;
 };
 
 } // namespace _

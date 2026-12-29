@@ -11,21 +11,23 @@ limit an HTTP route, a client operation or a local async function. Include
 #include <xpp/service.h>
 
 int main() {
-  xpp::Runtime runtime;
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return 1;
   auto lookup = xpp::service([](int id) {
     return xpp::after(2).then([id] { return id * 10; });
   }).concurrency_limit(128).buffer(256).timeout(3000).load_shed();
 
-  auto reply = runtime.block_on([&] { return lookup(7); });
+  auto reply = runtime->block_on([&] { return lookup(7); });
   if (reply.is_err()) return 1;
   return reply.unwrap() == 70 ? 0 : 1;
 }
 ```
 
-Calling `lookup(7)` captures the arguments by value and returns a lazy
-`Promise<ServiceResult<int>>`. The first poll starts the timeout and attempts
-admission. Up to 128 calls can run and 256 more can wait. With all 384 places
-occupied, the next call returns `ServiceErrorKind::Overloaded` immediately.
+On the [caller's loop](promise/executor.md#start-a-runtime), `lookup(7)` captures
+its argument by value and returns a lazy `Promise<ServiceResult<int>>`.
+The first poll starts the timeout and attempts admission. Up to 128 calls
+can run and 256 more can wait. With all 384 places occupied, the next call
+returns `ServiceErrorKind::Overloaded` immediately.
 
 ## Results and ownership
 

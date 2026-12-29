@@ -613,7 +613,7 @@ TEST(UploadTest, CancelAndTimeoutReleaseTheReceiverAndKeepOtherRequestsLive) {
 TEST(UploadTest, StartingTaskCanFinishBeforeTheFirstUploadChunk) {
   EventLoop loop;
   WaitScope scope(loop);
-  Runtime   workers(2);
+  auto      workers = Runtime::builder().workers(2).build().expect("runtime setup");
   auto      server = http::Server::builder()
                   .route("POST /",
                          [&](Request req) {
@@ -1135,7 +1135,7 @@ TEST(ServeTest, AnInterruptedUploadReportsItsBodyErrorAndReleasesTheHandler) {
 TEST(ServeTest, RequestJoinsItsChildrenAndIsolatesFailureOnAnotherWorker) {
   EventLoop loop;
   WaitScope scope(loop);
-  Runtime   workers(2);
+  auto      workers = Runtime::builder().workers(2).build().expect("runtime setup");
   auto      release = xpp::async<void>();
   auto      started = xpp::async<void>();
   auto      parked  = xpp::async<void>();
@@ -1225,7 +1225,7 @@ TEST(ServeTest, RuntimeRunsTheServerAndAcceptsACrossThreadShutdownSignal) {
   WaitScope scope(loop);
   auto      bound = xpp::async<uint16_t>();
   auto      stop  = xpp::async<void>();
-  Runtime   runtime(2);
+  auto      runtime    = Runtime::builder().workers(2).build().expect("runtime setup");
   auto      owner  = runtime.executor();
   auto      worker = runtime.executor();
   auto      task   = owner.spawn([&] {
@@ -1258,7 +1258,7 @@ TEST(ServeTest, RuntimeRunsTheServerAndAcceptsACrossThreadShutdownSignal) {
 TEST(ServeTest, ExecutorAbortAndRuntimeShutdownReleaseTheListenerOnItsOwner) {
   for (bool abort : {true, false}) {
     auto    started = xpp::async<net::SocketAddr>();
-    Runtime runtime(1);
+    auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     auto    task = runtime.spawn([&] {
       return TcpListener::bind("127.0.0.1:0").then([&](io::Result<TcpListener> result) {
         auto listener = std::move(result).unwrap();
@@ -1279,7 +1279,7 @@ TEST(ServeTest, ExecutorAbortAndRuntimeShutdownReleaseTheListenerOnItsOwner) {
 }
 
 TEST(ServeTest, RuntimeStopBetweenBindAndFirstPollCancelsServe) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    task = runtime.spawn([&] {
     return TcpListener::bind("127.0.0.1:0").then([&](io::Result<TcpListener> bound) {
       auto service = http::serve(std::move(bound).unwrap(), Router());

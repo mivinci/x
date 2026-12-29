@@ -164,7 +164,7 @@ TEST(TracingGlobalDefaultTest, RuntimeDrainShutdownAndWorkerRouting) {
 
   Counts::Snapshot baseline;
   {
-    Runtime runtime;
+    auto runtime = Runtime::builder().build().expect("runtime setup");
     runtime.block_on([] { tracing::info("global-runtime"); });
     runtime.shutdown();
     runtime.shutdown();
@@ -179,7 +179,7 @@ TEST(TracingGlobalDefaultTest, RuntimeDrainShutdownAndWorkerRouting) {
   const xTraceContext default_context = tracing::global_default().native_context();
   ASSERT_NE(default_context.sink, nullptr);
   {
-    Runtime             runtime(1);
+    auto                runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     const xTraceContext native = runtime.block_on([] { return xTraceCurrent(); });
     EXPECT_EQ(native.sink, default_context.sink);
     EXPECT_TRUE(runtime.block_on([] { return tracing::current().id(); }) ==
@@ -190,7 +190,7 @@ TEST(TracingGlobalDefaultTest, RuntimeDrainShutdownAndWorkerRouting) {
 #endif
 
   {
-    Runtime runtime(2);
+    auto runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     runtime.block_on([] { tracing::info("global-pool"); });
     runtime.shutdown();
     runtime.shutdown();
@@ -209,7 +209,7 @@ TEST(TracingGlobalDefaultTest, RuntimeDrainShutdownAndWorkerRouting) {
   ASSERT_TRUE(local_built.is_ok());
   const tracing::Subscriber local = std::move(local_built).unwrap();
   {
-    Runtime runtime(2, local);
+    auto runtime = Runtime::builder().workers(2).subscriber(local).build().expect("runtime setup");
     runtime.block_on([] { tracing::info("explicit-runtime"); });
     runtime.shutdown();
     runtime.shutdown();
@@ -233,7 +233,7 @@ TEST(TracingGlobalDefaultTest, RuntimeDrainShutdownAndWorkerRouting) {
   WorkerCallback callback;
   auto           ready = callback.ready.get_future();
   {
-    Runtime    runtime(1);
+    auto       runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     xEventLoop loop = runtime.block_on([] { return xEventLoopCurrent(); });
     ASSERT_NE(loop, nullptr);
     ASSERT_EQ(xEventLoopPost(loop, &WorkerCallback::run, &callback), xErrno_Ok);

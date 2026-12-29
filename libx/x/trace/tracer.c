@@ -76,6 +76,70 @@ struct xTracer_ {
 
 typedef struct xTracer_ xTracerCore;
 
+/* A single filter precedes both history and live delivery. Native work
+ * can retain this sink after the subscriber itself has been destroyed. */
+struct TraceFilter {
+  struct xTraceSink_ sink;
+  xTraceContext      target;
+  int                refs;
+  double             rate;
+};
+
+static void filter_retain(xTraceSink sink) {
+  struct TraceFilter *filter = (struct TraceFilter *)sink;
+  xAtomicAdd(&filter->refs, 1, xAtomicRelaxed);
+}
+
+static void filter_release(xTraceSink sink) {
+  struct TraceFilter *filter = (struct TraceFilter *)sink;
+  if (xAtomicSub(&filter->refs, 1, xAtomicAcqRel)) return;
+  xTraceRelease(filter->target);
+  free(filter);
+}
+
+static void filter_span(xTraceSink sink, const xTraceRecord *record, const char *label,
+                        size_t size) {
+  struct TraceFilter *filter = (struct TraceFilter *)sink;
+  uint64_t            id =
+    record->trace_id ? record->trace_id : (record->task_id ? record->task_id : record->subject);
+  if (!xTraceSample(id, filter->rate)) return;
+  xTraceSink target = filter->target.sink;
+  if (label && target->span_begin)
+    target->span_begin(target, record, label, size);
+  else
+    target->record(target, record);
+}
+
+static void filter_record(xTraceSink sink, const xTraceRecord *record) {
+  filter_span(sink, record, NULL, 0);
+}
+
+int xTraceFilterOpen(xTraceContext source, double rate, xTraceContext *out) {
+  if (!out) return EINVAL;
+  *out = (xTraceContext){0};
+  if (!(rate >= 0.0 && rate <= 1.0)) return EINVAL;
+  if (!source.sink || rate == 0.0) return 0;
+  if (rate == 1.0) {
+    xTraceRetain(source);
+    *out = source;
+    return 0;
+  }
+  struct TraceFilter *filter = calloc(1, sizeof(*filter));
+  if (!filter) return ENOMEM;
+  filter->sink.retain     = filter_retain;
+  filter->sink.release    = filter_release;
+  filter->sink.record     = filter_record;
+  filter->sink.span_begin = filter_span;
+  filter->sink.details    = source.sink->details;
+  filter->target          = source;
+  filter->refs            = 1;
+  filter->rate            = rate;
+  xTraceRetain(source);
+  *out      = source;
+  out->sink = &filter->sink;
+  return 0;
+}
+
 #if defined(_MSC_VER)
 static __declspec(thread) xTracerCore *tl_consumer_tracer;
 #else

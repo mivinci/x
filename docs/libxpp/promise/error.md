@@ -68,7 +68,7 @@ For `Promise<Result<T, E>>`, the outer result reports runtime failure and the in
 
 ## Handle task exceptions
 
-The task and coroutine examples below require `XPP_HAS_EXCEPTIONS=1`. A continuation that throws skips later success callbacks.
+[Runtime startup](executor.md#start-a-runtime) returns a checked result in both modes. The task and coroutine examples below require `XPP_HAS_EXCEPTIONS=1`. A continuation that throws skips later success callbacks.
 
 ```cpp
 #include <stdexcept>
@@ -77,17 +77,18 @@ The task and coroutine examples below require `XPP_HAS_EXCEPTIONS=1`. A continua
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime runtime(1);
-    auto task = runtime.spawn([]() -> int {
+    auto runtime = xpp::Runtime::builder().workers(1).build();
+    if (!runtime) return 1;
+    auto task = runtime->spawn([]() -> int {
         throw std::logic_error("invalid job");
     });
     try {
         task.join().await();
         return 1;
     } catch (const std::logic_error &) {
-        runtime.shutdown();
+        runtime->shutdown();
     }
-    XPP_ASSERT(runtime.executor().is_closed(), "shutdown should close the executor");
+    XPP_ASSERT(runtime->executor().is_closed(), "shutdown should close the executor");
 }
 ```
 

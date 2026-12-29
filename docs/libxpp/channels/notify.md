@@ -153,8 +153,8 @@ be awaited from the thread that owns its poll context.
 
 ## Complete example
 
-The last notification comes from a dedicated runtime worker. Each thread
-holds an `xpp::Arc` to keep the same `Notify` alive.
+The last notification comes from a [dedicated worker](../promise/executor.md#start-a-runtime).
+Each thread holds an `xpp::Arc` to keep the same `Notify` alive.
 
 ```cpp
 #include <utility>
@@ -185,9 +185,10 @@ int main() {
   p1.await();
   p2.await();
 
-  xpp::Runtime runtime(1);
+  auto runtime = xpp::Runtime::builder().workers(1).build();
+  if (!runtime) return 1;
   auto waiter = xpp::fiber([n] { n->notified().await(); });
-  auto worker = runtime.spawn([n] {
+  auto worker = runtime->spawn([n] {
     return xpp::after(10).then([n] { n->notify_one(); });
   });
   xpp::all(std::move(waiter), worker.join()).await();

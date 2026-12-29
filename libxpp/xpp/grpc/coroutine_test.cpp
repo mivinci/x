@@ -30,7 +30,7 @@ namespace {
 using test::Message;
 
 template <class Client> void exchange_on_workers(Server &rpc, Client client) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    peer = runtime.executor();
   runtime.block_on([&]() -> Promise<void> {
     EXPECT_FALSE(peer.is_current());

@@ -41,7 +41,7 @@ Command echo_command() {
 }
 
 TEST(ChildTest, TimedOutWaitAndWithdrawalOfOneObserverKeepTheExitStatus) {
-  Runtime       runtime;
+  auto          runtime = Runtime::builder().build().expect("runtime setup");
   Option<Child> child;
   auto          statuses = runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -68,7 +68,7 @@ TEST(ChildTest, TimedOutWaitAndWithdrawalOfOneObserverKeepTheExitStatus) {
 }
 
 TEST(ChildTest, HandlesDroppedImmediatelyStillBelongToTheParent) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   int     plain = -1, service = -1;
   int     value = runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -85,7 +85,7 @@ TEST(ChildTest, HandlesDroppedImmediatelyStillBelongToTheParent) {
 }
 
 TEST(ChildTest, StatusDrainsExplicitPipesWithoutTruncatingTheCommand) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope_for(5000, [](task::Scope group) {
       return Command("/bin/sh")
@@ -103,7 +103,7 @@ TEST(ChildTest, StatusDrainsExplicitPipesWithoutTruncatingTheCommand) {
 }
 
 TEST(ChildTest, WithdrawingABlockedWriteLeavesOnlyAcceptedBytes) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope([](task::Scope group) {
       auto child = echo_command().spawn(group).unwrap();
@@ -129,7 +129,7 @@ TEST(ChildTest, WithdrawingABlockedWriteLeavesOnlyAcceptedBytes) {
 }
 
 TEST(ChildTest, AbortBeforeDriverPollStillReapsAndPreservesTheParentValue) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    child = runtime.block_on([] {
     return task::scope([](task::Scope group) {
       auto child = Command("/bin/sleep").arg("60").spawn(group).unwrap();
@@ -144,7 +144,7 @@ TEST(ChildTest, AbortBeforeDriverPollStillReapsAndPreservesTheParentValue) {
 }
 
 TEST(ChildTest, ServiceStopsWhenOrdinaryWorkIsDoneAndKeepsItsExitCode) {
-  Runtime             runtime;
+  auto                runtime = Runtime::builder().build().expect("runtime setup");
   char                ready = 0;
   Option<Child>       service;
   Option<ChildReader> reader;
@@ -176,7 +176,7 @@ TEST(ChildTest, ServiceStopsWhenOrdinaryWorkIsDoneAndKeepsItsExitCode) {
 }
 
 TEST(ChildTest, UncooperativeServiceIsKilledAfterGrace) {
-  Runtime             runtime(2);
+  auto                runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   char                ready = 0;
   Option<Child>       service;
   Option<ChildReader> reader;
@@ -201,7 +201,7 @@ TEST(ChildTest, UncooperativeServiceIsKilledAfterGrace) {
 }
 
 TEST(ChildTest, CancelAndAbortAreIndependentOfTheWait) {
-  Runtime runtime(2);
+  auto runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   for (bool force : {false, true}) {
     auto status = runtime.block_on([&] {
       return task::scope([&](task::Scope group) {
@@ -222,7 +222,7 @@ TEST(ChildTest, CancelAndAbortAreIndependentOfTheWait) {
 }
 
 TEST(ChildTest, ScopeDeadlineReapsBeforeReturningNone) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   int     pid    = -1;
   auto    result = runtime.block_on([&] {
     return task::scope_for(
@@ -239,7 +239,7 @@ TEST(ChildTest, ScopeDeadlineReapsBeforeReturningNone) {
 }
 
 TEST(ChildTest, SiblingFailureStopsChildBeforeRethrowing) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   int     pid = -1;
   EXPECT_THROW(runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -253,7 +253,7 @@ TEST(ChildTest, SiblingFailureStopsChildBeforeRethrowing) {
 
 TEST(ChildTest, ShutdownKeepsReactorRunningThroughTheLastReap) {
   for (unsigned grace : {0, 100}) {
-    Runtime           runtime(2);
+    auto              runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     std::promise<int> started;
     auto              root = runtime.spawn([&] {
       return task::scope([&](task::Scope group) {
@@ -290,7 +290,7 @@ TEST(ChildTest, DestructionOfManuallyDrivenLoopAlsoReapsLiveChildren) {
 }
 
 TEST(ChildTest, PipeRetryCrossesWorkersAndPreservesAllBytesUnderBackpressure) {
-  Runtime             runtime(2);
+  auto                runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto                workers = runtime.executors();
   Option<ChildStdin>  writer;
   Option<ChildReader> reader;
@@ -338,7 +338,7 @@ TEST(ChildTest, PipeRetryCrossesWorkersAndPreservesAllBytesUnderBackpressure) {
 }
 
 TEST(ChildTest, WaitWithOutputClosesInputAndIncludesAnAlreadyBufferedPrefix) {
-  Runtime       runtime;
+  auto          runtime = Runtime::builder().build().expect("runtime setup");
   Option<Child> child;
   auto          output = runtime.block_on([&] {
     return task::scope([&](task::Scope group) {

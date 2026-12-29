@@ -82,6 +82,24 @@ TEST_F(ArcTrackerTest, MakeArcCountStartsAtOne) {
   EXPECT_EQ(Tracker::alive.load(), 0);
 }
 
+TEST_F(ArcTrackerTest, TryMakeReportsAllocationFailureBeforeConstructingTheValue) {
+  struct FailingAllocator {
+    xpp::Result<xpp::Span<uint8_t>, xpp::AllocError> allocate(xpp::Layout) const {
+      return xpp::err(xpp::AllocError{});
+    }
+    void deallocate(void *, xpp::Layout) const {
+      ADD_FAILURE() << "no allocation to release";
+    }
+  };
+  auto failed = xpp::Arc<Tracker, FailingAllocator>::try_make(10);
+  ASSERT_TRUE(failed.is_err());
+  EXPECT_EQ(Tracker::alive.load(), 0);
+  auto created = xpp::Arc<Tracker>::try_make(11);
+  ASSERT_TRUE(created);
+  EXPECT_EQ((*created)->value, 11);
+  EXPECT_EQ(created->strong_count(), 1u);
+}
+
 TEST_F(ArcTrackerTest, CopyBumpsStrong) {
   {
     xpp::Arc<Tracker> a = xpp::Arc<Tracker>::make(7);

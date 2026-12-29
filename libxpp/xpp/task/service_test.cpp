@@ -21,7 +21,7 @@ namespace xpp {
 namespace {
 
 TEST(ServiceTest, HandleAndOwnedArgumentsMatchSpawn) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    value = runtime.block_on([] {
     return task::scope([](task::Scope group) {
       auto service =
@@ -35,7 +35,7 @@ TEST(ServiceTest, HandleAndOwnedArgumentsMatchSpawn) {
 }
 
 TEST(ServiceTest, DetachedServiceCanBeStoppedBeforeItsFirstPoll) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   bool    invoked = false;
   EXPECT_EQ(runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -95,7 +95,7 @@ TEST(ServiceTest, BodyReturnsBeforeOrdinarySubtreeAndServiceCleanup) {
 }
 
 TEST(ServiceTest, PermanentDescendantStopsWithItsService) {
-  Runtime runtime;
+  auto    runtime    = Runtime::builder().build().expect("runtime setup");
   auto    started    = async<void>();
   auto    grandchild = async<void>();
   auto    result     = runtime.block_on([&] {
@@ -118,7 +118,7 @@ TEST(ServiceTest, PermanentDescendantStopsWithItsService) {
 }
 
 TEST(ServiceTest, ServiceBelongsToItsDirectParentAndLeavesSiblingsRunning) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    started = async<void>();
   auto    stopped = async<void>();
   bool    alive   = false;
@@ -147,7 +147,7 @@ TEST(ServiceTest, ServiceBelongsToItsDirectParentAndLeavesSiblingsRunning) {
 }
 
 TEST(ServiceTest, MigratingParentEscalatesAnUncooperativeLocalService) {
-  Runtime           runtime(2);
+  auto              runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   auto              started  = async<void>();
   auto              stubborn = async<void>();
   std::atomic<bool> cooperative{false};
@@ -180,7 +180,7 @@ TEST(ServiceTest, MigratingParentEscalatesAnUncooperativeLocalService) {
 }
 
 TEST(ServiceTest, ServiceFaultCancelsTheGroupAndPreservesItsType) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    pending = async<void>();
   EXPECT_THROW(runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -193,7 +193,7 @@ TEST(ServiceTest, ServiceFaultCancelsTheGroupAndPreservesItsType) {
 }
 
 TEST(ServiceTest, CleanupFailureSupersedesSuccessfulBody) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    started = async<void>();
   EXPECT_THROW(runtime.block_on([&] {
     return task::scope(

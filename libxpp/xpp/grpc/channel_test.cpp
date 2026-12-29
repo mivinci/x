@@ -54,7 +54,7 @@ TEST(GrpcChannel, WorkerCopiesIsolateCancellationAndStayReusable) {
     return release.cancelled().then([request] { return request; });
   });
 
-  Runtime runtime(3);
+  auto    runtime = Runtime::builder().workers(3).build().expect("runtime setup");
   auto    workers = runtime.executors();
   auto    call    = [](Channel copy, const char *tag, CallOptions options) {
     return copy.unary<Message>(kEcho, Message{Bytes::from(tag)}, std::move(options));

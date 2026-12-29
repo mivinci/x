@@ -36,7 +36,7 @@ Keep the timer in scope until its callback runs. Destroying the timer stops its 
 
 `Wait` runs up to one ready task per step. The 16th consecutive ready step also polls for I/O with a zero timeout and services posts and timers. A wait step leaves stop requests for the outermost ordinary run. Recheck your completion condition after each step because unrelated events and coalesced wakes can also return control.
 
-A task parked on a channel alone may outlive a default run. To wait for a particular result, use `.await()`. To accept future submissions on dedicated loop threads, use [Runtime](promise/executor.md).
+A task parked on a channel alone may outlive a default run. To wait for a particular result, use `.await()`. To accept future submissions on dedicated loop threads, [build a runtime with workers](promise/executor.md#start-a-runtime).
 
 ## Await a callback result
 
@@ -72,9 +72,10 @@ int main() {
     xpp::EventLoop loop;
     if (!loop) return 1;
     xpp::WaitScope scope(loop);
-    xpp::Runtime worker(1);
+    auto runtime = xpp::Runtime::builder().workers(1).build();
+    if (!runtime) return 1;
     xpp::sync::CancellationToken stop;
-    auto job = worker.spawn([stop, &loop] {
+    auto job = runtime->spawn([stop, &loop] {
         stop.cancel();
         loop.wake();
     });

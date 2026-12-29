@@ -2,23 +2,26 @@
 
 [← Promise](./)
 
-Include `<xpp/task.h>` for the runtime, task handles and [scopes](structured.md). The same factories work in C++11 and C++20, with fibers enabled or disabled.
-
-For `xpp::Runtime` and `xpp::Executor`, include `<xpp/runtime.h>`. If you only need an executor, use `<xpp/runtime/executor.h>`.
+Include `<xpp/runtime.h>` for `xpp::Runtime` and `xpp::Executor`, or `<xpp/runtime/executor.h>` for the executor alone. `<xpp/task.h>` also provides task handles and [scopes](structured.md). The same factories work in C++11 and C++20, with fibers enabled or disabled.
 
 ## Start a runtime
 
-`xpp::Runtime runtime;` creates a loop on the calling thread. `runtime.block_on(fn, args...)` runs a root task there and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. An unhandled root rejection is fatal by default. With [xpp exceptions enabled](error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), `block_on` rethrows the stored exception, including an exception from user code.
-
-To handle a runtime failure from a spawned job, return `job.join().into_result()` from the factory. `block_on` then returns `Result<T, AsyncError>`.
+Use `xpp::Runtime::builder()` in place of the default and positional constructors. `build()` starts the runtime and returns `xpp::Result<xpp::Runtime, xpp::RuntimeError>` in both exception modes, including C++11 with `-fno-exceptions`. Check the result before submitting work.
 
 ```cpp
+#include <cstdio>
+
 #include <xpp/panic.h>
+#include <xpp/runtime.h>
 #include <xpp/task.h>
 
 int main() {
-    xpp::Runtime runtime;
-    auto answer = runtime.block_on([](int n) {
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) {
+        std::fprintf(stderr, "%s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+        return 1;
+    }
+    auto answer = runtime->block_on([](int n) {
         auto job = xpp::spawn([](int n) { return n * 2; }, n);
         return job.join().into_result();
     }, 21);
@@ -27,9 +30,24 @@ int main() {
 }
 ```
 
-Change the declaration to `xpp::Runtime runtime(2);` to start a pool. The calling thread waits while one worker runs the root on its own loop. Independent tasks keep running after the root exits. With the caller-driven runtime, they pause between calls to `block_on` and resume on the next call or during shutdown. `Runtime(1)` starts a dedicated worker. `Runtime(0)` is fatal by default and throws `std::invalid_argument` with xpp exceptions enabled.
+All settings are optional. If you repeat a setter, the last value wins. Each call to `build()` resolves the defaults from the final settings and starts a fresh runtime.
 
-Call `block_on` at a synchronous boundary. A nested call inside a task, callback or active wait fails before moving the arguments or submitting work. This is fatal by default and throws `BlockingAwaitError` with xpp exceptions enabled. Only the thread that created a caller-driven runtime can drive and destroy its loop.
+| Setting | Effect | Default |
+| --- | --- | --- |
+| `.workers(n)` | Start `n` separate threads, each with its own event loop | The calling thread drives one loop |
+| `.blocking_threads(n)` | Limit the additional threads in the [lazy blocking pool](#run-blocking-tasks) | Worker count, or 1 for a caller-driven loop |
+| `.blocking_queue_capacity(n)` | Limit how many jobs can wait for a blocking thread | 64 |
+| `.subscriber(subscriber)` | Set the runtime's [tracing subscriber](../tracing.md#spans-runtime-and-promises) | The global default at build time, also used for an empty subscriber |
+
+Omit `workers` to run the root on the calling thread. Independent tasks pause between calls to `block_on` and resume on the next call or during shutdown. With a worker pool, the caller waits while one worker runs the root. Independent tasks can keep running after the root returns. Even `.workers(1)` starts a separate thread.
+
+Thread counts and queue capacity must be positive. A zero limit, including `.workers(0)`, yields `RuntimeError::InvalidArgument`. A limit too large for storage yields `CapacityOverflow`. Startup can also fail with `OutOfMemory`, `ThreadStartFailed` or `EventLoopFailed`. On failure, `build()` releases any workers it started before returning the error. `xpp::runtime_error_message(error)` returns a `const char *` for diagnostics.
+
+The successful result owns a move-only runtime. Call methods through `runtime->` and pass `*runtime` to functions taking a reference, such as [`jobs.spawn_on(*runtime, fn)`](tasks.md#limit-concurrency-with-a-semaphore). Move the runtime only with exclusive access. The new owner takes responsibility for [shutdown](#stop-and-destroy), which starts immediately on destruction. A caller-driven loop still belongs to the thread that built it. Drive and destroy it there.
+
+`runtime->block_on(fn, args...)` runs a root task and returns its value after its scopes and required cleanup finish. The factory can return a value, `void` or a promise. In the example, `job.join().into_result()` lets the caller handle task failure as `Result<T, AsyncError>`. An unhandled root rejection is fatal by default. With [xpp exceptions enabled](error.md#choose-an-exception-mode) (`XPP_ENABLE_EXCEPTIONS=1`), `block_on` rethrows the stored exception, including an exception from user code.
+
+Call `block_on` at a synchronous boundary. A nested call inside a task, callback or active wait fails before moving the arguments or submitting work. This is fatal by default and throws `BlockingAwaitError` with xpp exceptions enabled.
 
 ## Run tasks on the current thread
 
@@ -58,11 +76,11 @@ int main() {
 
 ## Submit across threads
 
-`Runtime(n)` starts `n` threads, each driving its own event loop. A shared task has one worker at a time. After a suspension, another worker may poll the task, run its continuation or clean it up on cancellation. Keep thread-bound state such as a thread mutex guard out of suspended tasks. A [task-local value](structured.md#task-local-values) follows the task across workers.
+A shared task has one worker at a time. After a suspension, another worker may poll the task, run its continuation or clean it up on cancellation. Keep thread-bound state such as a thread mutex guard out of suspended tasks. A [task-local value](structured.md#task-local-values) follows the task across workers.
 
-`runtime.executor()` selects a loop round-robin. A copy of the returned executor keeps targeting that loop, even when another thread submits the work. Code that relied on the previous fixed placement of `runtime.spawn(fn)` can use `runtime.executor().spawn(fn)` for that behavior.
+`runtime->executor()` selects a loop round-robin. A copy of the returned executor keeps targeting that loop, even when another thread submits the work. Use `runtime->executor().spawn(fn)` for fixed placement and `runtime->spawn(fn)` to allow migration.
 
-`runtime.executors()` returns a copy of the `xpp::Vec<xpp::Executor>` in worker startup order and leaves the round-robin cursor in place. Use it to initialize one resource per loop or select workers for a [single-port HTTP service](../http/server.md#one-port-on-several-workers). All copies observe runtime shutdown.
+`runtime->executors()` returns a copy of the `xpp::Vec<xpp::Executor>` in worker startup order and leaves the round-robin cursor in place. Use it to initialize one resource per loop or select workers for a [single-port HTTP service](../http/server.md#one-port-on-several-workers). All copies observe runtime shutdown.
 
 When a worker submits a new shared task, an idle worker can take its first poll. If all workers are busy, the task joins the local queue where peers can steal it. A pinned handler that submits a shared child can give another pinned handler a turn to submit work. With multiple workers the loop checks shared work after at most eight such pinned turns. A single worker alternates between ready pinned and shared tasks.
 
@@ -71,9 +89,10 @@ When a worker submits a new shared task, an idle worker can take its first poll.
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime runtime(2);
-    auto first = runtime.executor();
-    auto second = runtime.executor();
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
+    auto first = runtime->executor();
+    auto second = runtime->executor();
     auto a = first.spawn([first, second] {
         XPP_ASSERT(first.is_current() && !second.is_current(), "expected the first loop");
         return xpp::after(1).then([first] {
@@ -85,12 +104,12 @@ int main() {
     });
     a.join().await();
     b.join().await();
-    runtime.shutdown();
+    runtime->shutdown();
     XPP_ASSERT(first.is_closed(), "shutdown must close retained executors");
 }
 ```
 
-Pass owned inputs as `runtime.spawn(fn, arg, ...)`. Submission stores decayed copies of lvalues and moves rvalues. The worker moves each argument into `fn`. Return an owned value, `void` or a promise of either. The result may be moved and destroyed by the joining thread. Raw pointers and references still require an independent lifetime and synchronization guarantee.
+Pass owned inputs as `runtime->spawn(fn, arg, ...)`. Submission stores decayed copies of lvalues and moves rvalues. The worker moves each argument into `fn`. Return an owned value, `void` or a promise of either. The result may be moved and destroyed by the joining thread. Raw pointers and references still require an independent lifetime and synchronization guarantee.
 
 Create loop-bound operations on their target executor. A [TCP stream or UDP socket](../net/#ownership-and-migration) can transfer ownership to a shared task. Each registration stays on its original loop. Keep that loop running until the connection closes.
 
@@ -100,24 +119,28 @@ Use [`xpp::work(fn)`](adapter.md#thread-pool-work) for occasional blocking calls
 
 ## Run blocking tasks
 
-`runtime.spawn_blocking(fn, args...)` submits a synchronous call immediately and returns
-a `task::JoinHandle<T>`. Each runtime creates its own bounded pool on first use. With
-`Runtime(n)`, up to `n` **additional** threads start on demand and 64 jobs can wait.
-A caller-driven `Runtime()` defaults to one blocking thread and 64 waiting jobs.
+`runtime->spawn_blocking(fn, args...)` submits a synchronous call immediately and returns
+a `task::JoinHandle<T>`. Each runtime creates its own bounded pool on first use.
+Its threads start on demand up to the [configured limit](#start-a-runtime).
 
 For a four-thread server, give three workers to the event loops and one to synchronous
-calls. Both limits in `Blocking{threads, queue_capacity}` must be positive. Here a
-scoped job owns its input and the caller can handle a full queue.
+calls. Here a scoped job owns its input and the caller can handle a full queue.
 
 ```cpp
 #include <utility>
 
+#include <xpp/runtime.h>
 #include <xpp/task.h>
 #include <xpp/vec.h>
 
 int main() {
-  xpp::Runtime runtime(3, xpp::Blocking{1, 64});
-  auto result = runtime.block_on([] {
+  auto runtime = xpp::Runtime::builder()
+      .workers(3)
+      .blocking_threads(1)
+      .blocking_queue_capacity(64)
+      .build();
+  if (!runtime) return 1;
+  auto result = runtime->block_on([] {
     return xpp::task::scope([](xpp::task::Scope group) {
       xpp::Vec<int> samples;
       samples.push(17);
@@ -197,8 +220,8 @@ Each submission takes a callable and optional owned arguments. It queues work im
 | `xpp::spawn(fn, args...)` | Current runtime, eligible for migration | Independent |
 | `xpp::spawn_local(fn, args...)` | Current loop | Independent |
 | `executor.spawn(fn, args...)` | Selected loop | Independent |
-| `runtime.spawn(fn, args...)` | Selected runtime, eligible for migration | Independent |
-| `runtime.spawn_blocking(fn, args...)` | Selected runtime's blocking pool | Independent |
+| `runtime->spawn(fn, args...)` | Selected runtime, eligible for migration | Independent |
+| `runtime->spawn_blocking(fn, args...)` | Selected runtime's blocking pool | Independent |
 | `xpp::spawn_blocking(fn, args...)` | Current runtime's blocking pool | Independent |
 | `group.spawn(fn, args...)` | Current runtime, eligible for migration | Child of the submitting [scope member](structured.md) |
 | `group.spawn_local(fn, args...)` | Current loop | Child of the submitting scope member |
@@ -287,9 +310,9 @@ int main() {
 
 `EventLoop::stop()` asks a run to return. You can run that loop again. Destruction closes the executor, cancels unfinished work and resumes parked fibers on their owner thread. Retained executors and wakers can outlive the loop. During teardown, trying to acquire the current executor or start new loop-bound work with `spawn()` or `after()` on the closing loop fails at the call site. This is fatal by default and throws `ExecutorClosed` with xpp exceptions enabled. A retained executor can still receive a submission. `is_closed()` gives a snapshot. Use `executor.spawn(fn).join().into_result()` to handle `AsyncError::ExecutorClosed` if shutdown wins the race.
 
-`request_stop()` closes admission through every executor and requests immediate termination of accepted tasks. `shutdown()` also joins the pool when called externally. A worker requests stop and returns so it can complete its current poll. With a caller-driven runtime the owner drives shutdown. The destructor requests immediate shutdown.
+`runtime->request_stop()` closes admission through every executor and requests immediate termination of accepted tasks. `runtime->shutdown()` also joins the pool when called externally. A worker requests stop and returns so it can complete its current poll. With a caller-driven runtime the owner drives shutdown.
 
-`shutdown(grace_ms)` closes admission, signals cooperative cancellation, then requests termination of remaining work at the deadline. Concurrent requests select the earliest deadline. Running polls and required cleanup can take longer. The runtime withdraws queued blocking jobs and waits for running calls to return. Calling shutdown from a blocking job on that runtime requests stop and lets the caller finish.
+`runtime->shutdown(grace_ms)` closes admission, signals cooperative cancellation, then requests termination of remaining work at the deadline. Concurrent requests select the earliest deadline. Running polls and required cleanup can take longer. The runtime withdraws queued blocking jobs and waits for running calls to return. Calling shutdown from a blocking job on that runtime requests stop and lets the caller finish.
 
 A task can close a socket registered on a separate event loop. The task's join and its parent's join wait for that loop to release the registration. The worker threads can exit before this happens, so the caller can finish `shutdown()` and then drive or destroy the separate loop. Await the join before reusing the port.
 

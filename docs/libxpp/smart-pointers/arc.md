@@ -93,6 +93,7 @@ Identical API to `Rc<T>` — all operations are atomic under the hood.
 | --- | --- | --- |
 | **Construct** | `Arc<T, Allocator>::make(args...)` | Single allocation. strong=1, weak=1. SFINAE: if first arg is convertible to `A`, treats it as the alloc instance. |
 | **Construct (explicit)** | `Arc<T, Allocator>::make_in(alloc, args...)` | Explicit allocator — no SFINAE. Use when `make` is ambiguous. |
+| **Fallible construction** | `Arc<T>::try_make(args...)` | Uses the default allocator and returns `Result<Arc<T>, AllocError>`. Allocation failure skips construction of `T`. |
 | **Copy** | `Arc(const Arc&)` | +1 strong (relaxed) |
 | **Move** | `Arc(Arc&&)` | Zero count change; source invalidated |
 | **Covariant** | `Arc<Base, A>(const Arc<Derived, A>&)` | Same inner, +1 strong. Same `A` required. |
@@ -131,16 +132,25 @@ The examples use `<xpp/arc.h>`, `<xpp/panic.h>`, `<xpp/runtime.h>`, `<xpp/string
 
 ### Cross-thread ownership
 
-```cpp
-auto shared = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
+The [runtime](../promise/executor.md#start-a-runtime) joins its worker before the final count check.
 
-{
-    xpp::Runtime worker(1);
-    worker.block_on([shared] {
-        XPP_ASSERT(*shared == "hello", "worker must see the shared text");
-    });
+```cpp
+#include <xpp/arc.h>
+#include <xpp/panic.h>
+#include <xpp/runtime.h>
+#include <xpp/string.h>
+
+int main() {
+    auto shared = xpp::Arc<xpp::String>::make(xpp::String::from_utf8("hello").unwrap());
+    {
+        auto runtime = xpp::Runtime::builder().workers(1).build();
+        if (!runtime) return 1;
+        runtime->block_on([shared] {
+            XPP_ASSERT(*shared == "hello", "worker must see the shared text");
+        });
+    }
+    XPP_ASSERT(shared.strong_count() == 1, "worker must release its copy");
 }
-XPP_ASSERT(shared.strong_count() == 1, "worker must release its copy");
 ```
 
 ### Publisher-subscriber with ArcWeak (the canonical use)

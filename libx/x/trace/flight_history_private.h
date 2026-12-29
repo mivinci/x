@@ -18,6 +18,9 @@ XDEF_HANDLE(xFlightHistory);
 XCAPI_LOCAL(int) xFlightHistoryOpen(size_t bytes, size_t shards, xFlightHistory *out);
 XCAPI_LOCAL(void) xFlightHistoryDestroy(xFlightHistory history);
 XCAPI_LOCAL(bool) xFlightHistoryWrite(xFlightHistory history, const xTraceRecord *event);
+XCAPI_LOCAL(bool)
+xFlightHistoryWriteOperation(xFlightHistory history, const xTraceRecord *event,
+                             const char *operation, size_t size);
 XCAPI_LOCAL(void) xFlightHistoryStop(xFlightHistory history);
 XCAPI_LOCAL(void) xFlightHistoryStats(xFlightHistory history, xFlightStats *stats);
 /** Pin the pre-trigger window while a delayed snapshot collects its tail. */
@@ -27,7 +30,7 @@ XCAPI_LOCAL(void) xFlightHistoryFreeze(xFlightHistory history, xFlightSnapshotIn
 /** On the export thread only. Thaw even when the iterator could not be allocated. */
 XCAPI_LOCAL(int)
 xFlightHistoryRead(xFlightHistory history, uint64_t history_ns, xFlightSnapshotInfo *info,
-                   xFlightSnapshot *out);
+                   const char *service, xFlightSnapshot *out);
 XCAPI_LOCAL(void) xFlightHistoryThaw(xFlightHistory history, xFlightSnapshot snapshot);
 
 #endif

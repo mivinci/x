@@ -41,7 +41,7 @@ Rust's `Future` trait is the blueprint: an async operation is a state machine th
 
 C++ doesn't have this trait as a language feature, but it gives us the tools to build it. Our `Promise<T>` is a concrete template with the polling interface `poll(context) → Option<T>` — the context carries a cloneable `PromiseWaker` and the parking policy. It holds a type-erased node (coroutine frame, adapter, or chain), but from the user's perspective, `Promise<T>` is always fully typed and the compiler checks every call site.
 
-Both a chain and a coroutine poll their current input with the caller's waker. When the input becomes ready, the chain invokes its callback or the coroutine resumes at the `co_await` expression. A default `Runtime` drives one event loop on the calling thread. `Runtime(2)` starts two workers, each with its own loop. An `Executor` submits tasks to a specific loop. See [Executors and tasks](libxpp/promise/executor.md).
+Both a chain and a coroutine poll their current input with the caller's waker. When the input becomes ready, the chain invokes its callback or the coroutine resumes at the `co_await` expression. By default, the [runtime builder](libxpp/promise/executor.md#start-a-runtime) creates one loop on the calling thread. Add `.workers(2)` before `.build()` to start two workers, each with its own loop. An `Executor` submits tasks to a specific loop.
 
 ## How to Use It
 
@@ -63,8 +63,9 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] { return compute(fetch_value()); });
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] { return compute(fetch_value()); });
     XPP_ASSERT(result == 42, "expected twice the fetched value");
 }
 ```
@@ -90,8 +91,9 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] { return compute(fetch_value()); });
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] { return compute(fetch_value()); });
     XPP_ASSERT(result == 42, "expected twice the fetched value");
 }
 ```
@@ -100,7 +102,7 @@ int main() {
 
 ### Synchronous entry points and fibers
 
-In both programs, `main()` passes a function to `runtime.block_on`. The runtime calls it on the loop and drives the returned promise to completion. Calling `.await()` in an ordinary task, continuation, event callback, worker function or coroutine throws `xpp::BlockingAwaitError` before the first poll, even for an immediately ready value. A named promise remains available to a valid caller. See [Waiting for a promise](libxpp/promise/await.md).
+In both programs, `main()` checks the startup result and passes a function to `runtime->block_on`. The runtime calls it on the loop and drives the returned promise to completion. Calling `.await()` in an ordinary task, continuation, event callback, worker function or coroutine is fatal by default and throws `xpp::BlockingAwaitError` with xpp exceptions enabled. The check runs before the first poll, even for an immediately ready value. A named promise remains available to a valid caller. See [Waiting for a promise](libxpp/promise/await.md).
 
 With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack. A pending `.await()` suspends that fiber and returns control to its resumer. The owner loop resumes the stack when the producer wakes it.
 
@@ -110,8 +112,9 @@ With `XPP_FIBER` enabled, `xpp::fiber()` starts immediately on a separate stack.
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] {
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] {
         return xpp::fiber([] {
             int a = xpp::after(1).then([] { return 20; }).await();
             int b = xpp::after(1).then([] { return 22; }).await();

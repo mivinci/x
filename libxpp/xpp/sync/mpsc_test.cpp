@@ -222,7 +222,7 @@ template <class Channel> void check_receive_cancellation(Channel channel) {
 }
 
 template <class Channel> void check_receive_on_two_executors(Channel channel) {
-  xpp::Runtime runtime(2);
+  auto         runtime = xpp::Runtime::builder().workers(2).build().expect("runtime setup");
   auto         owner   = runtime.executor();
   auto         other   = runtime.executor();
   auto         first   = channel.second.recv();

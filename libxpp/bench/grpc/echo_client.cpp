@@ -192,8 +192,13 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "Usage: %s http://127.0.0.1:PORT [--tonic]\n", argv[0]);
     return 1;
   }
-  xpp::Runtime runtime;
-  auto         client = runtime.block_on([&] { return EchoClient::connect(argv[1]); });
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) {
+    std::fprintf(stderr, "Runtime startup failed: %s\n",
+                 xpp::runtime_error_message(runtime.unwrap_err()));
+    return 1;
+  }
+  auto client = runtime->block_on([&] { return EchoClient::connect(argv[1]); });
   if (!client) return failed("Connect");
-  return Checks{runtime, *client, tonic}.run();
+  return Checks{*runtime, *client, tonic}.run();
 }

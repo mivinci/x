@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/runtime.h>
 
 namespace {
 
@@ -15,7 +16,7 @@ class CheckedSubmission : public ::testing::Test {
 protected:
   xpp::EventLoop   loop;
   xpp::WaitScope   scope{loop};
-  xpp::Runtime     runtime{1};
+  xpp::Runtime     runtime = xpp::Runtime::builder().workers(1).build().expect("runtime setup");
   checked::Counter count = checked::Counter::make(0);
 
   // Keep the owner loop idle until the worker has suspended in recv().

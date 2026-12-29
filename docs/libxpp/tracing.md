@@ -15,7 +15,9 @@ are empty no-ops and the native scheduler hooks are absent. In particular,
 ## Build a subscriber
 
 `registry()` returns a move-only fluent builder. Layers have independent level
-filters, and `unwrap_err().message()` gives an `io::Error`'s display message:
+filters. Include `<xpp/runtime.h>`, `<cstdio>` and `<utility>` to build the
+subscriber and [start two workers](promise/executor.md#start-a-runtime) in `main()`.
+On a registry error, `unwrap_err().message()` gives the `io::Error` message.
 
 ```cpp
 auto built = xpp::tracing::registry()
@@ -30,7 +32,8 @@ if (!built) {
   return 1;
 }
 auto subscriber = std::move(built).unwrap();
-xpp::Runtime runtime(2, subscriber);
+auto runtime = xpp::Runtime::builder().workers(2).subscriber(subscriber).build();
+if (!runtime) return 1;
 ```
 
 `Registry::with()` copies an lvalue or moves an rvalue Layer. `Output` is
@@ -100,8 +103,9 @@ IDs, parent, name, and Subscriber. Its `record(...)` methods update fields,
 `in_scope(fn)` establishes synchronous scope, and `current()`, `current_span()`,
 and `current_context()` inspect the effective binding.
 
-This is the example's structure. The Span is created on `Runtime::block_on`,
-inside the Runtime's default Subscriber, before the lazy Promise is returned:
+In `main()`, call `int value = runtime->block_on(run);` with the
+[runtime above](#build-a-subscriber). The worker calls `run` under the runtime's
+default Subscriber, so the Span exists before `run` returns the lazy Promise.
 
 ```cpp
 xpp::Promise<int> run() {
@@ -117,8 +121,6 @@ xpp::Promise<int> run() {
     })
     .instrument(span);
 }
-
-int value = runtime.block_on(run);
 ```
 
 `Promise<T>::instrument(span)` enters the Span around each poll and promise
@@ -129,9 +131,9 @@ Subscriber and Span that were active when the work was created, including when
 it runs later on a work-pool thread and during its cleanup. With
 `X_TRACING=OFF`, no Span is installed around the work callable.
 
-`Runtime(subscriber)` and `Runtime(threads, subscriber)` install an explicit
-Subscriber default. A Runtime created without a non-empty explicit Subscriber
-adopts the process default from `set_global_default(subscriber)`. `block_on`
+Use `.subscriber(subscriber)` on the runtime builder to install a default for
+either execution mode. An omitted or empty Subscriber selects the process
+default from `set_global_default(subscriber)`. `block_on`
 takes the callable plus optional arguments and returns the Promise's result.
 Structured child tasks capture active bindings at submission; independent root
 tasks use their target Runtime default. A synchronous `in_scope(subscriber, fn)`
@@ -145,6 +147,96 @@ the process default), with zero outer Span and zero task ID; the enclosing
 override and IDs return when that run exits.
 `set_global_default(subscriber)` installs the process default only once.
 
+## Distributed tracing
+
+Build with `-DX_TRACING=ON` and opt in per subscriber with
+`registry().distributed(service)`. Use a nonempty UTF-8 service name without
+embedded NULs. Set `.subscriber(subscriber)` on the runtime builder for the
+[HTTP server](http/server.md#tracing), [HTTP client](http/client.md#tracing)
+or [gRPC calls](grpc.md#tracing). The [three-process example](#follow-a-request-across-processes)
+uses propagation and Flight Recorder without an exporter.
+
+Use the default `RemoteParent::Continue` only for trusted callers. The server
+starts a child of the span in a valid W3C `traceparent` and inherits its
+sampling decision, even at `.sample(0)`. At public ingress use
+`.distributed("gateway", xpp::tracing::RemoteParent::Restart)` to ignore
+incoming IDs, flags and `tracestate`. The registry's `.sample(rate)` selects
+new roots.
+
+Unsampled traces still propagate the trace ID, a fresh span ID, flags `00`
+and valid `tracestate`. They skip span callbacks, native records for that
+context and OTLP export. Ordinary logs keep their filters.
+Use `current_context().trace_context()` for the full 128-bit trace ID and
+64-bit span ID. `Context::trace_id` is a process-local key. Text and JSON
+logs inside a distributed span use 32 lowercase hexadecimal digits for
+`trace_id` and 16 for `span_id` and `parent_id`. For a custom transport,
+use `parse_traceparent(value)`, `valid_tracestate(value)` and
+`format_traceparent(context, buffer)` with a 56-byte character array.
+The parser borrows its input only for the duration of the call.
+
+Without opt-in, spans stay local and HTTP treats trace headers as ordinary
+fields. With `X_TRACING=OFF`, `build()` fails for distributed tracing or OTLP.
+The error's `raw_xerrno()` is `xErrno_NotSupported`.
+
+### Export spans with OTLP
+
+This C++11 client reads the [health response](http/server.md#starting-a-service)
+through EOF and waits for the collector on port 4318 before exiting.
+
+```cpp
+#include <xpp/http/client.h>
+#include <xpp/http/response.h>
+#include <xpp/runtime.h>
+#include <xpp/tracing.h>
+
+namespace tr = xpp::tracing;
+
+int main() {
+  auto client = xpp::http::Client::builder().proxy("").timeout(5000).build();
+  if (!client) return 1;
+  auto built = tr::registry()
+      .distributed("probe")
+      .with(tr::otlp("http://127.0.0.1:4318"))
+      .build();
+  if (!built) return 1;
+  const auto &subscriber = *built;
+  auto runtime = xpp::Runtime::builder().subscriber(subscriber).build();
+  if (!runtime) return 1;
+  auto reply = runtime->block_on([&] {
+    return client->get("http://127.0.0.1:8080/health")
+        .and_then([](xpp::http::Response response) { return response.bytes(); })
+        .into_result();
+  });
+  if (!subscriber.close().await()) return 1;
+  return reply && *reply && subscriber.stats().dropped == 0 ? 0 : 1;
+}
+```
+
+`otlp(endpoint)` exports only completed, sampled distributed spans. A dedicated
+worker sends OTLP/HTTP Protobuf batches asynchronously. A bare HTTP or HTTPS
+origin uses `/v1/traces`. Supply a path to override it.
+
+The collector receives `service.name`, validated `tracestate` and application
+span fields, including raw bytes, without redaction. Keep credentials,
+request bodies and personal data out of span names and fields.
+
+- The defaults are `.batch(128, 200)` for up to 128 spans or a 200 ms delay
+  and `.timeout(5000)` for a five-second HTTP deadline per batch. Up to two
+  retries for transient failures share that deadline.
+- `.capacity(records, bytes)` limits active spans and, separately, queued plus
+  in-flight spans. Each budget defaults to 2048 spans and 8 MiB. Overflow or
+  an oversized update drops the whole span. Check `subscriber.stats().dropped`
+  even after a successful flush.
+- A failed batch or partial rejection increments `errors` and adds the lost
+  spans to `dropped`. The first export error persists through subsequent
+  `flush()` and `close()` calls. Dropping the wait leaves the export running.
+
+`subscriber.flush()` covers completed spans already accepted by the exporter.
+At shutdown, drain requests and streams, join their tasks and leave span
+scopes. Call `span.finish()` on retained application spans or release the last
+handle. Await any final [snapshot](#request-a-snapshot), then await
+`subscriber.close()`. Close drains accepted spans and discards unfinished ones.
+
 ## Perfetto, sampling, and backpressure
 
 `perfetto(path)` writes a Chrome Trace Event JSON array suitable for
@@ -155,18 +247,18 @@ override and IDs return when that run exits.
 IDs. Perfetto captures producer timestamps and thread IDs before queueing, so
 later writer thread activity does not distort the trace.
 
-Sampling on a Perfetto Layer is local to that Layer. Registry `.sample(rate)`
-limits Span creation and native records, not ordinary event logging; a Layer's
+Sampling on a Perfetto Layer is local to that Layer. For local traces,
+registry `.sample(rate)` limits Span callbacks and native records. A Layer's
 `sample_rate()` can lower that Span/native ceiling, and Perfetto's `.sample(rate)`
 also samples its own ordinary events. Decisions are deterministic and prefer the
 trace ID, then task ID, then subject. With no explicit trace, a long-lived HTTPS
 `ServeWorker` gives each TLS handshake a fresh per-connection subject, so
-handshakes sample independently. Registry rate zero disables Span callbacks and
-opens no native tracer: `Metrics.events` still counts ordinary events, while
-Metrics spans and `Metrics.runtime` receive nothing.
+handshakes sample independently. With a local subscriber, registry rate zero
+disables Span callbacks and the native tracer. `Metrics.events` still counts
+ordinary events, while Metrics spans and `Metrics.runtime` receive nothing.
 
-Every output has bounded record and byte queues. Normal records are dropped when
-their remaining capacity is exhausted, leaving the WARN/ERROR reserve usable.
+Console, file and Perfetto outputs have bounded record and byte queues. They
+drop normal records when capacity runs out, preserving the WARN/ERROR reserve.
 Inspect `subscriber.stats()`, including `accepted`, `dropped`, `errors`,
 `callback_errors`, `runtime_dropped`, `pending_records`, and `pending_bytes`.
 Dropped output records do not generate recursive logging.
@@ -177,6 +269,12 @@ Use a recorder to investigate a slow request after it finishes. With
 `X_TRACING=ON`, a recorder keeps recent native events in memory. The same
 subscriber can drive multiple runtimes. Each snapshot covers all of them.
 The recorder keeps numeric runtime records and trace, span and task IDs.
+For distributed spans, `trace.bind` maps the local IDs to the high and low
+words of the network trace ID. `span.begin` carries the parent span ID, role
+and up to 256 bytes of the operation label. HTTP labels use the method and
+registered route. RPC labels use the registered method. Application spans
+use the supplied name, so keep it free of sensitive data. `span.end` carries
+the HTTP or gRPC status. An interrupted HTTP transfer has a zero status.
 Use the file or Perfetto Layer alongside it for messages and named span fields.
 
 Run the four-worker example from the repository root. It submits 64 children
@@ -212,8 +310,9 @@ int main() {
     auto built = xpp::tracing::registry().with(recorder).build();
     if (!built) return 1;
     auto subscriber = std::move(built).unwrap();
-    xpp::Runtime runtime(4, subscriber);
-    runtime.block_on([] { return 42; });
+    auto runtime = xpp::Runtime::builder().workers(4).subscriber(subscriber).build();
+    if (!runtime) return 1;
+    runtime->block_on([] { return 42; });
 
     auto writing = recorder.snapshot("recent.json");
     auto saved = writing.await();
@@ -289,7 +388,7 @@ additional cursor storage proportional to the frozen block count. Manual-only
 recording starts its exporter on the first snapshot. Automatic triggers start
 it at registration so producers can signal it from inside runtime callbacks.
 
-`recorder.sample(rate)` uses the registry's sampling ceiling. Only sampled
+`recorder.sample(rate)` can further limit the registry's sample. Only sampled
 events can trigger captures. The recorder keeps worker queue samples, steals,
 spin intervals, park and wake boundaries, exhausted poll budgets, backend
 polls and timer firings in its own history. These details bypass the live
@@ -318,9 +417,42 @@ preserves the original queue wait. A wake during a poll makes a pending
 task immediately ready. Poll share measures observed
 poll intervals as a fraction of the window. Asterisks identify partial
 intervals. The report selects the triggering task when its ID is available.
-By default it embeds up to 4,096 tasks, keeping that task and the longest
-lifetimes, with up to 96 timeline intervals each. Use `--limit 0` for all
-tasks. Worker totals and per-task durations use all observed intervals.
+By default it embeds up to 4,096 tasks and 4,096 spans per input, keeping
+the trigger and the longest-lived tasks. Each task shows up to 96 timeline
+intervals. Worker totals and per-task durations use all observed intervals.
+
+### Follow a request across processes
+
+Use the tracing build above to run `libxpp/examples/distributed_tracing.cpp`
+as a gateway and two downstream services. The Python driver checks sequential
+and concurrent calls and saves one snapshot per process plus `traces/report.html`.
+
+```sh
+cmake --build build-flight --target xpp_distributed_tracing
+python3 libxpp/bench/tracing/test_distributed.py \
+  --xpp build-flight/libxpp/xpp_distributed_tracing --output traces
+```
+
+Select a trace ID in the report. The gateway's HTTP and gRPC client spans
+share the gateway server span as their parent. The Python caller lies outside
+the snapshots, so the gateway shows `Missing parent`. Select a span to see
+its tasks and I/O. The report joins spans by full trace ID and parent span ID.
+Each process measures durations on its own clock.
+
+To inspect the same four traces in a running collector, add
+`--otlp http://127.0.0.1:4318` to the Python command. Each process drains
+its exporter before exiting. Compare the 28 span IDs with the offline report.
+
+When the rolling window has overwritten a binding or a span boundary, the
+report marks the gap. It leaves unbound spans with their source process.
+
+Pass snapshots together to combine them. Use `--limit 0` to include all
+tasks and spans.
+
+```sh
+python3 tools/flight-recorder/report.py traces/gateway.json traces/http.json \
+  traces/grpc.json --limit 0 -o all.html
+```
 
 ## Metrics
 
@@ -357,12 +489,13 @@ preserving each record's monotonic timestamp and thread ID. An
 ## Flush, close, and custom Layers
 
 `subscriber.flush()` and `subscriber.close()` each return
-`Promise<io::Result<void>>`; drive these through a Runtime and inspect the
-result. Do not block on them from a worker:
+`Promise<io::Result<void>>`. In `main()`, use the [runtime built above](#build-a-subscriber)
+to wait for completion and check the result. Inside a task, return the promise
+or use `co_await`.
 
 ```cpp
 auto flushed = subscriber.flush();
-auto done = runtime.block_on([&] { return std::move(flushed); });
+auto done = runtime->block_on([&] { return std::move(flushed); });
 if (!done) {
   std::fprintf(stderr, "flush failed: %s\n", done.unwrap_err().message());
   return 1;
@@ -374,7 +507,7 @@ and resolves to the `io::Result<void>` value. A successful flush dispatches all
 previously accepted native records and writes output already admitted. Close
 first stops admission, then drains and closes outputs. Both are safe as
 operations on shared Subscriber handles. Runtime shutdown initiates one flush of
-the Subscriber it selected at construction, does not wait for that flush's
+the Subscriber it selected at startup, does not wait for that flush's
 result, and never closes any Subscriber. Await your own `subscriber.flush()` or
 `subscriber.close()` to confirm completion or observe errors. Writer errors are
 sticky and observed by subsequent barriers. Dropping one waiting Promise does

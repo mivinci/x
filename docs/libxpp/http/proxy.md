@@ -93,6 +93,10 @@ on the upstream loop.
   such as `Set-Cookie` retain their order. HTTP/2 clients also receive the
   upstream HTTP/2 [response trailers](server.md#response-trailers). For other
   downstream protocols the proxy forwards the body and omits the final fields.
+- With [distributed tracing](server.md#tracing), the [upstream client](client.md#tracing)
+  replaces incoming and default trace headers with its own child span's
+  context. Use `xpp::tracing::RemoteParent::Restart` at a public proxy to
+  start a fresh trace for each request.
 - A single complete chunk can pass directly as a buffered body. Live uploads
   and downloads retain [streaming backpressure](body.md#streaming-response-bodies).
   A slow downstream writer stops pulling chunks and the bounded upstream

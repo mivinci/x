@@ -123,7 +123,7 @@ protected:
 };
 
 TEST_F(RuntimeTest, BlockOnDrivesItsOwnLoopAndRestoresTheCaller) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    caller = Executor::current();
   auto    owner  = runtime.executor();
   auto    value  = runtime.block_on(
@@ -143,11 +143,10 @@ TEST_F(RuntimeTest, BlockOnDrivesItsOwnLoopAndRestoresTheCaller) {
   EXPECT_TRUE(caller.is_current());
   auto local = runtime.block_on([] { return Rc<int>::make(17); });
   EXPECT_EQ(*local, 17);
-  EXPECT_THROW(Runtime(0), std::invalid_argument);
 }
 
 TEST_F(RuntimeTest, CurrentThreadPausesIndependentWorkUntilDrivenAgain) {
-  Runtime runtime;
+  auto    runtime    = Runtime::builder().build().expect("runtime setup");
   auto    release    = xpp::async<void>();
   bool    completed  = false;
   bool    child_done = false;
@@ -166,7 +165,7 @@ TEST_F(RuntimeTest, CurrentThreadPausesIndependentWorkUntilDrivenAgain) {
 }
 
 TEST_F(RuntimeTest, OneWorkerStillDrivesBackgroundTasksAndPinsTheRoot) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner   = runtime.executor();
   auto    release = xpp::async<int>();
   auto    job     = runtime.block_on([&] {
@@ -185,8 +184,8 @@ TEST_F(RuntimeTest, OneWorkerStillDrivesBackgroundTasksAndPinsTheRoot) {
 }
 
 TEST_F(RuntimeTest, InvalidBlockOnIsRejectedBeforeMovingArgumentsOrSubmitting) {
-  Runtime     local;
-  Runtime     pool(1);
+  auto        local = Runtime::builder().build().expect("runtime setup");
+  auto        pool  = Runtime::builder().workers(1).build().expect("runtime setup");
   Own<int>    input(new int(41));
   auto        consume = [](Own<int>) { ADD_FAILURE() << "unexpected submission"; };
   std::thread other(
@@ -226,14 +225,14 @@ void check_grace(Runtime &runtime) {
 }
 
 TEST_F(RuntimeTest, ShutdownCancelsCooperativelyThenAbortsOnlyTheRemainingWork) {
-  Runtime local;
+  auto local = Runtime::builder().build().expect("runtime setup");
   check_grace(local);
-  Runtime pool(2);
+  auto pool = Runtime::builder().workers(2).build().expect("runtime setup");
   check_grace(pool);
 }
 
 TEST_F(RuntimeTest, ConcurrentShutdownShortensTheDeadlineAndWorkersNeverSelfJoin) {
-  Runtime pool(2);
+  auto    pool     = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    owner    = pool.executor();
   auto    stubborn = owner.spawn([] { return after(60000); });
   auto    shutdown = pool.spawn([&] {
@@ -255,7 +254,7 @@ TEST_F(RuntimeTest, ForcedStopReachesTasksAcrossShardsAfterCooperativeCancellati
   // private runtime layout.
   constexpr unsigned         kTasks = 16;
   Probe                      probes[kTasks];
-  Runtime                    runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Vec<task::JoinHandle<int>> jobs(kTasks);
   for (unsigned i = 0; i < kTasks; ++i) {
     jobs.push(runtime.spawn([&, i] {
@@ -282,7 +281,7 @@ TEST_F(RuntimeTest, ForcedStopReachesTasksAcrossShardsAfterCooperativeCancellati
 
 TEST_F(RuntimeTest, ConcurrentExternalSubmissionAndShutdownSettleEveryJoin) {
   constexpr unsigned kSubmitters = 4, kTasks = 64;
-  Runtime            runtime(4);
+  auto               runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Signal             ready[kSubmitters], go;
   Vec<Promise<int>>  results[kSubmitters];
   Vec<std::thread>   submitters;
@@ -332,7 +331,7 @@ Vec<Promise<int>> submit_batch(Runtime &runtime, Executor b) {
 TEST_F(RuntimeTest, PinnedProducersGetABoundedHeadStartOnlyWithPeers) {
   for (int threads : {1, 2}) {
     Gate    start, peer;
-    Runtime runtime(threads);
+    auto    runtime = Runtime::builder().workers(threads).build().expect("runtime setup");
     auto    owner = runtime.executor();
     if (threads == 2) {
       runtime.executor().spawn([&] { peer.hold(); });
@@ -368,7 +367,7 @@ TEST_F(RuntimeTest, RootCarriesCancellationIntoItsFirstChildOrWait) {
   for (bool shared : {false, true}) {
     for (bool before_child : {false, true}) {
       Gate    gate;
-      Runtime runtime(2);
+      auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
       auto    owner = runtime.executor();
       auto    body  = [&] {
         if (before_child) {
@@ -395,7 +394,7 @@ TEST_F(RuntimeTest, RootCarriesCancellationIntoItsFirstChildOrWait) {
 
 TEST_F(RuntimeTest, StopBeforeFirstTreeReachesSharedRootAndEscalationCancelsJoin) {
   Probe   probe;
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    job = runtime.spawn([&]() -> Promise<int> {
     // No task tree or cleanup registration exists on the root's first poll.
     runtime.shutdown(60000);
@@ -412,7 +411,7 @@ TEST_F(RuntimeTest, StopCancelsRootAwaitingExternalCleanupAfterBodyExit) {
   for (bool shared : {false, true}) {
     for (bool promote : {false, true}) {
       _::TaskCleanup cleanup;
-      Runtime        runtime(1);
+      auto           runtime = Runtime::builder().workers(1).build().expect("runtime setup");
       auto           owner = runtime.executor();
       auto           body  = [&] {
         cleanup.begin();
@@ -441,7 +440,7 @@ TEST_F(RuntimeTest, BusyWorkerLeavesBothBatchesToPeerAndKeepsItsPost) {
   Vec<Promise<int>> local;
   auto              post  = async<std::thread::id>();
   xEventLoop        owner = nullptr;
-  Runtime           runtime(2);
+  auto              runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto              a       = runtime.executor();
   auto              b       = runtime.executor();
   auto              blocked = a.spawn([&, b] {
@@ -481,7 +480,7 @@ TEST_F(RuntimeTest, RemoteWakeMigratesOnlyTheRuntimeTask) {
   Gate             busy_a, busy_b;
   Probe            shared, directed, local;
   task::Local<int> request;
-  Runtime          runtime(2);
+  auto             runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto             a       = runtime.executor();
   auto             b       = runtime.executor();
   auto             block_b = b.spawn([&] { busy_b.hold(); });
@@ -547,7 +546,7 @@ TEST_F(RuntimeTest, WakesAndAbortDuringPollRespectItsResult) {
     SCOPED_TRACE(outcome);
     Gate    inside;
     Probe   probe;
-    Runtime runtime(2);
+    auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     auto    handle =
       runtime.spawn([&] { return probe.promise(outcome == AbortReady ? 1 : 2, &inside); });
     ASSERT_TRUE(inside.entered.wait());
@@ -583,7 +582,7 @@ TEST_F(RuntimeTest, StaleWakerOutlivesTheRuntimeWithoutKeepingCapturesAlive) {
       Probe probe;
       auto  capture = Arc<int>::make(2);
       {
-        Runtime runtime(1);
+        auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
         auto    body = [&probe, capture] { return probe.promise(*capture); };
         auto    job =
           shared ? runtime.spawn(std::move(body)) : runtime.executor().spawn(std::move(body));
@@ -612,7 +611,7 @@ TEST_F(RuntimeTest, StaleWakerDoesNotRetainAnUnconsumedResult) {
     Probe   probe;
     auto    value  = Arc<int>::make(42);
     auto    marker = Arc<int>::downgrade(value);
-    Runtime runtime(1);
+    auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     auto    body = [&probe](Arc<int> result) {
       return probe.promise(1).then([result](int) { return result; });
     };
@@ -658,7 +657,7 @@ TEST_F(RuntimeTest, ReusedPromiseNodeOutlivesItsWorker) {
   Probe        dropped, saved;
   Promise<int> late;
   {
-    Runtime runtime(1);
+    auto runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     runtime.block_on([&] {
       auto value = Arc<int>::make(17);
       for (int i = 0; i < 2; ++i) {
@@ -689,7 +688,7 @@ TEST_F(RuntimeTest, ReusedCoroutineFramesOutliveTheirWorker) {
   auto              value = Arc<int>::make(42);
   Vec<Promise<int>> pending;
   {
-    Runtime runtime(1);
+    auto runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     runtime.block_on([&] {
       // Overflow the small-block cache, then reuse it for another batch.
       for (int i = 0; i < 256; ++i)
@@ -724,7 +723,7 @@ TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
   Vec<Promise<Pair>>    larger;
   Vec<Promise<Aligned>> aligned;
   {
-    Runtime runtime(1);
+    auto runtime = Runtime::builder().workers(1).build().expect("runtime setup");
     runtime.block_on([&] {
       // The first wave drops its last weak references on the worker.
       // A FIFO barrier makes that storage available for the second wave.
@@ -753,7 +752,7 @@ TEST_F(RuntimeTest, MixedWorkerResultsCanBeConsumedAfterPoolDestruction) {
 TEST_F(RuntimeTest, StopClosesAdmissionAndDrainsSuspendedRunningAndQueuedTasks) {
   Gate    inside;
   Probe   suspended, running;
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner = runtime.executor();
   auto    idle  = runtime.spawn([&] { return suspended.promise(); });
   ASSERT_TRUE(suspended.started.wait());

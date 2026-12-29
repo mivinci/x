@@ -13,8 +13,8 @@ more than once is safe — only the first call takes effect (atomic CAS).
 
 ## Example — `.await()`
 
-`Runtime(1)` starts a dedicated worker. Move the sender into its task and
-wait for the result on the calling thread.
+Use `.workers(1)` to [start a dedicated worker](../promise/executor.md#start-a-runtime).
+Move the sender into its task and wait for the result on the calling thread.
 
 ```cpp
 #include <utility>
@@ -22,15 +22,19 @@ wait for the result on the calling thread.
 #include <xpp/runtime.h>
 #include <xpp/sync/oneshot.h>
 
-xpp::Runtime runtime(1);
-auto ch = xpp::sync::oneshot::channel<int>();
-auto worker = runtime.spawn([](xpp::sync::oneshot::Sender<int> tx) {
-  tx.send(42);
-  tx.send(99);  // ignored — the channel resolves only once
-}, std::move(ch.first));
+int main() {
+  auto runtime = xpp::Runtime::builder().workers(1).build();
+  if (!runtime) return 1;
+  auto ch = xpp::sync::oneshot::channel<int>();
+  auto worker = runtime->spawn([](xpp::sync::oneshot::Sender<int> tx) {
+    tx.send(42);
+    tx.send(99);  // ignored — the channel resolves only once
+  }, std::move(ch.first));
 
-int result = std::move(ch.second).recv().await();  // 42
-worker.join().await();
+  int result = std::move(ch.second).recv().await();
+  worker.join().await();
+  return result == 42 ? 0 : 1;
+}
 ```
 
 With `xpp::fiber()`, the receiver can suspend while a local task sends on the same loop.
@@ -128,9 +132,10 @@ The header and its `.await()`/`.then()` API are C++11-compatible. Non-blocking
 #include <xpp/sync/oneshot.h>
 
 int main() {
-  xpp::Runtime runtime(1);
+  auto runtime = xpp::Runtime::builder().workers(1).build();
+  if (!runtime) return 1;
   auto ch = xpp::sync::oneshot::channel<int>();
-  auto worker = runtime.spawn([](xpp::sync::oneshot::Sender<int> tx) {
+  auto worker = runtime->spawn([](xpp::sync::oneshot::Sender<int> tx) {
     tx.send(42);
     tx.send(99);
   }, std::move(ch.first));

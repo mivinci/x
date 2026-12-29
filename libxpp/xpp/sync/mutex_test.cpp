@@ -82,7 +82,7 @@ TEST(AsyncMutexTest, CancellingQueuedAndGrantedWaitersPreservesFifo) {
 }
 
 TEST(AsyncMutexTest, CrossExecutorUpdatesAndTimedOutWaitsReleaseTheSlot) {
-  Runtime                     runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Mutex<int>                  count;
   Vec<task::JoinHandle<void>> jobs;
   auto                        held = count.try_lock();
@@ -98,7 +98,7 @@ TEST(AsyncMutexTest, CrossExecutorUpdatesAndTimedOutWaitsReleaseTheSlot) {
 }
 
 TEST(AsyncMutexTest, WithLockAppliesOneUpdatePerCall) {
-  Runtime                    runtime(4);
+  auto runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   Mutex<int>                 count(0);
   Vec<task::JoinHandle<int>> jobs;
   for (int i = 0; i < 512; ++i)

@@ -247,7 +247,8 @@ TEST_F(QuicMigrationTest, RuntimeTasksExchangeManyStreamsThroughSmallWindows) {
   options.send_buffer           = 8000;
   options.stream_receive_window = 2500;
   options.receive_window        = 7000;
-  Runtime runtime(4);
+
+  auto    runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   auto    owner  = runtime.executor();
   auto    link   = connect(owner, options);
   auto    server = Arc<Connection>::make(std::move(link.server));
@@ -274,7 +275,8 @@ TEST_F(QuicMigrationTest, EveryOperationResumesOnAnotherThread) {
   options.max_streams_uni       = 1;
   options.stream_send_buffer    = 64;
   options.stream_receive_window = 32;
-  Runtime runtime(1);
+
+  auto    runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    listener = bind_on(owner, true, options);
   auto    dialer   = bind_on(owner, false, options);
@@ -339,7 +341,7 @@ TEST_F(QuicMigrationTest, EveryOperationResumesOnAnotherThread) {
 }
 
 TEST_F(QuicMigrationTest, SchedulerMovesAPendingReadToAnotherWorker) {
-  Runtime runtime(3);
+  auto    runtime  = Runtime::builder().workers(3).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    b        = runtime.executor();
   auto    c        = runtime.executor();
@@ -390,7 +392,8 @@ TEST_F(QuicMigrationTest, SchedulerMovesAPendingReadToAnotherWorker) {
 TEST_F(QuicMigrationTest, CancelledReadKeepsItsBytesAndTheirFlowControlCredit) {
   Options options               = {};
   options.stream_receive_window = 32;
-  Runtime runtime(1);
+
+  auto    runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    link     = connect(owner, options);
   auto    incoming = link.server.incoming_bi();
@@ -430,7 +433,8 @@ TEST_F(QuicMigrationTest, CancelledReadKeepsItsBytesAndTheirFlowControlCredit) {
 TEST_F(QuicMigrationTest, CancelledAcceptAndOpenKeepTheirStreams) {
   Options options         = {};
   options.max_streams_uni = 1;
-  Runtime runtime(1);
+
+  auto    runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    link     = connect(owner, options);
   auto    incoming = link.server.incoming_uni();
@@ -482,7 +486,8 @@ TEST_F(QuicMigrationTest, PausedReadersBoundAllWritersAndCancelledWritesSendNoth
   options.send_buffer           = 250;
   options.stream_receive_window = 16;
   options.receive_window        = 48;
-  Runtime       runtime(1);
+
+  auto          runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto          link = connect(runtime.executor(), options);
   Vec<BiStream> senders;
   uint8_t       body[400];
@@ -553,7 +558,8 @@ TEST_F(QuicMigrationTest, BusyOwnerBoundsCopiesAcrossStreams) {
 
   Options options     = {};
   options.send_buffer = 250;
-  Runtime       runtime(2);
+
+  auto          runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto          owner = runtime.executor();
   auto          link  = connect(owner, options);
   auto          peer  = Arc<Connection>::make(std::move(link.server));
@@ -592,7 +598,7 @@ TEST_F(QuicMigrationTest, BusyOwnerBoundsCopiesAcrossStreams) {
 // then() destroys its callback before the operation it waited for. The
 // buffer is gone by then, while the owner may just be serving the write.
 TEST_F(QuicMigrationTest, OwnerNeverReadsABufferReleasedByACancelledContinuation) {
-  Runtime runtime(1);
+  auto    runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    link     = connect(owner);
   auto    incoming = link.server.incoming_bi();
@@ -630,7 +636,8 @@ TEST_F(QuicMigrationTest, RemoteResetStopAndCloseReportTheirReasons) {
   Options options               = {};
   options.stream_receive_window = 32;
   options.receive_window        = 48;
-  Runtime runtime(1);
+
+  auto    runtime  = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    link     = connect(owner, options);
   auto    incoming = link.server.incoming_bi();
@@ -689,7 +696,7 @@ TEST_F(QuicMigrationTest, RemoteResetStopAndCloseReportTheirReasons) {
 }
 
 TEST_F(QuicMigrationTest, AbortedTaskJoinsAfterTheOwnerReleasedItsStream) {
-  Runtime runtime(2);
+  auto    runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    other    = runtime.executor();
   auto    link     = connect(owner);
@@ -723,7 +730,8 @@ TEST_F(QuicMigrationTest, AbortedTaskJoinsAfterTheOwnerReleasedItsStream) {
 
 TEST_F(QuicMigrationTest, RuntimeShutdownCancelsTasksAndOutsideWaiters) {
   for (int round = 0; round < 8; ++round) {
-    Own<Runtime> runtime(new Runtime(3));
+    Own<Runtime> runtime(
+      new Runtime(Runtime::builder().workers(3).build().expect("runtime setup")));
     auto         owner  = runtime->executor();
     auto         link   = connect(owner);
     auto         stream = wait(link.client.open_bi()).unwrap();
@@ -820,7 +828,7 @@ TEST_F(QuicMigrationTest, RuntimeStopsWhileItsTasksUseTheCallersLoop) {
   auto client = Arc<Connection>::make(std::move(xpp::get<0>(pair)).unwrap());
   auto peer   = Arc<Connection>::make(std::move(xpp::get<1>(pair)).unwrap().unwrap());
   {
-    Runtime runtime(2);
+    auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
     auto   *pool = &runtime;
     runtime.spawn([pool, peer] { return serve(*pool, *peer).then([peer] {}); }).detach();
     auto result = runtime.spawn([client] { return exchange(*client, 1, 100000); }).join();
@@ -835,7 +843,7 @@ TEST_F(QuicMigrationTest, RuntimeStopsWhileItsTasksUseTheCallersLoop) {
 }
 
 TEST_F(QuicMigrationTest, EndpointClosesFromAnotherThread) {
-  Runtime runtime(2);
+  auto    runtime  = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    owner    = runtime.executor();
   auto    listener = bind_on(owner, true);
   auto    dialer   = bind_on(owner, false);
@@ -885,7 +893,8 @@ TEST_F(QuicMigrationTest, CoroutinesKeepStreamsAcrossSuspensions) {
   Options          options      = {};
   options.stream_receive_window = 600;
   options.stream_send_buffer    = 500;
-  Runtime              runtime(4);
+
+  auto                 runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   auto                 link   = connect(runtime.executor(), options);
   auto                 server = Arc<Connection>::make(std::move(link.server));
   auto                 client = Arc<Connection>::make(std::move(link.client));

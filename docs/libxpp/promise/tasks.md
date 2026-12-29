@@ -12,7 +12,7 @@ Include `<xpp/task/join_set.h>` or `<xpp/task.h>`.
 
 A move-only `xpp::task::JoinSet<T>` accepts callables returning an owned `T` or `Promise<T>`, including move-only results. Use `xpp::task::JoinSet<void>` for completion alone.
 
-- `spawn(fn, args...)` submits work to the current runtime. `spawn_local(fn, args...)` pins work to the submitting loop. `spawn_on(executor, fn, args...)` selects a loop and `spawn_on(runtime, fn, args...)` selects a runtime. The job owns its arguments.
+- `spawn(fn, args...)` submits work to the current runtime. `spawn_local(fn, args...)` pins work to the submitting loop. `spawn_on(executor, fn, args...)` selects a loop and `spawn_on(*runtime, fn, args...)` selects a [runtime](executor.md#start-a-runtime) by reference. The job owns its arguments.
 - A default-constructed set manages independent jobs. Construct `xpp::task::JoinSet<T> jobs(group)` with a [Scope](structured.md) to include each job in the submitting member's subtree. Each submission checks membership and inherits cancellation, the deadline and the current task-local bindings.
 - `join_next()` returns `Promise<Option<T>>` or `Promise<Option<xpp::Void>>` for `void`. It takes the oldest queued completion, waits if only running tasks remain, and returns `None` for an empty set. The FIFO follows publication order. Across threads, either producer can publish first.
 - `size()` counts running tasks and uncollected completions. You can add tasks while draining the set or reuse it after `empty()` becomes true.
@@ -69,11 +69,12 @@ In C++11, `with_permit(fn)` waits for a slot before calling `fn`. Create the ope
 #include <xpp/task/join_set.h>
 
 int main() {
-    xpp::Runtime runtime(2);
+    auto runtime = xpp::Runtime::builder().workers(2).build();
+    if (!runtime) return 1;
     xpp::sync::Semaphore slots(2);
     xpp::task::JoinSet<int> jobs;
     for (int i = 1; i <= 4; ++i) {
-        jobs.spawn_on(runtime, [slots, i] {
+        jobs.spawn_on(*runtime, [slots, i] {
             return slots.with_permit([i] {
                 return xpp::after(1).then([i] { return i; });
             });

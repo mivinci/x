@@ -22,7 +22,7 @@ static_assert(io::AsyncWriter<ChildStdin>);
 
 #ifndef _WIN32
 TEST(ProcessCoroutineTest, TransferOwnershipAndRetryCancelledPipeOperations) {
-  Runtime runtime(2);
+  auto    runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   auto    status = runtime.block_on([] {
     return task::scope_for(5000, [](task::Scope group) -> Promise<ExitStatus> {
       auto child = Command("/bin/cat")
@@ -61,7 +61,7 @@ TEST(ProcessCoroutineTest, TransferOwnershipAndRetryCancelledPipeOperations) {
 }
 
 TEST(ProcessCoroutineTest, WithdrawalAfterWakePreservesBytesForTheNextRead) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope_for(5000, [](task::Scope group) -> Promise<char> {
       auto child = Command("/bin/cat")
@@ -95,7 +95,7 @@ TEST(ProcessCoroutineTest, WithdrawalAfterWakePreservesBytesForTheNextRead) {
 }
 
 TEST(ProcessCoroutineTest, FlushReportsFailureAfterAcceptingBufferedInput) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope_for(5000, [](task::Scope group) -> Promise<io::Result<void>> {
       auto child = Command("/bin/sh")
@@ -122,7 +122,7 @@ TEST(ProcessCoroutineTest, FlushReportsFailureAfterAcceptingBufferedInput) {
 }
 
 TEST(ProcessCoroutineTest, LateCaptureChecksBufferedPrefixAndReapsWithoutAnotherWrite) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    result = runtime.block_on([] {
     return task::scope_for(5000, [](task::Scope group) -> Promise<io::Result<Output>> {
       auto child = Command("/bin/sh")

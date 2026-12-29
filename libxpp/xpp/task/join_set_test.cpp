@@ -70,7 +70,8 @@ TEST(JoinSetTest, OlderBatchPrecedesNewCompletionsThroughAbort) {
 
 TEST(JoinSetTest, SharedProducersPublishEachJobOnceWhileTheConsumerRefills) {
   // Separate pools guarantee that two workers publish to the same set.
-  Runtime            first(1), second(1);
+  auto               first  = Runtime::builder().workers(1).build().expect("runtime setup");
+  auto               second = Runtime::builder().workers(1).build().expect("runtime setup");
   task::JoinSet<int> jobs;
   const int          kCount       = 256;
   const int          kWindow      = 16;
@@ -238,7 +239,7 @@ TEST(JoinSetTest, FailedConstructionAndRejectedSubmissionLeaveNoOrphanedEntry) {
     }
   };
 
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   task::JoinSet<int> jobs;
   EXPECT_THROW(jobs.spawn_on(runtime, Job()), std::bad_alloc);
   EXPECT_TRUE(jobs.empty());
@@ -274,7 +275,7 @@ TEST(JoinSetTest, AbortBeforeStartAndAfterSuspensionRetainsCompletions) {
 }
 
 TEST(JoinSetTest, DroppingSharedJobsReleasesUnreadResultsAndAbortsPendingWork) {
-  Runtime         runtime(1);
+  auto            runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   sync::Semaphore limit(1);
   auto            owner     = Arc<int>::make(42);
   auto            returning = async<void>();
@@ -335,7 +336,7 @@ TEST(JoinSetTest, LastWaitReleasesBothBatchesBeforeLateCleanupFinishes) {
 }
 
 TEST(JoinSetTest, AbortingSharedSubtreeWaitsForCleanupRegisteredBeforeTheScope) {
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   _::TaskCleanup     cleanup;
   auto               started = async<void>();
   auto               child   = async<void>();
@@ -449,7 +450,7 @@ TEST(JoinSetTest, QueuesOverAlignedMoveOnlyResults) {
 }
 
 TEST(JoinSetTest, DroppingGroupsRacingWithCompletionReleasesEveryCapture) {
-  Runtime runtime(4);
+  auto    runtime = Runtime::builder().workers(4).build().expect("runtime setup");
   auto    owner = Arc<int>::make(42);
   for (int i = 0; i < 32; ++i) {
     task::JoinSet<int> jobs;
@@ -469,7 +470,7 @@ TEST(JoinSetTest, DroppingGroupsRacingWithCompletionReleasesEveryCapture) {
 TEST(JoinSetTest, WrongLoopCanRetryAndATaskOnAnotherThreadCanWin) {
   EventLoop          owner;
   WaitScope          scope(owner);
-  Runtime            runtime(1);
+  auto               runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   task::JoinSet<int> jobs;
   jobs.spawn([] { return 1; });
   auto pending = jobs.join_next();
@@ -510,7 +511,7 @@ TEST(JoinSetTest, WrongLocalConsumerPreservesTheEntryAndClosedOwnersDoNotBlockTh
 }
 
 TEST(JoinSetTest, CrossThreadCompletionsAndShutdownSettleEveryEntry) {
-  Runtime                 runtime(3);
+  auto                    runtime = Runtime::builder().workers(3).build().expect("runtime setup");
   task::JoinSet<Own<int>> jobs;
   const int               count = 300;
   for (int i = 0; i < count; ++i) {

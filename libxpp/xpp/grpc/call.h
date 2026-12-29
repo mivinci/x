@@ -57,6 +57,15 @@ inline bool protobuf_content_type(const http::HeaderMap &headers) {
   return types.size() == 1 && is_grpc_content_type(*types.begin(), true);
 }
 
+#if X_TRACING
+inline void record_status(tracing::Span &span, Code code) noexcept {
+  XPP_TRY {
+    span.record("rpc.grpc.status_code", static_cast<unsigned>(code));
+  }
+  XPP_CATCH(...) {}
+}
+#endif
+
 // Keep the policy ticket through the last message. A pending read and its
 // timer share the caller's waker, just like an ordinary Service invocation.
 class Call {
@@ -69,16 +78,33 @@ public:
   ~Call() {
     // Dropping the consumer closes a live span without polling again.
     // A subscriber must not unwind through a cancellation destructor.
-    if (span) record(Code::Cancelled);
+    if (span) {
+      record_status(span, Code::Cancelled);
+      span.finish(static_cast<uint64_t>(Code::Cancelled));
+    }
   }
 #endif
 
-  void begin(uint64_t deadline, const char *role, const String &method) {
+  enum class Side {
+    Client,
+    Server
+  };
+
+  void begin(uint64_t deadline, Side side, const String &method) {
 #if X_TRACING
-    span = tracing::span(role, {{"rpc.method", method}});
+    const bool server = side == Side::Server;
+    auto       parent = tracing::current_span();
+    if (server && parent.context().role() == tracing::SpanRole::GrpcServer) {
+      span = std::move(parent);
+    } else {
+      span = tracing::Span::create(
+        tracing::current(), parent, tracing::Metadata(tracing::Level::Info),
+        server ? "grpc.server" : "grpc.client", tracing::fields({{"rpc.method", method}}),
+        server ? tracing::SpanRole::GrpcServer : tracing::SpanRole::GrpcClient);
+    }
     span.in_scope([&] { service.begin(deadline); });
 #else
-    (void)role;
+    (void)side;
     (void)method;
     service.begin(deadline);
 #endif
@@ -96,7 +122,7 @@ public:
 
   void finish(Code code) {
 #if X_TRACING
-    if (span) record(code);
+    if (span) record_status(span, code);
 #endif
     uint64_t status = xpp::_::ServiceCall::kSuccess;
     if (code == Code::Cancelled)
@@ -110,6 +136,7 @@ public:
     }
     service.finish(status);
 #if X_TRACING
+    span.finish(static_cast<uint64_t>(code));
     span = {};
 #endif
   }
@@ -143,12 +170,6 @@ private:
 
   Option<ServiceErrorKind> rejected;
 #if X_TRACING
-  void record(Code code) noexcept {
-    XPP_TRY {
-      span.record("rpc.grpc.status_code", static_cast<unsigned>(code));
-    }
-    XPP_CATCH(...) {}
-  }
   tracing::Span span;
 #endif
 };

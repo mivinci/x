@@ -26,7 +26,7 @@ add_subdirectory(xpp)
 set(xpp_examples chat file_transfer framed_echo http_batch http_download process runtime service
     stream_proxy tracing)
 if(X_TRACING)
-  list(APPEND xpp_examples flight_recorder)
+  list(APPEND xpp_examples distributed_tracing flight_recorder)
   if(XPP_BUILD_TESTS)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -54,9 +54,21 @@ foreach(example IN LISTS xpp_examples)
   endif()
 endforeach()
 
+if(X_TRACING AND XPP_BUILD_TESTS AND Python3_Interpreter_FOUND)
+  # The interop test launches three copies of the same public example.
+  set_property(TARGET xpp_distributed_tracing PROPERTY EXCLUDE_FROM_ALL FALSE)
+  add_dependencies(xpp_tests xpp_distributed_tracing)
+  add_test(NAME distributed_tracing_interop
+    COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/bench/tracing/test_distributed.py"
+            --xpp "$<TARGET_FILE:xpp_distributed_tracing>")
+  set_tests_properties(distributed_tracing_interop PROPERTIES LABELS "xpp" TIMEOUT 90)
+endif()
+
 if(MINGW)
   target_link_options(xpp_process PRIVATE -municode)
   if(TARGET xpp_flight_recorder)
+    target_link_options(xpp_distributed_tracing PRIVATE -municode)
     target_link_options(xpp_flight_recorder PRIVATE -municode)
   endif()
 endif()

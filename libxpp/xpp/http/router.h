@@ -54,6 +54,11 @@
 #include <xpp/vec.h>
 
 namespace xpp {
+#if X_TRACING
+namespace grpc {
+class Server;
+}
+#endif
 namespace http {
 
 class Router;
@@ -109,6 +114,11 @@ Promise<Result<Response>> invoke_with_params(H &h, Request req, const Vec<String
  * empty segments skipped, query string ignored.
  */
 struct RouteEntry {
+#if X_TRACING
+  // Registered paths are safe labels, unlike URLs containing user input.
+  String pattern;
+  bool   rpc = false;
+#endif
   String      method;      ///< "" = any method (pattern had no METHOD part)
   Vec<String> segments;    ///< literal text or ":name"
   Vec<String> param_names; ///< ":name" segments in pattern order
@@ -251,6 +261,15 @@ public:
 
     H_t  stored        = std::forward<H>(handler);
     auto state         = Own<_::RouteEntry>(xpp::_::new_object<_::RouteEntry>());
+#if X_TRACING
+    const char *path = pattern;
+    if (!method.empty()) {
+      path += method.len();
+      while (*path == ' ')
+        ++path;
+    }
+    state->pattern = String::from_utf8_lossy(path);
+#endif
     state->method      = std::move(method);
     state->segments    = std::move(segments);
     state->param_names = std::move(param_names);
@@ -311,6 +330,9 @@ public:
       p = p.substr(0, p.len() - 1);
     }
     XPP_ASSERT(p.find(":").is_none(), "nest prefix must not contain :params");
+#if X_TRACING
+    sub.prefix_routes(p);
+#endif
     m_nested.push(Nested{std::move(p), Own<Router>(xpp::_::new_object<Router>(std::move(sub)))});
     return *this;
   }
@@ -334,8 +356,12 @@ public:
     for (auto &n : other.m_nested)
       m_nested.push(
         Nested{n.prefix, Own<Router>(xpp::_::new_object<Router>(std::move(*n.router)))});
-    if (m_fallback.is_none() && other.m_fallback.is_some())
+    if (m_fallback.is_none() && other.m_fallback.is_some()) {
       m_fallback = std::move(other.m_fallback);
+#if X_TRACING
+      m_rpc_fallback = other.m_rpc_fallback;
+#endif
+    }
     return *this;
   }
 
@@ -357,6 +383,9 @@ public:
     H_t stored = std::forward<H>(handler);
     m_fallback = HandlerFn(
       [stored](Request req) mutable { return _::adapt_handler_result(stored(std::move(req))); });
+#if X_TRACING
+    m_rpc_fallback = false;
+#endif
     return *this;
   }
 
@@ -393,10 +422,12 @@ public:
    * if you defer dispatch yourself.
    */
   HandlerFn compose(Request &req) {
-    const char *method = to_string(req.method());
-    auto        ub     = req.url().as_bytes();
-    Match       m      = match(ub.data(), ub.size(), method);
+    return compose_matched(req, match(req));
+  }
 
+  struct Match;
+
+  HandlerFn compose_matched(Request &req, Match m) {
     // Endpoint: the matched handler (invoke copied by value — the
     // self-containment note above), or 405 / fallback / 404.
     HandlerFn endpoint;
@@ -444,6 +475,12 @@ public:
     /// unmatched paths under its prefix). Null if none in the entered
     /// sub-tree — the outer fallback / 404 then applies.
     const HandlerFn *sub_fallback = nullptr;
+#if X_TRACING
+    bool rpc_fallback = false;
+    bool rpc() const noexcept {
+      return entry ? entry->rpc : !path_matched && rpc_fallback;
+    }
+#endif
   };
 
   /// Match a request path (query string ignored). First match wins.
@@ -457,8 +494,36 @@ public:
       ++len;
     return match(reinterpret_cast<const uint8_t *>(url), len, method);
   }
+  Match match(const Request &request) const {
+    const auto bytes = request.url().as_bytes();
+    return match(bytes.data(), bytes.size(), to_string(request.method()));
+  }
 
 private:
+#if X_TRACING
+  friend class ::xpp::grpc::Server;
+
+  // Mark only the registrations owned by this RPC server. Routes and
+  // fallbacks can later be merged or replaced independently.
+  void mark_rpc_routes() {
+    for (auto &entry : m_routes)
+      entry->rpc = true;
+    m_rpc_fallback = true;
+  }
+
+  void prefix_routes(const String &prefix) {
+    for (auto &entry : m_routes) {
+      String path = prefix;
+      if (!path.ends_with("/") && !entry->pattern.starts_with("/")) path.push('/');
+      if (path.ends_with("/") && entry->pattern.starts_with("/")) path.pop();
+      path.push_str(entry->pattern);
+      entry->pattern = std::move(path);
+    }
+    for (auto &nested : m_nested)
+      nested.router->prefix_routes(prefix);
+  }
+#endif
+
   // A coroutine lambda or a continuation capturing `this` can borrow its
   // handler. Invoke it synchronously at a stable address, and destroy the
   // child before the handler even if the response is dropped mid-flight.
@@ -533,6 +598,9 @@ private:
 
   Match match_segments(const Vec<String> &segs, const char *method) const {
     Match m;
+#if X_TRACING
+    m.rpc_fallback = m_rpc_fallback;
+#endif
     for (auto &r : m_routes) {
       Vec<String> params;
       if (segments_match(*r, segs, params)) {
@@ -565,10 +633,11 @@ private:
       if (sub.path_matched) m.path_matched = true;
       // The prefix entered this sub-tree: its fallback (or a deeper
       // one already propagated into `sub`) answers unmatched paths.
-      if (sub.sub_fallback) {
-        m.sub_fallback = sub.sub_fallback;
-      } else if (n.router->m_fallback.is_some()) {
-        m.sub_fallback = &n.router->m_fallback.unwrap();
+      if (sub.sub_fallback || n.router->m_fallback) {
+        m.sub_fallback = sub.sub_fallback ? sub.sub_fallback : &n.router->m_fallback.unwrap();
+#if X_TRACING
+        m.rpc_fallback = sub.rpc_fallback;
+#endif
       }
     }
     return m;
@@ -594,6 +663,9 @@ private:
   Vec<Nested>             m_nested;
   Vec<LayerFn>            m_layers;
   Option<HandlerFn>       m_fallback;
+#if X_TRACING
+  bool m_rpc_fallback = false;
+#endif
 };
 
 } // namespace http

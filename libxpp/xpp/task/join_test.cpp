@@ -103,7 +103,7 @@ TEST(SpawnTest, ReusesTheFirstWaitSlotWhileAnotherWaitIsPending) {
 }
 
 TEST(SpawnTest, DroppingAWaitRacingPublicationPreservesTheResult) {
-  Runtime runtime(2);
+  auto runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   for (int i = 0; i < 128; ++i) {
     auto gate  = async<int>();
     auto job   = runtime.spawn([](Promise<int> value) { return value; }, std::move(gate.first));

@@ -28,6 +28,8 @@ struct xTraceSink_ {
   void (*release)(xTraceSink sink);
   void (*record)(xTraceSink sink, const xTraceRecord *record);
   bool details; /* Opt in to high-frequency worker, timer and backend events. */
+  /* Optional bounded copy of a span label into a recorder. */
+  void (*span_begin)(xTraceSink sink, const xTraceRecord *record, const char *label, size_t size);
 };
 
 #if X_TRACING

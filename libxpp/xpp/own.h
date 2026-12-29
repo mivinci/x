@@ -223,9 +223,15 @@ template <class Inner, class Allocator> struct SharedBlock {
   }
 
   template <class A, class... Args> static Inner *make(A &&alloc, Args &&...args) {
+    auto *inner = try_make(std::forward<A>(alloc), std::forward<Args>(args)...);
+    XPP_ASSERT(inner, "control block allocation failed");
+    return inner;
+  }
+
+  template <class A, class... Args> static Inner *try_make(A &&alloc, Args &&...args) {
     const auto block_layout = layout();
     auto       r            = alloc.allocate(block_layout);
-    XPP_ASSERT(r.is_ok(), "control block allocation failed");
+    if (!r) return nullptr;
     auto  storage = own_block(alloc, r.unwrap().data(), block_layout);
     void *ptr     = storage.get();
     if (needs_padding) {

@@ -62,7 +62,7 @@ python3 -B libxpp/bench/grpc/compare.py \
   每个请求包含一条消息，每轮验证实际连接数、递增序号和全部数据字节。
   表中的字节数为 `Packet.data` 的长度。计时包含客户端编解码、网络和应答校验。
 - 每轮分别启动三个独立的服务端进程，轮换先后顺序。每种实现各占首、中、末位三次。
-  XPP 使用 `Runtime(workers)`，Go 用 `GOMAXPROCS`，tonic 用 Tokio 的
+  XPP 使用 `xpp::Runtime::builder().workers(workers).build()`，Go 用 `GOMAXPROCS`，tonic 用 Tokio 的
   `worker_threads`。调度交给系统，客户端与服务端共享主机。单条 HTTP/2 连接
   由一个 XPP 事件循环持有。吞吐也受共同客户端和回环链路影响。
 

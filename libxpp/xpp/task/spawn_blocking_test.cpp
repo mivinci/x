@@ -77,7 +77,7 @@ TEST_F(SpawnBlockingTest, MovesCallableArgumentsAndResultWithDefaultLimits) {
       return value;
     }
   };
-  Runtime                    runtime(1);
+  auto runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   Own<int>                   input(new int(37));
   auto                      *original = input.get();
   task::JoinHandle<Own<int>> job =
@@ -91,7 +91,7 @@ TEST_F(SpawnBlockingTest, MovesCallableArgumentsAndResultWithDefaultLimits) {
 
 TEST_F(SpawnBlockingTest, CallerDrivenRuntimeJoinsVoidWorkOffTheCallerThread) {
   std::thread::id        worker;
-  Runtime                runtime;
+  auto                   runtime = Runtime::builder().build().expect("runtime setup");
   task::JoinHandle<void> job =
     runtime.spawn_blocking([&worker] { worker = std::this_thread::get_id(); });
   auto done = runtime.block_on([&job] { return job.join().into_result(); });
@@ -104,8 +104,23 @@ TEST_F(SpawnBlockingTest, CallerDrivenRuntimeJoinsVoidWorkOffTheCallerThread) {
   EXPECT_EQ(result.unwrap_or(-1), 21);
 }
 
+TEST_F(SpawnBlockingTest, DefaultBlockingLimitFollowsTheFinalWorkerCount) {
+  auto runtime = Runtime::builder().workers(1).blocking_queue_capacity(1).workers(2).build();
+  ASSERT_TRUE(runtime);
+  HeldWorker first(*runtime);
+  ASSERT_TRUE(first.running());
+  HeldWorker second(*runtime);
+  ASSERT_TRUE(second.running());
+  auto queued   = runtime->spawn_blocking([] { return 17; });
+  auto rejected = runtime->spawn_blocking([] { return 23; });
+  expect_error(rejected, AsyncError::WorkPoolFull);
+  first.release.set_value();
+  second.release.set_value();
+  expect_value(queued.join(), 17);
+}
+
 TEST_F(SpawnBlockingTest, ScopeJoinsBlockingChildWithArguments) {
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    root = runtime.spawn([] {
     return task::scope([](task::Scope group) {
       task::JoinHandle<int> job = group.spawn_blocking([](int n) { return n * 2; }, 21);
@@ -117,7 +132,8 @@ TEST_F(SpawnBlockingTest, ScopeJoinsBlockingChildWithArguments) {
 
 #if XPP_HAS_COROUTINES
 TEST_F(SpawnBlockingTest, AwaitReturnsToTheSubmittingLoop) {
-  Runtime runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   auto    result = runtime.block_on([]() -> Promise<int> {
     auto owner = Executor::current();
     auto value = co_await xpp::spawn_blocking([owner] {
@@ -132,10 +148,8 @@ TEST_F(SpawnBlockingTest, AwaitReturnsToTheSubmittingLoop) {
 #endif
 
 #if XPP_HAS_EXCEPTIONS
-TEST_F(SpawnBlockingTest, RejectsInvalidLimitsAndNestedBlockingWaits) {
-  EXPECT_THROW((Runtime(1, Blocking{0, 1})), std::invalid_argument);
-  EXPECT_THROW((Runtime(Blocking{1, 0})), std::invalid_argument);
-  Runtime runtime(1);
+TEST_F(SpawnBlockingTest, RejectsNestedBlockingWaits) {
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    job = runtime.spawn_blocking([&] {
     EXPECT_THROW(resolve(1).await(), BlockingAwaitError);
     EXPECT_THROW(runtime.block_on([] {}), BlockingAwaitError);
@@ -145,7 +159,8 @@ TEST_F(SpawnBlockingTest, RejectsInvalidLimitsAndNestedBlockingWaits) {
 
 TEST_F(SpawnBlockingTest, PreservesUserExceptionsAndReusesTheWorker) {
   struct Failure {};
-  Runtime runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   auto    failed = runtime.spawn_blocking([]() -> int { throw Failure{}; });
   EXPECT_THROW(failed.join().into_result().await(), Failure);
   EXPECT_TRUE(runtime.spawn_blocking([] {}).join().into_result().await().is_ok());
@@ -153,7 +168,7 @@ TEST_F(SpawnBlockingTest, PreservesUserExceptionsAndReusesTheWorker) {
 
 TEST_F(SpawnBlockingTest, DetachedChildFailureReachesTheEnclosingScope) {
   struct Failure {};
-  Runtime runtime(1);
+  auto    runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto    parent = runtime.spawn([] {
     return task::scope([](task::Scope group) {
       group.spawn_blocking([] { throw Failure{}; }).detach();
@@ -165,7 +180,9 @@ TEST_F(SpawnBlockingTest, DetachedChildFailureReachesTheEnclosingScope) {
 #endif
 
 TEST_F(SpawnBlockingTest, QueuedCancelAndAbortEachFreeTheOnlySlotBeforeJoin) {
-  Runtime    runtime(3, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(3).blocking_threads(1).blocking_queue_capacity(1).build().expect(
+      "runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
 
@@ -191,7 +208,8 @@ TEST_F(SpawnBlockingTest, QueuedCancelAndAbortEachFreeTheOnlySlotBeforeJoin) {
 }
 
 TEST_F(SpawnBlockingTest, DroppedJobStaysQueuedWhileAsyncWorkerUsesTheSamePool) {
-  Runtime    runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
 
@@ -215,7 +233,8 @@ TEST_F(SpawnBlockingTest, QueuedCaptureCanReuseTheSlotDuringWithdrawal) {
     }
   };
   Promise<int> replacement;
-  Runtime      runtime(1, Blocking{1, 1});
+  auto         runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker   worker(runtime);
   ASSERT_TRUE(worker.running());
   auto queued = runtime.spawn_blocking([](Own<Replace>) { unexpected_job(); },
@@ -228,13 +247,16 @@ TEST_F(SpawnBlockingTest, QueuedCaptureCanReuseTheSlotDuringWithdrawal) {
 }
 
 TEST_F(SpawnBlockingTest, SaturatedRuntimeLeavesOtherPoolsAvailable) {
-  Runtime    runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
   auto queued = runtime.spawn_blocking([] {});
   expect_value(runtime.spawn([] { return 6; }).join(), 6);
 
-  Runtime other(3, Blocking{1, 64});
+  auto other =
+    Runtime::builder().workers(3).blocking_threads(1).blocking_queue_capacity(64).build().expect(
+      "runtime setup");
   EXPECT_EQ(other.executors().len(), 3u);
   auto peer = other.spawn([] {
     task::JoinHandle<int> job = xpp::spawn_blocking([](int n) { return n + 1; }, 41);
@@ -250,7 +272,8 @@ TEST_F(SpawnBlockingTest, SaturatedRuntimeLeavesOtherPoolsAvailable) {
 }
 
 TEST_F(SpawnBlockingTest, RunningCancelLetsTheFunctionReturnItsOwnResult) {
-  Runtime    runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
   worker.job.cancel();
@@ -260,7 +283,8 @@ TEST_F(SpawnBlockingTest, RunningCancelLetsTheFunctionReturnItsOwnResult) {
 }
 
 TEST_F(SpawnBlockingTest, RunningAbortWaitsForReturnThenDiscardsTheValue) {
-  Runtime    runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
   worker.job.abort();
@@ -271,11 +295,12 @@ TEST_F(SpawnBlockingTest, RunningAbortWaitsForReturnThenDiscardsTheValue) {
 }
 
 TEST_F(SpawnBlockingTest, ShutdownClosesAdmissionAndCancelsQueuedWork) {
-  Runtime unused(1);
+  auto unused = Runtime::builder().workers(1).build().expect("runtime setup");
   unused.shutdown();
   expect_error(unused.spawn_blocking(unexpected_job), AsyncError::ExecutorClosed);
 
-  Runtime    runtime(1, Blocking{1, 1});
+  auto runtime =
+    Runtime::builder().workers(1).blocking_queue_capacity(1).build().expect("runtime setup");
   HeldWorker worker(runtime);
   ASSERT_TRUE(worker.running());
   auto queued = runtime.spawn_blocking(unexpected_job);

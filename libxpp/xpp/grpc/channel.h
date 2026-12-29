@@ -59,6 +59,11 @@ struct Target {
   String            origin;
   Option<Endpoints> endpoints;
 
+  // The logical call already owns the span for the entire message stream.
+  Promise<http::Result<http::Response>> send(http::Request request) const {
+    return client.submit(std::move(request), http::Client::Mode::Rpc);
+  }
+
   Result<String> url(const String &path) const {
     if (!path.starts_with("/") || path.contains("?") || path.contains("#"))
       return err(Status(Code::InvalidArgument, "invalid RPC method path"));
@@ -140,7 +145,7 @@ struct ClientStream final : xpp::_::StreamSource<Result<Reply>> {
       XPP_IF_SOME(timeout, options.timeout_ms) {
         deadline = xpp::_::deadline_after(xpp::_::service_now_ns(), *timeout);
       }
-      call.begin(deadline, "grpc.client", method);
+      call.begin(deadline, Call::Side::Client, method);
       XPP_IF_SOME(token, options.cancellation) {
         stop = xpp::_::_extract_node(token->cancelled());
       }
@@ -188,7 +193,7 @@ struct ClientStream final : xpp::_::StreamSource<Result<Reply>> {
     }
     auto request = builder.body(std::move(*body));
     XPP_IF_OK(outgoing, request) {
-      pending = xpp::_::_extract_node(target->client.send(std::move(*outgoing)));
+      pending = xpp::_::_extract_node(target->send(std::move(*outgoing)));
       return {};
     }
     return transport_status(request.unwrap_err());

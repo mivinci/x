@@ -119,6 +119,10 @@ struct Batch {
 int main(int argc, char **argv) {
   auto args = Args::parse(argc, argv);
   if (!args) return args.unwrap_err().report();
-  xpp::Runtime runtime;
-  return runtime.block_on(Batch{}, std::move(*args));
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) {
+    std::fprintf(stderr, "runtime: %s\n", xpp::runtime_error_message(runtime.unwrap_err()));
+    return 1;
+  }
+  return runtime->block_on(Batch{}, std::move(*args));
 }

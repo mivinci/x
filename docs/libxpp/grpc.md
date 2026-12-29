@@ -37,7 +37,8 @@ known to the generated type.
 ## Make a unary call
 
 Build this C++11 program with `-fno-exceptions`. Run `./echo 2000 order-42`
-to send a request ID with a two-second timeout. One caller-driven runtime
+to send a request ID with a two-second timeout. One
+[caller-driven runtime](promise/executor.md#start-a-runtime)
 binds a loopback port, runs both peers and drains the server after the call.
 
 ```cpp
@@ -69,8 +70,9 @@ int main(int argc, char **argv) {
   call.timeout_ms = timeout_ms;
   if (!call.metadata.insert("x-request-id", argv[2])) return 1;
 
-  xpp::Runtime runtime;
-  auto         bound = runtime.block_on([] { return xpp::net::TcpListener::bind("127.0.0.1:0"); });
+  auto runtime = xpp::Runtime::builder().build();
+  if (!runtime) return 1;
+  auto bound = runtime->block_on([] { return xpp::net::TcpListener::bind("127.0.0.1:0"); });
   if (!bound) return 1;
   char origin[64];
   XPP_IF_SOME(address, bound->local_addr()) {
@@ -95,13 +97,13 @@ int main(int argc, char **argv) {
   xpp::http::ServeOptions options;
   options.shutdown = std::move(stop.first);
   auto server =
-    runtime.spawn(grpc::serve, std::move(*bound), std::move(service), std::move(options));
+    runtime->spawn(grpc::serve, std::move(*bound), std::move(service), std::move(options));
 
   echo::Packet packet(xpp::Bytes::from("hello"), 7);
   auto         result =
-    runtime.block_on([&] { return client->unary(packet, std::move(call)).into_result(); });
+    runtime->block_on([&] { return client->unary(packet, std::move(call)).into_result(); });
   stop.second.resolve();
-  auto served = runtime.block_on([&] { return server.join().into_result(); });
+  auto served = runtime->block_on([&] { return server.join().into_result(); });
   if (!served || !*served || !result) return 1;
   const auto &reply = *result;
   if (!reply) return static_cast<int>(reply.unwrap_err().code());
@@ -212,9 +214,21 @@ Call `transport.tls(ca_path)` before `connect` to trust a private CA.
 ## Tracing
 
 Build with `X_TRACING=ON` and install a [subscriber](tracing.md#build-a-subscriber)
-on the runtime. Each call starts a `grpc.client` or `grpc.server` span with
-`rpc.method` set to the full method path. The final `rpc.grpc.status_code` is
-numeric. Dropping an unfinished call records `Cancelled`. The
-[Flight Recorder](tracing.md#flight-recorder) associates service admission
-and completion with the local span. Client and server use separate process-local
-trace contexts.
+on the runtime. Each side records one span per RPC through final status,
+including streaming calls. `rpc.method` holds the full registered method path
+and `rpc.grpc.status_code` the numeric status. Dropping an unfinished call
+records `Cancelled`. [Flight Recorder](tracing.md#flight-recorder) links
+service admission and completion to the local span.
+
+Spans stay local by default. Enable [distributed tracing](tracing.md#distributed-tracing)
+on both runtimes to connect them. The first poll starts `grpc.client` under
+the current span. The channel supplies `traceparent` and any valid `tracestate`
+in HTTP/2 metadata. A [server](http/server.md#tracing) that trusts the caller
+starts `grpc.server` as its child. Use `xpp::tracing::RemoteParent::Restart`
+at public ingress.
+
+The HTTP/2 transport reuses the RPC spans, avoiding duplicate `http.client`
+and `http.server` spans. An HTTP request made by the handler creates its own
+child span. The server records the status of validation failures before
+admission, using `_OTHER` for an unknown method to avoid storing an
+unregistered path.

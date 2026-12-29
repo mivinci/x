@@ -98,7 +98,7 @@ Promise<void> suspending_coroutine(SuspensionObservation &observation) {
 }
 
 TEST(TracingCoroutineTest, DefaultSurvivesCoAwaitAndStructuredChild) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   auto    task   = tracing::with_default(source, [] {
     return current_after_yield().then([](uint64_t own) {
@@ -110,7 +110,7 @@ TEST(TracingCoroutineTest, DefaultSurvivesCoAwaitAndStructuredChild) {
 }
 
 TEST(TracingCoroutineTest, ExceptionRestoresRuntimeDefault) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   auto    before = tracing::current();
   auto    task   = tracing::with_default(source, [] { return failing_coroutine(); });
@@ -122,7 +122,8 @@ TEST(TracingCoroutineTest, AbandoningSuspendedFrameRestoresRuntimeDefault) {
   auto                  before      = tracing::current();
   auto                  source      = make_subscriber();
   auto                  default_sub = make_subscriber();
-  Runtime               runtime(1, default_sub);
+  auto                  runtime =
+    Runtime::builder().workers(1).subscriber(default_sub).build().expect("runtime setup");
   SuspensionObservation observation;
   auto                  suspended = observation.suspended.get_future();
   auto                  job       = runtime.spawn([&] {
@@ -143,7 +144,7 @@ TEST(TracingCoroutineTest, AbandoningSuspendedFrameRestoresRuntimeDefault) {
 }
 
 TEST(TracingCoroutineTest, IndependentTaskIsHiddenFromExplicitDefault) {
-  Runtime runtime;
+  auto    runtime = Runtime::builder().build().expect("runtime setup");
   auto    source = make_subscriber();
   auto    before = tracing::current();
   auto    task   = tracing::with_default(

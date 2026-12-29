@@ -4,7 +4,7 @@
 
 ## Manual completion
 
-`xpp::async<T>()` returns a move-only promise and resolver. Pass the resolver to the producer and keep the promise for one consumer. A producer can call `resolve` or `reject` on another thread. Keep the resolver object alive for the whole call, including the wake after publication.
+`xpp::async<T>()` returns a move-only promise and resolver. Pass the resolver to the producer and keep the promise for one consumer. A producer can call `resolve` or `reject` on a [dedicated worker](executor.md#start-a-runtime). Keep the resolver object alive for the whole call, including the wake after publication.
 
 ```cpp
 #include <utility>
@@ -14,9 +14,10 @@
 #include <xpp/runtime.h>
 
 int main() {
-    xpp::Runtime worker(1);
+    auto runtime = xpp::Runtime::builder().workers(1).build();
+    if (!runtime) return 1;
     auto pending = xpp::async<int>();
-    auto producer = worker.spawn([](xpp::PromiseResolver<int> resolver) {
+    auto producer = runtime->spawn([](xpp::PromiseResolver<int> resolver) {
         resolver.resolve(42);
     }, std::move(pending.second));
     int result = pending.first.await();

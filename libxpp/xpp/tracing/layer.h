@@ -59,7 +59,7 @@ using AcceptsHook = bool (*)(void *, const Event &, const Context &);
 using EventHook   = void (*)(void *, const Event &, const Context &);
 using OwnedHook   = void (*)(void *, const Arc<OwnedEvent> &);
 using SpanHook    = void (*)(void *, const SpanData &);
-using RecordHook  = void (*)(void *, SpanId, Fields);
+using RecordHook  = void (*)(void *, SpanId, Fields, uint64_t);
 using IdHook      = void (*)(void *, SpanId);
 using RuntimeHook = void (*)(void *, const xTraceRecord &);
 using OpenHook    = io::Result<void> (*)(void *);
@@ -70,7 +70,8 @@ using ReleaseHook = void (*)(void *);
 
 // A recorder consumes records at the native sink, before the lossy delivery
 // queue. The hook is supplied only by the built-in FlightRecorder.
-using RecorderHook = int (*)(void *, size_t, double, xTraceContext, xFlightRecorder *);
+using RecorderHook = int (*)(void *, size_t, double, xTraceContext, const char *,
+                             xFlightRecorder *);
 template <class T> struct RecorderBinding {
   static constexpr RecorderHook hook = nullptr;
 };
@@ -137,8 +138,16 @@ template <class L> struct LayerOps {
   static void new_span(void *object, const SpanData &span) {
     static_cast<L *>(object)->on_new_span(span);
   }
-  static void record(void *object, SpanId id, Fields fields) {
-    static_cast<L *>(object)->on_record(id, fields);
+  template <class Target>
+  static auto update(Target *target, SpanId id, Fields fields, uint64_t revision,
+                     int) -> decltype(target->on_record(id, fields, revision), void()) {
+    target->on_record(id, fields, revision);
+  }
+  static void update(L *target, SpanId id, Fields fields, uint64_t, long) {
+    target->on_record(id, fields);
+  }
+  static void record(void *object, SpanId id, Fields fields, uint64_t revision) {
+    update(static_cast<L *>(object), id, fields, revision, 0);
   }
   static void enter(void *object, SpanId id) {
     static_cast<L *>(object)->on_enter(id);
@@ -542,12 +551,12 @@ public:
     }
   }
 
-  void record(SpanId id, Fields fields) noexcept {
+  void record(SpanId id, Fields fields, uint64_t revision = 0) noexcept {
     if (!m_table || !m_table->record) return;
     ActiveLayer guard(m_object);
     if (!guard) return;
     XPP_TRY {
-      m_table->record(m_object, id, fields);
+      m_table->record(m_object, id, fields, revision);
     }
     XPP_CATCH(...) {
       callback_error();

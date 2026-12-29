@@ -17,6 +17,7 @@
 #include <xpp/span.h>
 #include <xpp/string.h>
 #include <xpp/tracing/event.h>
+#include <xpp/tracing/trace_context.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -83,6 +84,22 @@ struct FormatBuffer {
   void append_hex_id(uint64_t value) {
     append_literal("0x");
     append_hex_uint(value);
+  }
+
+  void append_trace_id(const Context &context) {
+    const auto wire = context.trace_context();
+    if (!wire.valid()) return append_hex_id(context.trace_id);
+    char text[32];
+    write_trace_hex(text, wire.trace_id_high);
+    write_trace_hex(text + 16, wire.trace_id_low);
+    append(text, sizeof(text));
+  }
+
+  void append_span_id(uint64_t value, const Context &context) {
+    if (!context.distributed()) return append_hex_id(value);
+    char text[16];
+    write_trace_hex(text, value);
+    append(text, sizeof(text));
   }
 
   void append_hex_bytes(xpp::Span<const uint8_t> bytes) {
@@ -492,21 +509,21 @@ inline String format_json(const Event &event, const Context &context) {
     out.append(',');
     _::append_json_key(out, "trace_id");
     out.append('"');
-    out.append_hex_id(context.trace_id);
+    out.append_trace_id(context);
     out.append('"');
   }
   if (has_span) {
     out.append(',');
     _::append_json_key(out, "span_id");
     out.append('"');
-    out.append_hex_id(context.span_id);
+    out.append_span_id(context.span_id, context);
     out.append('"');
   }
   if (has_parent) {
     out.append(',');
     _::append_json_key(out, "parent_id");
     out.append('"');
-    out.append_hex_id(context.parent_id);
+    out.append_span_id(context.parent_id, context);
     out.append('"');
   }
   out.append(',');
@@ -564,15 +581,15 @@ inline String format_text(const Event &event, const Context &context) {
   }
   if (has_trace) {
     out.append_literal(" trace_id=");
-    out.append_hex_id(context.trace_id);
+    out.append_trace_id(context);
   }
   if (has_span) {
     out.append_literal(" span_id=");
-    out.append_hex_id(context.span_id);
+    out.append_span_id(context.span_id, context);
   }
   if (has_parent) {
     out.append_literal(" parent_id=");
-    out.append_hex_id(context.parent_id);
+    out.append_span_id(context.parent_id, context);
   }
   for (size_t i = 0; i < event.fields().size(); ++i) {
     if (_::is_superseded_field(event.fields(), i)) continue;

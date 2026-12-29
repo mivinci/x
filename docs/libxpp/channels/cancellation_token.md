@@ -10,7 +10,7 @@
 
 ## Wait from C++11
 
-Each call to `cancelled()` creates an independent wait. A pending wait registers on its first poll and keeps the shared state alive. Dropping or timing out a wait removes that waiter. A cancellation concurrent with registration is visible either during the poll or through a wake.
+Each call to `cancelled()` creates an independent wait. A pending wait registers on its first poll and keeps the shared state alive. Dropping or timing out a wait removes that waiter. A cancellation concurrent with registration is visible either during the poll or through a wake. Here a [dedicated worker](../promise/executor.md#start-a-runtime) cancels the token.
 
 ```cpp
 #include <xpp/event.h>
@@ -27,9 +27,10 @@ int main() {
     auto expired = xpp::timeout(0, token.cancelled()).await();
     XPP_ASSERT(!expired && !token.is_cancelled(), "timeout only drops the wait");
 
-    xpp::Runtime runtime(1);
+    auto runtime = xpp::Runtime::builder().workers(1).build();
+    if (!runtime) return 1;
     auto wait = token.cancelled().then([] { return 42; });
-    auto worker = runtime.spawn([token] { token.cancel(); });
+    auto worker = runtime->spawn([token] { token.cancel(); });
     int result = wait.await();
     worker.join().await();
     XPP_ASSERT(result == 42 && token.is_cancelled(), "worker cancellation must reach the caller");

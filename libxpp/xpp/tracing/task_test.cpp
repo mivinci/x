@@ -280,7 +280,7 @@ TEST(TracingRuntimeTaskTest, SerialLocalAndPoolRuntimesKeepTheirOwnDefaults) {
   ASSERT_TRUE(pool_override);
 
   {
-    Runtime      runtime(local);
+    auto         runtime = Runtime::builder().subscriber(local).build().expect("runtime setup");
     Observations observations = run_observations(runtime, local_override);
     expect_observations(observations, local.id(), local_override.id());
     runtime.shutdown();
@@ -290,7 +290,7 @@ TEST(TracingRuntimeTaskTest, SerialLocalAndPoolRuntimesKeepTheirOwnDefaults) {
   EXPECT_EQ(tracing::current().id(), 0u);
   EXPECT_FALSE(tracing::current_span());
   {
-    Runtime      runtime(2, pool);
+    auto runtime = Runtime::builder().workers(2).subscriber(pool).build().expect("runtime setup");
     Observations observations = run_observations(runtime, pool_override);
     expect_observations(observations, pool.id(), pool_override.id());
     for (unsigned i = 0; i != 4; ++i)
@@ -332,7 +332,8 @@ TEST(TracingRuntimeTaskTest, ParallelBranchesKeepTheirSubscribersAfterYield) {
   Subscriber branch_sub    = make_subscriber(branch_state);
   ASSERT_TRUE(default_sub);
   ASSERT_TRUE(branch_sub);
-  Runtime runtime(2, default_sub);
+  auto runtime =
+    Runtime::builder().workers(2).subscriber(default_sub).build().expect("runtime setup");
 
   BranchResults results = runtime.block_on([branch_sub] {
     BranchResults r;
@@ -474,7 +475,8 @@ TEST(TracingRuntimeTaskTest, NativeTaskLifecycleUsesOneStableId) {
     ASSERT_TRUE(subscriber);
     EXPECT_EQ(subscriber.stats().runtime_dropped, 0u);
     {
-      Runtime runtime(workers, subscriber);
+      auto runtime =
+        Runtime::builder().workers(workers).subscriber(subscriber).build().expect("runtime setup");
       auto    shared = runtime.spawn([] { return task::yield_now().then([] { return 9; }); });
       EXPECT_EQ(shared.join().await(), 9);
       for (unsigned i = 0; i != 3; ++i) {
@@ -498,7 +500,8 @@ TEST(TracingRuntimeTaskTest, SubmitReportsParentForPinnedAndSharedChildren) {
   auto       state      = std::make_shared<TraceState>();
   Subscriber subscriber = make_subscriber(state);
   ASSERT_TRUE(subscriber);
-  Runtime  runtime(2, subscriber);
+  auto runtime =
+    Runtime::builder().workers(2).subscriber(subscriber).build().expect("runtime setup");
   uint64_t parent = 0, local = 0, shared = 0;
   runtime.block_on([&] {
     return task::scope([&](task::Scope group) {
@@ -525,7 +528,7 @@ TEST(TracingRuntimeTaskTest, DisabledTracingStillDeliversStructuredLogs) {
   auto       state      = std::make_shared<TraceState>();
   Subscriber subscriber = make_subscriber(state);
   ASSERT_TRUE(subscriber);
-  Runtime runtime(subscriber);
+  auto runtime = Runtime::builder().subscriber(subscriber).build().expect("runtime setup");
   runtime.block_on([] {
     tracing::info("before-yield", {{"answer", 42}});
     return task::yield_now().then([] { tracing::warn("after-yield"); });

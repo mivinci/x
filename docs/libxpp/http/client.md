@@ -30,11 +30,12 @@ Use `proxy` for an HTTP, SOCKS5 or SOCKS5h proxy and `no_proxy` for a comma-sepa
 
 Each `build()` creates an independent client. Copies share its configuration and limits within a Runtime. Each standalone event loop and each additional Runtime has its own connections and limits. Submitting outside an active loop returns `Error::Kind::Io`.
 
-With `#include <xpp/runtime.h>`, a synchronous entry point can submit on two workers and consume both results. Keep the runtime and a client handle alive until both bodies finish.
+Include `<xpp/runtime.h>` and [start two workers](../promise/executor.md#start-a-runtime) to fetch both responses from a synchronous entry point. Keep the runtime and a client handle alive until both bodies finish.
 
 ```cpp
-xpp::Runtime runtime(2);
-auto workers = runtime.executors();
+auto runtime = xpp::Runtime::builder().workers(2).build();
+if (!runtime) return 1;
+auto workers = runtime->executors();
 auto fetch = [](const xpp::http::Client &http, xpp::String target) {
     return http.get(std::move(target));
 };
@@ -142,6 +143,12 @@ xpp::Promise<xpp::http::Result<uint16_t>> status_of(
 ```
 
 At a synchronous entry point, `status_of(std::move(pending)).await()` consumes the pending operation. In a coroutine use `co_await status_of(std::move(pending))`. Both examples deliberately discard the response body when they extract the status.
+
+## Tracing
+
+With [distributed tracing](../tracing.md#distributed-tracing), `send()` captures the current span at submission, even when another worker sends the request. Each HTTP attempt gets an `http.client` span. The client replaces all supplied and default `traceparent` and `tracestate` fields with the attempt's context, omitting empty state. Without opt-in, the usual header rules apply.
+
+Redirects and retries of refused HTTP/2 streams start sibling attempts with the same trace and parent, a new span ID and an incremented `http.request.resend_count`. Same-origin redirects propagate the new ID. A change of scheme, host or port suppresses both trace headers for the rest of the chain, even on a return to the original origin. The last span ends when the transfer completes or is cancelled.
 
 ## Reading the response
 

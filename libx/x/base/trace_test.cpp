@@ -76,10 +76,11 @@ TEST(TraceTest, KindValuesAreStable) {
 #if X_SIMULATION
   EXPECT_EQ(xTraceKind_SimStep, 43);
   EXPECT_EQ(xTraceKind_SimPacket, 44);
-  EXPECT_EQ(xTraceKind_Count, 45);
+  EXPECT_EQ(xTraceKind_TraceBind, 45);
 #else
-  EXPECT_EQ(xTraceKind_Count, 43);
+  EXPECT_EQ(xTraceKind_TraceBind, 43);
 #endif
+  EXPECT_EQ(xTraceKind_Count, xTraceKind_SpanEnd + 1);
 }
 
 TEST(TraceTest, DisabledMacroDoesNotEvaluateArguments) {
@@ -175,9 +176,26 @@ TEST(TraceTest, KindNamesAreLowerDottedAndSafe) {
   EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceAdmit), "service.admit");
   EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceRetry), "service.retry");
   EXPECT_STREQ(xTraceKindName(xTraceKind_ServiceEnd), "service.end");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_TraceBind), "trace.bind");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_SpanBegin), "span.begin");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_SpanEnd), "span.end");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(-1)), "unknown");
   EXPECT_STREQ(xTraceKindName(xTraceKind_Count), "unknown");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(xTraceKind_Count + 100)), "unknown");
+}
+
+TEST(TraceTest, RootAndChildSpanIdsUseDisjointWordsAcrossRefills) {
+  std::set<uint64_t> words;
+  for (size_t i = 0; i < 64; ++i) {
+    uint64_t   trace[2] = {};
+    const auto root     = xTraceNewSpanId(trace);
+    const auto child    = xTraceNewSpanId(nullptr);
+    ASSERT_NE(root, 0u);
+    ASSERT_NE(child, 0u);
+    ASSERT_NE(trace[0] | trace[1], 0u);
+    for (auto id : {root, child, trace[0], trace[1]})
+      EXPECT_TRUE(words.insert(id).second);
+  }
 }
 
 TEST(TraceTest, IdsAreNonzeroAndUnique) {

@@ -286,11 +286,13 @@ template <class T, class Output> struct SpawnState final : LocalRoot {
     if (!trace.subscriber && runtime && runtime->trace)
       trace.subscriber = runtime->trace->subscriber();
     if (!trace.subscriber) trace.subscriber = tracing::global_default();
-    const xTraceContext context = trace.subscriber.native_context();
-    if (!context.sink) return;
-    const uint64_t task_id = xTraceNextId();
-    native = tracing::_::native_context(trace.subscriber, trace.span.context().trace_id,
-                                        trace.span.id(), task_id);
+    const auto context = trace.span.context();
+    if (context.distributed()) {
+      native = trace.subscriber.native_context(context, 0);
+      if (native.sink) native.task_id = xTraceNextId();
+    } else if (trace.subscriber.native_context().sink) {
+      native = trace.subscriber.native_context(context, xTraceNextId());
+    }
   }
 #endif
 

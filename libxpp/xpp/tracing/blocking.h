@@ -35,8 +35,7 @@ public:
     if (!m_snapshot.subscriber) return;
 
     const auto span = m_snapshot.span.context();
-    m_native        = tracing::_::native_context(m_snapshot.subscriber, span.trace_id, span.span_id,
-                                                 xTraceCurrent().task_id);
+    m_native        = m_snapshot.subscriber.native_context(span, xTraceCurrent().task_id);
     if (!m_native.sink) return;
     m_subject = xTraceNextId();
     emit(xTraceKind_WorkSubmit);

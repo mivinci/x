@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -26,13 +27,18 @@
 #include <xpp/promise.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
+#include <xpp/tracing/context.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/perfetto.h>
+#include <xpp/tracing/span.h>
+#include <xpp/tracing/subscriber.h>
+#include <xpp/tracing/trace_context.h>
 
 #include <x/base/trace.h>
+#include <x/json/json.h>
 
 namespace {
 
@@ -54,6 +60,7 @@ using xpp::tracing::SpanData;
 using xpp::tracing::SpanId;
 using xpp::tracing::Stats;
 using xpp::tracing::Text;
+using xpp::tracing::TraceContext;
 using xpp::tracing::TraceId;
 using xpp::tracing::Value;
 using xpp::tracing::_::Layer;
@@ -334,6 +341,67 @@ TEST(PerfettoTest, CapacityRejectsOversizeAndWritesWithinBounds) {
 }
 
 #if X_TRACING
+TEST(PerfettoTest, TraceBindPreservesBothTraceHalvesAndLocalIds) {
+  TempFile file("bind");
+  auto     built = xpp::tracing::registry()
+                 .distributed("checkout")
+                 .with(xpp::tracing::perfetto(file.path.c_str()))
+                 .build();
+  ASSERT_TRUE(built.is_ok());
+
+  // Both halves lose low bits if converted to a double.
+  const TraceContext remote(UINT64_C(0xfedcba9876543211), UINT64_C(0x8000000000000001), 0xabc, 1);
+  const auto span = xpp::tracing::Span::from_remote(*built, remote, "vendor=private", "request",
+                                                    Fields(), xpp::tracing::SpanRole::HttpServer);
+  ASSERT_TRUE(span);
+  xpp::tracing::in_scope(*built, [&] {
+    span.in_scope([&] {
+      EXPECT_TRUE(xpp::tracing::current_context().distributed());
+      EXPECT_EQ(xpp::tracing::current_span().tracestate(), "vendor=private");
+    });
+    EXPECT_TRUE(xpp::tracing::current_span().tracestate().empty());
+    EXPECT_FALSE(xpp::tracing::current_context().distributed());
+  });
+  span.finish(204);
+  ASSERT_TRUE(built->close().await().is_ok());
+
+  const std::string contents = read_file(file.path);
+  EXPECT_FALSE(has(contents, "vendor=private"));
+  EXPECT_TRUE(has(contents, "\"trace_id\":\"fedcba98765432118000000000000001\""));
+  EXPECT_TRUE(has(contents, "\"parent_id\":\"0000000000000abc\""));
+
+  std::unique_ptr<xJson, decltype(&xJsonFree)> events(
+    xJsonParseCopy(contents.data(), contents.size()), xJsonFree);
+  ASSERT_TRUE(events);
+  ASSERT_EQ(xJsonType(events.get()), XJSON_ARRAY);
+  const xJson *bind = nullptr;
+  const xJson *end  = nullptr;
+  for (int i = 0; i < xJsonArraySize(events.get()); ++i) {
+    const auto *args = xJsonObjectGet(xJsonArrayGet(events.get(), i), "args");
+    if (!args || xJsonType(args) != XJSON_OBJECT) continue;
+    const auto *kind = xJsonObjectGet(args, "kind");
+    if (!kind || xJsonType(kind) != XJSON_STRING) continue;
+    if (std::strcmp(xJsonString(kind), "trace.bind") == 0) bind = args;
+    if (std::strcmp(xJsonString(kind), "span.end") == 0) end = args;
+  }
+  ASSERT_NE(bind, nullptr);
+  const auto expect_id = [bind](const char *key, uint64_t expected) {
+    const auto *field = xJsonObjectGet(bind, key);
+    ASSERT_NE(field, nullptr) << key;
+    ASSERT_EQ(xJsonType(field), XJSON_STRING) << key;
+    EXPECT_EQ(xJsonString(field), hex_id(expected)) << key;
+  };
+  expect_id("trace_id", span.context().trace_id);
+  expect_id("span_id", span.id());
+  expect_id("subject", remote.trace_id_high);
+  expect_id("value", remote.trace_id_low);
+  ASSERT_NE(end, nullptr);
+  const auto *status = xJsonObjectGet(end, "value");
+  ASSERT_NE(status, nullptr);
+  ASSERT_EQ(xJsonType(status), XJSON_INT);
+  EXPECT_EQ(xJsonInt(status), 204);
+}
+
 TEST(PerfettoTest, WideSpanIdsSurviveGrowthDuplicateBeginAndReuse) {
   TempFile file("wide");
   Layer    output = make_layer(file.path);

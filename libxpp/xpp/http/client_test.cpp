@@ -424,7 +424,7 @@ TEST(ClientSendTest, AnotherExecutorCanReadBetweenHeadersAndTheFirstChunk) {
   Own<http::_::SendAdapter> adapter(new http::_::SendAdapter(nullptr, owner));
   auto                      response = adapter->response();
   auto                      ready    = xpp::async<void>();
-  Runtime                   runtime(1);
+  auto                      runtime = Runtime::builder().workers(1).build().expect("runtime setup");
   auto                      download = runtime.spawn([&] {
     return response.then([&](Result<Response> reply) {
       auto bytes = reply.unwrap().bytes();

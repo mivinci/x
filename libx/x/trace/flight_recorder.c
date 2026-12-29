@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <x/base/atomic.h>
 #include <x/base/spinlock_private.h>
@@ -81,6 +82,8 @@ struct Recorder {
   xFlightStats   stats;
   struct Capture job;
   struct Waiter *first, *last;
+  /* The export thread retains the recorder throughout each encode. */
+  char service[];
 };
 
 static void retain(xTraceSink sink) {
@@ -168,7 +171,8 @@ static void timed_event(struct Recorder *recorder, const xTraceRecord *r, xTrace
   if (duration >= threshold) trigger(recorder, r, kind, duration);
 }
 
-static void record(xTraceSink sink, const xTraceRecord *r) {
+static void record_with_operation(xTraceSink sink, const xTraceRecord *r, const char *operation,
+                                  size_t size) {
   struct Recorder *recorder = (struct Recorder *)sink;
   int              mode     = xAtomicLoad(&recorder->mode, xAtomicAcquire);
   if (mode == STOPPED) return;
@@ -181,7 +185,7 @@ static void record(xTraceSink sink, const xTraceRecord *r) {
     uint64_t id = r->trace_id ? r->trace_id : (r->task_id ? r->task_id : r->subject);
     if (!xTraceSample(id, config->sample_rate)) return;
   }
-  if (!xFlightHistoryWrite(recorder->history, r)) return;
+  if (!xFlightHistoryWriteOperation(recorder->history, r, operation, size)) return;
   if (!recorder->clocks && !config->timer_late_us) return;
   switch (r->kind) {
   case xTraceKind_TaskPollBegin:
@@ -213,6 +217,10 @@ static void record(xTraceSink sink, const xTraceRecord *r) {
   }
 }
 
+static void record(xTraceSink sink, const xTraceRecord *r) {
+  record_with_operation(sink, r, NULL, 0);
+}
+
 static void finish_window(struct Recorder *recorder, xFlightSnapshotInfo *info) {
   while (xAtomicLoad(&recorder->mode, xAtomicAcquire) == RECORDING) {
     uint64_t now = xMonoNs();
@@ -227,8 +235,9 @@ static void finish_window(struct Recorder *recorder, xFlightSnapshotInfo *info) 
 
 static void export_capture(struct Recorder *recorder, struct Capture job) {
   xFlightSnapshot snapshot = NULL;
-  int error = xFlightHistoryRead(recorder->history, recorder->config.history_ms * NS_PER_MS,
-                                 &job.info, &snapshot);
+  int             error =
+    xFlightHistoryRead(recorder->history, recorder->config.history_ms * NS_PER_MS, &job.info,
+                       recorder->service[0] ? recorder->service : NULL, &snapshot);
   if (!error)
     error = xFlightFilesWrite(recorder->files, job.path, recorder->config.encode, snapshot);
   free(job.path);
@@ -294,6 +303,11 @@ static int start_exporter(struct Recorder *recorder) {
 
 int xFlightRecorderOpen(const xFlightOptions *options, xTraceContext downstream,
                         xFlightRecorder *out) {
+  return xFlightRecorderOpenNamed(options, downstream, NULL, out);
+}
+
+int xFlightRecorderOpenNamed(const xFlightOptions *options, xTraceContext downstream,
+                             const char *service, xFlightRecorder *out) {
   if (!out) return EINVAL;
   *out = NULL;
   if (!options || !options->encode || !(options->sample_rate >= 0.0 && options->sample_rate <= 1.0))
@@ -309,11 +323,15 @@ int xFlightRecorderOpen(const xFlightOptions *options, xTraceContext downstream,
   if (automatic && (!options->directory || !*options->directory || !options->max_files))
     return EINVAL;
 
-  struct Recorder *recorder = calloc(1, sizeof(*recorder));
+  size_t length = service ? strlen(service) : 0;
+  if (length >= SIZE_MAX - sizeof(struct Recorder)) return EOVERFLOW;
+  struct Recorder *recorder = calloc(1, sizeof(*recorder) + length + 1);
   if (!recorder) return ENOMEM;
+  if (length) memcpy(recorder->service, service, length);
   recorder->config           = *options;
   recorder->config.directory = NULL;
-  recorder->sink       = (struct xTraceSink_){retain, release, record, options->sample_rate > 0.0};
+  recorder->sink       = (struct xTraceSink_){retain, release, record, options->sample_rate > 0.0,
+                                              record_with_operation};
   recorder->refs       = 1;
   recorder->mode       = RECORDING;
   recorder->downstream = downstream;

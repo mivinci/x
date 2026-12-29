@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <utility>
 
+#include <xpp/runtime.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task.h>
 
@@ -17,8 +18,9 @@ xpp::Promise<void> produce(xpp::sync::mpsc::Sender<int> tx, int first) {
 }
 
 int main() {
-  xpp::Runtime runtime(2);
-  int sum = runtime.block_on([] {
+  auto runtime = xpp::Runtime::builder().workers(2).build();
+  if (!runtime) return 1;
+  int sum = runtime->block_on([] {
     return xpp::task::scope([](xpp::task::Scope group) -> xpp::Promise<int> {
       auto [tx, rx] = xpp::sync::mpsc::channel<int>(8);
       group.spawn(produce, tx, 1);
@@ -35,9 +37,9 @@ int main() {
 
 The two producers own the last senders. The receiver drains the channel as they run, then sees the end of the stream. The scope waits for both producers and their cleanup before `block_on` returns.
 
-Use `xpp::Runtime runtime;` to drive one loop on the calling thread or `xpp::Runtime runtime(n);` to start a pool. `xpp::spawn` submits independent work that can move between workers. `xpp::spawn_local` pins work to the current loop. Use `group.spawn` or `group.spawn_local` to share a scope's lifetime and cancellation.
+The [runtime builder](docs/libxpp/promise/executor.md#start-a-runtime) starts two workers here. Omit `.workers(2)` to drive one loop on the calling thread. `xpp::spawn` submits independent work that can move between workers. `xpp::spawn_local` pins work to the current loop. Use `group.spawn` or `group.spawn_local` to share a scope's lifetime and cancellation.
 
-In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also supports `co_await`. Use synchronous `.await()` at an application entry point or inside an `xpp::fiber`. See [the C++11 runtime example](libxpp/examples/runtime.cpp), [executors](docs/libxpp/promise/executor.md), [task scopes](docs/libxpp/promise/structured.md) and [synchronous waits](docs/libxpp/promise/await.md).
+In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also supports `co_await`. Use synchronous `.await()` at an application entry point or inside an `xpp::fiber`. See [the C++11 runtime example](libxpp/examples/runtime.cpp), [task scopes](docs/libxpp/promise/structured.md) and [synchronous waits](docs/libxpp/promise/await.md).
 
 ## Libraries
 

@@ -20,6 +20,10 @@
 #include <x/base/event.h>
 #include <x/net/tls.h>
 
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
+
 /**
  * @brief Opaque handle to an HTTP client bound to an xEventLoop.
  */
@@ -203,6 +207,31 @@ XDEF_ENUM(xHttpMethod){
   xHttpMethod_PATCH = 4, xHttpMethod_HEAD = 5, xHttpMethod_OPTIONS = 6, xHttpMethod_TRACE = 7,
 };
 
+#if X_TRACING
+/**
+ * @brief Optional tracing state copied on ordinary request submission.
+ *
+ * The NUL-terminated traceparent and up to 512 bytes of tracestate replace
+ * all supplied values. An empty traceparent suppresses both. A change of
+ * origin suppresses both for the rest of the chain.
+ *
+ * On the owning loop, on_attempt_end receives the last complete response
+ * status (zero if absent), the transfer error and the original request
+ * argument. For a redirect or refused stream it may update context and
+ * traceparent in the borrowed next attempt after detaching the old stream.
+ * On terminal completion next is NULL and on_done follows. The client
+ * retains each native context through its attempt. A NULL hook keeps one
+ * native request lifetime across attempts.
+ */
+XDEF_STRUCT(xHttpClientTrace) {
+  xTraceContext context;
+  char          traceparent[56];
+  const char   *tracestate;
+  size_t        tracestate_len;
+  void (*on_attempt_end)(xHttpClientTrace *next, long status, xHttpClientError error, void *arg);
+};
+#endif
+
 /**
  * @brief Configuration for a custom HTTP request.
  *
@@ -232,6 +261,9 @@ XDEF_STRUCT(xHttpRequestConf) {
   xHttpDataFunc on_data;     /**< Consume response chunks or leave NULL to discard. */
   xHttpReadFunc on_read;     /**< Single-pass upload source. */
   xHttpDoneFunc on_done;     /**< Final transfer result. */
+#if X_TRACING
+  const xHttpClientTrace *trace; /**< Optional per-request propagation state. Ignored for SSE. */
+#endif
 };
 
 /**

@@ -173,7 +173,7 @@ TEST(TaskTest, PassesOwnedArgumentsAndKeepsTheFactoryAlive) {
       return task::yield_now().then([this, n, extra] { return factor * n + extra; });
     }
   };
-  Runtime  runtime(2);
+  auto     runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   Own<int> value(new int(8));
   auto     job = runtime.spawn(Factory{5}, std::move(value), 2);
   EXPECT_FALSE(value);
@@ -201,7 +201,7 @@ TEST(SpawnTest, AlignsSmallAndLargeFactoriesAndUnwindsFailedConstruction) {
     }
   };
 
-  Runtime         runtime(2);
+  auto            runtime = Runtime::builder().workers(2).build().expect("runtime setup");
   ThrowingFactory factory;
   EXPECT_THROW(runtime.spawn(factory), std::range_error);
   EXPECT_THROW(runtime.executor().spawn(factory), std::range_error);

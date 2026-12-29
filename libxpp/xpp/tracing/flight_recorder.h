@@ -24,12 +24,15 @@
 #include <xpp/panic.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
+#include <xpp/tracing/field.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/perfetto.h>
 #include <xpp/vec.h>
 
 #include <x/base/error.h>
+#include <x/base/random.h>
+#include <x/base/time.h>
 #include <x/base/trace.h>
 #include <x/trace/flight_recorder.h>
 
@@ -94,12 +97,12 @@ inline int encode_flight(FILE *file, xFlightSnapshot snapshot) noexcept {
     FormatBuffer       out(32768);
     out.append_literal("{\"traceEvents\":[");
     uint64_t     written = 0;
-    xTraceRecord batch[64];
-    while (const size_t count = xFlightSnapshotRead(snapshot, batch, 64)) {
-      for (size_t i = 0; i < count; ++i) {
-        if (written++) out.append(',');
-        perfetto_append_runtime(out, batch[i]);
-      }
+    xTraceRecord record;
+    const char  *operation;
+    size_t       size;
+    while (xFlightSnapshotNext(snapshot, &record, &operation, &size)) {
+      if (written++) out.append(',');
+      perfetto_append_runtime(out, record, Text(operation, size));
       if (out.m_data.len() >= 16384) {
         if (int error = write_flight_buffer(file, out)) return error;
       }
@@ -119,6 +122,20 @@ inline int encode_flight(FILE *file, xFlightSnapshot snapshot) noexcept {
     out.append_uint(info.dropped);
     out.append_literal(",\"sample_rate\":");
     append_float(out, info.sample_rate, true);
+    if (const char *service = xFlightSnapshotService(snapshot)) {
+      // PID alone can be reused across hosts or after a process restart.
+      static const uint64_t instance = [] {
+        uint64_t id = 0;
+        return xRandomBytes(&id, sizeof(id)) == xErrno_Ok ? id : xMonoNs();
+      }();
+      out.append_literal(",\"service\":");
+      append_json_text(out, Text(service));
+      out.append_literal(",\"instance\":\"");
+      out.append_hex_uint(instance);
+      out.append('-');
+      out.append_uint(perfetto_process_id());
+      out.append('"');
+    }
     out.append_literal(",\"trigger\":");
     append_json_text(out, Text(trigger_name(info.trigger)));
     out.append_literal(",\"trigger_ns\":");
@@ -322,7 +339,7 @@ namespace _ {
 
 template <> struct RecorderBinding<FlightRecorder> {
   static int bind(void *object, size_t shards, double sample, xTraceContext downstream,
-                  xFlightRecorder *out) {
+                  const char *service, xFlightRecorder *out) {
 #if X_TRACING
     auto &state  = *static_cast<FlightRecorder *>(object)->m_state;
     auto &native = state.native;
@@ -339,7 +356,7 @@ template <> struct RecorderBinding<FlightRecorder> {
     }
 
     xFlightRecorder created = nullptr;
-    int             error   = xFlightRecorderOpen(&options, downstream, &created);
+    int             error   = xFlightRecorderOpenNamed(&options, downstream, service, &created);
     if (error) return error;
     xTraceRetain(xFlightRecorderContext(created));
     xFlightRecorder expected = nullptr;
@@ -356,6 +373,7 @@ template <> struct RecorderBinding<FlightRecorder> {
     (void)shards;
     (void)sample;
     (void)downstream;
+    (void)service;
     (void)out;
     return EINVAL;
 #endif

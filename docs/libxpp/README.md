@@ -6,7 +6,7 @@ Include a module header such as `<xpp/ws.h>` for its public API, or select just 
 
 ## At a Glance
 
-A default [Runtime](promise/executor.md) drives the root task on the calling thread. Pass a function to `block_on` so the runtime starts the work on its own event loop. The optional fiber section runs when `XPP_FIBER` is enabled.
+The [runtime builder](promise/executor.md#start-a-runtime) defaults to the calling thread. Check the startup result, then pass a function to `block_on` to start work on the runtime's loop. The optional fiber section runs when `XPP_FIBER` is enabled.
 
 ```cpp
 #include <utility>
@@ -41,8 +41,9 @@ xpp::Promise<int> compute(xpp::Promise<int> input) {
 }
 
 int main() {
-    xpp::Runtime runtime;
-    int result = runtime.block_on([] { return compute(fetch_value()); });
+    auto runtime = xpp::Runtime::builder().build();
+    if (!runtime) return 1;
+    int result = runtime->block_on([] { return compute(fetch_value()); });
     XPP_ASSERT(result == 42, "expected twice the fetched value");
     auto count = checked_count(result);
     if (count.is_err()) return 2;
@@ -50,7 +51,7 @@ int main() {
     XPP_ASSERT(cached && *cached.as_deref() == 42, "expected a cached count of 42");
 
 #if XPP_FIBER
-    int sum = runtime.block_on([] {
+    int sum = runtime->block_on([] {
         return xpp::fiber([]() -> int {
             int a = xpp::work([] { return 10; }).await();
             int b = xpp::work([] { return 32; }).await();
@@ -96,11 +97,11 @@ cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
 cmake --build build20 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
 ```
 
-The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `Runtime::block_on` to run one root task on the calling thread. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
+The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `runtime->block_on` to run a root task. `xpp_framed_echo` runs it on the calling thread and `xpp_stream_proxy` runs it on a worker. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
 
 The network examples parse [command-line arguments](cli.md) before starting the runtime. Run `xpp_http_download --help` for the download options or `xpp_quic_echo client --help` for one subcommand. Use `--` before a filename or message that starts with a dash.
 
-- `xpp_runtime < README.md` counts newline bytes. `Runtime(2)` runs two workers while `main` reads standard input and waits for results. A [JoinSet](promise/tasks.md) keeps up to four 64 KiB blocks in flight and returns counts in completion order.
+- `xpp_runtime < README.md` uses `.workers(2)` to count newline bytes while `main` reads standard input and waits for results. A [JoinSet](promise/tasks.md) keeps up to four 64 KiB blocks in flight and returns counts in completion order.
 - [`xpp_service`](service.md#run-the-example) runs three reads through two replicas and demonstrates queue limits, retries and overload rejection on a paused clock.
 - `xpp_framed_echo [port]` consumes [incoming connections](net/tcp.md#incoming-connections) with up to 64 active sessions. Each connection reuses one buffer and echoes a four-byte big-endian length followed by up to 1 MiB of payload. Shutdown allows a frame with a complete header to finish and closes idle sessions. See [exact transfers](io/utils.md).
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.

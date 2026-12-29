@@ -31,6 +31,10 @@ XCAPI(int) xTracerOpen(size_t shards, size_t per_shard, double sample_rate, xTra
                        void *arg, xTraceDropFunc drop, xTracer *out);
 /** Borrowed zero-ID context holding this tracer's sink without retaining it. */
 XCAPI(xTraceContext) xTracerContext(xTracer tracer);
+/** Wrap a borrowed sink with a deterministic native sample filter. The
+ * returned context owns one reference, released with xTraceRelease().
+ * Use for unbound work when remote trace decisions bypass root sampling. */
+XCAPI(int) xTraceFilterOpen(xTraceContext source, double rate, xTraceContext *out);
 /** Publish an asynchronous boundary for every record accepted before this
  * call. done runs exactly once after dispatch; later records do not extend
  * the boundary. May complete synchronously when no work is pending. */

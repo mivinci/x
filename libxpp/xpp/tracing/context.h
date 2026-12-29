@@ -47,6 +47,7 @@ struct ActivationFrame {
   ActivationFrame *previous = nullptr;
   Subscriber       subscriber;
   Span             span;
+  bool             entered = false;
   unsigned         depth = 0;
 #if X_TRACING
   const Subscriber *borrowed            = nullptr;
@@ -88,26 +89,6 @@ struct Snapshot {
 inline const Arc<xpp::_::LocalKey> &subscriber_key() {
   static const Arc<xpp::_::LocalKey> key = Arc<xpp::_::LocalKey>::make();
   return key;
-}
-
-inline xTraceContext native_context(const Subscriber &subscriber, uint64_t trace_id,
-                                    uint64_t span_id, uint64_t task_id) noexcept {
-  xTraceContext result = xTraceContext();
-#if X_TRACING
-  result                   = subscriber.native_context();
-  result.trace_id          = trace_id;
-  result.span_id           = span_id;
-  result.task_id           = task_id;
-  const uint64_t sample_id = trace_id ? trace_id : task_id;
-  if (sample_id != 0 && !xTraceSample(sample_id, subscriber.native_sample_rate()))
-    result.sink = nullptr;
-#else
-  (void)subscriber;
-  (void)trace_id;
-  (void)span_id;
-  (void)task_id;
-#endif
-  return result;
 }
 
 inline std::atomic<Subscriber *> &global_default_slot() noexcept {
@@ -159,7 +140,7 @@ public:
     active() = nullptr;
 #if X_TRACING
     m_previous_loop_scope = xTraceSwapLoopScope(xTraceLoopScope{nullptr, false});
-    m_previous_native     = xTraceSwap(native_context(m_subscriber, 0, 0, 0));
+    m_previous_native     = xTraceSwap(m_subscriber.native_context());
     if (m_subscriber) work_capture() = &capture_work_context;
 #endif
   }
@@ -237,9 +218,8 @@ inline Snapshot snapshot() {
 }
 
 #if X_TRACING
-inline void install_native(ActivationFrame &frame, const Subscriber &subscriber, uint64_t trace_id,
-                           uint64_t span_id, uint64_t task_id) noexcept {
-  frame.previous_native = xTraceSwap(native_context(subscriber, trace_id, span_id, task_id));
+inline void install_native(ActivationFrame &frame, uint64_t task_id) noexcept {
+  frame.previous_native = xTraceSwap(frame.binding().native_context(frame.span.context(), task_id));
 }
 #endif
 
@@ -252,19 +232,17 @@ public:
     m_engaged          = true;
     m_frame.push();
 #if X_TRACING
-    const Context context = m_frame.span.context();
-    install_native(m_frame, m_frame.subscriber, context.trace_id, context.span_id,
-                   xTraceCurrent().task_id);
+    install_native(m_frame, xTraceCurrent().task_id);
     work_capture() = &capture_work_context;
 #endif
-    m_frame.span.enter();
+    m_frame.entered = m_frame.span.enter();
   }
 
   explicit Activation(const Subscriber &subscriber) noexcept : m_engaged(true) {
     m_frame.subscriber = subscriber;
     m_frame.push();
 #if X_TRACING
-    install_native(m_frame, subscriber, 0, 0, xTraceCurrent().task_id);
+    install_native(m_frame, xTraceCurrent().task_id);
     work_capture() = &capture_work_context;
 #endif
   }
@@ -273,7 +251,7 @@ public:
     if (!m_engaged) return;
     m_frame.pop();
     // Restore lookup and native state before user layer callbacks.
-    m_frame.span.exit();
+    if (m_frame.entered) m_frame.span.exit();
   }
 
   Activation(const Activation &)            = delete;
@@ -309,7 +287,7 @@ public:
 
   ~TaskActivation() noexcept {
     m_frame.pop();
-    m_frame.span.exit();
+    if (m_frame.entered) m_frame.span.exit();
   }
 
   TaskActivation(const TaskActivation &)            = delete;
@@ -327,19 +305,12 @@ private:
     }
     m_frame.push();
 #if X_TRACING
-    uint64_t trace_id = 0;
-    uint64_t span_id  = 0;
-    if (m_frame.span) {
-      const Context context = m_frame.span.context();
-      trace_id              = context.trace_id;
-      span_id               = context.span_id;
-    }
-    install_native(m_frame, m_frame.subscriber, trace_id, span_id, task_id);
+    install_native(m_frame, task_id);
     work_capture() = &capture_work_context;
 #else
     (void)task_id;
 #endif
-    m_frame.span.enter();
+    m_frame.entered = m_frame.span.enter();
   }
 
   ActivationFrame m_frame;
