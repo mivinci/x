@@ -111,6 +111,11 @@ XCAPI(int) xHttpClientSupportsHttp3(void);
  * The client lends the context and its strings to on_response and on_done
  * for the duration of each call. Copy any fields you need to retain.
  * Check curl_code in on_done even if response delivery already started.
+ *
+ * Only a successful client on_done (curl_code == 0) can borrow H2 trailers.
+ * Each field is a "name: value\r\n" line in wire order, including duplicates,
+ * without a status line or final blank line. Otherwise trailers is NULL and
+ * trailers_len is zero, including during on_response.
  */
 XDEF_STRUCT(xHttpCtx) {
   const char *method;        /**< Server request method, NULL on the client. */
@@ -123,6 +128,10 @@ XDEF_STRUCT(xHttpCtx) {
   size_t       headers_len;  /**< Byte count excluding the terminating NUL. */
   void        *internal_;    /**< Server state, NULL on the client. */
   xHttpVersion http_version; /**< Actual H1, H2 or H3, Default if unknown. */
+  const char  *trailers;     /**< NUL-terminated H2 trailer lines or NULL if absent. */
+  size_t       trailers_len; /**< Byte count excluding the terminating NUL. */
+  uint32_t     h2_reset_code; /**< Peer RST_STREAM error code when h2_reset is set. */
+  int          h2_reset;      /**< A peer reset interrupted this HTTP/2 response. */
 };
 
 /**
@@ -211,7 +220,8 @@ XDEF_STRUCT(xHttpRequestConf) {
   const char  *url;            /**< Absolute HTTP or HTTPS URL without userinfo. */
   xHttpMethod  method;         /**< HTTP method (default GET). */
   size_t       content_length; /**< Upload size for on_read (0 for unknown). */
-  const char **headers;        /**< NULL-terminated array of "Key: Value" strings. */
+  const char **headers;        /**< NULL-terminated "Key: Value" strings. "Key:" suppresses
+                                    a default and "Key;" sends an empty field. */
   long         timeout_ms;     /**< Positive values override the client total timeout
                                     for HTTP or the connection timeout for SSE. */
   xHttpVersion http_version;   /**< Protocol preference (0 inherits the client setting). */

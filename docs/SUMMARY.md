@@ -46,6 +46,7 @@
     - [Internals](libxpp/promise/internals.md)
     - [Scheduler benchmarks](libxpp/promise/benchmarks.md)
   - [Service](libxpp/service.md)
+  - [gRPC and Protobuf](libxpp/grpc.md)
   - [Stream](libxpp/stream.md)
   - [Timer](libxpp/timer.md)
   - [Filesystem](libxpp/fs.md)

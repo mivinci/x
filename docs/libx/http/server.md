@@ -249,6 +249,7 @@ Use the value as a scheduling hint for multiplexed connections.
 | --- | --- | --- |
 | `xHttpCtxSetStatus` | `void xHttpCtxSetStatus(xHttpCtx *ctx, int code)` | Set HTTP status (default 200). |
 | `xHttpCtxSetHeader` | `xErrno xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value)` | Add a response header. Call before `Send` or the first `Write`. |
+| `xHttpCtxSetTrailer` | `xErrno xHttpCtxSetTrailer(xHttpCtx *ctx, const char *key, const char *value)` | Append an [HTTP/2 response trailer](#response-trailers). |
 | `xHttpCtxSend` | `xErrno xHttpCtxSend(xHttpCtx *ctx, const char *body, size_t body_len)` | Send a complete response (status + headers + body). Mutually exclusive with `Write`. May only be called once. |
 | `xHttpCtxWrite` | `xErrno xHttpCtxWrite(xHttpCtx *ctx, const char *data, size_t len)` | Start or extend a streaming response. The first call writes the headers. |
 | `xHttpCtxTryWrite` | `xErrno xHttpCtxTryWrite(xHttpCtx *ctx, const char *data, size_t len, xHttpDoneFunc ready, void *arg)` | Accept a whole chunk or register a one-shot callback for capacity. |
@@ -259,6 +260,19 @@ Use the value as a scheduling hint for multiplexed connections.
 | `xHttpCtxParam` | `const char *xHttpCtxParam(xHttpCtx *ctx, const char *name, size_t *len)` | Look up a path parameter by name. Returns a pointer (NOT NUL-terminated) and sets `*len`, or NULL if not found. |
 
 An accepted write may still be buffered. A permanent transport error during the call returns `xErrno_SysError` and closes the connection. A later write failure also closes it and releases the request through `on_close`. The drain callback reports that all HTTP connections have closed. It cannot confirm delivery to a peer that disconnected.
+
+### Response trailers
+
+Call `xHttpCtxSetTrailer` on the server loop before `xHttpCtxSend` or
+`xHttpCtxEndStream`, including after streaming writes. The stream copies
+both strings and sends lowercase names in insertion order, including duplicates.
+Trailers follow the body even when it is empty. A reset discards pending
+trailers. Stop using `ctx` when `on_close` runs, which can happen during finalization.
+
+The call returns `xErrno_NotSupported` on HTTP/1 and HTTP/3, `xErrno_InvalidState`
+after finalization and `xErrno_InvalidContext` on the wrong loop. Malformed
+fields, pseudo-headers, framing, routing and connection-specific fields yield
+`xErrno_InvalidArg`. Values must have no leading or trailing spaces or tabs.
 
 ### Response flow control
 
@@ -753,7 +767,7 @@ Under HTTP/2, a single TCP connection carries multiple concurrent streams:
 
 - **`xHttpStream_`** — Per-request state (URL, headers, response state). HTTP/1.1 uses a single implicit stream (stream_id = 0); HTTP/2 creates a new stream for each request.
 - **Deferred dispatch** — Completed streams are queued during `nghttp2_session_mem_recv()` and dispatched after it returns, avoiding re-entrancy.
-- **Response framing** — Responses are submitted via `nghttp2_submit_response()` with HPACK-compressed headers and DATA frames.
+- **Response framing** — nghttp2 compresses headers with HPACK. The server queues [response trailers](#response-trailers) with `nghttp2_submit_trailer()` after the body.
 
 #### Key Differences: H1 vs H2
 
@@ -763,7 +777,7 @@ Under HTTP/2, a single TCP connection carries multiple concurrent streams:
 | Multiplexing | None (pipelining at best) | Native, multiple concurrent streams |
 | Headers | Plain text `Key: Value` | HPACK compressed pseudo-headers + regular headers |
 | Keep-alive | `Connection: keep-alive` header | Always persistent (multiplexed) |
-| Response framing | Raw HTTP/1.1 status line + headers + body | `nghttp2_submit_response()` → HEADERS + DATA frames |
+| Response framing | Raw HTTP/1.1 status line + headers + body | HEADERS, optional DATA frames and optional trailing HEADERS |
 | Upload backpressure | Pause reads on the connection | Withhold window updates for the paused stream while other streams continue |
 
 ### Idle Timeout

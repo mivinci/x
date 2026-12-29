@@ -102,9 +102,10 @@ XCAPI_LOCAL(void) xClientDrain(xClientConn *conn);
 XCAPI_LOCAL(size_t) xClientUpload(xClientStream *s, uint8_t *dst, size_t len);
 XCAPI_LOCAL(void) xClientStopUpload(xClientStream *s);
 
-/* Call Status, zero or more Field, then Headers for each non-trailer block
- * including informational responses. Nonzero means the request has stopped.
- * For H1, reason may be NULL. The driver copies all borrowed input. */
+/* Call Status, zero or more Header, then Headers for each response block,
+ * including informational responses. After the final Headers, H2 passes
+ * trailer fields to Header followed by End. Nonzero means the request has
+ * stopped. For H1, reason may be NULL. The driver copies all borrowed input. */
 XCAPI_LOCAL(int) xClientStatus(xClientStream *s, int status, const char *reason, size_t len);
 XCAPI_LOCAL(int)
 xClientHeader(xClientStream *s, const char *name, size_t nlen, const char *value, size_t vlen);
@@ -114,6 +115,7 @@ XCAPI_LOCAL(int) xClientHeaders(xClientStream *s);
  * data. On replay the driver calls consume for the bytes finally accepted. */
 XCAPI_LOCAL(int) xClientData(xClientStream *s, const uint8_t *data, size_t len);
 XCAPI_LOCAL(void) xClientEnd(xClientStream *s);
+XCAPI_LOCAL(void) xClientH2Reset(xClientStream *s, uint32_t code);
 XCAPI_LOCAL(void) xClientFail(xClientStream *s, xHttpClientError code, const char *message);
 /* Only when the peer guarantees it did not process this stream. */
 XCAPI_LOCAL(void) xClientRefused(xClientStream *s);

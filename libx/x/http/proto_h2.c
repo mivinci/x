@@ -186,13 +186,27 @@ static int h2_on_stream_close_callback(nghttp2_session *session, int32_t stream_
      * halves and still owes the application its upload completion. */
     if (error_code != NGHTTP2_NO_ERROR || !sd->stream->writer.sent)
       sd->stream->request_complete = 0;
-    sd->closed       = 1;
-    xHttpProtoH2 *h2 = (xHttpProtoH2 *)conn->proto.state;
+    /* A sibling callback may still hold this context until on_close runs. */
+    sd->stream->writer.sent = 1;
+    sd->closed              = 1;
+    xHttpProtoH2 *h2        = (xHttpProtoH2 *)conn->proto.state;
     /* A reset discards DATA before this pass checks sibling writers. */
     h2->buffered -= xIOBufferLen(&sd->stream_buf);
     xIOBufferReset(&sd->stream_buf);
     h2->has_closed_streams = 1;
   }
+  return 0;
+}
+
+static int h2_on_frame_not_send_callback(nghttp2_session *session, const nghttp2_frame *frame,
+                                         int error, void *user_data) {
+  (void)user_data;
+  /* nghttp2 checks the compressed block bound after accepting the fields.
+   * A rejected final HEADERS would otherwise leave the stream open forever. */
+  if (frame->hd.type != NGHTTP2_HEADERS || error != NGHTTP2_ERR_FRAME_SIZE_ERROR) return 0;
+  if (nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
+                                NGHTTP2_INTERNAL_ERROR))
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
   return 0;
 }
 
@@ -351,34 +365,58 @@ static void h2_destroy(struct xHttpConn_ *conn) {
   conn->proto.state = NULL;
 }
 
+static nghttp2_nv h2_field(const struct xHttpHeader_ *h, uint8_t flags) {
+  nghttp2_nv field = {(uint8_t *)h->key, (uint8_t *)h->value, strlen(h->key), strlen(h->value),
+                      flags};
+  return field;
+}
+
+static int h2_submit_trailers(nghttp2_session *session, int32_t id,
+                              const struct xHttpHeader_ *fields) {
+  size_t count = 0;
+  for (const struct xHttpHeader_ *h = fields; h; h = h->next)
+    ++count;
+  nghttp2_nv  local[4];
+  nghttp2_nv *nva = count <= sizeof(local) / sizeof(local[0]) ? local : calloc(count, sizeof(*nva));
+  if (!nva) return NGHTTP2_ERR_NOMEM;
+
+  /* Let nghttp2 lowercase and own a copy even if a peer reset releases
+   * the stream while the trailing HEADERS are still queued. */
+  size_t i = 0;
+  for (const struct xHttpHeader_ *h = fields; h; h = h->next)
+    nva[i++] = h2_field(h, NGHTTP2_NV_FLAG_NONE);
+  int rc = nghttp2_submit_trailer(session, id, nva, count);
+  if (nva != local) free(nva);
+  return rc;
+}
+
 /* A stream owns its body until the last frame is sent or the peer
  * cancels it. Both one-shot and incremental writes use this provider. */
 static ssize_t h2_streaming_read_callback(nghttp2_session *session, int32_t stream_id, uint8_t *buf,
                                           size_t length, uint32_t *data_flags,
                                           nghttp2_data_source *source, void *user_data) {
-  (void)session;
-  (void)stream_id;
   struct xHttpConn_ *conn = (struct xHttpConn_ *)user_data;
   xHttpProtoH2      *h2   = (xHttpProtoH2 *)conn->proto.state;
   xH2StreamData     *sd   = (xH2StreamData *)source->ptr;
 
-  size_t avail = xIOBufferLen(&sd->stream_buf);
-  if (avail == 0) {
-    if (sd->stream->writer.sent) {
-      *data_flags |= NGHTTP2_DATA_FLAG_EOF;
-      return 0;
-    }
-    return NGHTTP2_ERR_DEFERRED;
-  }
+  struct xHttpResponseWriter_ *w     = &sd->stream->writer;
+  size_t                       avail = xIOBufferLen(&sd->stream_buf);
+  if (!avail && !w->sent) return NGHTTP2_ERR_DEFERRED;
 
-  size_t to_copy = avail < length ? avail : length;
-  xIOBufferRead(&sd->stream_buf, buf, to_copy);
+  size_t to_copy = xIOBufferRead(&sd->stream_buf, buf, length);
   h2->buffered -= to_copy;
 
-  if (sd->stream->writer.sent && xIOBufferEmpty(&sd->stream_buf)) {
-    *data_flags |= NGHTTP2_DATA_FLAG_EOF;
-  }
+  if (!w->sent || to_copy != avail) return (ssize_t)to_copy;
 
+  *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+  if (w->trailers) {
+    *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
+    /* An already empty queue was finalized directly by h2_end_stream. */
+    if (!to_copy) return 0;
+    int rc = h2_submit_trailers(session, stream_id, w->trailers);
+    if (nghttp2_is_fatal(rc)) return NGHTTP2_ERR_CALLBACK_FAILURE;
+    if (rc) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  }
   return (ssize_t)to_copy;
 }
 
@@ -436,12 +474,7 @@ static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHtt
     if (stream->writer.framed &&
         (strcmp(h->key, "transfer-encoding") == 0 || strcmp(h->key, "connection") == 0))
       continue;
-    nva[i].name     = (uint8_t *)h->key;
-    nva[i].namelen  = strlen(h->key);
-    nva[i].value    = (uint8_t *)h->value;
-    nva[i].valuelen = strlen(h->value);
-    nva[i].flags    = NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE;
-    ++i;
+    nva[i++] = h2_field(h, NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
   }
   char length[3 * sizeof(size_t) + 1];
   if (add_length) {
@@ -457,7 +490,14 @@ static int h2_send_response(struct xHttpStream_ *stream, int status, struct xHtt
   provider.source.ptr    = sd;
   provider.read_callback = h2_streaming_read_callback;
   int has_body           = stream->writer.streaming || body_len > 0;
-  int rv = nghttp2_submit_response(h2->session, id, nva, i, has_body ? &provider : NULL);
+  int rv;
+  if (!has_body && stream->writer.trailers) {
+    /* Two HEADERS blocks need no DATA credit, even with a zero window. */
+    rv = nghttp2_submit_headers(h2->session, NGHTTP2_FLAG_NONE, id, NULL, nva, i, NULL);
+    if (!rv) rv = h2_submit_trailers(h2->session, id, stream->writer.trailers);
+  } else {
+    rv = nghttp2_submit_response(h2->session, id, nva, i, has_body ? &provider : NULL);
+  }
   free(nva);
   return rv;
 }
@@ -483,6 +523,10 @@ static int h2_end_stream(struct xHttpStream_ *stream) {
   if (id < 0) return -1;
   xHttpProtoH2 *h2    = (xHttpProtoH2 *)stream->conn->proto.state;
   stream->writer.sent = 1;
+  /* All bytes may already be serialized. A flow-controlled provider
+   * cannot run again until the peer grants credit, even to return EOF. */
+  if (stream->writer.trailers && xIOBufferEmpty(stream->writer.pending))
+    return h2_submit_trailers(h2->session, id, stream->writer.trailers);
   nghttp2_session_resume_data(h2->session, id);
   return 0;
 }
@@ -516,6 +560,8 @@ int xHttpProtoH2Init(struct xHttpConn_ *conn) {
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks,
                                                             h2_on_data_chunk_recv_callback);
   nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, h2_on_frame_recv_callback);
+  nghttp2_session_callbacks_set_on_frame_not_send_callback(callbacks,
+                                                           h2_on_frame_not_send_callback);
   nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, h2_on_stream_close_callback);
 
   nghttp2_option *options = NULL;

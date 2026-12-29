@@ -60,6 +60,32 @@ TEST_F(ProxyProtocol, StreamsBinaryPostAndPreservesPathAndQuery) {
   EXPECT_EQ(body.unwrap(), bytes);
 }
 
+TEST_F(ProxyProtocol, ForwardsUpstreamTrailersOnlyToAnHttp2Writer) {
+  test::Server upstream([](Request req) {
+    EXPECT_EQ(req.version(), Version::H2);
+    HeaderMap fields;
+    fields.insert("x-final", "done");
+    return Response::builder().trailers(std::move(fields)).body("payload");
+  });
+  auto h2 = Client::builder().timeout(5000).proxy("").http2_prior_knowledge().build().unwrap();
+  test::Server server(ReverseProxy::builder().upstream(upstream.url()).client(h2).build().unwrap());
+  auto         h1 = Client::builder().timeout(5000).proxy("").http1_only().build().unwrap();
+  for (const auto *sender : {&h1, &h2}) {
+    auto reply = sender->get(server.url()).await();
+    ASSERT_TRUE(reply);
+    auto body = reply->text().await();
+    ASSERT_TRUE(body);
+    EXPECT_EQ(body.unwrap(), "payload");
+    EXPECT_FALSE(reply->header("x-final"));
+    if (sender == &h2) {
+      ASSERT_TRUE(reply->trailers().contains("x-final"));
+      EXPECT_EQ(reply->trailers().get("x-final").unwrap(), "done");
+    } else {
+      EXPECT_TRUE(reply->trailers().empty());
+    }
+  }
+}
+
 TEST_F(ProxyProtocol, LeavesRedirectsAndHttpErrorsForTheCaller) {
   test::Server upstream([](Request req) {
     if (req.url() == "/missing") return Response::builder().status(404).body("missing");

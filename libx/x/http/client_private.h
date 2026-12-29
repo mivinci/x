@@ -71,6 +71,7 @@ struct xClientRequest {
   int              ended;
   xHttpCtx         ctx;
   xBuffer          headers;
+  xBuffer          trailers; /* Allocated on the first trailer and owned through on_done. */
   size_t           location;
   size_t           location_len;
   xClientChunk    *first;

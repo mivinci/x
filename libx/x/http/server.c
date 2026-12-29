@@ -6,6 +6,7 @@
  * server.c - Asynchronous HTTP server implementation
  */
 
+#include "field.h"
 #include "proto_h1.h"
 #include "proto_h2.h"
 #include "server_private.h"
@@ -531,6 +532,14 @@ struct xHttpStream_ *xHttpStreamCreate(struct xHttpConn_ *conn, int64_t stream_i
   return stream;
 }
 
+static void free_fields(struct xHttpHeader_ *field) {
+  while (field) {
+    struct xHttpHeader_ *next = field->next;
+    free(field);
+    field = next;
+  }
+}
+
 void xHttpStreamDestroy(struct xHttpStream_ *stream) {
   if (!stream) return;
 
@@ -542,15 +551,8 @@ void xHttpStreamDestroy(struct xHttpStream_ *stream) {
   xBufferDestroy(stream->headers_raw);
   xBufferDestroy(stream->deferred_body);
 
-  struct xHttpHeader_ *h = stream->writer.headers;
-  while (h) {
-    struct xHttpHeader_ *next = h->next;
-    free(h->key);
-    free(h->value);
-    free(h);
-    h = next;
-  }
-
+  free_fields(stream->writer.headers);
+  free_fields(stream->writer.trailers);
   free(stream);
 }
 
@@ -579,20 +581,16 @@ void xHttpStreamReset(struct xHttpStream_ *stream) {
   stream->param_count          = 0;
   stream->params[0].name       = NULL;
 
-  struct xHttpHeader_ *h = stream->writer.headers;
-  while (h) {
-    struct xHttpHeader_ *next = h->next;
-    free(h->key);
-    free(h->value);
-    free(h);
-    h = next;
-  }
-  stream->writer.status_code  = 200;
-  stream->writer.headers      = NULL;
-  stream->writer.headers_tail = NULL;
-  stream->writer.sent         = 0;
-  stream->writer.streaming    = 0;
-  stream->writer.framed       = 0;
+  free_fields(stream->writer.headers);
+  free_fields(stream->writer.trailers);
+  stream->writer.status_code   = 200;
+  stream->writer.headers       = NULL;
+  stream->writer.headers_tail  = NULL;
+  stream->writer.trailers      = NULL;
+  stream->writer.trailers_tail = NULL;
+  stream->writer.sent          = 0;
+  stream->writer.streaming     = 0;
+  stream->writer.framed        = 0;
 #if X_TRACING
   memset(&stream->trace, 0, sizeof(stream->trace));
 #endif
@@ -1144,36 +1142,59 @@ void xHttpCtxSetStatus(xHttpCtx *ctx, int code) {
   if (stream) stream->writer.status_code = code;
 }
 
-static xErrno stream_set_header(struct xHttpStream_ *stream, const char *key, const char *value) {
-  struct xHttpResponseWriter_ *w = &stream->writer;
+static int valid_trailer(char *key, size_t key_len, const char *value, size_t len) {
+  if (!xHttpValidFieldName(key, key_len) || !xHttpValidFieldValue(value, len)) return 0;
+  if (len &&
+      (value[0] == ' ' || value[0] == '\t' || value[len - 1] == ' ' || value[len - 1] == '\t'))
+    return 0;
+  for (size_t i = 0; i < key_len; ++i) {
+    if (key[i] >= 'A' && key[i] <= 'Z') key[i] = (char)(key[i] + 'a' - 'A');
+  }
+  return !xHttpConnectionField(key) && !xHttpFramingOrRoutingField(key);
+}
 
-  struct xHttpHeader_ *h = (struct xHttpHeader_ *)calloc(1, sizeof(struct xHttpHeader_));
-  if (!h) return xErrno_NoMemory;
-
-  h->key   = strdup(key);
-  h->value = strdup(value);
-  h->next  = NULL;
-
-  if (!h->key || !h->value) {
-    free(h->key);
-    free(h->value);
-    free(h);
+static xErrno append_field(struct xHttpHeader_ **head, struct xHttpHeader_ **tail, const char *key,
+                           const char *value, int trailer) {
+  size_t key_size   = strlen(key) + 1;
+  size_t value_size = strlen(value) + 1;
+  if (key_size > SIZE_MAX - sizeof(struct xHttpHeader_) ||
+      value_size > SIZE_MAX - sizeof(struct xHttpHeader_) - key_size)
     return xErrno_NoMemory;
-  }
 
-  if (w->headers_tail) {
-    w->headers_tail->next = h;
-  } else {
-    w->headers = h;
+  struct xHttpHeader_ *h = malloc(sizeof(*h) + key_size + value_size);
+  if (!h) return xErrno_NoMemory;
+  h->key   = (char *)(h + 1);
+  h->value = h->key + key_size;
+  h->next  = NULL;
+  memcpy(h->key, key, key_size);
+  if (trailer && !valid_trailer(h->key, key_size - 1, value, value_size - 1)) {
+    free(h);
+    return xErrno_InvalidArg;
   }
-  w->headers_tail = h;
+  memcpy(h->value, value, value_size);
 
+  if (*tail)
+    (*tail)->next = h;
+  else
+    *head = h;
+  *tail = h;
   return xErrno_Ok;
 }
 
 xErrno xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value) {
   if (!ctx || !ctx->internal_ || !key || !value) return xErrno_InvalidArg;
-  return stream_set_header(ctx->internal_, key, value);
+  struct xHttpStream_ *stream = ctx->internal_;
+  return append_field(&stream->writer.headers, &stream->writer.headers_tail, key, value, 0);
+}
+
+xErrno xHttpCtxSetTrailer(xHttpCtx *ctx, const char *key, const char *value) {
+  if (!ctx || !ctx->internal_ || !key || !value) return xErrno_InvalidArg;
+  struct xHttpStream_ *stream = ctx->internal_;
+  struct xHttpConn_   *conn   = stream->conn;
+  if (conn->proto.version != xHttpVersion_H2) return xErrno_NotSupported;
+  if (conn->closed || conn->write_failed || stream->writer.sent) return xErrno_InvalidState;
+  if (conn->server->loop != xEventLoopCurrent()) return xErrno_InvalidContext;
+  return append_field(&stream->writer.trailers, &stream->writer.trailers_tail, key, value, 1);
 }
 
 static xErrno conn_write_response(struct xHttpConn_ *conn, int rc, int final) {
@@ -1297,6 +1318,8 @@ xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
 
   if (conn->closed) return xErrno_InvalidState;
   if (stream->writer.on_writable) return xErrno_Busy;
+  if (!stream->writer.streaming && !stream->writer.sent && stream->writer.trailers)
+    return xHttpCtxSend(ctx, NULL, 0);
   if (stream->writer.streaming && !stream->writer.sent) {
 #if X_TRACING
     xHttpTraceState trace       = xHttpTraceTake(&stream->trace);
@@ -1414,7 +1437,12 @@ void xHttpConnSendError(struct xHttpConn_ *conn, int status_code, const char *re
 
   stream->writer.status_code = status_code;
 
-  stream_set_header(stream, "Content-Type", "text/html");
+  /* Discard the handler's pending trailers along with its rejected response. */
+  free_fields(stream->writer.trailers);
+  stream->writer.trailers      = NULL;
+  stream->writer.trailers_tail = NULL;
+  append_field(&stream->writer.headers, &stream->writer.headers_tail, "Content-Type", "text/html",
+               0);
 
   stream->writer.sent = 1;
 #if X_TRACING

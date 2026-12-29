@@ -55,7 +55,8 @@ specify `Transfer-Encoding: chunked`.
 
 `Accept` defaults to `*/*`. Set `xHttpClientConf.user_agent` for an optional
 default `User-Agent`. Request fields override these defaults and an empty value
-such as `"User-Agent:"` suppresses the field. A custom `Host` changes the HTTP
+such as `"User-Agent:"` suppresses the field. Use `"X-Tag;"` to send an
+explicit zero-length value. A custom `Host` changes the HTTP
 authority. The URL still determines routing and TLS verification.
 
 ### Submission errors
@@ -156,6 +157,17 @@ its terminator. `headers_len` excludes the terminator. On failure before
 complete headers, the string is empty.
 `method` and `internal_` are NULL on the client. Copy any context fields or body
 bytes you need after a callback returns.
+
+When a peer interrupts an HTTP/2 response with RST_STREAM, `on_done` reports
+`ctx->h2_reset` and the peer's numeric `ctx->h2_reset_code`, including zero.
+
+Read `ctx->trailers` in `on_done` when `ctx->curl_code == xHttpClientError_Ok`.
+The final response's [HTTP/2 trailers](server.md#response-trailers) are
+`name: value\r\n` lines in wire order, including duplicates, with no status
+line or final blank line. To retain them, copy `ctx->trailers_len` bytes
+before the callback returns. The length excludes the terminating NUL.
+During `on_response`, on failure or when trailers are absent, the pointer
+is NULL and the length is zero.
 
 ## Connection pool and deadlines
 

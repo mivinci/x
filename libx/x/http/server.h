@@ -246,6 +246,20 @@ XCAPI(void) xHttpCtxSetStatus(xHttpCtx *ctx, int code);
 XCAPI(xErrno) xHttpCtxSetHeader(xHttpCtx *ctx, const char *key, const char *value);
 
 /**
+ * @brief Append a field to the final HTTP/2 response HEADERS on the server loop.
+ *
+ * Call before xHttpCtxSend() or any time before xHttpCtxEndStream(), including
+ * after writes. The stream copies both strings and preserves duplicate fields
+ * in order. Names are sent in lowercase. A reset discards pending trailers.
+ *
+ * Returns xErrno_NotSupported for other protocols, xErrno_InvalidState after
+ * finalization, or xErrno_InvalidArg for malformed fields, pseudo-headers,
+ * framing, routing or connection-specific fields. Values may be empty but
+ * must have no leading or trailing space or tab.
+ */
+XCAPI(xErrno) xHttpCtxSetTrailer(xHttpCtx *ctx, const char *key, const char *value);
+
+/**
  * @brief Send a complete HTTP response (status + headers + body).
  *
  * Mutually exclusive with xHttpCtxWrite(). May only be called once.
@@ -289,7 +303,8 @@ XCAPI(xErrno) xHttpCtxAbortStream(xHttpCtx *ctx);
  * @brief End a streaming response and finalize the connection.
  *
  * Must be called after xHttpCtxWrite() or xHttpCtxTryWrite() to signal that the response
- * is complete.  For xHttpCtxSend(), finalization is implicit.
+ * is complete. With queued trailers and no writes, sends an empty response
+ * followed by the trailers. For xHttpCtxSend(), finalization is implicit.
  * If a handler returns without calling send/write/endstream, the
  * connection stays open until idle timeout or explicit close.
  */

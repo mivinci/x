@@ -1,0 +1,18 @@
+[package]
+name = "xpp-tonic-echo-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+
+[dependencies]
+http = "1"
+http-body-util = "0.1"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["codegen", "server"] }
+tonic-prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+
+[build-dependencies]
+tonic-prost-build = { version = "0.14", default-features = false }

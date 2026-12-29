@@ -112,11 +112,20 @@ void xHttpClientDestroy(xHttpClient client) {
   if (!c->running) xClientRun(c);
 }
 
+/* Distinguish an explicit zero-byte value ("Name;") from suppressing
+ * a default ("Name:") without another flag in every prepared field. */
+static const char explicit_empty[] = "";
+
 static int copy_fields(xClientRequest *r, const char **headers, char *storage) {
   for (size_t i = 0; i < r->nsupplied; i++) {
     const char *line  = headers[i];
     const char *colon = strchr(line, ':');
-    if (!colon || !xHttpValidFieldName(line, (size_t)(colon - line))) return -1;
+    if (!colon) {
+      size_t size = strlen(line);
+      if (!size || line[size - 1] != ';') return -1;
+      colon = line + size - 1;
+    }
+    if (!xHttpValidFieldName(line, (size_t)(colon - line))) return -1;
     xClientField *field = &r->supplied[i];
     field->name         = storage;
     while (line != colon) {
@@ -125,6 +134,10 @@ static int copy_fields(xClientRequest *r, const char **headers, char *storage) {
     }
     *storage++ = 0;
     if (!strcmp(field->name, "connection")) r->has_connection = 1;
+    if (*colon == ';') {
+      field->value = explicit_empty;
+      continue;
+    }
     line = colon + 1;
     while (*line == ' ' || *line == '\t')
       ++line;
@@ -158,10 +171,7 @@ static int has_token(const char *list, const char *token) {
 }
 
 static int hop_header(const xClientRequest *r, const char *name) {
-  if (!strcmp(name, "connection") || !strcmp(name, "keep-alive") ||
-      !strcmp(name, "proxy-connection") || !strcmp(name, "upgrade") ||
-      !strcmp(name, "http2-settings"))
-    return 1;
+  if (xHttpConnectionField(name)) return 1;
   if (!r->has_connection) return 0;
   for (size_t i = 0; i < r->nsupplied; ++i) {
     const xClientField *f = &r->supplied[i];
@@ -190,11 +200,7 @@ int xClientPrepareFields(xClientRequest *r) {
     /* A reverse proxy selects its own authority, framing and transport.
      * Apply this after client defaults have been merged. hop_header below
      * also drops every field nominated by a Connection option. */
-    if (r->forward &&
-        (!strcmp(k, "host") || !strcmp(k, "content-length") || !strcmp(k, "transfer-encoding") ||
-         !strcmp(k, "te") || !strcmp(k, "trailer") || !strcmp(k, "proxy-authorization") ||
-         !strcmp(k, "proxy-authenticate") || !strcmp(k, "alt-svc")))
-      continue;
+    if (r->forward && xHttpFramingOrRoutingField(k)) continue;
     if (r->cross_origin && (!strcmp(k, "authorization") || !strcmp(k, "cookie") ||
                             !strcmp(k, "cookie2") || !strcmp(k, "host")))
       continue;
@@ -228,7 +234,7 @@ int xClientPrepareFields(xClientRequest *r) {
     if (!strcmp(k, "cache-control")) cache = 1;
     /* An explicit empty value suppresses a default, e.g. Last-Event-ID
      * after a server resets the SSE reconnect cursor. */
-    if (*v || r->forward) add_field(r, k, v);
+    if (*v || r->forward || v == explicit_empty) add_field(r, k, v);
   }
   const char *agent = r->client->conf.user_agent;
   if (!user_agent && agent && *agent) add_field(r, "user-agent", agent);
@@ -247,6 +253,12 @@ int xClientPrepareFields(xClientRequest *r) {
 
 static xClientRequest *request_of(xClientStream *s) {
   return xContainerOf(s, xClientRequest, stream);
+}
+
+void xClientH2Reset(xClientStream *s, uint32_t code) {
+  xHttpCtx *ctx      = &request_of(s)->ctx;
+  ctx->h2_reset      = 1;
+  ctx->h2_reset_code = code;
 }
 
 static void complete(xClientRequest *r) {
@@ -324,13 +336,13 @@ size_t xClientUpload(xClientStream *s, uint8_t *dst, size_t len) {
   return n;
 }
 
-static int header_bytes(xClientRequest *r, const char *p, size_t n) {
+static int header_bytes(xClientRequest *r, xBuffer *out, const char *p, size_t n) {
   if (!n) return 0;
-  if (n > X_HTTP_CLIENT_HEADERS - xBufferLen(r->headers)) {
+  if (n > X_HTTP_CLIENT_HEADERS - xBufferLen(*out)) {
     xClientFail(&r->stream, xHttpClientError_Protocol, "Response headers too large");
     return -1;
   }
-  if (xBufferAppend(&r->headers, p, n) != xErrno_Ok) {
+  if (xBufferAppend(out, p, n) != xErrno_Ok) {
     xClientFail(&r->stream, xHttpClientError_NoMemory, "Cannot buffer response headers");
     return -1;
   }
@@ -353,8 +365,8 @@ int xClientStatus(xClientStream *s, int status, const char *reason, size_t len) 
                                                                  : "3";
   char        line[32];
   int         n = snprintf(line, sizeof(line), "HTTP/%s %d%s", version, status, len ? " " : "");
-  return header_bytes(r, line, (size_t)n) || header_bytes(r, reason, len) ||
-         header_bytes(r, "\r\n", 2);
+  return header_bytes(r, &r->headers, line, (size_t)n) ||
+         header_bytes(r, &r->headers, reason, len) || header_bytes(r, &r->headers, "\r\n", 2);
 }
 
 int xClientHeader(xClientStream *s, const char *name, size_t nlen, const char *value, size_t vlen) {
@@ -364,8 +376,18 @@ int xClientHeader(xClientStream *s, const char *name, size_t nlen, const char *v
     xClientFail(s, xHttpClientError_Protocol, "Invalid response field");
     return -1;
   }
-  if (header_bytes(r, name, nlen) || header_bytes(r, ": ", 2)) return -1;
-  if (nlen == 8 && !strncasecmp(name, "location", 8)) {
+  xBuffer *out = &r->headers;
+  if (r->final_headers) {
+    if (!r->conf.on_done) return 0;
+    out = &r->trailers;
+    if (!*out) *out = xBufferCreate(128);
+    if (!*out) {
+      xClientFail(s, xHttpClientError_NoMemory, "Cannot buffer response trailers");
+      return -1;
+    }
+  }
+  if (header_bytes(r, out, name, nlen) || header_bytes(r, out, ": ", 2)) return -1;
+  if (!r->final_headers && nlen == 8 && !strncasecmp(name, "location", 8)) {
     size_t i = 0, j = vlen;
     while (i < j && (value[i] == ' ' || value[i] == '\t'))
       ++i;
@@ -374,7 +396,7 @@ int xClientHeader(xClientStream *s, const char *name, size_t nlen, const char *v
     r->location     = xBufferLen(r->headers) + i;
     r->location_len = j - i;
   }
-  return header_bytes(r, value, vlen) || header_bytes(r, "\r\n", 2);
+  return header_bytes(r, out, value, vlen) || header_bytes(r, out, "\r\n", 2);
 }
 
 static int replayable(const xClientRequest *r) {
@@ -417,7 +439,7 @@ int xClientHeaders(xClientStream *s) {
     r->ctx.status_code = 0;
     return 0;
   }
-  if (header_bytes(r, "\r\n", 3)) return -1;
+  if (header_bytes(r, &r->headers, "\r\n", 3)) return -1;
   r->final_headers   = 1;
   r->ctx.headers     = xBufferData(r->headers);
   r->ctx.headers_len = xBufferLen(r->headers) - 1;
@@ -514,6 +536,7 @@ void xClientEnd(xClientStream *s) {
     xClientFail(s, xHttpClientError_Empty, "Missing final response");
     return;
   }
+  if (r->trailers && header_bytes(r, &r->trailers, "", 1)) return;
   r->ended = 1;
   xClientStopUpload(s);
   if (!s->paused) complete(r);
@@ -524,6 +547,7 @@ static void release_request(xClientRequest *r) {
   if (r->read_timer) xTimerStop(r->read_timer);
   xHttpUrlFree(&r->url);
   xBufferDestroy(r->headers);
+  if (r->trailers) xBufferDestroy(r->trailers);
   xHttpUrlFree(&r->redirect);
   while (r->first) {
     xClientChunk *next = r->first->next;
@@ -611,6 +635,12 @@ void xClientFinish(xClientRequest *r) {
 #if X_TRACING
   trace_request_end(r);
 #endif
+  /* A bodyless response can publish its initial headers just above. A paused
+   * response can still fail or be cancelled after its wire END_STREAM. */
+  if (r->trailers && !r->ctx.curl_code) {
+    r->ctx.trailers     = xBufferData(r->trailers);
+    r->ctx.trailers_len = xBufferLen(r->trailers) - 1;
+  }
   if (r->conf.on_done) r->conf.on_done(&r->ctx, r->arg);
   release_request(r);
 }

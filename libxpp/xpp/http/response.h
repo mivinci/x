@@ -14,6 +14,7 @@
 #include <xpp/http/body.h>
 #include <xpp/http/header.h>
 #include <xpp/http/status.h>
+#include <xpp/http/trailers.h>
 #include <xpp/http/version.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
@@ -137,6 +138,15 @@ public:
     return m_headers.get(name);
   }
 
+  /// Inspect trailing fields after reading the response to a successful EOF.
+  /// A response with no trailers or a pending transfer returns an empty map.
+  const HeaderMap &trailers() const {
+    XPP_IF_SOME(fields, m_trailers) {
+      return fields->get();
+    }
+    return Trailers::empty();
+  }
+
   /* ── Body ────────────────────────────────────────────────────── */
 
   Body &body() noexcept {
@@ -177,6 +187,8 @@ public:
 private:
   friend class ResponseBuilder;
   friend class ReverseProxy;
+  friend struct _::SendResult;
+  friend struct _::StreamResponse;
   friend struct _::Upgrade;
   friend Result<Response> _::make_response(const xHttpCtx &ctx, bool error_for_status);
   _::Upgrade::Owner m_upgrade;
@@ -184,6 +196,7 @@ private:
   StatusCode::Value m_status = StatusCode::Ok;
   Version::Value    m_version = Version::Unknown;
   HeaderMap         m_headers;
+  Option<Trailers>  m_trailers;
   Body              m_body;
   Option<String>    m_final_url;
   bool              m_end_on_shutdown = false;
@@ -227,6 +240,25 @@ public:
     return *this;
   }
 
+  /// Replace the complete set of initial fields.
+  ResponseBuilder &headers(HeaderMap fields) {
+    m_headers = std::move(fields);
+    return *this;
+  }
+
+  /// Send final fields on HTTP/2, after the last body byte.
+  ResponseBuilder &trailers(HeaderMap fields) {
+    Trailers out;
+    out.publish(std::move(fields));
+    return trailers(std::move(out));
+  }
+
+  /// Allow a streaming producer to publish fields up to body completion.
+  ResponseBuilder &trailers(Trailers fields) {
+    m_trailers = std::move(fields);
+    return *this;
+  }
+
   /**
    * @brief Set the final URL after redirects (None for direct responses).
    *
@@ -250,6 +282,7 @@ public:
     Response r;
     r.m_status    = m_status;
     r.m_headers   = std::move(m_headers);
+    r.m_trailers        = std::move(m_trailers);
     r.m_body      = std::move(b);
     r.m_final_url = std::move(m_final_url);
     r.m_end_on_shutdown = m_end_on_shutdown;
@@ -277,6 +310,7 @@ public:
 private:
   StatusCode::Value m_status = StatusCode::Ok;
   HeaderMap         m_headers;
+  Option<Trailers>  m_trailers;
   Option<String>    m_final_url;
   bool              m_end_on_shutdown = false;
 };

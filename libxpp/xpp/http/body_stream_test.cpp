@@ -3,17 +3,24 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * body_stream_test.cpp — Tests for Body::into_stream().
+ * body_stream_test.cpp — Tests for Body::from_stream() and Body::into_stream().
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <xpp/arc.h>
+#include <xpp/bytes.h>
 #include <xpp/http/body.h>
+#include <xpp/http/error.h>
+#include <xpp/io/error.h>
 #include <xpp/promise.h>
 #include <xpp/stream/core.h>
+#include <xpp/stream/receiver.h>
+#include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 
 namespace xpp {
@@ -38,6 +45,114 @@ Bytes expect_ok(const Option<Item> &item) {
   EXPECT_TRUE(result.is_ok());
   if (result.is_err()) return Bytes();
   return result.unwrap();
+}
+
+template <size_t Capacity, size_t N> void expect_read(Body &body, const char (&expected)[N]) {
+  static_assert(N - 1 <= Capacity, "expected bytes must fit the read buffer");
+  char buffer[Capacity] = {};
+  auto read             = timeout(0, body.read(buffer, sizeof(buffer))).await();
+  ASSERT_TRUE(read && read.unwrap());
+  ASSERT_EQ(read.unwrap().unwrap(), N - 1);
+  EXPECT_EQ(std::memcmp(buffer, expected, N - 1), 0);
+}
+
+ArcWeak<int> observe_guard(Body &body) {
+  auto guard = Arc<int>::make(0);
+  auto held  = Arc<int>::downgrade(guard);
+  body.hold(std::move(guard));
+  return held;
+}
+
+TEST(BodyStreamTest, FromStreamPreservesUnreadSliceBeforeTheNextChunk) {
+  auto channel = sync::mpsc::channel<Item>(2);
+  ASSERT_TRUE(channel.first.try_send(ok(Bytes::from("abcdef"))));
+  ASSERT_TRUE(channel.first.try_send(ok(Bytes::from("tail"))));
+  channel.first.close();
+  auto body = Body::from_stream(stream::from_receiver(std::move(channel.second)));
+
+  expect_read<2>(body, "ab");
+  expect_read<2>(body, "cd");
+  auto rest   = std::move(body).into_stream();
+  auto suffix = timeout(0, rest.next()).await();
+  ASSERT_TRUE(suffix);
+  expect_bytes(expect_ok(suffix.unwrap()), "ef", 2);
+  auto tail = timeout(0, rest.next()).await();
+  ASSERT_TRUE(tail);
+  expect_bytes(expect_ok(tail.unwrap()), "tail", 4);
+  auto end = timeout(0, rest.next()).await();
+  ASSERT_TRUE(end);
+  EXPECT_FALSE(end.unwrap());
+}
+
+TEST(BodyStreamTest, FromStreamSkipsEmptyChunksAndReleasesSourceAndGuardAtEof) {
+  auto channel = sync::mpsc::channel<Bytes>(3);
+  ASSERT_TRUE(channel.first.try_send(Bytes()));
+  ASSERT_TRUE(channel.first.try_send(Bytes::from("data")));
+  ASSERT_TRUE(channel.first.try_send(Bytes()));
+  channel.first.close();
+  auto pulls  = Arc<int>::make(0);
+  auto source = stream::from_receiver(std::move(channel.second)).map([pulls](Bytes chunk) {
+    ++*pulls;
+    return Item(ok, std::move(chunk));
+  });
+  auto body   = Body::from_stream(std::move(source));
+  auto held   = observe_guard(body);
+
+  EXPECT_EQ(*pulls, 0);
+  expect_read<8>(body, "data");
+  EXPECT_EQ(*pulls, 2);
+  EXPECT_FALSE(held.is_expired());
+  expect_read<1>(body, "");
+  EXPECT_EQ(*pulls, 3);
+  EXPECT_EQ(pulls.strong_count(), 1u);
+  EXPECT_TRUE(held.is_expired());
+  EXPECT_TRUE(body.is_empty());
+  expect_read<1>(body, "");
+}
+
+TEST(BodyStreamTest, FromStreamDroppingPendingReadDetachesAndResumesWithNewBuffer) {
+  auto channel = sync::mpsc::channel<Item>(1);
+  // A lazy receive can claim the single reader slot only after the body detaches.
+  auto probe     = channel.second.recv();
+  auto body      = Body::from_stream(stream::from_receiver(std::move(channel.second)));
+  char cancelled = '?';
+  ASSERT_TRUE(channel.first.try_send(ok(Bytes())));
+  ASSERT_FALSE(timeout(0, body.read(&cancelled, 1)).await());
+  ASSERT_FALSE(timeout(0, std::move(probe)).await());
+
+  ASSERT_TRUE(channel.first.try_send(ok(Bytes::from("after"))));
+  expect_read<5>(body, "after");
+  EXPECT_EQ(cancelled, '?');
+  channel.first.close();
+  expect_read<1>(body, "");
+}
+
+TEST(BodyStreamTest, FromStreamReadErrorReleasesSourceAndGuardBeforeEof) {
+  const struct {
+    Error::Kind   source;
+    io::ErrorKind expected;
+  } cases[] = {
+    {Error::Kind::Timeout, io::ErrorKind::TimedOut},
+    {Error::Kind::Protocol, io::ErrorKind::Other},
+  };
+  for (const auto &item : cases) {
+    SCOPED_TRACE(static_cast<int>(item.source));
+    auto channel = sync::mpsc::channel<Item>(1);
+    ASSERT_TRUE(channel.first.try_send(err(Error(item.source, String()))));
+    auto body = Body::from_stream(stream::from_receiver(std::move(channel.second)));
+    auto held = observe_guard(body);
+    ASSERT_FALSE(held.is_expired());
+
+    char byte;
+    auto failure = timeout(0, body.read(&byte, 1)).await();
+    ASSERT_TRUE(failure && failure.unwrap().is_err());
+    EXPECT_EQ(failure.unwrap().unwrap_err().kind(), item.expected);
+    EXPECT_TRUE(held.is_expired());
+    auto late = channel.first.try_send(ok(Bytes::from("late")));
+    ASSERT_TRUE(late.is_err());
+    EXPECT_EQ(late.unwrap_err().kind, sync::mpsc::TrySendError<Item>::Closed);
+    expect_read<1>(body, "");
+  }
 }
 
 TEST(BodyStreamTest, EmptyIsPermanentEof) {

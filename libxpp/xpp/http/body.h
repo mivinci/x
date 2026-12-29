@@ -5,8 +5,7 @@
  *
  * body.h - xpp::http::Body: HTTP message body.
  *
- * Three states: Empty, Once (a single Bytes), Channel (a stream of Bytes
- * fed by an mpsc::Receiver).
+ * A body is empty, a single Bytes, a channel, or a pull-based chunk stream.
  *
  * Satisfies the AsyncReader concept: read(void*, size_t) → Promise<io::Result<size_t>>.
  * Empty returns Ok(0) immediately. Once slices the stored bytes.
@@ -36,11 +35,13 @@
 #include <xpp/enum.h>
 #include <xpp/http/callback.h>
 #include <xpp/http/error.h>
+#include <xpp/http/trailers.h>
 #include <xpp/io/utils.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/promise/allocator.h>
+#include <xpp/result.h>
 #include <xpp/stream/core.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
@@ -54,6 +55,7 @@ namespace http {
 class Body;
 
 namespace _ {
+struct BodyChunks;
 struct SendResult;
 struct StreamResponse;
 
@@ -136,6 +138,7 @@ struct BodyProducer : xpp::_::ReadyTask {
   // arrive, including between the on_response and on_data callbacks.
   sys::_::Mutex mutex;
   IncomingBody  input;
+  Option<Trailers> trailers;
 };
 
 struct BodyConsumer {
@@ -153,7 +156,7 @@ struct BodyConsumer {
 } // namespace _
 
 /**
- * @brief HTTP message body. Empty / Once / Channel.
+ * @brief HTTP message body. Empty / Once / Channel / Stream.
  *
  * @code
  *   // From a static buffer
@@ -237,6 +240,16 @@ public:
     return b;
   }
 
+  /// Pull bytes on the reader's task as transport capacity becomes available.
+  /// Dropping the body releases the stream and any pending producer operation.
+  /// A server writer blocked mid-chunk aborts the stream at write_deadline_ns
+  /// (absolute runtime clock). The producer owns timeouts between chunks.
+  static Body from_stream(Stream<Result<Bytes>> stream, uint64_t write_deadline_ns = UINT64_MAX) {
+    Body b;
+    b.m_storage = Storage(Source{xpp::_::StreamAccess::take(stream), write_deadline_ns});
+    return b;
+  }
+
   ~Body() = default; // Enum + Option handle destruction
 
   /* ── Move constructor / assignment ──────────────────────────────── */
@@ -315,19 +328,23 @@ public:
     return m_storage.is_none();
   }
 
-  /** @brief True if the body is fed by a streaming channel. */
+  /** @brief True for a streaming source, including a completed channel. */
   bool is_channel() const noexcept {
-    return m_storage && !m_storage.unwrap().is<Bytes>();
+    XPP_IF_SOME(source, m_storage) {
+      return !source->is<Bytes>();
+    }
+    return false;
   }
 
   /// Exact unread bytes when the complete body is available locally.
   /// A live receiver or a recorded transfer error still requires a read.
   Option<size_t> remaining_size() const noexcept {
-    if (!m_storage) return size_t{0};
-    const auto &source = m_storage.unwrap();
-    if (source.is<Bytes>()) return source.get<Bytes>().size();
-    if (source.is<ClosedChannel>() && !transfer_error()) return m_pending.size();
-    return none;
+    XPP_IF_SOME(source, m_storage) {
+      if (source->is<Bytes>()) return source->get<Bytes>().size();
+      if (source->is<ClosedChannel>() && !transfer_error()) return m_pending.size();
+      return none;
+    }
+    return size_t{0};
   }
 
   /**
@@ -349,6 +366,7 @@ public:
 
 private:
   friend struct _::IncomingBody;
+  friend struct _::BodyChunks;
   friend struct _::SendResult;
   friend struct _::StreamResponse;
   friend class ReverseProxy;
@@ -356,8 +374,11 @@ private:
   // An incoming body may reach EOF before the reader starts. Preserve
   // channel semantics for forwarding, partial reads and into_once_bytes().
   struct ClosedChannel {};
-  struct ChunkSource;
-  using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>, ClosedChannel>;
+  struct Source {
+    xpp::_::StreamInput<Result<Bytes>> input;
+    uint64_t                           write_deadline_ns;
+  };
+  using Storage = Enum<Bytes, sync::mpsc::Receiver<Bytes>, ClosedChannel, Source>;
 
   static Body closed_channel(Bytes remaining, Arc<Option<Error>> error) {
     Body body;
@@ -379,7 +400,7 @@ private:
   }
 
   _::BodyGuard::Owner m_guard;
-  // None = Empty; Some(Once|Channel) holds the active source.
+  // None is an empty or consumed body.
   Option<Storage>         m_storage;
   Option<_::BodyConsumer> m_consumer;
 
@@ -391,8 +412,12 @@ private:
   Bytes                      m_pending;
 
   const Error *transfer_error() const noexcept {
-    const auto *error = m_xfer_error.as_deref();
-    return error && error->is_some() ? &error->unwrap() : nullptr;
+    const auto *recorded = m_xfer_error.as_deref();
+    if (!recorded) return nullptr;
+    XPP_IF_SOME(error, *recorded) {
+      return error;
+    }
+    return nullptr;
   }
 
   io::Result<size_t> channel_eof() noexcept {
@@ -406,6 +431,40 @@ private:
   }
 
   using PendingChunk = xpp::_::OwnPromiseNode<Option<Bytes>>;
+
+  const Source *stream_source() const noexcept {
+    XPP_IF_SOME(storage, m_storage) {
+      if (storage->is<Source>()) return &storage->get<Source>();
+    }
+    return nullptr;
+  }
+
+  void detach_source() {
+    const auto *source = stream_source();
+    if (source && source->input) source->input->detach();
+  }
+
+  xpp::_::StreamStep<Result<Bytes>> poll_source(Source &source, const PromiseContext &cx,
+                                                xpp::_::StreamBudget &budget) {
+    while (source.input) {
+      auto next = source.input->poll_next(cx, budget);
+      if (!next) return none;
+      XPP_IF_SOME(item, next.unwrap()) {
+        XPP_IF_OK(chunk, *item) {
+          if (chunk->empty()) continue;
+        }
+        else {
+          auto release = std::move(m_guard);
+          m_storage    = none;
+        }
+        return next;
+      }
+      break;
+    }
+    auto release = std::move(m_guard);
+    m_storage    = none;
+    return Option<Result<Bytes>>(none);
+  }
 
   // Both read() and into_stream() remove a chunk only on a successful
   // receive. Even an empty chunk frees one slot in the producer's queue.
@@ -472,6 +531,9 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
 
   struct Read final : xpp::_::PromiseNode<Count> {
     Read(Body &body, void *buf, size_t len) : body(body), buf(buf), len(len) {}
+    ~Read() override {
+      if (waiting) body.detach_source();
+    }
 
     Option<Count> poll(const PromiseContext &cx) override {
       if (!body.m_storage) return Count(ok, 0);
@@ -479,14 +541,32 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
       if (source.is<Bytes>()) return Count(ok, body.read_once(source.get<Bytes>(), buf, len));
       if (body.m_pending.size()) return Count(ok, body.drain_pending(buf, len));
       if (source.is<ClosedChannel>()) return body.channel_eof();
+      if (source.is<Source>()) {
+        waiting   = true;
+        auto next = body.poll_source(source.get<Source>(), cx, budget);
+        if (!next) return none;
+        waiting = false;
+        XPP_IF_SOME(item, next.unwrap()) {
+          XPP_IF_OK(chunk, *item) {
+            return Count(ok, body.take_chunk(*chunk, buf, len));
+          }
+          auto kind =
+            item->unwrap_err().is_timeout() ? io::ErrorKind::TimedOut : io::ErrorKind::Other;
+          return Count(err, io::Error(kind));
+        }
+        return Count(ok, 0);
+      }
       // A zero-byte message is not EOF. Bound the work if a producer
       // continually supplies empty chunks.
       for (unsigned i = 0; i < 64; ++i) {
         auto next = body.poll_channel(cx, pending);
         if (!next) return none;
-        auto &chunk = next.unwrap();
-        if (!chunk) return body.channel_eof();
-        if (!chunk.unwrap().empty()) return Count(ok, body.take_chunk(chunk.unwrap(), buf, len));
+        XPP_IF_SOME(chunk, next.unwrap()) {
+          if (!chunk->empty()) return Count(ok, body.take_chunk(*chunk, buf, len));
+        }
+        else {
+          return body.channel_eof();
+        }
       }
       cx.reschedule();
       return none;
@@ -496,20 +576,26 @@ inline Promise<io::Result<size_t>> Body::read(void *buf, size_t len) {
     void        *buf;
     size_t       len;
     PendingChunk pending;
+    xpp::_::StreamBudget budget;
+    bool                 waiting = false;
   };
 
   return io::_::operation<Count, Read>(*this, buf, len);
 }
 
-struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
+// HTTP writers and message decoders can embed the source when they have
+// exclusive ownership. Only the public Stream needs a shared cursor.
+struct _::BodyChunks final : xpp::_::StreamSource<Result<Bytes>> {
   using Item = Result<Bytes>;
-  explicit ChunkSource(Body &&input) : body(std::move(input)) {}
+  explicit BodyChunks(Body input) : body(std::move(input)) {}
 
   xpp::_::StreamStep<Item> poll_next(const xpp::PromiseContext &cx,
                                      xpp::_::StreamBudget      &budget) override {
     while (body.m_storage) {
-      if (!budget.allow(cx)) return none;
       auto &source = body.m_storage.unwrap();
+      if (source.is<Body::Source>() && body.m_pending.empty())
+        return body.poll_source(source.get<Body::Source>(), cx, budget);
+      if (!budget.allow(cx)) return none;
       if (source.is<Bytes>()) {
         budget.consumed(cx);
         return Option<Item>(Item(ok, body.into_once_bytes()));
@@ -520,7 +606,7 @@ struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
         body.m_pending = Bytes();
         return Option<Item>(Item(ok, std::move(chunk)));
       }
-      if (source.is<ClosedChannel>()) {
+      if (source.is<Body::ClosedChannel>()) {
         auto        release = std::move(body.m_guard);
         const auto *error = body.transfer_error();
         if (!error) break;
@@ -530,24 +616,25 @@ struct Body::ChunkSource final : xpp::_::StreamSource<Result<Bytes>> {
       }
       auto item = body.poll_channel(cx, pending);
       if (!item) return none;
-      if (!item.unwrap()) continue;
-      auto chunk = std::move(item).unwrap().unwrap();
-      budget.consumed(cx);
-      if (!chunk.empty()) return Option<Item>(Item(ok, std::move(chunk)));
+      XPP_IF_SOME(chunk, item.unwrap()) {
+        budget.consumed(cx);
+        if (!chunk->empty()) return Option<Item>(Item(ok, std::move(*chunk)));
+      }
     }
     return Option<Item>(none);
   }
 
   void detach() noexcept override {
+    body.detach_source();
     pending.reset();
   }
 
   Body         body;
-  PendingChunk pending;
+  Body::PendingChunk pending;
 };
 
 inline Stream<Result<Bytes>> Body::into_stream() && {
-  return xpp::_::make_stream<Result<Bytes>, ChunkSource>(std::move(*this));
+  return xpp::_::make_stream<Result<Bytes>, _::BodyChunks>(std::move(*this));
 }
 
 inline Promise<http::Result<Bytes>> Body::bytes() {
@@ -581,7 +668,7 @@ inline Promise<http::Result<Bytes>> Body::bytes() {
       }
     }
 
-    ChunkSource          source;
+    _::BodyChunks        source;
     xpp::_::StreamBudget budget;
     Vec<uint8_t>         output;
   };

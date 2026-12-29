@@ -123,6 +123,20 @@ struct HttpClientUrlTest : testing::Test {
   }
 };
 
+TEST_F(HttpClientUrlTest, DistinguishesExplicitEmptyFieldsFromSuppressedDefaults) {
+  origin.locations      = {"/next"};
+  const char *headers[] = {"Accept:", "X-Skip: ", "X-Empty;", "X-Other: foo;", nullptr};
+  ASSERT_NO_FATAL_FAILURE(get(headers));
+  ASSERT_EQ(error, xHttpClientError_Ok);
+  ASSERT_EQ(origin.requests.size(), 2u);
+  for (const auto &req : origin.requests) {
+    EXPECT_FALSE(req.has("accept:"));
+    EXPECT_FALSE(req.has("x-skip:"));
+    EXPECT_TRUE(req.has("x-empty: \r\n"));
+    EXPECT_TRUE(req.has("x-other: foo;\r\n"));
+  }
+}
+
 TEST_F(HttpClientUrlTest, ResolvesLocationAgainstTheRequestUri) {
   const std::string base = "http://" + origin.authority;
   const struct {

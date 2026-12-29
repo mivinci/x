@@ -1,0 +1,38 @@
+// Copyright 2026 The libx++ Authors. All rights reserved.
+// Use of this source code is governed by a MIT license that can be
+// found in the LICENSE file.
+
+syntax = "proto3";
+
+package example.v1;
+
+import "types.proto";
+
+message Bucket {
+  map<uint32, string> labels = 1;
+}
+
+message Collections {
+  map<string, int32> counts = 1;
+  map<sint32, example.types.Scalars> items = 2;
+  map<bool, bytes> flags = 3;
+  map<fixed64, example.types.State> states = 4;
+
+  // Declaration order differs from wire order. Several alternatives share types.
+  oneof selection {
+    int32 count = 9;
+    sint32 delta = 5;
+    string text = 6;
+    example.types.Scalars item = 7;
+    example.types.Scalars other = 8;
+    Bucket bucket = 10;
+  }
+
+  optional bool enabled = 11;
+  oneof single {
+    bool only = 12;
+  }
+  Bucket current = 13;
+  repeated Bucket history = 14;
+  map<string, Bucket> buckets = 15;
+}

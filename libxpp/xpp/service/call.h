@@ -24,6 +24,7 @@
 #include <x/base/trace.h>
 
 namespace xpp {
+class ServicePolicy;
 namespace _ {
 
 /// Non-template state shared by all handler signatures. The polling owner
@@ -41,6 +42,7 @@ class ServiceCall {
 
 public:
   explicit ServiceCall(ServiceConfig config) : m_config(std::move(config)) {}
+  explicit ServiceCall(const ServicePolicy &policy);
 
   ~ServiceCall() {
     // The containing node destroys the handler promise first.
@@ -51,11 +53,11 @@ public:
   static constexpr uint64_t kDropped = 6;
   static constexpr uint64_t kFailure = 7;
 
-  void begin() {
+  void begin(uint64_t deadline_ns = UINT64_MAX) {
     if (m_stage != Stage::Fresh) return;
     m_stage            = Stage::Waiting;
     const auto timeout = m_config ? m_config.as_deref()->timeout_ms : UINT64_MAX;
-    m_deadline         = TaskPollScope::deadline_ns();
+    m_deadline         = std::min(deadline_ns, TaskPollScope::deadline_ns());
     if (!timeout) {
       m_deadline = 0;
     } else if (timeout != UINT64_MAX || m_deadline != UINT64_MAX) {

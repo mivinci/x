@@ -2,7 +2,7 @@
 
 [← HTTP](./)
 
-`xpp::http::Body` is a move-only [asynchronous reader](../io/). It can hold an empty body, a single byte buffer or the receiving end of a channel. The examples use `#include <xpp/http/body.h>` and `#include <xpp/task.h>`.
+`xpp::http::Body` is a move-only [asynchronous reader](../io/). The examples use `#include <xpp/http/body.h>` and `#include <xpp/task.h>`.
 
 ## Kinds
 
@@ -11,6 +11,7 @@
 | Empty | `Body::empty()` | Immediate EOF |
 | Once | `Body::from(bytes)` | Drain the stored bytes in one or more reads |
 | Channel | `Body::from_channel(std::move(rx))` | Wait for chunks and drain buffered data before EOF |
+| [Pull stream](#pull-streams) | `Body::from_stream(std::move(chunks))` | Pull the next chunk on demand |
 
 `Body::from` accepts `xpp::Bytes`, `xpp::Vec<uint8_t>`, `xpp::String` or a C string. To send a known chunk immediately, check the result of `try_send`.
 
@@ -22,6 +23,17 @@ auto stream = xpp::http::Body::from_channel(std::move(channel.second));
 channel.first.try_send(xpp::Bytes::from("chunk")).unwrap();
 channel.first.close();
 ```
+
+## Pull streams
+
+`Body::from_stream` takes ownership of a [`Stream<http::Result<Bytes>>`](../stream.md).
+The reader's task polls it on demand. A blocked HTTP writer pauses pulls.
+The body skips empty chunks, treats `None` as EOF and stops at the first `Err`.
+Dropping the body releases the stream and any pending producer operation.
+An optional second argument sets an absolute deadline in runtime nanoseconds
+for a server write stalled mid-chunk. The producer handles timeouts between
+chunks. On expiry during a partial write the server aborts the affected stream.
+See [sending trailers with a pull stream](server.md#response-trailers).
 
 ## Reading
 
@@ -76,9 +88,9 @@ the stream and its last request releases the consumer's hold on the transfer.
 
 ## Observers
 
-`is_empty()` reports the empty storage state. A channel may be open with no queued chunks or already closed, so read it to observe EOF. `is_channel()` identifies a channel-backed body. `into_once_bytes()` extracts an in-memory buffer and leaves that body empty. Calling it on a channel returns an empty buffer and leaves the channel available for reading.
+`is_empty()` reports the empty storage state. A channel may be open with no queued chunks or already closed, so read it to observe EOF. `is_channel()` covers both channels and pull streams. `into_once_bytes()` extracts an in-memory buffer and leaves that body empty. On a streaming body it returns an empty buffer and leaves the source available for reading.
 
-`remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to drain a receiver or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and folds the remaining streams into byte counts.
+`remaining_size()` returns `Option<size_t>` without consuming bytes. A complete, successfully buffered body reports its exact unread size, including zero for an empty body. A body that still needs to poll a source or report a transfer error returns `None`. The [HTTP batch example](../#build-the-example-applications) uses this count for completed responses and folds the remaining streams into byte counts.
 
 ## Resource lifetime
 
@@ -95,7 +107,7 @@ producer's thread.
 
 A [server handler](server.md#request-body) can consume `req.into_body()` as chunks arrive. When the 256-slot queue fills, the server waits for room before accepting more data on that request. Dropping the reader lets the server discard the remaining upload and reuse the connection. An interrupted upload reports an error after the reader drains the queued bytes.
 
-The [client](client.md#request-bodies) accepts channel bodies for uploads. Both client responses and server requests keep streaming semantics even when all bytes arrive in one chunk before the reader starts. In that case, `bytes()` can take the remaining chunk directly. Partial reads advance the same cursor. A recorded transfer error still makes `bytes()` fail.
+The [client](client.md#request-bodies) accepts channels and pull streams for uploads. Client responses and server requests keep streaming semantics even when all bytes arrive in one chunk before the reader starts. In that case, `bytes()` can take the remaining chunk directly. Partial reads advance the same cursor. A recorded transfer error still makes `bytes()` fail.
 
 For a body created with `from_channel`, the reader skips empty chunks. The optional second argument, `on_drain`, is an [`xpp::http::Callback<void()>`](server.md#middleware). It runs on the reader's thread once for each chunk removed from the channel, including an empty one. A chunk split across several reads frees its slot on the first read.
 

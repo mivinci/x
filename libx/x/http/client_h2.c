@@ -7,6 +7,7 @@
  */
 
 #include "client_proto.h"
+#include "field.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -137,17 +138,16 @@ static int h2_header(nghttp2_session *session, const nghttp2_frame *frame, const
   if (!stream) return 0;
   /* SETTINGS_MAX_HEADER_LIST_SIZE counts decoded fields plus 32 bytes
    * per entry, including pseudo-headers and repeated indexed fields. */
-  size_t size = nlen + vlen + 32;
-  if (size > X_HTTP_CLIENT_HEADERS - stream->header_bytes) {
+  size_t remaining = X_HTTP_CLIENT_HEADERS - stream->header_bytes;
+  if (remaining < 32 || nlen > remaining - 32 || vlen > remaining - 32 - nlen) {
     xClientFail(stream->request, xHttpClientError_Protocol, "HTTP/2 response headers too large");
     return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
   }
   bool first = stream->header_bytes == 0;
-  stream->header_bytes += size;
-  if (stream->final_headers) return 0;
+  stream->header_bytes += nlen + vlen + 32;
 
   int rc;
-  if (first) {
+  if (first && !stream->final_headers) {
     /* nghttp2 validates status digits, but detects a missing :status only
      * at the end of the block. The driver needs it before any fields. */
     if (nlen != 7 || memcmp(name, ":status", 7) || vlen != 3 || value[0] < '1' || value[0] > '5') {
@@ -157,9 +157,32 @@ static int h2_header(nghttp2_session *session, const nghttp2_frame *frame, const
     stream->status = (value[0] - '0') * 100 + (value[1] - '0') * 10 + value[2] - '0';
     rc             = xClientStatus(stream->request, stream->status, NULL, 0);
   } else {
-    rc = xClientHeader(stream->request, (const char *)name, nlen, (const char *)value, vlen);
+    const char *field = (const char *)name;
+    if (stream->final_headers &&
+        (xHttpConnectionField(field) || xHttpFramingOrRoutingField(field))) {
+      xClientFail(stream->request, xHttpClientError_Protocol, "Forbidden HTTP/2 trailer");
+      return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    }
+    rc = xClientHeader(stream->request, field, nlen, (const char *)value, vlen);
   }
   return rc ? NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE : 0;
+}
+
+static int h2_invalid_header(nghttp2_session *session, const nghttp2_frame *frame,
+                             const uint8_t *name, size_t nlen, const uint8_t *value, size_t vlen,
+                             uint8_t flags, void *user_data) {
+  (void)name;
+  (void)nlen;
+  (void)value;
+  (void)vlen;
+  (void)flags;
+  (void)user_data;
+  H2Stream *stream = h2_stream(session, frame->hd.stream_id);
+  /* nghttp2 can skip invalid regular fields. Never publish partial trailers. */
+  if (stream)
+    xClientFail(stream->request, xHttpClientError_Protocol,
+                stream->final_headers ? "Invalid HTTP/2 trailer" : "Invalid HTTP/2 field");
+  return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
 }
 
 static int h2_data(nghttp2_session *session, uint8_t flags, int32_t id, const uint8_t *data,
@@ -215,6 +238,11 @@ static int h2_frame(nghttp2_session *session, const nghttp2_frame *frame, void *
   }
   if (frame->hd.type == NGHTTP2_SETTINGS && !(frame->hd.flags & NGHTTP2_FLAG_ACK))
     xClientWake(h2->base.conn);
+  if (frame->hd.type == NGHTTP2_RST_STREAM) {
+    H2Stream *reset = h2_stream(session, frame->hd.stream_id);
+    if (reset) xClientH2Reset(reset->request, frame->rst_stream.error_code);
+    return 0;
+  }
   if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA) return 0;
 
   H2Stream *stream = h2_stream(session, frame->hd.stream_id);
@@ -422,6 +450,7 @@ static xClientCodec *create_session(xClientConn *conn, xClientStream *upgrade) {
   if (nghttp2_session_callbacks_new(&callbacks) || nghttp2_option_new(&options)) goto fail;
   nghttp2_option_set_no_auto_window_update(options, 1);
   nghttp2_session_callbacks_set_on_header_callback(callbacks, h2_header);
+  nghttp2_session_callbacks_set_on_invalid_header_callback(callbacks, h2_invalid_header);
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, h2_data);
   nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, h2_frame);
   nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, h2_close);

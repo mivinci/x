@@ -204,7 +204,7 @@ Dropping the reader after an early reply lets the server discard the remaining u
 
 ## Streaming responses
 
-Return a response containing a channel-backed body. The [two producer examples](body.md#streaming-response-bodies) define `make_stream(group)` for C++11 and C++20. Register either with the same route.
+Return a response containing a channel or a [pull stream](body.md#pull-streams). The [channel examples](body.md#streaming-response-bodies) define `make_stream(group)` for C++11 and C++20. Register either with the same route.
 
 ```cpp
 xpp::http::Router router;
@@ -218,6 +218,55 @@ The server holds the current `Bytes` chunk and passes slices of up to 16 KiB dir
 HTTP/1.1 uses chunked framing, so the same connection can carry later requests when keep-alive is enabled. HTTP/1.0 closes the connection at the end of the response. HTTP/2 and HTTP/3 send DATA frames and end the individual stream. Let the server select framing. An empty channel closed by its producer yields an empty response.
 
 A body error before the first write produces a 500 response. After streaming has started, the server closes the HTTP/1 connection or resets the affected HTTP/2 or HTTP/3 stream. The client can detect an incomplete transfer. A proxy can forward `response.into_body()` directly to preserve this behavior.
+
+### Response trailers
+
+Use `ResponseBuilder::trailers(HeaderMap)` for known final fields, even with an
+empty body. Only HTTP/2 can send [response trailers](../../libx/http/server.md#response-trailers).
+On a shared route, check `request.version() == xpp::http::Version::H2` first.
+The server handles rejected trailers like a body error.
+
+For fields computed while streaming, share an `http::Trailers` handle between
+the builder and the producer. Call `publish` with a `HeaderMap` before the
+stream returns EOF or the channel closes. The first call succeeds and later
+calls return `false`. Copies can cross threads. `get()` returns an empty map
+until publication, then borrows the immutable fields.
+
+This C++11 helper publishes the trailer when the writer pulls the last part.
+
+```cpp
+#include <utility>
+
+#include <xpp/bytes.h>
+#include <xpp/http/body.h>
+#include <xpp/http/error.h>
+#include <xpp/http/header.h>
+#include <xpp/http/response.h>
+#include <xpp/http/trailers.h>
+#include <xpp/result.h>
+#include <xpp/stream.h>
+
+struct ReportPart {
+  xpp::Bytes data;
+  bool last;
+};
+
+xpp::http::Response report(xpp::Stream<ReportPart> parts) {
+  namespace http = xpp::http;
+  http::Trailers trailers;
+  auto chunks = std::move(parts).map([trailers](ReportPart part) {
+    if (part.last) {
+      http::HeaderMap fields;
+      fields.insert("x-report-status", "complete");
+      trailers.publish(std::move(fields));
+    }
+    return http::Result<xpp::Bytes>(xpp::ok, std::move(part.data));
+  });
+  return http::Response::builder()
+      .trailers(std::move(trailers))
+      .body(http::Body::from_stream(std::move(chunks)));
+}
+```
 
 ## Router and middleware
 

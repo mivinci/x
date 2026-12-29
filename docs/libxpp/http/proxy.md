@@ -90,7 +90,9 @@ on the upstream loop.
 - Each hop chooses its own authority and message framing. The proxy removes
   connection-specific headers, fields named by any `Connection` header,
   proxy authentication headers and `Alt-Svc`. Repeated end-to-end fields
-  such as `Set-Cookie` retain their order.
+  such as `Set-Cookie` retain their order. HTTP/2 clients also receive the
+  upstream HTTP/2 [response trailers](server.md#response-trailers). For other
+  downstream protocols the proxy forwards the body and omits the final fields.
 - A single complete chunk can pass directly as a buffered body. Live uploads
   and downloads retain [streaming backpressure](body.md#streaming-response-bodies).
   A slow downstream writer stops pulling chunks and the bounded upstream
