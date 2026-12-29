@@ -14,6 +14,7 @@
 #include <xpp/string.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/format.h>
+#include <xpp/tracing/trace_context.h>
 
 namespace {
 
@@ -27,7 +28,9 @@ using xpp::tracing::format_json;
 using xpp::tracing::format_text;
 using xpp::tracing::Level;
 using xpp::tracing::Metadata;
+using xpp::tracing::SpanRole;
 using xpp::tracing::Text;
+using xpp::tracing::TraceContext;
 using xpp::tracing::Value;
 
 std::string to_std(const String &text) {
@@ -64,6 +67,43 @@ TEST(TracingFormatJson, OmittedEmptyAndZeroOptions) {
             "{\"timestamp_ns\":7,\"level\":\"ERROR\",\"message\":\"\","
             "\"file\":\"a.cc\",\"fields\":{}}");
 }
+
+#if X_TRACING
+TEST(TracingFormat, DistributedIdsArePaddedOnlyForTheCurrentRecord) {
+  const Field        fields[] = {{"count", 42}};
+  const Event        event(Metadata(Level::Info), "request", Fields(fields), 7);
+  const TraceContext wire(0xabc, UINT64_C(0xdef0123456789), 0xbeef, 1);
+  const Context      distributed(0x17, wire, 0xcafe, true, SpanRole::HttpServer);
+  const Context      local(0x17, 0xbeef, 0xcafe);
+
+  const std::string json       = to_std(format_json(event, distributed));
+  const std::string text       = to_std(format_text(event, distributed)) + " ";
+  const std::string local_json = to_std(format_json(event, local));
+  const std::string local_text = to_std(format_text(event, local)) + " ";
+  const std::string empty_json = to_std(format_json(event, Context()));
+  const std::string empty_text = to_std(format_text(event, Context())) + " ";
+
+  const auto expect_id = [&](const std::string &key, const char *padded, const char *compact) {
+    const std::string json_key = "\"" + key + "\":";
+    const std::string text_key = " " + key + "=";
+    EXPECT_NE(json.find(json_key + "\"" + padded + "\""), std::string::npos) << json;
+    EXPECT_NE(text.find(text_key + padded + " "), std::string::npos) << text;
+    EXPECT_NE(local_json.find(json_key + "\"" + compact + "\""), std::string::npos) << local_json;
+    EXPECT_NE(local_text.find(text_key + compact + " "), std::string::npos) << local_text;
+    EXPECT_EQ(empty_json.find(json_key), std::string::npos) << empty_json;
+    EXPECT_EQ(empty_text.find(text_key), std::string::npos) << empty_text;
+  };
+  expect_id("trace_id", "0000000000000abc000def0123456789", "0x17");
+  expect_id("span_id", "000000000000beef", "0xbeef");
+  expect_id("parent_id", "000000000000cafe", "0xcafe");
+  EXPECT_NE(json.find("\"count\":42"), std::string::npos);
+  EXPECT_NE(text.find(" count=42 "), std::string::npos);
+  EXPECT_NE(local_json.find("\"count\":42"), std::string::npos);
+  EXPECT_NE(local_text.find(" count=42 "), std::string::npos);
+  EXPECT_NE(empty_json.find("\"count\":42"), std::string::npos);
+  EXPECT_NE(empty_text.find(" count=42 "), std::string::npos);
+}
+#endif
 
 TEST(TracingFormatJson, ScalarKindsAndIntegerExtremes) {
   const Field fields[] = {

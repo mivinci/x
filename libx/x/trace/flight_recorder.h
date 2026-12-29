@@ -88,6 +88,9 @@ typedef struct xFlightOptions {
  * Flight-only detail events stay out of the live delivery queue. */
 XCAPI(int) xFlightRecorderOpen(const xFlightOptions *options, xTraceContext downstream,
                                xFlightRecorder *out);
+/** Like xFlightRecorderOpen, copying a UTF-8 service name for the encoder. */
+XCAPI(int) xFlightRecorderOpenNamed(const xFlightOptions *options, xTraceContext downstream,
+                                    const char *service, xFlightRecorder *out);
 /** Borrow the zero-ID context. Retain copies used beyond the recorder's lifetime. */
 XCAPI(xTraceContext) xFlightRecorderContext(xFlightRecorder recorder);
 XCAPI(xFlightStats)  xFlightRecorderGetStats(xFlightRecorder recorder);
@@ -98,7 +101,16 @@ XCAPI(int) xFlightRecorderSnapshot(xFlightRecorder recorder, const xFlightChar *
                                    xFlightDoneFunc done, void *arg);
 /** Only during encode. Read up to capacity events in timestamp order. */
 XCAPI(size_t) xFlightSnapshotRead(xFlightSnapshot snapshot, xTraceRecord *records, size_t capacity);
+/** During encode, advance the same iterator as xFlightSnapshotRead by one
+ * event. Return false at the end. Span begins retain the first 256 bytes of
+ * the operation, or fewer for shorter labels. The borrowed bytes are valid
+ * until encode returns and may contain embedded NULs. No terminator is added.
+ * The optional operation and size outputs yield NULL and zero for unlabeled events. */
+XCAPI(bool)                xFlightSnapshotNext(xFlightSnapshot snapshot, xTraceRecord *record,
+                                               const char **operation, size_t *size);
 XCAPI(xFlightSnapshotInfo) xFlightSnapshotGetInfo(xFlightSnapshot snapshot);
+/** Borrow the service name during encode. NULL for unnamed recorders. */
+XCAPI(const char *) xFlightSnapshotService(xFlightSnapshot snapshot);
 /** Wait for the current export. An idle recorder reports the last export result
  * so automatic errors remain observable until a successful retry. Closing ends
  * the post-trigger window and stops recording. Live downstream delivery continues.

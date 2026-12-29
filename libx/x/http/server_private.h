@@ -223,6 +223,9 @@ XDEF_STRUCT(xHttpServer_) {
   /* Resolver */
   xHttpResolveFunc resolve; /**< Route resolver (may be NULL)     */
   void            *router;  /**< Opaque router passed to resolve   */
+#if X_TRACING
+  int manual_response_trace;
+#endif
 
   /* Active connections (doubly-linked list) */
   struct xHttpConn_ *conns;      /**< Head of active connection list    */
@@ -284,12 +287,17 @@ static inline int xHttpStreamNotifyWritable(struct xHttpStream_ *stream) {
 static inline void xHttpStreamNotifyClose(struct xHttpStream_ *stream) {
   if (!stream || !stream->route_info) return;
 #if X_TRACING
-  xHttpTraceEnd(&stream->trace, 0);
+  /* An application trace completion can reenter server teardown. Neither
+   * callback may borrow the stream after the route's close hook returns. */
+  xHttpTraceState trace = xHttpTraceTake(&stream->trace);
 #endif
   xHttpStreamCancelWait(stream);
   const xHttpRouteInfo *route = stream->route_info;
   stream->route_info          = NULL;
   if (route->on_close) route->on_close(&stream->ctx, route->arg);
+#if X_TRACING
+  xHttpTraceEnd(&trace, 0);
+#endif
 }
 
 /* A parser can deliver multiple chunks from one read. After a pause,

@@ -19,21 +19,21 @@
 #include <string.h>
 
 #include <x/base/trace.h>
+#include <x/http/server.h>
 
 typedef struct xHttpTraceState {
   xTraceContext context;
   uint64_t      subject;
-  int           begun;
+  xHttpResponseTraceFunc end;
+  void                  *arg;
 } xHttpTraceState;
 
-static inline void xHttpTraceBegin(xHttpTraceState *state) {
-  if (!state || state->begun) return;
+static inline void xHttpTraceBegin(xHttpTraceState *state, xTraceContext context) {
+  if (!state || state->context.sink || state->end) return;
   int           saved_errno = errno;
-  xTraceContext context     = xTraceCurrent();
   if (context.sink) {
     state->context = context;
     state->subject = xTraceNextId();
-    state->begun   = 1;
     xTraceRetain(context);
     X_TRACE_AT(context, xTraceKind_HttpResponseBegin, state->subject, 0);
   }
@@ -41,12 +41,15 @@ static inline void xHttpTraceBegin(xHttpTraceState *state) {
 }
 
 static inline void xHttpTraceEnd(xHttpTraceState *state, uint64_t value) {
-  if (!state || !state->begun) return;
+  if (!state || (!state->context.sink && !state->end)) return;
   int             saved_errno = errno;
   xHttpTraceState local       = *state;
   memset(state, 0, sizeof(*state));
-  X_TRACE_AT(local.context, xTraceKind_HttpResponseEnd, local.subject, value);
-  xTraceRelease(local.context);
+  if (local.context.sink) {
+    X_TRACE_AT(local.context, xTraceKind_HttpResponseEnd, local.subject, value);
+    xTraceRelease(local.context);
+  }
+  if (local.end) local.end(local.arg, value);
   errno = saved_errno;
 }
 

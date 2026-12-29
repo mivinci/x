@@ -3,8 +3,9 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * Optional link-time counters for the Linux allocation runs. The normal
- * throughput binaries do not link this file. See README.md for --wrap.
+ * Optional counters for separate allocation runs. Linux uses --wrap (see README.md).
+ * On macOS build with cc -std=c99 -O2 -dynamiclib allocations.c -o allocations.dylib
+ * and pass the dylib to tracing.py --alloc-dylib.
  */
 
 #include <inttypes.h>
@@ -19,11 +20,20 @@ static void count(size_t size) {
   __atomic_fetch_add(&bytes, size, __ATOMIC_RELAXED);
 }
 
+#ifdef __APPLE__
+// dyld leaves calls from the interposing image bound to the original functions.
+#define __real_malloc         malloc
+#define __real_calloc         calloc
+#define __real_realloc        realloc
+#define __real_aligned_alloc  aligned_alloc
+#define __real_posix_memalign posix_memalign
+#else
 extern void *__real_malloc(size_t);
 extern void *__real_calloc(size_t, size_t);
 extern void *__real_realloc(void *, size_t);
 extern void *__real_aligned_alloc(size_t, size_t);
 extern int   __real_posix_memalign(void **, size_t, size_t);
+#endif
 
 void *__wrap_malloc(size_t size) {
   void *p = __real_malloc(size);
@@ -54,6 +64,19 @@ int __wrap_posix_memalign(void **ptr, size_t alignment, size_t size) {
   if (!rc) count(size);
   return rc;
 }
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+  const void *replacement;
+  const void *original;
+} interpose[] = {
+  {__wrap_malloc, malloc},
+  {__wrap_calloc, calloc},
+  {__wrap_realloc, realloc},
+  {__wrap_aligned_alloc, aligned_alloc},
+  {__wrap_posix_memalign, posix_memalign},
+};
+#endif
 
 __attribute__((destructor)) static void report(void) {
   const char *path = getenv("XPP_BENCH_ALLOC_LOG");

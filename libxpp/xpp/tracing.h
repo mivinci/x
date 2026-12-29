@@ -19,10 +19,12 @@
 #include <xpp/tracing/instrument.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/metrics.h>
+#include <xpp/tracing/otlp.h>
 #include <xpp/tracing/output.h>
 #include <xpp/tracing/perfetto.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/subscriber.h>
+#include <xpp/tracing/trace_context.h>
 #include <xpp/tracing/writer.h>
 // IWYU pragma: end_exports
 

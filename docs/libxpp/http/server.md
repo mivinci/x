@@ -330,6 +330,14 @@ xpp::http::Router::LayerFn count_ok(unsigned &count) {
 
 Register the layer with `app.layer(count_ok(count))` before dispatching. A nested router retains its own layers inside those of its parent. The dispatched promise keeps the invoked handler and middleware alive until the child operation completes or is dropped. Capture application data by value when it needs the same lifetime.
 
+## Tracing
+
+Start the server under a [distributed subscriber](../tracing.md#distributed-tracing). Each HTTP request gets its own `http.server` span through response completion or cancellation. The span records the method and matched route pattern, keeping raw paths and queries out of the automatic fields. Requests sent by the handler inherit its context. [gRPC routes](../grpc.md#tracing) use `grpc.server`.
+
+Use the default `xpp::tracing::RemoteParent::Continue` only for trusted callers. A missing, malformed or repeated `traceparent` starts a fresh trace and discards `tracestate`. With one valid parent, the server combines `tracestate` lines in order. It keeps the parent even if the state is invalid or exceeds 512 bytes or 32 members, in which case it drops the state.
+
+At public ingress use `.distributed("gateway", xpp::tracing::RemoteParent::Restart)` to start a new trace and sample locally. The handler still sees the original request headers.
+
 ## Handler execution
 
 Unrecognized method tokens and invalid request text produce a 400 response before route dispatch. Each request gets its own [task group](../promise/structured.md#joining-a-subtree) on the server loop. A pending handler lets other requests make progress. Return a promise or use `co_await` inside a handler. A blocking `.await()` there is fatal by default and throws `xpp::BlockingAwaitError` with xpp exceptions enabled.

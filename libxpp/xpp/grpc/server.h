@@ -113,7 +113,7 @@ template <class Input> struct Session {
           size_t limit)
       : call(policy), request(std::move(request)), context(this->request, std::move(metadata)),
         limit(limit) {
-    call.begin(deadline, "grpc.server", this->request.url());
+    call.begin(deadline, Call::Side::Server, this->request.url());
   }
 
   http::ResponseBuilder response() {
@@ -368,6 +368,32 @@ inline http::StatusCode::Value validate_request(const http::Request &request) {
   return http::StatusCode::Ok;
 }
 
+// Validation can reject a request before Session takes ownership of the
+// server span. Preserve the same status the peer will see on this path.
+inline void finish_rejection(Code code) {
+#if X_TRACING
+  auto span = tracing::current_span();
+  if (span.context().role() == tracing::SpanRole::GrpcServer) {
+    record_status(span, code);
+    span.finish(static_cast<uint64_t>(code));
+  }
+#else
+  (void)code;
+#endif
+}
+
+inline http::Response reject_request(Status failure) {
+  finish_rejection(failure.code());
+  return failed_response(std::move(failure));
+}
+
+inline http::Response reject_request(http::StatusCode::Value status) {
+  if (status == http::StatusCode::Ok)
+    return reject_request(Status(Code::Unimplemented, "unknown RPC method"));
+  finish_rejection(http_fallback(static_cast<unsigned>(status)));
+  return http::Response::builder().status(status).body();
+}
+
 template <class Request, class Reply, bool Reads, bool Writes, class Handler> struct Method {
   Arc<Handler>  handler;
   String        path;
@@ -376,14 +402,12 @@ template <class Request, class Reply, bool Reads, bool Writes, class Handler> st
 
   ResponsePromise operator()(http::Request request) const {
     auto status = validate_request(request);
-    if (status != http::StatusCode::Ok)
-      return immediate(http::Response::builder().status(status).body());
-    if (request.url() != path)
-      return immediate(failed_response(Status(Code::Unimplemented, "unknown RPC method")));
+    if (status != http::StatusCode::Ok || request.url() != path)
+      return immediate(reject_request(status));
     auto deadline = request_deadline(request.headers());
-    if (!deadline) return immediate(failed_response(std::move(deadline).unwrap_err()));
+    if (!deadline) return immediate(reject_request(std::move(deadline).unwrap_err()));
     auto metadata = Metadata::from_headers(request.headers());
-    if (!metadata) return immediate(failed_response(std::move(metadata).unwrap_err()));
+    if (!metadata) return immediate(reject_request(std::move(metadata).unwrap_err()));
     using Op = ServerOperation<Request, Reply, Reads, Writes, Handler>;
     return io::_::operation<http::Result<http::Response>, Op>(
       handler, policy, std::move(request), std::move(*metadata), *deadline, limit);
@@ -438,11 +462,11 @@ public:
       auto path = CString::from_string(pattern).unwrap();
       router.route(path.c_str(), route.bind(m_policy, m_limit));
     }
-    router.fallback([](http::Request request) {
-      auto status = _::validate_request(request);
-      if (status != http::StatusCode::Ok) return http::Response::builder().status(status).body();
-      return _::failed_response(Status(Code::Unimplemented, "unknown RPC method"));
-    });
+    router.fallback(
+      [](http::Request request) { return _::reject_request(_::validate_request(request)); });
+#if X_TRACING
+    router.mark_rpc_routes();
+#endif
     return router;
   }
 

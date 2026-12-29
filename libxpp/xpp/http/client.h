@@ -52,7 +52,16 @@
 #include <x/base/error.h>  // xErrno
 #include <x/http/client.h> // libx C API
 
+#if X_TRACING
+#include <xpp/http/client_trace.h>
+#endif
+
 namespace xpp {
+namespace grpc {
+namespace _ {
+struct Target;
+}
+} // namespace grpc
 namespace sse {
 namespace _ {
 struct Subscription;
@@ -122,6 +131,10 @@ public:
    * Channel request bodies stream until the final sender closes. Dropping
    * the pending send or an unfinished response body cancels the transfer
    * on the client's event loop.
+   *
+   * With distributed tracing, submission captures the calling span. Each
+   * attempt replaces traceparent and tracestate until a redirect changes
+   * origin. The last attempt ends on transfer completion or cancellation.
    */
   Promise<http::Result<Response>> send(Request req) const {
     return submit(std::move(req), Mode::Normal);
@@ -189,13 +202,15 @@ private:
   friend class ClientBuilder;
   friend class ReverseProxy;
   friend class ReverseProxyBuilder;
+  friend struct xpp::grpc::_::Target;
   friend struct xpp::sse::_::Subscription;
   explicit Client(Arc<_::ClientState> state) : m_client(std::move(state)) {}
 
   enum class Mode {
     Normal,
     Local,
-    Proxy
+    Proxy,
+    Rpc
   };
   Promise<http::Result<Response>> submit(Request req, Mode mode) const;
   Option<Arc<_::ClientState>>     m_client;
@@ -663,6 +678,14 @@ struct SendAdapter {
 
   ~SendAdapter() {
     producer->state.store(BodyProducer::Done, std::memory_order_release);
+#if X_TRACING
+    // A layer can reenter the loop. Retire the resume token before calling it
+    // and keep the producer lock out of the callback.
+    if (trace) {
+      paused = none;
+      trace.finish();
+    }
+#endif
     sys::_::Lock guard(producer->mutex);
     producer->input.finish();
   }
@@ -698,6 +721,9 @@ struct SendAdapter {
   bool  streaming    = false;
   Bytes req_body; // Keeps the borrowed upload buffer alive through on_done.
   bool  headers_done = false;
+#if X_TRACING
+  ClientTrace trace;
+#endif
 };
 
 /// Portable memmem: find @p needle in [hay, hay+hlen). Returns a pointer
@@ -903,6 +929,9 @@ inline void on_done_cb(xHttpCtx *ctx, void *arg) {
     } fields;
     auto &producer = *adapter->producer;
     if (!parse_header_lines(fields, ctx->trailers, ctx->trailers_len)) {
+#if X_TRACING
+      if (adapter->trace) adapter->trace.error = "trailers";
+#endif
       *producer.input.error =
         Error(Error::Kind::Protocol, String::from_utf8("invalid response trailer").unwrap());
       return;
@@ -1036,10 +1065,30 @@ struct Submission {
     conf.on_response      = on_response_cb;
     conf.on_data          = on_data_cb;
     conf.on_done          = on_done_cb;
+#if X_TRACING
+    xHttpClientTrace wire;
+    if (trace) {
+      wire = {};
+      trace.prepare(wire);
+      if (trace.owns_span()) {
+        wire.on_attempt_end = [](xHttpClientTrace *next, long status, xHttpClientError code,
+                                 void *arg) {
+          auto &active = *static_cast<SendAdapter *>(arg);
+          active.trace.end_attempt(next, status, code, active.discard_body);
+        };
+      }
+      conf.trace = &wire;
+    }
+#endif
 
     if (deadline) {
       uint64_t now = xMonoMs();
-      if (now >= deadline) return request_error(Error::Kind::Timeout, "Request timed out in queue");
+      if (now >= deadline) {
+#if X_TRACING
+        if (trace) trace.error = "timeout";
+#endif
+        return request_error(Error::Kind::Timeout, "Request timed out in queue");
+      }
       conf.timeout_ms = static_cast<long>(deadline - now);
     }
     if (req.body().is_channel()) {
@@ -1073,6 +1122,9 @@ struct Submission {
       return request_error(Error::Kind::Protocol, "invalid HTTP request or URL scheme");
     if (rc == xErrno_Busy) return request_error(Error::Kind::Io, "HTTP request limit reached");
     if (rc != xErrno_Ok) return request_error(Error::Kind::Io, "xHttpClientDo failed");
+#if X_TRACING
+    adapter->trace = std::move(trace);
+#endif
     adapter->admission.swap(admission);
     adapter.release(); // on_done now owns the request.
     return std::move(promise);
@@ -1083,6 +1135,9 @@ struct Submission {
   bool         forward = false;
   uint64_t     deadline;
   Admission    admission;
+#if X_TRACING
+  ClientTrace trace;
+#endif
 };
 
 struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
@@ -1147,7 +1202,13 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
     XPP_IF_SOME(active, timer) {
       active->stop();
     }
-    if (previous != Dispatching) request = none;
+    if (previous != Dispatching) {
+#if X_TRACING
+      auto &trace = request.unwrap().trace;
+      if (trace) trace.error = expired ? "timeout" : "cancelled";
+#endif
+      request = none;
+    }
     if (previous == Waiting) source->signal(ClientPool::Retry);
     if (expired) result.resolve(request_error(Error::Kind::Timeout, "Request timed out in queue"));
   }
@@ -1190,6 +1251,9 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
     XPP_TRY {
       auto &submission = request.unwrap();
       if (submission.expired()) {
+#if X_TRACING
+        if (submission.trace) submission.trace.error = "timeout";
+#endif
         stop(true);
         return;
       }
@@ -1249,14 +1313,19 @@ struct PendingRequest final : RouteWait, xpp::_::ReadyTask {
 } // namespace _
 
 inline Promise<http::Result<Response>> Client::submit(Request req, Mode mode) const {
-  if (!is_active())
+  // A subscriber callback can release the caller's last Client handle.
+  const bool active   = is_active();
+  auto       identity = m_client;
+#if X_TRACING
+  _::ClientTrace trace(req, mode == Mode::Rpc);
+#endif
+  if (!active)
     return _::request_error(Error::Kind::Io, "HTTP client requires an active event loop");
   if (req.url().empty()) return _::request_error(Error::Kind::InvalidUrl, "empty request URL");
   if (req.method() == Method::Connect)
     return _::request_error(Error::Kind::InvalidUrl, "CONNECT method is not supported");
 
-  auto identity = m_client;
-  auto state    = identity.take();
+  auto state = identity.take();
   // Forwarded fields describe the inbound hop. xHttpClientForward
   // removes its framing after defaults are merged and frames our source.
   if (mode != Mode::Proxy && req.body().is_channel()) {
@@ -1272,6 +1341,9 @@ inline Promise<http::Result<Response>> Client::submit(Request req, Mode mode) co
   long timeout =
     req.m_timeout_ms ? ClientBuilder::milliseconds(req.m_timeout_ms) : state->config.timeout_ms;
   _::Submission request(std::move(req), version, timeout);
+#if X_TRACING
+  request.trace = std::move(trace);
+#endif
   request.forward     = mode == Mode::Proxy;
   const auto   &loop  = xpp::_::LoopState::get(xEventLoopCurrent());
   auto          local = _::ClientPool::get(state, loop, &_::SendAdapter::stop_upload);

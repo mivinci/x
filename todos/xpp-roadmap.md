@@ -5,7 +5,7 @@
 后续优化见[HTTP 服务与反向代理性能差距](http-performance-gaps.md)。
 确定性并发模拟、Runtime 有界阻塞任务和原生 gRPC 已合并。
 WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距](webtransport-performance-gaps.md)
-已记录。下一项是分布式 Tracing。
+已记录。分布式 Tracing 已接入 HTTP、gRPC、Flight Recorder 和 OTLP。
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
 | 4 | [Runtime 资源隔离](../docs/libxpp/promise/executor.md#run-blocking-tasks) | 如何在同一 Runtime 上给网络和同步计算分别分配资源？ | `spawn_blocking` 复用有界线程池，接入作用域取消、清理和 Flight Recorder。已复测[四线程 HTTPS 与长计算](../docs/libxpp/promise/benchmarks.md#https-with-a-bounded-blocking-pool)的 P99、CPU 和排队时间。 |
 | 5 | [原生 RPC 与 gRPC](../docs/libxpp/grpc.md) | 跨语言服务如何表达类型、截止时间和双向流？ | 通过 HTTP/2 trailers、原生 proto3 编解码和生成代码提供四种 RPC，支持 C++11 无异常构建、服务发现、轮询、准入和追踪。[模拟测试](../libxpp/xpp/test/simulation/grpc_test.cpp)覆盖取消和写阻塞时的截止时间。[互通与性能记录](../libxpp/bench/grpc/README.md)涵盖 XPP、grpc-go 和 tonic。 |
 | 6 | [WebTransport](../docs/libxpp/webtransport.md) | 浏览器怎样同时使用可靠流和允许丢失的实时消息？ | 已接入 QUIC DATAGRAM、HTTP Datagram、会话管理及单双向流。[Drop](../libxpp/examples/drop.cpp) 验证了多流下载、上传、进度、取消与续传。[互通和压测](../libxpp/bench/webtransport/README.md)覆盖独立对端、丢包和背压。 |
-| 7 | 分布式 Tracing | 如何从一次跨服务请求定位到下游进程中的任务和 I/O？ | 通过 HTTP 与 RPC 传递 Trace ID 和父 span，串联网关、多个并发下游和本地 Flight Recorder。验证跨进程关联、采样一致性和上下文隔离。 |
+| 7 | [分布式 Tracing](../docs/libxpp/tracing.md#distributed-tracing) | 如何从一次跨服务请求定位到下游进程中的任务和 I/O？ | [三进程联测](../libxpp/bench/tracing/test_distributed.py)验证 HTTP 和 gRPC 并发分支的 W3C 上下文、父子关系及本地任务。支持[多进程离线报告](../docs/libxpp/tracing.md#follow-a-request-across-processes)和[异步 OTLP 导出](../docs/libxpp/tracing.md#export-spans-with-otlp)。[压测](../libxpp/bench/http/README.md#分布式-tracing-开销)覆盖五种配置。 |
 
 ## 已有基础
 

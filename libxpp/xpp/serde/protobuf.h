@@ -170,6 +170,9 @@ private:
   bool put(const Bytes &value, Delimited) {
     return bytes(value.as_span());
   }
+  bool put(Span<const uint8_t> value, Delimited) {
+    return bytes(value);
+  }
   bool put(const String &value, Delimited) {
     return bytes(value.as_bytes());
   }

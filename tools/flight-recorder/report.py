@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Build an offline task and worker timeline from an XPP Perfetto snapshot."""
+"""Build an offline trace, task and worker report from XPP Perfetto snapshots."""
 
 import argparse
 import json
 from collections import defaultdict
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 
 MAX_SEGMENTS = 96
+MAX_SPAN_EVENTS = 32
+SPAN_ROLES = ("internal", "http.client", "http.server", "grpc.client", "grpc.server")
+SPAN_EVENTS = ("io.", "tcp.", "tls.", "http.", "grpc.", "service.", "work.", "sync.", "timer.")
+TRIGGER_EVENTS = {
+    "slow_poll": ("task.poll.end",),
+    "slow_request": ("http.request.end", "http.response.end", "service.end"),
+    "late_timer": ("timer.fire",),
+}
 
 
 def number(value):
@@ -27,6 +36,8 @@ class Event(NamedTuple):
     value: int
     trace: int
     subject: int
+    span: int = 0
+    operation: str = ""
 
 
 def compact_event(entry):
@@ -38,10 +49,12 @@ def compact_event(entry):
         return entry
     if not isinstance(args["kind"], str):
         raise ValueError("invalid runtime event kind")
+    operation = args.get("operation", "")
     return Event(number(args["timestamp_ns"]), args["kind"],
                  number(args.get("thread_id", entry.get("tid", 0))),
                  number(args.get("task_id", 0)), number(args.get("value", 0)),
-                 number(args.get("trace_id", 0)), number(args.get("subject", 0)))
+                 number(args.get("trace_id", 0)), number(args.get("subject", 0)),
+                 number(args.get("span_id", 0)), operation if isinstance(operation, str) else "")
 
 
 class Task:
@@ -193,7 +206,125 @@ class Worker:
                                                (self.running, self.waiting, self.spinning)))
 
 
-def analyze(payload, limit=4096):
+class Span:
+    """Collect one local (trace, span) pair, including records preceding its binding."""
+
+    def __init__(self):
+        self.trace = None
+        self.begin = self.end = None
+        self.duplicate = False
+        self.tasks = {}
+        self.threads = set()
+        self.events = []
+        self.event_count = 0
+
+    def event(self, event, origin, triggered):
+        if event.task:
+            self.tasks[event.task] = None
+        if event.thread:
+            self.threads.add(event.thread)
+        if event.kind == "trace.bind":
+            # A zero high word may be omitted. Conflicting bindings must never
+            # make this local span a bridge between unrelated distributed traces.
+            trace = f"{event.subject:016x}{event.value:016x}"
+            if not (event.subject or event.value) or self.trace not in (None, trace):
+                self.trace = ""
+            else:
+                self.trace = trace
+        elif event.kind == "span.begin":
+            self.duplicate |= self.begin is not None
+            self.begin = event
+        elif event.kind == "span.end":
+            self.duplicate |= self.end is not None
+            self.end = event
+        elif event.kind.startswith(SPAN_EVENTS):
+            self.event_count += 1
+            if triggered and len(self.events) == MAX_SPAN_EVENTS:
+                self.events.pop()
+            if len(self.events) < MAX_SPAN_EVENTS:
+                self.events.append(dict(offset=event.at - origin, kind=event.kind,
+                                        task=hex(event.task) if event.task else None,
+                                        thread=hex(event.thread), subject=hex(event.subject),
+                                        value=str(event.value)))
+
+    def result(self, process, local, span_id, limit, visible_tasks):
+        problems = []
+        if not self.trace:
+            problems.append("Missing binding" if self.trace is None else "Invalid binding")
+        role = parent = status = duration = None
+        if self.begin:
+            code = self.begin.value
+            role = SPAN_ROLES[code] if code < len(SPAN_ROLES) else f"role {code}"
+            if self.begin.subject:
+                parent = f"{self.begin.subject:016x}"
+        else:
+            problems.append("Missing begin")
+        if self.end:
+            status = str(self.end.value)
+        else:
+            problems.append("Missing end")
+        if self.duplicate:
+            problems.append("Duplicate boundary")
+        elif self.begin and self.end:
+            if self.end.at >= self.begin.at:
+                duration = self.end.at - self.begin.at
+            else:
+                problems.append("End before begin")
+        tasks = [hex(task) for task in self.tasks]
+        if limit and len(tasks) > limit:
+            # A marker can refer to a different task than the triggering poll.
+            # Keep every link that can still open a retained task.
+            tasks.sort(key=lambda task: task not in visible_tasks)
+            del tasks[limit:]
+        return dict(process=process, local_trace=hex(local), id=f"{span_id:016x}",
+                    parent=parent, role=role, operation=self.begin.operation if self.begin else "",
+                    status=status, duration=duration, problems=problems,
+                    tasks=tasks, task_count=len(self.tasks),
+                    threads=[hex(thread) for thread in sorted(self.threads)],
+                    events=self.events, event_count=self.event_count)
+
+
+def span_tree(spans):
+    """Order by parentage only. Keep the wire format flat even for very deep traces."""
+    by_id = defaultdict(list)
+    for index, span in enumerate(spans):
+        by_id[span["id"]].append(index)
+    parents = [None] * len(spans)
+    for index, span in enumerate(spans):
+        if not span["parent"]:
+            continue
+        matches = by_id[span["parent"]]
+        if len(matches) == 1:
+            parents[index] = matches[0]
+        else:
+            span["problems"].append("Ambiguous parent" if matches else "Missing parent")
+
+    # Break one edge per cycle, including self-links. Every span remains visible.
+    seen = set()
+    for index in range(len(spans)):
+        path = set()
+        while index is not None and index not in seen:
+            path.add(index)
+            seen.add(index)
+            index = parents[index]
+        if index in path:
+            spans[index]["problems"].append("Parent cycle")
+            parents[index] = None
+
+    children = defaultdict(list)
+    for index, parent in enumerate(parents):
+        children[parent].append(index)
+    ordered = []
+    stack = [(index, 0) for index in reversed(children[None])]
+    while stack:
+        index, depth = stack.pop()
+        spans[index]["depth"] = depth
+        ordered.append(spans[index])
+        stack.extend((child, depth + 1) for child in reversed(children[index]))
+    return ordered
+
+
+def analyze_snapshot(payload, limit, process, name, traces):
     if isinstance(payload, list):
         entries, meta = payload, {}
     elif isinstance(payload, dict):
@@ -213,17 +344,25 @@ def analyze(payload, limit=4096):
         raise ValueError("invalid sample rate")
 
     tasks, workers = {}, defaultdict(Worker)
+    span_keys = {}
+    trigger_event = None
     trigger = meta.get("trigger", "manual")
+    if not isinstance(trigger, str):
+        raise ValueError("invalid trigger")
     trigger_at = number(meta.get("trigger_ns", end))
     subject = number(meta.get("subject", 0))
     trigger_task = subject if trigger == "slow_poll" else 0
     count = 0
     max_late = None
-    for at, kind, tid, task_id, value, trace, source in events:
-        if at < begin or at > end:
+    for event in events:
+        if event.at < begin or event.at > end:
             continue
+        at, kind, tid, task_id, value, trace, source, span, _ = event
         count += 1
         thread = hex(tid)
+        # Older recordings also carry span IDs but have no lifecycle records.
+        if span and kind in ("trace.bind", "span.begin", "span.end"):
+            span_keys[trace, span] = None
         if kind.startswith("task.") and task_id:
             if task_id not in tasks:
                 tasks[task_id] = Task(task_id, at)
@@ -232,26 +371,71 @@ def analyze(payload, limit=4096):
             workers[thread].event(at, kind, task_id, value)
         if kind == "timer.fire":
             max_late = max(max_late or 0, value)
-        if source == subject and at == trigger_at and task_id:
-            if ((trigger == "slow_request"
-                 and kind in ("http.request.end", "http.response.end", "service.end"))
-                    or (trigger == "late_timer" and kind == "timer.fire")):
+        if at == trigger_at and kind in TRIGGER_EVENTS.get(trigger, ()):
+            if (task_id if trigger == "slow_poll" else source) == subject:
                 trigger_task = task_id
+                trigger_event = event
 
-    # Limit only the embedded task list. Worker totals cover the whole snapshot.
+    # Limits apply per input. Worker totals cover the whole snapshot.
     by_cost = sorted(tasks.values(), key=lambda task: task.observed_end(end) - task.first,
                      reverse=True)
     shown = by_cost[:limit] if limit else by_cost
     focus = tasks.get(trigger_task)
     if focus and focus not in shown:
         shown[-1] = focus
-    return dict(trigger=trigger, subject=hex(subject), trigger_task=focus.id if focus else None,
+    data = dict(trigger=trigger, subject=hex(subject), trigger_task=focus.id if focus else None,
                 trigger_duration=number(meta.get("duration_ns", 0)), sample_rate=rate,
                 duration=end - begin, events=count,
                 expected=number(meta.get("records", count)), dropped=number(meta.get("dropped", 0)),
                 overwritten=number(meta.get("overwritten", 0)), max_late=max_late,
                 workers=[worker.result(tid, end) for tid, worker in sorted(workers.items())],
                 task_count=len(tasks), tasks=[task.result(end) for task in shown])
+    for field in ("service", "instance"):
+        if isinstance(meta.get(field), str) and meta[field]:
+            data[field] = meta[field]
+    if name and "instance" not in data:
+        data["instance"] = f"{name} #{process + 1}"
+    if span_keys:
+        trigger_span = (trigger_event.trace, trigger_event.span) if trigger_event else None
+        keys = list(islice(span_keys, limit or None))
+        if trigger_span in span_keys and trigger_span not in keys:
+            keys[-1] = trigger_span
+        spans = {key: Span() for key in keys}
+        for event in events:
+            if event.span and begin <= event.at <= end:
+                span = spans.get((event.trace, event.span))
+                if span:
+                    span.event(event, begin, event is trigger_event)
+        visible_tasks = {task.id for task in shown}
+        for (local, span_id), span in spans.items():
+            # Unbound records are local even if another input has identical IDs.
+            key = span.trace or (process, local)
+            result = span.result(process, local, span_id, limit, visible_tasks)
+            if (local, span_id) == trigger_span:
+                result["triggered"] = True
+            traces[key].append(result)
+        data.update(span_count=len(span_keys), shown_spans=len(spans))
+    return data
+
+
+def analyze_many(snapshots, limit=4096):
+    """Analyze (input name, payload) pairs, retaining only summaries between inputs."""
+    processes = []
+    traces = defaultdict(list)
+    for name, payload in snapshots:
+        processes.append(analyze_snapshot(payload, limit, len(processes), name, traces))
+        del payload
+    if not processes:
+        raise ValueError("expected at least one snapshot")
+    data = processes[0] if len(processes) == 1 else dict(processes=processes)
+    if traces:
+        data["traces"] = [dict(id=key if isinstance(key, str) else None, spans=span_tree(spans))
+                          for key, spans in traces.items()]
+    return data
+
+
+def analyze(payload, limit=4096):
+    return analyze_many([("", payload)], limit)
 
 
 def render(data):
@@ -261,20 +445,26 @@ def render(data):
     return template.replace("{{DATA}}", encoded.replace("<", "\\u003c"))
 
 
+def load_snapshots(paths):
+    for path in paths:
+        with path.open(encoding="utf-8") as stream:
+            yield path.name, json.load(stream, object_hook=compact_event)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
+    parser.add_argument("input", type=Path, nargs="+")
     parser.add_argument("-o", "--output", required=True, type=Path)
     parser.add_argument("--limit", type=int, default=4096,
-                        help="keep the triggering task and the longest tasks (default 4096, 0 for all)")
+                        help="maximum tasks and spans per snapshot, keeping the trigger "
+                             "and longest tasks (default 4096, 0 for all)")
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("limit must be nonnegative")
-    if args.input.resolve() == args.output.resolve():
-        parser.error("choose an output path different from the snapshot")
     try:
-        with args.input.open(encoding="utf-8") as stream:
-            data = analyze(json.load(stream, object_hook=compact_event), args.limit)
+        if args.output.exists() and any(args.output.samefile(path) for path in args.input):
+            parser.error("choose an output path different from the snapshot")
+        data = analyze_many(load_snapshots(args.input), args.limit)
         args.output.write_text(render(data), encoding="utf-8")
     except (OSError, ValueError, TypeError) as error:
         parser.exit(1, f"report.py: {error}\n")

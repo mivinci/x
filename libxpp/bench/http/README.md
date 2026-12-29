@@ -243,6 +243,78 @@ h2load --h1 -t4 -c64 -m1 -n131072 --log-file=trial.tsv 'http://127.0.0.1:8080/ec
 并行写入用例由 1、4、8 个线程共享同一个录制器，每线程先预热 5 万条事件，
 再计时写入 200 万条，并检查实际记录总数。
 
+## 分布式 Tracing 开销
+
+2026-12-29 在 Apple M4（10 核、16 GiB）、macOS 27.0.1 上测量。服务端使用
+Apple Clang 21、C++11、`-O3 -DNDEBUG -fno-exceptions`、静态 libx 和 OpenSSL。
+同机的 Go 1.27.3 客户端设置 `GOMAXPROCS=4`，校验每次响应的协议、状态码和全部
+1 KiB 正文。H1 使用 32 条明文长连接，H2 使用 8 条 TLS 长连接，每条并发 4 个流。
+
+每轮启动一个独立的 XPP 服务，预热 128 次后计时 65,536 次。每组 5 轮，按轮次
+轮换五种配置的启动顺序。表中每列取五轮中位数。计时和分配统计各 100 轮，
+各完成 6,553,600 次计时请求，失败数均为零。两端共享 CPU，结果包含客户端开销对
+吞吐和往返延迟的影响。
+
+- `off` 在编译时关闭 Tracing。其余四种配置使用同一份开启 Tracing 的二进制。
+- `local` 使用默认的本地 Flight Recorder。后三种配置使用
+  [分布式追踪](../../../docs/libxpp/tracing.md#distributed-tracing)和同一个录制器，
+  分别以 0%、1%、100% 的概率采样新根。客户端不发 `traceparent`，仅传播模式仍生成
+  有效的上下文。这里测量入站请求，跨进程扇出另有[三进程联测](../tracing/test_distributed.py)。
+- 延迟和每请求 CPU 的单位为 µs，RSS 为服务进程峰值 MiB。CPU、分配次数和分配字节
+  取服务进程全生命周期总量，除以 65,664。分配单独用 macOS 的 dyld 拦截统计，
+  包含启动和录制器缓冲区。测试期间执行内存录制，快照写盘和 OTLP 发送另测。
+
+| 协议 | Worker | 模式 | 请求/秒 | P50 | P95 | P99 | P99.9 | CPU/请求 | RSS | 分配/请求 | B/请求 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H1 | 1 | `off` | 205,293 | 140.0 | 317.0 | 459.9 | 605.2 | 4.68 | 3.08 | 16.01 | 2,612 |
+| H1 | 1 | `local` | 199,077 | 145.5 | 314.0 | 465.8 | 614.1 | 4.86 | 4.69 | 16.01 | 2,884 |
+| H1 | 1 | `propagation-only` | 196,539 | 147.2 | 316.5 | 460.4 | 594.1 | 4.91 | 3.23 | 17.01 | 3,268 |
+| H1 | 1 | `1%` | 196,570 | 147.9 | 317.5 | 460.2 | 589.0 | 4.92 | 3.41 | 17.03 | 3,271 |
+| H1 | 1 | `100%` | 185,396 | 158.5 | 317.8 | 463.4 | 581.8 | 5.25 | 4.77 | 19.01 | 3,567 |
+| H1 | 4 | `off` | 192,369 | 147.5 | 349.9 | 496.8 | 638.6 | 17.29 | 3.28 | 16.01 | 2,613 |
+| H1 | 4 | `local` | 187,320 | 152.4 | 356.3 | 501.6 | 645.0 | 17.64 | 9.38 | 16.01 | 2,885 |
+| H1 | 4 | `propagation-only` | 186,623 | 153.4 | 359.3 | 506.7 | 657.5 | 17.67 | 3.41 | 17.01 | 3,269 |
+| H1 | 4 | `1%` | 187,304 | 152.5 | 358.3 | 508.3 | 653.6 | 17.77 | 3.64 | 17.03 | 3,272 |
+| H1 | 4 | `100%` | 178,930 | 159.1 | 373.0 | 519.1 | 673.1 | 18.46 | 9.47 | 19.01 | 3,568 |
+| H2 | 1 | `off` | 168,958 | 175.7 | 317.0 | 449.3 | 540.3 | 5.81 | 8.08 | 30.55 | 5,054 |
+| H2 | 1 | `local` | 162,063 | 185.0 | 326.6 | 459.7 | 559.6 | 6.08 | 9.78 | 30.55 | 5,382 |
+| H2 | 1 | `propagation-only` | 160,722 | 186.3 | 328.8 | 462.0 | 553.0 | 6.12 | 8.28 | 31.55 | 5,766 |
+| H2 | 1 | `1%` | 158,847 | 187.3 | 337.5 | 468.6 | 583.3 | 6.18 | 8.48 | 31.57 | 5,769 |
+| H2 | 1 | `100%` | 149,124 | 201.8 | 344.6 | 480.2 | 567.2 | 6.61 | 9.84 | 33.55 | 6,065 |
+| H2 | 4 | `off` | 183,372 | 155.1 | 352.1 | 490.7 | 616.2 | 17.55 | 8.95 | 30.71 | 5,066 |
+| H2 | 4 | `local` | 178,715 | 158.9 | 360.3 | 488.8 | 621.9 | 18.07 | 14.94 | 30.71 | 5,394 |
+| H2 | 4 | `propagation-only` | 177,558 | 157.9 | 361.2 | 498.1 | 628.8 | 18.11 | 9.02 | 31.71 | 5,778 |
+| H2 | 4 | `1%` | 178,008 | 158.5 | 361.0 | 490.8 | 624.8 | 18.17 | 9.33 | 31.73 | 5,781 |
+| H2 | 4 | `100%` | 170,912 | 162.7 | 378.5 | 509.0 | 644.3 | 19.17 | 15.03 | 33.71 | 6,077 |
+
+相对 `off`，四个 worker 采样 1% 时，H1 和 H2 吞吐分别下降 2.6% 和 2.9%，
+每请求增加约 1.02 次分配。全量采样时，吞吐分别下降 7.0% 和 6.8%。所有轮次的
+录制器 `dropped` 均为零。滚动窗口允许覆盖最早的记录。
+
+复测时准备含 `IP:127.0.0.1` 的证书。将每轮 JSON 和录制器诊断分别保存。
+
+```sh
+for mode in OFF ON
+do
+  cmake -S . -B "build-tracing-$mode" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_STANDARD=11 -DCMAKE_CXX_EXTENSIONS=OFF -DX_BUILD_STATIC=ON \
+    -DX_BUILD_TESTS=OFF -DX_BUILD_BENCHMARKS=ON -DX_TLS_BACKEND=openssl \
+    -DXPP_ENABLE_EXCEPTIONS=OFF -DX_TRACING="$mode"
+  cmake --build "build-tracing-$mode" --target xpp_http_echo_server -j 4
+done
+go build -o build-tracing-ON/load libxpp/bench/http/load/main.go
+set -- --off build-tracing-OFF/libxpp/bench/xpp_http_echo_server \
+  --on build-tracing-ON/libxpp/bench/xpp_http_echo_server --load build-tracing-ON/load \
+  --cert cert.pem --key key.pem --cases h1 h2 --workers 1 4 --requests 65536 --repeat 5
+python3 -B libxpp/bench/http/tracing.py "$@" > timing.jsonl 2> timing.log
+cc -std=c99 -O2 -dynamiclib libxpp/bench/http/allocations.c -o build-tracing-ON/allocations.dylib
+python3 -B libxpp/bench/http/tracing.py "$@" --alloc-dylib build-tracing-ON/allocations.dylib \
+  > allocations.jsonl 2> allocations.log
+```
+
+Linux 可按[链接计数方法](#linux-分配计数)分别构建带计数器的两个版本，再使用
+`--allocations`。按 `case`、`workers`、`mode` 和 `repeat` 关联两轮数据。
+
 ## M4 单事件循环测量方法
 
 2026-12-20 在 Apple M4、macOS 27.0.1 上，用 Apple Clang 21 编译 C++20 Release

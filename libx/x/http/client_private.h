@@ -84,8 +84,9 @@ struct xClientRequest {
   char             content_length[32];
   char             error[160];
 #if X_TRACING
-  xTraceContext trace;
-  uint64_t      trace_id;
+  xHttpClientTrace *attempt; /* In the request allocation, followed by the copied tracestate. */
+  xTraceContext     trace;
+  uint64_t          trace_id;
 #endif
 };
 

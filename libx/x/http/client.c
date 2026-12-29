@@ -197,6 +197,9 @@ int xClientPrepareFields(xClientRequest *r) {
   int user_agent = 0, accept = 0, cache = 0, host = 0, framed = 0;
   for (size_t i = 0; i < r->nsupplied; i++) {
     const char *k = r->supplied[i].name, *v = r->supplied[i].value;
+#if X_TRACING
+    if (r->attempt && (!strcmp(k, "traceparent") || !strcmp(k, "tracestate"))) continue;
+#endif
     /* A reverse proxy selects its own authority, framing and transport.
      * Apply this after client defaults have been merged. hop_header below
      * also drops every field nominated by a Connection option. */
@@ -236,6 +239,16 @@ int xClientPrepareFields(xClientRequest *r) {
      * after a server resets the SSE reconnect cursor. */
     if (*v || r->forward || v == explicit_empty) add_field(r, k, v);
   }
+#if X_TRACING
+  /* Install this hop's own fields after removing inbound Connection options. */
+  const xHttpClientTrace *trace = r->attempt;
+  if (trace && !r->cross_origin && trace->traceparent[0]) {
+    const size_t length = sizeof(trace->traceparent) - 1;
+    if (trace->traceparent[length] || !xHttpValidFieldValue(trace->traceparent, length)) return -1;
+    add_field(r, "traceparent", trace->traceparent);
+    if (trace->tracestate_len) add_field(r, "tracestate", trace->tracestate);
+  }
+#endif
   const char *agent = r->client->conf.user_agent;
   if (!user_agent && agent && *agent) add_field(r, "user-agent", agent);
   if (!accept) add_field(r, "accept", r->sse ? "text/event-stream" : "*/*");
@@ -574,13 +587,14 @@ static xErrno next_attempt(xClientRequest *r) {
   memset(&r->stream, 0, sizeof(r->stream));
   r->ctx.url = r->url.effective;
   xBufferReset(r->headers);
-  return xClientRouteRequest(r, 0);
+  /* The trace hook can destroy the client while closing the prior attempt. */
+  return r->client->closing ? xErrno_InvalidState : xClientRouteRequest(r, 0);
 }
 
 #if X_TRACING
 static void trace_request_begin(xClientRequest *r) {
   int           saved_errno = errno;
-  xTraceContext context     = xTraceCurrent();
+  xTraceContext context     = r->attempt ? r->attempt->context : xTraceCurrent();
   if (context.sink) {
     r->trace    = context;
     r->trace_id = xTraceNextId();
@@ -590,19 +604,24 @@ static void trace_request_begin(xClientRequest *r) {
   errno = saved_errno;
 }
 
-static void trace_request_end(xClientRequest *r) {
+static void trace_request_end(xClientRequest *r, long status, xHttpClientTrace *next) {
   int           saved_errno = errno;
   xTraceContext context     = r->trace;
-  if (!context.sink) {
-    errno = saved_errno;
-    return;
+  if (context.sink) {
+    uint64_t trace_id = r->trace_id;
+    uint64_t value    = r->ctx.curl_code ? 0 : (uint64_t)(unsigned)r->ctx.status_code;
+    memset(&r->trace, 0, sizeof(r->trace));
+    r->trace_id = 0;
+    X_TRACE_AT(context, xTraceKind_HttpRequestEnd, trace_id, value);
   }
-  uint64_t trace_id = r->trace_id;
-  uint64_t value    = r->ctx.curl_code ? 0 : (uint64_t)(unsigned)r->ctx.status_code;
-  memset(&r->trace, 0, sizeof(r->trace));
-  r->trace_id = 0;
-  X_TRACE_AT(context, xTraceKind_HttpRequestEnd, trace_id, value);
-  xTraceRelease(context);
+  if (r->attempt && r->attempt->on_attempt_end) {
+    ++r->client->in_callback;
+    r->attempt->on_attempt_end(next, status, r->ctx.curl_code, r->arg);
+    --r->client->in_callback;
+  }
+  /* The hook can reuse the same borrowed sink for the next attempt. */
+  if (next) trace_request_begin(r);
+  if (context.sink) xTraceRelease(context);
   errno = saved_errno;
 }
 #endif
@@ -614,6 +633,10 @@ void xClientFinish(xClientRequest *r) {
   xListDel(&r->completed);
   xClientDetach(r);
   if (!c->closing && !r->ctx.curl_code && (r->redirect.host || r->retry)) {
+#if X_TRACING
+    if (r->attempt && r->attempt->on_attempt_end)
+      trace_request_end(r, r->retry ? 0 : r->ctx.status_code, r->attempt);
+#endif
     xErrno rc = next_attempt(r);
     if (rc == xErrno_Ok) return;
     r->ctx.curl_code =
@@ -626,6 +649,11 @@ void xClientFinish(xClientRequest *r) {
     r->ctx.curl_code  = xHttpClientError_Aborted;
     r->ctx.curl_error = "Request aborted: client destroyed";
   }
+#if X_TRACING
+  /* The public completion context reports zero on failure, even when we
+   * received a final status before a redirect, body or trailer error. */
+  long status = r->final_headers ? r->ctx.status_code : 0;
+#endif
   if (r->ctx.curl_code) r->ctx.status_code = 0;
   if (!r->ctx.headers) r->ctx.headers = "";
   if (r->deadline) xTimerStop(r->deadline);
@@ -633,7 +661,7 @@ void xClientFinish(xClientRequest *r) {
   r->read_timer = r->deadline = NULL;
   publish(r);
 #if X_TRACING
-  trace_request_end(r);
+  trace_request_end(r, status, NULL);
 #endif
   /* A bodyless response can publish its initial headers just above. A paused
    * response can still fail or be cancelled after its wire END_STREAM. */
@@ -672,13 +700,38 @@ static xErrno submit(xClient *c, const xHttpRequestConf *conf, const void *data,
   }
   /* One allocation owns the request, the original fields, a per-hop view
    * with room for default fields and the copied strings. */
-  xClientRequest *r = calloc(1, sizeof(*r) + (count * 2 + 5) * sizeof(xClientField) + storage);
+  size_t capacity = count + 5;
+#if X_TRACING
+  const xHttpClientTrace *trace = sse ? NULL : conf->trace;
+  if (trace) {
+    if (trace->tracestate_len > 512 ||
+        (trace->tracestate_len &&
+         (!trace->tracestate || !xHttpValidFieldValue(trace->tracestate, trace->tracestate_len))))
+      return xErrno_InvalidArg;
+    capacity += 2;
+    storage += sizeof(*trace) + trace->tracestate_len + 1;
+  }
+#endif
+  xClientRequest *r = calloc(1, sizeof(*r) + (count + capacity) * sizeof(xClientField) + storage);
   if (!r) return xErrno_NoMemory;
-  r->nsupplied = count;
-  r->supplied  = (xClientField *)(r + 1);
-  r->fields    = r->supplied + count;
-  xErrno rc    = xErrno_InvalidArg;
-  if (copy_fields(r, conf->headers, (char *)(r->fields + count + 5)) ||
+  r->conf       = *conf;
+  r->nsupplied  = count;
+  r->supplied   = (xClientField *)(r + 1);
+  r->fields     = r->supplied + count;
+  char *strings = (char *)(r->fields + capacity);
+#if X_TRACING
+  r->conf.trace = NULL;
+  if (trace) {
+    r->attempt  = (xHttpClientTrace *)strings;
+    *r->attempt = *trace;
+    strings     = (char *)(r->attempt + 1);
+    if (trace->tracestate_len) memcpy(strings, trace->tracestate, trace->tracestate_len);
+    r->attempt->tracestate = strings;
+    strings += trace->tracestate_len + 1;
+  }
+#endif
+  xErrno rc = xErrno_InvalidArg;
+  if (copy_fields(r, conf->headers, strings) ||
       (mode == Forward ? xHttpUrlParseForward(&r->url, conf->url)
                        : xHttpUrlParse(&r->url, conf->url)))
     goto fail;
@@ -687,7 +740,6 @@ static xErrno submit(xClient *c, const xHttpRequestConf *conf, const void *data,
   r->identity        = identity;
   r->sse             = sse;
   r->forward         = mode == Forward;
-  r->conf            = *conf;
   r->conf.headers    = NULL;
   r->conf.url        = NULL;
   r->bytes           = data;

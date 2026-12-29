@@ -46,6 +46,7 @@ main { padding: 28px 4% 40px; }
 header, .controls, .pager, .legend, .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 header, .pager { justify-content: space-between; }
 h1, h2, p { margin: 0; }
+h2, #trigger { overflow-wrap: anywhere; }
 h1 { font-size: 23px; letter-spacing: -.6px; }
 h2 { margin: 24px 0 8px; font-size: 17px; }
 p, label, .legend, .pager { color: var(--muted); font-size: 13px; }
@@ -81,6 +82,24 @@ tr.selected { background: var(--selection); }
 #links { gap: 3px 9px; overflow-wrap: anywhere; }
 #detail { border-block: 1px solid var(--rule); margin-top: 16px; padding: 12px 0; }
 #detail h2 { margin-top: 0; }
+#trace-section { border-bottom: 1px solid var(--rule); padding-bottom: 16px; }
+#process-section { margin-top: 16px; }
+#trace, #span-info { font-family: ui-monospace, monospace; }
+.bounded { max-height: 320px; }
+.bounded th { position: sticky; top: 0; background: var(--bg); z-index: 2; }
+#span-list th:nth-child(2) { text-align: left; }
+#span-list { max-height: 420px; }
+#spans td:first-child, #spans td:nth-child(2) {
+  text-align: left; white-space: normal; overflow-wrap: anywhere;
+  min-width: 84px; max-width: 280px;
+}
+#spans td:first-child { min-width: 180px; }
+#spans td:first-child div { display: flex; align-items: baseline; gap: 5px; flex-wrap: wrap; }
+#spans td:first-child small { flex-basis: 100%; }
+#spans button { text-align: left; overflow-wrap: anywhere; }
+#spans small { color: var(--muted); display: block; }
+#span-info { margin-top: 12px; }
+summary { cursor: pointer; margin-top: 12px; color: var(--run); }
 @media (max-width: 600px) {
   main { padding-top: 16px; }
   .controls label { flex: 1 1 172px; min-width: 0; }
@@ -88,6 +107,8 @@ tr.selected { background: var(--selection); }
   th, td { padding: 7px 6px; }
   th:first-child, td:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; }
   .selected td:first-child { background: var(--selection); }
+  #spans td:first-child { min-width: 48vw; position: static; }
+  #span-list th:first-child { left: auto; }
   input, select, button { min-height: 44px; }
   button.id { min-height: 32px; }
 }
@@ -96,6 +117,44 @@ tr.selected { background: var(--selection); }
 <body>
 <main>
 <header><h1>XPP Flight Recorder</h1><code id="trigger"></code></header>
+<section id="trace-section" hidden>
+  <h2>Traces</h2>
+  <label>Trace ID<select id="trace"></select></label>
+  <p id="trace-summary"></p>
+  <div class="scroll bounded" id="span-list">
+    <table>
+      <thead><tr><th>Operation / span</th><th>Process</th><th>Role</th>
+        <th>Duration</th><th>Status</th></tr></thead>
+      <tbody id="spans"></tbody>
+    </table>
+  </div>
+  <p id="span-info"></p>
+  <section id="span-task-section">
+    <p id="span-task-summary"></p>
+    <div class="scroll bounded">
+      <table>
+        <thead><tr><th>Task</th><th>Poll threads</th><th>Queued</th><th>Polling</th>
+          <th>Suspended</th><th>Finalizing</th><th>Polls</th></tr></thead>
+        <tbody id="span-tasks"></tbody>
+      </table>
+    </div>
+  </section>
+  <details id="span-event-section">
+    <summary id="span-event-summary"></summary>
+    <div class="scroll bounded">
+      <table>
+        <thead><tr><th>Event</th><th>From capture start</th><th>Thread</th><th>Task</th>
+          <th>Subject</th><th>Value</th></tr></thead>
+        <tbody id="span-events"></tbody>
+      </table>
+    </div>
+  </details>
+</section>
+<div id="process-section" hidden>
+  <div id="process-header" class="row">
+    <label>Process<select id="process"></select></label>
+  </div>
+</div>
 <p id="summary"></p>
 <p id="notice" hidden></p>
 <section id="worker-section">
@@ -145,14 +204,21 @@ tr.selected { background: var(--selection); }
 <script>
 "use strict";
 const byId = id => document.getElementById(id);
-const data = JSON.parse(byId("data").textContent);
-const taskById = new Map(data.tasks.map(task => [task.id, task]));
+const report = JSON.parse(byId("data").textContent);
+const processes = report.processes || [report];
+const traces = report.traces || [];
+const processNames = processes.map((p, i) =>
+  [p.service, p.instance || "Input #" + (i + 1)].filter(Boolean).join(" · "));
+// Keep the instance in the process selector. Show it in every span row
+// only when the service name alone cannot identify a process.
+const serviceCounts = new Map();
+for (const {service} of processes)
+  serviceCounts.set(service, (serviceCounts.get(service) || 0) + 1);
+const spanProcesses = processes.map((p, i) =>
+  p.service && serviceCounts.get(p.service) === 1 ? p.service : processNames[i]);
+const taskIndexes = processes.map(p => new Map(p.tasks.map(task => [task.id, task])));
 const children = new Map();
-for (const task of data.tasks) {
-  if (!task.parent) continue;
-  if (!children.has(task.parent)) children.set(task.parent, []);
-  children.get(task.parent).push(task.id);
-}
+let data, taskById;
 function add(parent, tag, text, cls) {
   const item = document.createElement(tag);
   if (cls) item.className = cls;
@@ -173,50 +239,90 @@ function bar(track, kind, start, end, length) {
   mark.style.width = (100 * (end - start) / length) + "%";
   mark.style.background = "var(--" + kind + ")";
 }
-const trigger = String(data.trigger).replaceAll("_", " ");
-byId("trigger").textContent = data.trigger === "manual"
-  ? trigger : [trigger, data.subject, time(data.trigger_duration)].join(" · ");
-const summary = [time(data.duration), data.events.toLocaleString() + " events",
-                 data.task_count.toLocaleString() + " tasks"];
-if (data.max_late !== null) summary.push("Max timer lateness " + time(data.max_late));
-byId("summary").textContent = summary.join(" · ");
-const warnings = [];
-if (data.sample_rate < 1)
-  warnings.push("Sampled at " + (data.sample_rate * 100) + "%. Poll shares include captured tasks only.");
-if (data.dropped || data.overwritten)
-  warnings.push(data.dropped + " dropped and " + data.overwritten + " overwritten since registration.");
-if (data.events !== data.expected) warnings.push("Snapshot record count differs from the visible events.");
-if (data.task_count > data.tasks.length)
-  warnings.push("Showing " + data.tasks.length + " of " + data.task_count + " tasks. Use --limit 0 to include all.");
-byId("notice").hidden = warnings.length === 0;
-byId("notice").textContent = warnings.join(" ");
+function showProcess(index, taskId) {
+  if (data === processes[index]) {
+    if (taskId) selectTask(taskId);
+    return;
+  }
+  data = processes[index];
+  taskById = taskIndexes[index];
+  byId("process").value = String(index);
+  children.clear();
+  for (const task of data.tasks) {
+    if (!task.parent) continue;
+    if (!children.has(task.parent)) children.set(task.parent, []);
+    children.get(task.parent).push(task.id);
+  }
+  const trigger = String(data.trigger).replaceAll("_", " ");
+  const heading = byId("trigger");
+  heading.textContent = data.trigger === "manual"
+    ? trigger : [trigger, data.subject, time(data.trigger_duration)].join(" · ");
+  if (taskById.has(data.trigger_task)) {
+    if (data.trigger === "slow_poll")
+      heading.textContent = trigger + " · " + time(data.trigger_duration);
+    heading.append(" · Task ");
+    link(heading, data.trigger_task);
+  }
+  const summary = [time(data.duration), data.events.toLocaleString() + " events",
+                   data.task_count.toLocaleString() + (data.task_count === 1 ? " task" : " tasks")];
+  if (data.max_late !== null) summary.push("Max timer lateness " + time(data.max_late));
+  byId("summary").textContent = summary.join(" · ");
+  const warnings = [];
+  if (data.sample_rate < 1)
+    warnings.push("Sampled at " + (data.sample_rate * 100) +
+                  "%. Poll shares include captured tasks only.");
+  if (data.dropped || data.overwritten)
+    warnings.push(data.dropped + " dropped and " + data.overwritten +
+                  " overwritten since registration.");
+  if (data.events !== data.expected)
+    warnings.push("Snapshot record count differs from the visible events.");
+  if (data.task_count > data.tasks.length)
+    warnings.push("Showing " + data.tasks.length + " of " + data.task_count +
+                  " tasks. Use --limit 0 to include all.");
+  byId("notice").hidden = warnings.length === 0;
+  byId("notice").textContent = warnings.join(" ");
 
-byId("worker-section").hidden = data.workers.length === 0;
-for (const w of data.workers) {
-  const row = add(byId("workers"), "tr");
-  add(row, "td", w.id + (w.partial ? " *" : ""));
-  add(row, "td", w.polls);
-  const percent = data.duration ? 100 * w.run / data.duration : 0;
-  const cell = add(row, "td", percent.toFixed(1) + "%", "share");
-  bar(add(cell, "div", undefined, "track"), "run", 0, w.run, data.duration);
-  for (const ns of [w.run, w.idle, w.spin]) add(row, "td", time(ns));
-  add(row, "td", w.stolen);
-  add(row, "td", w.peak === null ? "—" : w.peak);
-  byId("thread").add(new Option(w.id, w.id));
+  byId("workers").replaceChildren();
+  byId("thread").replaceChildren(new Option("All threads", ""));
+  byId("worker-section").hidden = data.workers.length === 0;
+  for (const w of data.workers) {
+    const row = add(byId("workers"), "tr");
+    add(row, "td", w.id + (w.partial ? " *" : ""));
+    add(row, "td", w.polls);
+    const percent = data.duration ? 100 * w.run / data.duration : 0;
+    const cell = add(row, "td", percent.toFixed(1) + "%", "share");
+    bar(add(cell, "div", undefined, "track"), "run", 0, w.run, data.duration);
+    for (const ns of [w.run, w.idle, w.spin]) add(row, "td", time(ns));
+    add(row, "td", w.stolen);
+    add(row, "td", w.peak === null ? "—" : w.peak);
+    byId("thread").add(new Option(w.id, w.id));
+  }
+  byId("filter").value = "";
+  filterRows();
+  selectTask(taskId || data.trigger_task);
 }
 const pageSize = 12;
 let rows = [], selected, page = 0;
-function link(parent, id) {
-  if (!taskById.has(id)) return add(parent, "span", id || "—");
+function selectTask(id) {
+  selected = taskById.get(id) || rows[0];
+  if (selected && !rows.includes(selected)) {
+    byId("filter").value = byId("thread").value = "";
+    filterRows();
+  }
+  page = selected ? Math.floor(rows.indexOf(selected) / pageSize) : 0;
+  draw();
+}
+function link(parent, id, process) {
+  const tasks = process === undefined ? taskById : taskIndexes[process];
+  if (!tasks.has(id)) return add(parent, "span", id || "—");
   const button = add(parent, "button", id, "id");
   button.onclick = () => {
-    selected = taskById.get(id);
-    if (!rows.includes(selected)) {
-      byId("filter").value = byId("thread").value = "";
-      filterRows();
+    if (process === undefined) {
+      selectTask(id);
+    } else {
+      showProcess(process, id);
+      byId("detail").scrollIntoView({block: "start"});
     }
-    page = Math.floor(rows.indexOf(selected) / pageSize);
-    draw();
   };
   return button;
 }
@@ -224,6 +330,7 @@ function showTask(task) {
   byId("detail").hidden = !task;
   if (!task) return;
   byId("title").textContent = "Task " + task.id + " · " + time(task.span);
+  if (processes.length > 1) byId("title").append(" · " + processNames[byId("process").value]);
   const links = byId("links");
   links.replaceChildren();
   if (task.parent) {
@@ -252,11 +359,15 @@ function showTask(task) {
   }
   timeline.setAttribute("aria-label", "Task phases, " + [...legend.children].map(x => x.textContent).join(", "));
   const lines = ["Poll threads " + (task.threads.join(", ") || "—"), task.budget + " exhausted budgets"];
-  if (task.trace) lines.push("Trace " + task.trace);
+  if (task.trace) lines.push((traces.length ? "Local trace " : "Trace ") + task.trace);
   if (task.cancelled) lines.push("Cancelled");
   if (task.partial) lines.push("Partial history");
   if (task.trimmed) lines.push("Timeline limited to the first " + task.segments.length + " intervals");
   byId("status").textContent = lines.join(" · ");
+}
+function taskTimes(row, task) {
+  for (const ns of [task.queue, task.run, task.wait, task.finalize]) add(row, "td", time(ns));
+  add(row, "td", task.polls);
 }
 function draw() {
   const body = byId("tasks"), start = page * pageSize;
@@ -268,8 +379,9 @@ function draw() {
     link(cell, task.id);
     if (task.partial) cell.append(" *");
     link(add(row, "td"), task.parent);
-    for (const ns of [task.queue, task.run, task.wait, task.finalize]) add(row, "td", time(ns));
-    for (const count of [task.polls, task.migrations, task.steals]) add(row, "td", count);
+    taskTimes(row, task);
+    add(row, "td", task.migrations);
+    add(row, "td", task.steals);
   }
   byId("prev").disabled = page === 0;
   byId("next").disabled = start + pageSize >= rows.length;
@@ -302,15 +414,110 @@ for (const step of [-1, 1]) {
     draw();
   };
 }
-update();
-if (taskById.has(data.trigger_task)) {
-  selected = taskById.get(data.trigger_task);
-  const heading = byId("trigger");
-  if (data.trigger === "slow_poll") heading.textContent = trigger + " · " + time(data.trigger_duration);
-  heading.append(" · Task ");
-  link(heading, selected.id);
-  page = Math.floor(rows.indexOf(selected) / pageSize);
-  draw();
+function showSpan(span, row) {
+  const previous = byId("spans").querySelector(".selected");
+  if (previous) previous.className = "";
+  row.className = "selected";
+  const info = ["Span " + span.id, "Local trace " + span.local_trace];
+  if (span.parent) info.push("Parent " + span.parent);
+  if (span.threads.length) info.push("Threads " + span.threads.join(", "));
+  byId("span-info").textContent = info.join(" · ");
+
+  const tasks = taskIndexes[span.process];
+  const taskBody = byId("span-tasks");
+  taskBody.replaceChildren();
+  byId("span-task-section").hidden = !span.task_count;
+  const count = span.tasks.length < span.task_count
+    ? span.tasks.length + " of " + span.task_count : span.task_count;
+  byId("span-task-summary").textContent = count +
+    (span.task_count === 1 ? " linked task" : " linked tasks") + " · Full observed task lifetimes";
+  for (const id of span.tasks) {
+    const task = tasks.get(id);
+    const tr = add(taskBody, "tr");
+    const cell = add(tr, "td");
+    link(cell, id, span.process);
+    if (!task) {
+      add(tr, "td", "Task history unavailable").colSpan = 6;
+      continue;
+    }
+    if (task.partial) cell.append(" *");
+    add(tr, "td", task.threads.join(", ") || "—");
+    taskTimes(tr, task);
+  }
+  const events = byId("span-events");
+  events.replaceChildren();
+  byId("span-event-section").hidden = !span.event_count;
+  const shown = span.events.length < span.event_count
+    ? span.events.length + " of " + span.event_count : span.event_count;
+  byId("span-event-summary").textContent = "I/O, service and runtime events (" + shown + ")";
+  for (const event of span.events) {
+    const tr = add(events, "tr");
+    add(tr, "td", event.kind);
+    add(tr, "td", time(event.offset));
+    add(tr, "td", event.thread);
+    link(add(tr, "td"), event.task, span.process);
+    add(tr, "td", event.subject);
+    add(tr, "td", event.value);
+  }
+  const trigger = processes[span.process].trigger_task;
+  const taskId = span.tasks.includes(trigger) ? trigger : span.tasks.find(id => tasks.has(id));
+  showProcess(span.process, taskId);
+}
+function spanStatus(span) {
+  if (span.status === null) return "—";
+  if (span.status !== "0" || !span.role) return span.status;
+  if (span.role.startsWith("http.")) return "Interrupted";
+  if (span.role.startsWith("grpc.")) return "0 OK";
+  return "—";
+}
+function showTrace(index) {
+  const {spans} = traces[index];
+  const body = byId("spans");
+  body.replaceChildren();
+  const summary = [spans.length + (spans.length === 1 ? " span" : " spans"),
+                   "Durations use each process’s local clock"];
+  if (omitted)
+    summary.push(omitted + " spans omitted across inputs. Use --limit 0 to include all.");
+  byId("trace-summary").textContent = summary.join(" · ");
+  for (const span of spans) {
+    const row = add(body, "tr");
+    const cell = add(row, "td");
+    const branch = add(cell, "div");
+    branch.style.paddingInlineStart = 14 * Math.min(span.depth, 10) + "px";
+    if (span.depth) branch.append("↳ ");
+    const button = add(branch, "button", span.operation || span.id, "id");
+    button.onclick = () => showSpan(span, row);
+    if (span.problems.length) add(branch, "small", span.problems.join(" · "));
+    add(row, "td", spanProcesses[span.process]);
+    add(row, "td", span.role || "—");
+    add(row, "td", span.duration === null ? "—" : time(span.duration));
+    add(row, "td", spanStatus(span));
+  }
+  const focus = Math.max(0, spans.findIndex(span => span.triggered));
+  showSpan(spans[focus], body.rows[focus]);
+  const list = byId("span-list");
+  list.scrollTop = body.rows[focus].offsetTop - body.rows[0].offsetTop;
+}
+const omitted = processes.reduce((n, p) => n + (p.span_count || 0) - (p.shown_spans || 0), 0);
+if (processes.length > 1) {
+  byId("process-section").hidden = false;
+  byId("process-header").append(byId("trigger"));
+  processNames.forEach((name, i) => byId("process").add(new Option(name, i)));
+  byId("process").onchange = event => showProcess(event.target.selectedIndex);
+}
+if (traces.length) {
+  byId("trace-section").hidden = false;
+  traces.forEach(({id, spans}, i) => {
+    const first = spans[0];
+    const label = id || "Unbound " + first.local_trace + " · " + processNames[first.process];
+    byId("trace").add(new Option(label, i));
+  });
+  byId("trace").onchange = event => showTrace(event.target.selectedIndex);
+  const focus = traces.findIndex(trace => trace.spans.some(span => span.triggered));
+  byId("trace").selectedIndex = Math.max(0, focus);
+  showTrace(byId("trace").selectedIndex);
+} else {
+  showProcess(0);
 }
 </script>
 </body>

@@ -80,11 +80,10 @@ inline uint64_t perfetto_thread_id() noexcept {
 
 inline uint64_t perfetto_process_id() noexcept {
 #if defined(_WIN32)
-  static const uint64_t id = static_cast<uint64_t>(::_getpid());
+  return static_cast<uint64_t>(::_getpid());
 #else
-  static const uint64_t id = static_cast<uint64_t>(::getpid());
+  return static_cast<uint64_t>(::getpid());
 #endif
-  return id;
 }
 
 /// Matches native sampling without introducing a tracing dependency in OFF
@@ -332,18 +331,19 @@ inline void encode_perfetto_event(PerfettoPayload &payload, FormatBuffer &out) {
 
 inline void perfetto_append_span_args(FormatBuffer &out, const PerfettoSpan &span,
                                       Fields additional, bool include_span_fields) {
-  bool first = true;
-  out.append_literal(",\"args\":{");
-  perfetto_append_named_id(out, "trace_id", span.context.trace_id, first);
-  perfetto_append_named_id(out, "span_id", span.context.span_id, first);
-  perfetto_append_named_id(out, "parent_id", span.context.parent_id, first);
+  out.append_literal(",\"args\":{\"trace_id\":\"");
+  out.append_trace_id(span.context);
+  out.append_literal("\",\"span_id\":\"");
+  out.append_span_id(span.context.span_id, span.context);
+  out.append_literal("\",\"parent_id\":\"");
+  out.append_span_id(span.context.parent_id, span.context);
+  out.append('"');
   if (include_span_fields) {
-    if (!first) out.append(',');
+    out.append(',');
     perfetto_append_fields(out, span.fields.view());
-    first = false;
   }
   if (!additional.empty()) {
-    if (!first) out.append(',');
+    out.append(',');
     perfetto_append_fields(out, additional);
   }
   out.append('}');
@@ -399,7 +399,8 @@ inline int encode_perfetto_span(PerfettoPayload &payload, FormatBuffer &out) {
   return 0;
 }
 
-inline void perfetto_append_runtime_args(FormatBuffer &out, const xTraceRecord &record) {
+inline void perfetto_append_runtime_args(FormatBuffer &out, const xTraceRecord &record,
+                                         Text operation = {}) {
   out.append_literal(",\"args\":{\"kind\":");
   append_json_text(out, Text(xTraceKindName(record.kind)));
   out.append_literal(",\"timestamp_ns\":");
@@ -412,16 +413,25 @@ inline void perfetto_append_runtime_args(FormatBuffer &out, const xTraceRecord &
   perfetto_append_named_id(out, "task_id", record.task_id, first);
   perfetto_append_named_id(out, "subject", record.subject, first);
   out.append_literal(",\"value\":");
-  out.append_uint(record.value);
+  // A 64-bit trace suffix loses precision in a JSON number in browsers.
+  if (record.kind == xTraceKind_TraceBind)
+    perfetto_append_id(out, record.value);
+  else
+    out.append_uint(record.value);
+  if (!operation.empty()) {
+    out.append_literal(",\"operation\":");
+    append_json_text(out, operation);
+  }
   out.append('}');
 }
 
-inline void perfetto_append_runtime(FormatBuffer &out, const xTraceRecord &record) {
+inline void perfetto_append_runtime(FormatBuffer &out, const xTraceRecord &record,
+                                    Text operation = {}) {
   const char *kind = xTraceKindName(record.kind);
   perfetto_append_prefix(out, Text(kind), "xpp.runtime", "i", record.timestamp_ns,
                          record.thread_id);
   out.append_literal(",\"s\":\"t\"");
-  perfetto_append_runtime_args(out, record);
+  perfetto_append_runtime_args(out, record, operation);
   out.append('}');
 }
 

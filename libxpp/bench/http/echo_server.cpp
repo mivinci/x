@@ -7,6 +7,8 @@
  *
  * Usage: xpp_http_echo_server [port [workers [cert.pem key.pem]]]
  *   Default port: 8080. Omit workers to serve on the listener's loop.
+ *   With explicit workers, XPP_BENCH_TRACING selects off (X_TRACING=OFF)
+ *   or local, propagation-only, 1%, 100% (X_TRACING=ON).
  *
  * Routes:
  *   GET  /ping        → 200 "pong"           (minimal response — pure QPS)
@@ -47,6 +49,8 @@
 #include <xpp/string.h>
 #include <xpp/tracing.h>
 #include <xpp/vec.h>
+
+namespace tr = xpp::tracing;
 
 static int usage(const char *program) {
   fprintf(stderr,
@@ -198,32 +202,69 @@ int main(int argc, char *argv[]) {
     return usage(argv[0]);
   if (argc == 5 && (!*argv[3] || !*argv[4])) return usage(argv[0]);
 
-  const char *sample = std::getenv("XPP_BENCH_FLIGHT_SAMPLE");
+  const char *tracing = std::getenv("XPP_BENCH_TRACING");
+  const char *sample  = std::getenv("XPP_BENCH_FLIGHT_SAMPLE");
 #ifdef _WIN32
   const auto *snapshot = _wgetenv(L"XPP_BENCH_FLIGHT_PATH");
 #else
   const auto *snapshot = std::getenv("XPP_BENCH_FLIGHT_PATH");
 #endif
-  if (snapshot && !sample) sample = "1";
+  if (tracing && sample) {
+    std::fprintf(stderr, "Set only one of XPP_BENCH_TRACING and XPP_BENCH_FLIGHT_SAMPLE\n");
+    return 1;
+  }
+  const bool recording = tracing && std::strcmp(tracing, "off") != 0;
+  if (tracing && !recording && snapshot) {
+    std::fprintf(stderr, "XPP_BENCH_FLIGHT_PATH requires an active flight recorder\n");
+    return 1;
+  }
+  if (tracing && recording != (X_TRACING != 0)) {
+    std::fprintf(stderr, "XPP_BENCH_TRACING=%s requires X_TRACING=%s\n", tracing,
+                 recording ? "ON" : "OFF");
+    return 1;
+  }
+  if (snapshot && !tracing && !sample) sample = "1";
   if (std::getenv("XPP_BENCH_HTTP3") && argc != 5) {
     std::fprintf(stderr, "XPP_BENCH_HTTP3 requires workers, certificate and key\n");
     return 1;
   }
-  if (sample && !workers) {
-    std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE requires an explicit worker count\n");
+  if ((sample || tracing) && !workers) {
+    std::fprintf(stderr, "%s requires an explicit worker count\n",
+                 tracing ? "XPP_BENCH_TRACING" : "XPP_BENCH_FLIGHT_SAMPLE");
     return 1;
   }
-  xpp::tracing::Subscriber subscriber;
-  xpp::Option<xpp::tracing::FlightRecorder> recorder;
-  if (sample) {
-    char        *end  = nullptr;
-    const double rate = std::strtod(sample, &end);
-    if (end == sample || *end || !(rate >= 0.0 && rate <= 1.0)) {
-      std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE must be between 0 and 1\n");
-      return 1;
+  tr::Subscriber                  subscriber;
+  xpp::Option<tr::FlightRecorder> recorder;
+  if (recording || sample) {
+    auto registry = tr::registry();
+    recorder      = tr::flight_recorder();
+    if (sample) {
+      char        *end  = nullptr;
+      const double rate = std::strtod(sample, &end);
+      if (end == sample || *end || !(rate >= 0.0 && rate <= 1.0)) {
+        std::fprintf(stderr, "XPP_BENCH_FLIGHT_SAMPLE must be between 0 and 1\n");
+        return 1;
+      }
+      recorder.unwrap().sample(rate);
     }
-    recorder   = xpp::tracing::flight_recorder();
-    auto built = xpp::tracing::registry().with(recorder.unwrap().sample(rate)).build();
+#if X_TRACING
+    else if (std::strcmp(tracing, "local")) {
+      double rate;
+      if (!std::strcmp(tracing, "propagation-only"))
+        rate = 0.0;
+      else if (!std::strcmp(tracing, "1%"))
+        rate = 0.01;
+      else if (!std::strcmp(tracing, "100%"))
+        rate = 1.0;
+      else {
+        std::fprintf(stderr, "Unknown XPP_BENCH_TRACING mode: %s\n", tracing);
+        return 1;
+      }
+      // Sample at the registry so propagation still runs for unsampled requests.
+      registry.distributed("echo").sample(rate);
+    }
+#endif
+    auto built = registry.with(recorder.unwrap()).build();
     if (!built) {
       std::fprintf(stderr, "Cannot open flight recorder: %s\n", built.unwrap_err().message());
       return 1;

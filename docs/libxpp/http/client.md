@@ -143,6 +143,12 @@ xpp::Promise<xpp::http::Result<uint16_t>> status_of(
 
 At a synchronous entry point, `status_of(std::move(pending)).await()` consumes the pending operation. In a coroutine use `co_await status_of(std::move(pending))`. Both examples deliberately discard the response body when they extract the status.
 
+## Tracing
+
+With [distributed tracing](../tracing.md#distributed-tracing), `send()` captures the current span at submission, even when another worker sends the request. Each HTTP attempt gets an `http.client` span. The client replaces all supplied and default `traceparent` and `tracestate` fields with the attempt's context, omitting empty state. Without opt-in, the usual header rules apply.
+
+Redirects and retries of refused HTTP/2 streams start sibling attempts with the same trace and parent, a new span ID and an incremented `http.request.resend_count`. Same-origin redirects propagate the new ID. A change of scheme, host or port suppresses both trace headers for the rest of the chain, even on a return to the original origin. The last span ends when the transfer completes or is cancelled.
+
 ## Reading the response
 
 This synchronous caller checks the request and status, then reads the body as UTF-8 text.

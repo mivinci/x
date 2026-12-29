@@ -19,6 +19,9 @@
 #include <x/base/base.h>
 #include <x/base/error.h>
 #include <x/base/event.h>
+#if X_TRACING
+#include <x/base/trace.h>
+#endif
 #include <x/http/client.h> /* xHttpCtx, xHttpInitFunc, xHttpDataFunc, xHttpDoneFunc */
 #include <x/net/tcp.h>
 #include <x/net/tls.h>
@@ -99,6 +102,11 @@ XDEF_STRUCT(xHttpServerConf) {
   void            *router;          /**< Opaque router passed to @p resolve */
   int              idle_timeout_ms; /**< 0 = default (60000 ms)             */
   size_t           max_header_size; /**< 0 = default (8192 bytes)           */
+#if X_TRACING
+  /** Let the resolver or on_request supply the per-stream parent after
+   * extracting propagation fields, instead of inheriting the I/O thread. */
+  int manual_response_trace;
+#endif
 };
 
 /**
@@ -332,6 +340,19 @@ XCAPI(xErrno) xHttpCtxSetUser(xHttpCtx *ctx, void *user);
 
 /** @brief The per-request user data set by xHttpCtxSetUser, or NULL. */
 XCAPI(void *) xHttpCtxUser(xHttpCtx *ctx);
+
+#if X_TRACING
+/** The same status as HttpResponseEnd, or zero for an interrupted response. */
+typedef void (*xHttpResponseTraceFunc)(void *arg, uint64_t status);
+
+/** Begin one response trace on the owning loop during resolution or on_request.
+ * On success the stream retains the sink and calls the optional completion
+ * exactly once, even if a synchronous write runs on_close before returning.
+ * The callback owns its argument independently of the request context.
+ * A NULL sink suppresses native records while still permitting completion. */
+XCAPI(xErrno)
+xHttpCtxBeginTrace(xHttpCtx *ctx, xTraceContext context, xHttpResponseTraceFunc end, void *arg);
+#endif
 
 /** Number of request streams currently held by this connection, including
  * the caller. Read on the serving loop while the request is live. */

@@ -344,6 +344,9 @@ xHttpServer xHttpServerCreate(const xHttpServerConf *conf) {
   if (conf) {
     s->resolve = conf->resolve;
     s->router  = conf->router;
+#if X_TRACING
+    s->manual_response_trace = conf->manual_response_trace;
+#endif
     s->idle_timeout_ms =
       conf->idle_timeout_ms > 0 ? conf->idle_timeout_ms : XHTTP_DEFAULT_IDLE_TIMEOUT_MS;
     s->max_header_size =
@@ -1008,7 +1011,7 @@ void xHttpStreamResolve(struct xHttpStream_ *stream) {
 
   /* Call the resolver */
 #if X_TRACING
-  xHttpTraceBegin(&stream->trace);
+  if (!s->manual_response_trace) xHttpTraceBegin(&stream->trace, xTraceCurrent());
 #endif
   if (s->resolve) {
     const xHttpRouteInfo *route = s->resolve(s->router, &stream->ctx);
@@ -1336,6 +1339,22 @@ xErrno xHttpCtxEndStream(xHttpCtx *ctx) {
   conn_after_response(conn);
   return xErrno_Ok;
 }
+
+#if X_TRACING
+xErrno xHttpCtxBeginTrace(xHttpCtx *ctx, xTraceContext context, xHttpResponseTraceFunc end,
+                          void *arg) {
+  if (!ctx || !ctx->internal_) return xErrno_InvalidArg;
+  struct xHttpStream_ *stream = ctx->internal_;
+  if (!stream->conn->server->manual_response_trace || stream->writer.sent ||
+      stream->writer.streaming || stream->conn->closed || stream->trace.context.sink ||
+      stream->trace.end)
+    return xErrno_InvalidState;
+  xHttpTraceBegin(&stream->trace, context);
+  stream->trace.end = end;
+  stream->trace.arg = arg;
+  return xErrno_Ok;
+}
+#endif
 
 xErrno xHttpCtxSetUser(xHttpCtx *ctx, void *user) {
   if (!ctx || !ctx->internal_) return xErrno_InvalidArg;

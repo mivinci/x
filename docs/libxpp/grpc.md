@@ -212,9 +212,21 @@ Call `transport.tls(ca_path)` before `connect` to trust a private CA.
 ## Tracing
 
 Build with `X_TRACING=ON` and install a [subscriber](tracing.md#build-a-subscriber)
-on the runtime. Each call starts a `grpc.client` or `grpc.server` span with
-`rpc.method` set to the full method path. The final `rpc.grpc.status_code` is
-numeric. Dropping an unfinished call records `Cancelled`. The
-[Flight Recorder](tracing.md#flight-recorder) associates service admission
-and completion with the local span. Client and server use separate process-local
-trace contexts.
+on the runtime. Each side records one span per RPC through final status,
+including streaming calls. `rpc.method` holds the full registered method path
+and `rpc.grpc.status_code` the numeric status. Dropping an unfinished call
+records `Cancelled`. [Flight Recorder](tracing.md#flight-recorder) links
+service admission and completion to the local span.
+
+Spans stay local by default. Enable [distributed tracing](tracing.md#distributed-tracing)
+on both runtimes to connect them. The first poll starts `grpc.client` under
+the current span. The channel supplies `traceparent` and any valid `tracestate`
+in HTTP/2 metadata. A [server](http/server.md#tracing) that trusts the caller
+starts `grpc.server` as its child. Use `xpp::tracing::RemoteParent::Restart`
+at public ingress.
+
+The HTTP/2 transport reuses the RPC spans, avoiding duplicate `http.client`
+and `http.server` spans. An HTTP request made by the handler creates its own
+child span. The server records the status of validation failures before
+admission, using `_OTHER` for an unknown method to avoid storing an
+unregistered path.

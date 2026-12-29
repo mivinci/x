@@ -77,6 +77,7 @@
 #endif
 
 #if X_TRACING
+#include <xpp/http/server_trace.h>
 #include <xpp/tracing/context.h>
 #endif
 
@@ -146,6 +147,17 @@ struct ReqState : xpp::_::ReadyTask {
   Option<PromiseWaker> waiter;
   Option<PromiseWaker> group;
   Option<Response>     reply;
+#if X_TRACING
+  tracing::Span span;
+  // A final write can synchronously run on_close before its result is
+  // known. The native response trace owns this reference through that write.
+  Option<Arc<ReqState>> trace_owner;
+
+  static void end_trace(void *arg, uint64_t status) noexcept {
+    auto keep = static_cast<ReqState *>(arg)->trace_owner.take();
+    finish_server_trace(keep->span, status);
+  }
+#endif
   bool                 closed = false;
   bool                 tunnel = false;
 
@@ -210,6 +222,9 @@ public:
   uint64_t               m_idle_timeout_ms = 60000;
   Router                 m_router; ///< all routing + middleware
   xHttpRouteInfo         m_route = {};
+#if X_TRACING
+  tracing::Subscriber m_subscriber;
+#endif
   Option<net::TlsConfig> m_tls;
   bool                   m_http3  = false;
   Arc<ServerLifetime>    lifetime = Arc<ServerLifetime>::make();
@@ -480,6 +495,11 @@ struct RequestOutput {
     xpp::_::TaskOptions options;
     options.lazy_root = true;
     auto driver       = Driver::make(&owner, std::move(body), RequestOutput{owner, conn}, options);
+#if X_TRACING
+    // A request is an independent root. Bind its own span before admitting
+    // the task so even the initial queue wait carries the incoming trace.
+    driver->trace.span = conn->span;
+#endif
     conn->group       = driver->waker;
     ++conn->server->sessions;
     driver.schedule(owner);
@@ -554,8 +574,26 @@ inline int srv_on_request_cb(xHttpCtx *ctx, void *arg) {
       xHttpCtxSend(ctx, nullptr, 0);
       return 1;
     }
-    auto conn     = Arc<ReqState>::make(ctx, impl->lifetime);
-    auto endpoint = impl->m_router.compose(*parsed);
+    auto conn  = Arc<ReqState>::make(ctx, impl->lifetime);
+    auto match = impl->m_router.match(*parsed);
+#if X_TRACING
+    if (impl->m_subscriber) {
+      const auto subscriber = impl->m_subscriber;
+      conn->span            = server_span(subscriber, *parsed, match);
+      if (conn->server->destroyed) return 1;
+      const auto context = conn->span.context();
+      if (context.sampled()) {
+        const bool http = context.role() == tracing::SpanRole::HttpServer;
+        if (http) conn->trace_owner = conn;
+        const auto rc = xHttpCtxBeginTrace(ctx, subscriber.native_context(context, 0),
+                                           http ? &ReqState::end_trace : nullptr, conn.get());
+        if (rc != xErrno_Ok) conn->trace_owner = none;
+      }
+    }
+    tracing::_::Activation activate(conn->span);
+    if (conn->server->destroyed) return 1;
+#endif
+    auto endpoint = impl->m_router.compose_matched(*parsed, std::move(match));
     if (conn->server->destroyed) return 1;
     auto handler =
       io::_::operation<void, ServerHandler>(std::move(endpoint), std::move(*parsed), conn);
@@ -647,6 +685,13 @@ inline xErrno ServerImpl::open() {
   conf.resolve         = xpp_router_resolve;
   conf.router          = &m_route;
   conf.idle_timeout_ms = static_cast<int>(m_idle_timeout_ms);
+#if X_TRACING
+  auto subscriber = tracing::current();
+  if (subscriber.distributed()) {
+    m_subscriber               = std::move(subscriber);
+    conf.manual_response_trace = 1;
+  }
+#endif
   m_server             = xHttpServerCreate(&conf);
   if (!m_server) return xErrno_NoMemory;
   cancel = [](LoopTask *task) { static_cast<ServerImpl *>(task)->close(true); };

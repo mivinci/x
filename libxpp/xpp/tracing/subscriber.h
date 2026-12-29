@@ -21,6 +21,7 @@
 #include <utility>
 
 #include <xpp/arc.h>
+#include <xpp/c_string.h>
 #include <xpp/compiler.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
@@ -38,6 +39,12 @@ namespace tracing {
 
 class Subscriber;
 class Registry;
+
+/// Restart at a public ingress to ignore client-supplied IDs and sampling.
+enum class RemoteParent {
+  Continue,
+  Restart
+};
 
 Registry registry();
 
@@ -90,6 +97,11 @@ public:
 
   bool any() const noexcept {
     return m_inline != 0 || !m_overflow.empty();
+  }
+  bool copy_from(const Mask &other) {
+    m_inline = other.m_inline;
+    m_overflow.clear();
+    return m_overflow.try_extend_from_slice(other.m_overflow.as_span()).is_ok();
   }
   void clear() noexcept {
     m_inline = 0;
@@ -144,8 +156,8 @@ private:
 
 class EnteredRegistry {
 public:
-  explicit EnteredRegistry(Arc<_::RegistryState> registry) noexcept
-      : m_registry(std::move(registry)), m_active(m_registry.operator->()->enter()) {}
+  explicit EnteredRegistry(Arc<_::RegistryState> registry, bool completing = false) noexcept
+      : m_registry(std::move(registry)), m_active(m_registry->enter(completing)) {}
   ~EnteredRegistry() noexcept {
     if (m_active) m_registry.operator->()->leave();
   }
@@ -161,8 +173,9 @@ private:
 };
 
 struct SubscriberState {
-  SubscriberState(Arc<_::RegistryState> registry_, uint64_t id_, double rate_, Level level_)
-      : registry(std::move(registry_)), id(id_), registry_rate(rate_),
+  SubscriberState(Arc<_::RegistryState> registry_, uint64_t id_, double rate_, Level level_,
+                  RemoteParent remote_ = RemoteParent::Continue)
+      : registry(std::move(registry_)), id(id_), registry_rate(rate_), remote(remote_),
         filter(pack_filter(1, level_)) {}
 
   uint64_t load_filter() const noexcept {
@@ -182,6 +195,7 @@ struct SubscriberState {
   Arc<_::RegistryState>         registry;
   uint64_t                      id;
   double                        registry_rate;
+  RemoteParent                  remote;
   mutable std::atomic<uint64_t> filter;
 };
 
@@ -220,10 +234,26 @@ public:
                         const _::SpanRoute *parent = nullptr) const;
 
   xTraceContext native_context() const noexcept;
+  xTraceContext native_context(const Context &context, uint64_t task_id) const noexcept;
   double        native_sample_rate() const noexcept;
 
   double sample_rate() const noexcept {
     return m_state ? m_state.as_deref()->registry_rate : 1.0;
+  }
+
+  bool distributed() const noexcept {
+    return m_state && !m_state.as_deref()->registry->service.empty() &&
+           !m_state.as_deref()->registry->closed();
+  }
+
+  Text service_name() const noexcept {
+    if (!m_state) return {};
+    const auto &service = m_state.as_deref()->registry->service;
+    return Text(service.c_str(), service.len());
+  }
+
+  bool accepts_remote_parent() const noexcept {
+    return distributed() && m_state.as_deref()->remote == RemoteParent::Continue;
   }
 
   void reload() const noexcept {
@@ -536,34 +566,64 @@ public:
     return m_valid && static_cast<bool>(m_subscriber);
   }
 
-  void record(SpanId id, Fields fields) const noexcept {
-    dispatch(id, fields, Operation::Record);
+  bool pin_finish() const noexcept {
+    return m_valid && m_subscriber && m_subscriber.m_state.as_deref()->registry->enter();
   }
-  void enter(SpanId id) const noexcept {
-    dispatch(id, Fields(), Operation::Enter);
+
+  void unpin_finish() const noexcept {
+    m_subscriber.m_state.as_deref()->registry->leave();
   }
-  void exit(SpanId id) const noexcept {
-    dispatch(id, Fields(), Operation::Exit);
+
+  // A resend belongs to the original callsite. Its borrowed target and
+  // file arguments need not outlive the first attempt.
+  SpanRoute restart(const SpanData &data) const {
+    if (!m_valid || !m_subscriber) return {};
+    const auto     &registry = m_subscriber.m_state.as_deref()->registry;
+    EnteredRegistry gate(registry);
+    Mask            selected;
+    if (!gate || !check_allocation(selected.copy_from(m_mask))) return {};
+    auto &layers = registry->layers;
+    for (size_t i = selected.next(0, layers.len()); i < layers.len();
+         i        = selected.next(i + 1, layers.len()))
+      layers[i].new_span(data);
+    return SpanRoute(m_subscriber, std::move(selected));
   }
-  void close(SpanId id) const noexcept {
-    dispatch(id, Fields(), Operation::Close);
+
+  void record(SpanId id, Fields fields, uint64_t revision = 0,
+              bool admitted = false) const noexcept {
+    dispatch(id, fields, Operation::Record, admitted, revision);
+  }
+  bool enter(SpanId id) const noexcept {
+    return dispatch(id, Fields(), Operation::Enter, false);
+  }
+  void exit(SpanId id, bool admitted = false) const noexcept {
+    dispatch(id, Fields(), Operation::Exit, admitted);
+  }
+  void close(SpanId id, bool admitted = false) const noexcept {
+    dispatch(id, Fields(), Operation::Close, admitted);
+  }
+  bool has_hooks() const noexcept {
+    return m_mask.any();
   }
 
 private:
-  void dispatch(SpanId id, Fields fields, Operation operation) const noexcept {
-    if (!m_valid || !m_subscriber) return;
+  bool dispatch(SpanId id, Fields fields, Operation operation, bool admitted,
+                uint64_t revision = 0) const noexcept {
+    if (!m_valid || !m_subscriber || !m_mask.any()) return false;
     const Subscriber          self     = m_subscriber;
     const Mask               &selected = m_mask;
     const _::SubscriberState *state    = self.m_state.as_deref();
-    _::EnteredRegistry        gate(state->registry);
-    if (!gate) return;
+    // Finish may have sealed a span while a poll or a record callback is
+    // still active. Its pin keeps the close barrier behind these final hooks.
+    _::EnteredRegistry gate(state->registry, admitted);
+    if (!gate) return false;
     _::RegistryState *registry = state->registry.operator->();
     size_t            index    = 0;
     while ((index = selected.next(index, registry->layers.len())) < registry->layers.len()) {
       Layer &layer = registry->layers[index];
       switch (operation) {
       case Operation::Record:
-        layer.record(id, fields);
+        layer.record(id, fields, revision);
         break;
       case Operation::Enter:
         layer.enter(id);
@@ -577,6 +637,7 @@ private:
       }
       ++index;
     }
+    return true;
   }
 
   friend class ::xpp::tracing::Subscriber;
@@ -641,6 +702,24 @@ inline xTraceContext Subscriber::native_context() const noexcept {
   return m_state.as_deref()->registry.operator->()->native_context();
 }
 
+inline xTraceContext Subscriber::native_context(const Context &context,
+                                                uint64_t       task_id) const noexcept {
+  if (!m_state) return {};
+  const auto   &registry = m_state.as_deref()->registry;
+  xTraceContext native   = registry->native_context(context.distributed());
+  native.trace_id        = context.trace_id;
+  native.span_id         = context.span_id;
+  native.task_id         = task_id;
+  if (context.distributed()) {
+    if (!context.sampled() || !_::sampled(context.trace_id, registry->native_sample_rate()))
+      native.sink = nullptr;
+  } else {
+    const uint64_t key = context.trace_id ? context.trace_id : task_id;
+    if (key && !_::sampled(key, native_sample_rate())) native.sink = nullptr;
+  }
+  return native;
+}
+
 inline double Subscriber::native_sample_rate() const noexcept {
   if (!m_state) return 0.0;
   const double layer_rate    = m_state.as_deref()->registry.operator->()->native_sample_rate();
@@ -650,7 +729,7 @@ inline double Subscriber::native_sample_rate() const noexcept {
 
 inline _::SpanRoute Subscriber::new_span(const SpanData &span, const Metadata &metadata,
                                          const _::SpanRoute *parent) const {
-  if (!m_state) return _::SpanRoute();
+  if (!m_state || (span.context.distributed() && !span.context.sampled())) return {};
   const Subscriber          self  = *this;
   const _::SubscriberState *state = self.m_state.as_deref();
   _::EnteredRegistry        gate(state->registry);
@@ -664,7 +743,10 @@ inline _::SpanRoute Subscriber::new_span(const SpanData &span, const Metadata &m
     for (size_t i = 0; i < registry->layers.len(); ++i) {
       _::Layer &layer = registry->layers[i];
       if (!layer.spans() || !layer.enabled(metadata)) continue;
-      if (!_::sampled_span(span.context.trace_id, layer.sample_rate(), state->registry_rate))
+      // Distributed roots have already decided for the entire trace. An
+      // individual output can still opt in to a smaller local sample.
+      if (!_::sampled_span(span.context.trace_id, layer.sample_rate(),
+                           span.context.distributed() ? 1.0 : state->registry_rate))
         continue;
       if (!_::check_allocation(mask.set(i))) return _::SpanRoute();
     }
@@ -708,6 +790,21 @@ public:
     return *this;
   }
 
+  /// Opt in to W3C propagation for this subscriber. The service name is
+  /// copied now. With distributed tracing, sample() applies to new roots.
+  Registry &distributed(Text service, RemoteParent remote = RemoteParent::Continue) {
+    m_remote          = remote;
+    m_invalid_service = service.empty() || !Str::from_utf8(service.data(), service.size());
+    if (!m_invalid_service) {
+      auto name = CString::from_bytes(service.data(), service.size());
+      if (name)
+        m_service = std::move(*name);
+      else
+        m_invalid_service = true;
+    }
+    return *this;
+  }
+
   Registry &runtime_buffer(size_t shards, size_t per_shard) noexcept {
     m_shards    = shards;
     m_per_shard = per_shard;
@@ -716,16 +813,22 @@ public:
 
   io::Result<Subscriber> build() {
     if (m_allocation_failed) return fail(io::ErrorKind::OutOfMemory);
-    if (!_::valid_level(m_level) || !_::valid_rate(m_sample) || m_shards == 0 || m_per_shard == 0 ||
+    if (m_invalid_service || !_::valid_level(m_level) || !_::valid_rate(m_sample) ||
+        m_shards == 0 || m_per_shard == 0 ||
         m_shards > std::numeric_limits<size_t>::max() / m_per_shard)
       return fail(io::ErrorKind::InvalidInput);
+#if !X_TRACING
+    if (!m_service.empty())
+      return io::Result<Subscriber>(xpp::err, io::Error::from_xerrno(xErrno_NotSupported));
+#endif
     XPP_TRY {
-      Arc<_::RegistryState> state  = Arc<_::RegistryState>::make(std::move(m_layers), m_sample);
+      Arc<_::RegistryState> state =
+        Arc<_::RegistryState>::make(std::move(m_layers), m_sample, std::move(m_service));
       io::Result<void>      opened = state.operator->()->open(m_shards, m_per_shard);
       if (opened.is_err()) return io::Result<Subscriber>(xpp::err, std::move(opened).unwrap_err());
       const uint64_t          id = _::next_subscriber_id();
       Arc<_::SubscriberState> subscriber_state =
-        Arc<_::SubscriberState>::make(std::move(state), id, m_sample, m_level);
+        Arc<_::SubscriberState>::make(std::move(state), id, m_sample, m_level, m_remote);
       return io::Result<Subscriber>(xpp::ok, Subscriber(std::move(subscriber_state)));
     }
 #if XPP_HAS_EXCEPTIONS
@@ -749,6 +852,9 @@ private:
   size_t        m_shards;
   size_t        m_per_shard;
   bool          m_allocation_failed = false;
+  bool          m_invalid_service   = false;
+  RemoteParent  m_remote            = RemoteParent::Continue;
+  CString       m_service;
 };
 
 inline Registry registry() {

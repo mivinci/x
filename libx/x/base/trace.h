@@ -86,10 +86,13 @@ XDEF_ENUM(xTraceKind){
    * decision index. Network delivery and worker execution have separate tracks. */
   xTraceKind_SimStep   = 43,
   xTraceKind_SimPacket = 44,
-  xTraceKind_Count     = 45,
-#else
-  xTraceKind_Count = 43,
 #endif
+  /* Keep the full network identity at span boundaries. Ordinary task and
+   * I/O events only need the existing compact trace_id and span_id. */
+  xTraceKind_TraceBind, /**< subject/value: high/low halves of the W3C trace ID. */
+  xTraceKind_SpanBegin, /**< subject: parent span ID, value: span role. */
+  xTraceKind_SpanEnd,   /**< value: HTTP or RPC status, zero for an internal span. */
+  xTraceKind_Count,
 };
 
 typedef struct xTraceRecord {
@@ -131,6 +134,14 @@ XCAPI(const char *) xTraceKindName(xTraceKind kind);
  * zero, including across counter wrap.
  */
 XCAPI(uint64_t) xTraceNextId(void);
+
+/**
+ * @brief Generate a random span ID for propagation between processes.
+ *
+ * Pass NULL for an existing trace. For a new root pass two words to receive
+ * its random 128-bit trace ID, high word first. Zero indicates failure.
+ */
+XCAPI(uint64_t) xTraceNewSpanId(uint64_t trace_id[2]);
 
 /**
  * @brief Return a stable nonzero identifier for the calling thread.
@@ -201,6 +212,11 @@ XCAPI(void) xTraceRelease(xTraceContext context);
  */
 XCAPI(void) xTraceRecordAt(xTraceContext context, xTraceKind kind, uint64_t subject,
                            uint64_t value);
+
+/** Start a span with a transient operation label. The recorder copies the
+ * label synchronously. Ordinary native consumers see just the numeric IDs. */
+XCAPI(void) xTraceSpanBegin(xTraceContext context, uint64_t parent, uint64_t role,
+                            const char *label, size_t size);
 
 /**
  * @brief Make a deterministic sampling decision for an operation id.

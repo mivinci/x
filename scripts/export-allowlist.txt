@@ -168,9 +168,12 @@ xFlightRecorderDestroy
 xFlightRecorderFlush
 xFlightRecorderGetStats
 xFlightRecorderOpen
+xFlightRecorderOpenNamed
 xFlightRecorderSnapshot
 xFlightSnapshotGetInfo
+xFlightSnapshotNext
 xFlightSnapshotRead
+xFlightSnapshotService
 xFree
 xFsReqCancel
 xFsReqSubmit
@@ -215,6 +218,7 @@ xHttpClientTrySession
 xHttpClientValidOrigin
 xHttpCtxAbortStream
 xHttpCtxActiveRequests
+xHttpCtxBeginTrace
 xHttpCtxEndStream
 xHttpCtxPauseBody
 xHttpCtxResumeBody
@@ -678,12 +682,15 @@ xTaskSubmit
 xTaskSubmitDetached
 xTaskWait
 xTraceCurrent
+xTraceFilterOpen
 xTraceKindName
+xTraceNewSpanId
 xTraceNextId
 xTraceRecordAt
 xTraceRelease
 xTraceRetain
 xTraceSample
+xTraceSpanBegin
 xTraceSwap
 xTraceSwapLoopScope
 xTraceThreadId

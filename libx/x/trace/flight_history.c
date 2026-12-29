@@ -10,15 +10,16 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <x/base/heap.h>
 #include <x/base/list.h>
 #include <x/base/spinlock_private.h>
 #include <x/base/time.h>
 
-/* The low word is the time since the start of this block, in ns. The high
- * word contains the kind and the presence bits for the optional words.
- * Subject is always present. Most scheduler records take two or three words. */
+/* The low 32 bits hold the time since the start of this block, in ns. The
+ * high 32 bits contain the kind, presence bits and operation byte count.
+ * The operation follows the optional numeric words, rounded up to whole words. */
 enum {
   KIND_MASK        = 0xff,
   SAME_TASK        = 1 << 8,
@@ -26,7 +27,9 @@ enum {
   HAS_VALUE        = 1 << 10,
   HAS_TRACE        = 1 << 11,
   HAS_SPAN         = 1 << 12,
-  MAX_WORDS        = 6,
+  OPERATION_SHIFT  = 16,
+  OPERATION_LIMIT  = 256,
+  MAX_BASE_WORDS   = 6,
   PRODUCER_BUCKETS = 16,
   // Six 64-bit values, two 32-bit counters and two intrusive links.
   BLOCK_WORDS = (4096 - 2 * sizeof(xList)) / sizeof(uint64_t) - 7
@@ -65,11 +68,13 @@ struct History {
 struct Cursor {
   const struct Block *block;
   uint32_t            pos;
+  uint16_t            operation_pos, operation_size;
   xTraceRecord        event;
 };
 
 struct Snapshot {
   xFlightSnapshotInfo info;
+  const char         *service;
   xHeap               ready;
   struct Cursor       cursors[];
 };
@@ -124,12 +129,13 @@ static void evict(struct Shard *s) {
 /* Index just the last block of each producer. Both links live in the
  * block budget. Sharing a shard never makes a writer search old history
  * or open a fresh block merely because another producer ran. */
-static struct Block *writable(struct Shard *s, xList *bucket, const xTraceRecord *r) {
+static struct Block *writable(struct Shard *s, xList *bucket, const xTraceRecord *r,
+                              uint32_t required_words) {
   xList *entry;
   xListForEach(entry, bucket) {
     struct Block *b = xContainerOf(entry, struct Block, producer);
     if (b->thread != r->thread_id) continue;
-    if ((s->frozen && b->epoch != s->epoch) || b->used > BLOCK_WORDS - MAX_WORDS ||
+    if ((s->frozen && b->epoch != s->epoch) || b->used > BLOCK_WORDS - required_words ||
         r->timestamp_ns < b->end || r->timestamp_ns - b->begin > UINT32_MAX) {
       if (s->pinned && s->count == s->capacity) return NULL;
       // An older block remains on the history list until eviction.
@@ -168,9 +174,21 @@ static struct Block *writable(struct Shard *s, xList *bucket, const xTraceRecord
   return b;
 }
 
+static uint32_t operation_words(size_t size) {
+  return (uint32_t)((size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+}
+
 bool xFlightHistoryWrite(xFlightHistory handle, const xTraceRecord *r) {
-  struct History *h = handle;
-  struct Shard   *s = &h->shards[(r->thread_id - 1) % h->count];
+  return xFlightHistoryWriteOperation(handle, r, NULL, 0);
+}
+
+bool xFlightHistoryWriteOperation(xFlightHistory handle, const xTraceRecord *r,
+                                  const char *operation, size_t size) {
+  if (!operation || r->kind != xTraceKind_SpanBegin) size = 0;
+  if (size > OPERATION_LIMIT) size = OPERATION_LIMIT;
+  uint32_t        extra_words = operation_words(size);
+  struct History *h           = handle;
+  struct Shard   *s           = &h->shards[(r->thread_id - 1) % h->count];
   xSpinLockAcquire(&s->gate);
   if (s->stopped) {
     xSpinLockRelease(&s->gate);
@@ -178,7 +196,7 @@ bool xFlightHistoryWrite(xFlightHistory handle, const xTraceRecord *r) {
   }
   // Consecutive thread IDs spread across shards first, then buckets.
   size_t        bucket = ((r->thread_id - 1) / h->count) % PRODUCER_BUCKETS;
-  struct Block *b      = writable(s, &s->producers[bucket], r);
+  struct Block *b      = writable(s, &s->producers[bucket], r, MAX_BASE_WORDS + extra_words);
   if (!b) {
     ++s->dropped;
     xSpinLockRelease(&s->gate);
@@ -206,6 +224,11 @@ bool xFlightHistoryWrite(xFlightHistory handle, const xTraceRecord *r) {
   if (r->span_id != b->span) {
     tag |= HAS_SPAN;
     *p++ = b->span = r->span_id;
+  }
+  if (size) {
+    tag |= (uint32_t)size << OPERATION_SHIFT;
+    memcpy(p, operation, size);
+    p += extra_words;
   }
   *start = ((uint64_t)tag << 32) | (r->timestamp_ns - b->begin);
   b->used += (uint32_t)(p - start);
@@ -285,8 +308,10 @@ static bool decode(struct Cursor *c) {
   r->task_id             = tag & SAME_TASK ? r->subject : (tag & HAS_TASK ? *p++ : 0);
   if (tag & HAS_TRACE) r->trace_id = *p++;
   if (tag & HAS_SPAN) r->span_id = *p++;
-  r->thread_id = b->thread;
-  c->pos       = (uint32_t)(p - b->words);
+  r->thread_id      = b->thread;
+  c->operation_pos  = (uint16_t)(p - b->words);
+  c->operation_size = (uint16_t)(tag >> OPERATION_SHIFT);
+  c->pos            = c->operation_pos + operation_words(c->operation_size);
   return true;
 }
 
@@ -335,7 +360,7 @@ static int include_block(struct Snapshot *snap, struct Cursor *c, const struct B
 }
 
 int xFlightHistoryRead(xFlightHistory handle, uint64_t history_ns, xFlightSnapshotInfo *info,
-                       xFlightSnapshot *out) {
+                       const char *service, xFlightSnapshot *out) {
   struct History *h = handle;
   *out              = NULL;
   size_t total      = 0;
@@ -345,6 +370,7 @@ int xFlightHistoryRead(xFlightHistory handle, uint64_t history_ns, xFlightSnapsh
   struct Snapshot *snap = calloc(1, sizeof(*snap) + total * sizeof(struct Cursor));
   if (!snap) return ENOMEM;
   *out        = snap;
+  snap->service = service;
   snap->ready = xHeapCreate(earlier, ignore_index, total);
   if (!snap->ready) return ENOMEM;
 
@@ -368,25 +394,39 @@ int xFlightHistoryRead(xFlightHistory handle, uint64_t history_ns, xFlightSnapsh
   return 0;
 }
 
-size_t xFlightSnapshotRead(xFlightSnapshot handle, xTraceRecord *records, size_t capacity) {
+bool xFlightSnapshotNext(xFlightSnapshot handle, xTraceRecord *record, const char **operation,
+                         size_t *size) {
   struct Snapshot *snap = handle;
-  if (!snap || !records) return 0;
+  if (!snap || !record) return false;
+  struct Cursor *c = xHeapPeek(snap->ready);
+  if (!c) return false;
+  *record = c->event;
+  if (operation)
+    *operation = c->operation_size ? (const char *)&c->block->words[c->operation_pos] : NULL;
+  if (size) *size = c->operation_size;
+  if (decode(c) && c->event.timestamp_ns <= snap->info.end_ns)
+    xHeapUpdate(snap->ready, 0);
+  else
+    xHeapPop(snap->ready);
+  return true;
+}
+
+size_t xFlightSnapshotRead(xFlightSnapshot handle, xTraceRecord *records, size_t capacity) {
+  if (!records) return 0;
   size_t n = 0;
-  while (n < capacity) {
-    struct Cursor *c = xHeapPeek(snap->ready);
-    if (!c) break;
-    records[n++] = c->event;
-    if (decode(c) && c->event.timestamp_ns <= snap->info.end_ns)
-      xHeapUpdate(snap->ready, 0);
-    else
-      xHeapPop(snap->ready);
-  }
+  while (n < capacity && xFlightSnapshotNext(handle, &records[n], NULL, NULL))
+    ++n;
   return n;
 }
 
 xFlightSnapshotInfo xFlightSnapshotGetInfo(xFlightSnapshot handle) {
   struct Snapshot *snap = handle;
   return snap ? snap->info : (xFlightSnapshotInfo){0};
+}
+
+const char *xFlightSnapshotService(xFlightSnapshot handle) {
+  struct Snapshot *snap = handle;
+  return snap ? snap->service : NULL;
 }
 
 void xFlightHistoryThaw(xFlightHistory handle, xFlightSnapshot captured) {
