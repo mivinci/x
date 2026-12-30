@@ -384,6 +384,7 @@ xMutexInit
 xMutexLock
 xMutexTryLock
 xMutexUnlock
+xMysqlDriver
 xNatProbeCancel
 xNatProbeStart
 xNatTypeStr
@@ -402,6 +403,7 @@ xPeerConnectionGetSctpTransport
 xPeerConnectionGetState
 xPeerConnectionSetLocalDescription
 xPeerConnectionSetRemoteDescription
+xPgDriver
 xPrintBacktraceOnCrash
 xProcessClosePipe
 xProcessDestroy
@@ -615,6 +617,7 @@ xSocketSetMask
 xSocketSetTimeout
 xSpeedTrackerFormat
 xSpeedTrackerUpdate
+xSqliteDriver
 xStringAppend
 xStringAppendFormat
 xStringAppendLen

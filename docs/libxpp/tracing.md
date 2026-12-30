@@ -152,8 +152,9 @@ override and IDs return when that run exits.
 Build with `-DX_TRACING=ON` and opt in per subscriber with
 `registry().distributed(service)`. Use a nonempty UTF-8 service name without
 embedded NULs. Set `.subscriber(subscriber)` on the runtime builder for the
-[HTTP server](http/server.md#tracing), [HTTP client](http/client.md#tracing)
-or [gRPC calls](grpc.md#tracing). The [three-process example](#follow-a-request-across-processes)
+[HTTP server](http/server.md#tracing), [HTTP client](http/client.md#tracing),
+[gRPC calls](grpc.md#tracing) or [SQL queries](sql.md#trace-queries).
+The [three-process example](#follow-a-request-across-processes)
 uses propagation and Flight Recorder without an exporter.
 
 Use the default `RemoteParent::Continue` only for trusted callers. The server
@@ -272,7 +273,8 @@ The recorder keeps numeric runtime records and trace, span and task IDs.
 For distributed spans, `trace.bind` maps the local IDs to the high and low
 words of the network trace ID. `span.begin` carries the parent span ID, role
 and up to 256 bytes of the operation label. HTTP labels use the method and
-registered route. RPC labels use the registered method. Application spans
+registered route. RPC labels use the registered method. SQL client spans use
+the fixed label `sql.query` and report zero on success or one on failure. Application spans
 use the supplied name, so keep it free of sensitive data. `span.end` carries
 the HTTP or gRPC status. An interrupted HTTP transfer has a zero status.
 Use the file or Perfetto Layer alongside it for messages and named span fields.

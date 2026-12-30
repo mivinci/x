@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 MAX_SEGMENTS = 96
 MAX_SPAN_EVENTS = 32
-SPAN_ROLES = ("internal", "http.client", "http.server", "grpc.client", "grpc.server")
+SPAN_ROLES = ("internal", "http.client", "http.server", "grpc.client", "grpc.server", "sql.client")
 SPAN_EVENTS = ("io.", "tcp.", "tls.", "http.", "grpc.", "service.", "work.", "sync.", "timer.")
 TRIGGER_EVENTS = {
     "slow_poll": ("task.poll.end",),

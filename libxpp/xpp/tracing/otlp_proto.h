@@ -79,6 +79,7 @@ inline uint32_t otlp_kind(SpanRole role) {
     return 2;
   case SpanRole::HttpClient:
   case SpanRole::GrpcClient:
+  case SpanRole::SqlClient:
     return 3;
   case SpanRole::Internal:
     return 1;

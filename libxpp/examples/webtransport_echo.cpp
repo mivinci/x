@@ -27,8 +27,6 @@
 
 namespace {
 
-namespace wt = xpp::webtransport;
-
 struct Args : xpp::cli::Parser<Args> {
   xpp::PathBuf cert, key;
   xpp::String  origin;
@@ -45,7 +43,7 @@ struct Args : xpp::cli::Parser<Args> {
 };
 
 // for_each_concurrent keeps the item alive for the entire copy.
-xpp::Promise<void> echo_bi(wt::Result<wt::BiStream> &&item) {
+xpp::Promise<void> echo_bi(xpp::webtransport::Result<xpp::webtransport::BiStream> &&item) {
   if (!item) return xpp::resolve();
   auto &stream = *item;
   return xpp::io::copy(stream, stream).then([&stream](xpp::io::Result<void> copied) {
@@ -57,32 +55,36 @@ xpp::Promise<void> echo_bi(wt::Result<wt::BiStream> &&item) {
 }
 
 struct Echo {
-  wt::Session session;
+  xpp::webtransport::Session session;
 
-  xpp::Promise<void> echo_uni(wt::RecvStream &input) {
-    return session.open_uni().then([&input](wt::Result<wt::SendStream> opened) {
-      if (!opened) return xpp::resolve();
-      auto output = xpp::Rc<wt::SendStream>::make(std::move(*opened));
-      return xpp::io::copy(input, *output).then([output](xpp::io::Result<void> copied) {
-        if (copied)
-          output->finish();
-        else
-          output->reset(1);
+  xpp::Promise<void> echo_uni(xpp::webtransport::RecvStream &input) {
+    return session.open_uni().then(
+      [&input](xpp::webtransport::Result<xpp::webtransport::SendStream> opened) {
+        if (!opened) return xpp::resolve();
+        auto output = xpp::Rc<xpp::webtransport::SendStream>::make(std::move(*opened));
+        return xpp::io::copy(input, *output).then([output](xpp::io::Result<void> copied) {
+          if (copied)
+            output->finish();
+          else
+            output->reset(1);
+        });
       });
-    });
   }
 
   xpp::Promise<void> operator()() {
     auto bi  = session.incoming_bi().for_each_concurrent(32, echo_bi);
     auto uni = session.incoming_uni().for_each_concurrent(
-      32, [this](wt::Result<wt::RecvStream> &&s) { return s ? echo_uni(*s) : xpp::resolve(); });
-    auto datagrams = session.datagrams().for_each([this](wt::Result<xpp::Bytes> message) {
-      // Congestion may discard a datagram. Reliable streams keep flowing.
-      XPP_IF_OK(bytes, message) {
-        session.try_send_datagram(std::move(*bytes));
-      }
-      return xpp::resolve();
-    });
+      32, [this](xpp::webtransport::Result<xpp::webtransport::RecvStream> &&s) {
+        return s ? echo_uni(*s) : xpp::resolve();
+      });
+    auto datagrams =
+      session.datagrams().for_each([this](xpp::webtransport::Result<xpp::Bytes> message) {
+        // Congestion may discard a datagram. Reliable streams keep flowing.
+        XPP_IF_OK(bytes, message) {
+          session.try_send_datagram(std::move(*bytes));
+        }
+        return xpp::resolve();
+      });
     return xpp::all(std::move(bi), std::move(uni), std::move(datagrams)).discard();
   }
 };
@@ -110,9 +112,9 @@ xpp::Promise<int> run(Args args) {
       auto factory = [origin] {
         xpp::http::Router router;
         router.route("CONNECT /echo", [origin](xpp::http::Request request) {
-          return wt::accept(
+          return xpp::webtransport::accept(
             std::move(request),
-            [](wt::Session session) { return xpp::lazy(Echo{std::move(session)}); },
+            [](xpp::webtransport::Session session) { return xpp::lazy(Echo{std::move(session)}); },
             origin.as_str());
         });
         return router;

@@ -927,6 +927,12 @@ public:
   TaskCleanup()                               = default;
   TaskCleanup(const TaskCleanup &)            = delete;
   TaskCleanup &operator=(const TaskCleanup &) = delete;
+  // A worker can keep the acknowledgement on its stack while returning
+  // the object that carried the ticket to a concurrent pool.
+  TaskCleanup(TaskCleanup &&other) noexcept
+      : m_task(std::move(other.m_task)), m_root(other.m_root) {
+    other.m_root = nullptr;
+  }
   ~TaskCleanup() {
     finish();
   }

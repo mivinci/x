@@ -1,0 +1,10 @@
+[package]
+name = "xpp-sql-tokio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+futures-util = { version = "=0.3.34", default-features = false }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync"] }
+tokio-postgres = "=0.7.15"

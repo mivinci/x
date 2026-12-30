@@ -410,8 +410,10 @@ TEST(OtlpTest, BatchesByRoleAndPreservesRemoteParentAndExplicitPath) {
   auto layer = tr::otlp(http::test::url_for(server.port(), "/custom?tenant=test")).batch(3, 60000);
   ASSERT_TRUE(layer.open().is_ok());
   const tr::SpanRole roles[] = {tr::SpanRole::HttpClient, tr::SpanRole::HttpServer,
-                                tr::SpanRole::GrpcClient, tr::SpanRole::GrpcServer};
-  for (size_t i = 0; i < 4; ++i) {
+                                tr::SpanRole::GrpcClient, tr::SpanRole::GrpcServer,
+                                tr::SpanRole::SqlClient};
+  const size_t       count   = sizeof(roles) / sizeof(roles[0]);
+  for (size_t i = 0; i < count; ++i) {
     char         service[] = "shop";
     char         state[]   = "vendor=value";
     tr::SpanData data(context(i + 1, roles[i], 3), "custom", {}, xMonoNs(), service, state);
@@ -420,6 +422,8 @@ TEST(OtlpTest, BatchesByRoleAndPreservesRemoteParentAndExplicitPath) {
     if (i < 2)
       layer.on_record(
         i + 1, tr::fields({{"http.request.method", "POST"}, {"http.response.status_code", 404}}));
+    else if (roles[i] == tr::SpanRole::SqlClient)
+      layer.on_record(i + 1, tr::fields({{"db.system.name", "sqlite"}, {"error.type", "decode"}}));
     else
       layer.on_record(i + 1,
                       tr::fields({{"rpc.method", "Cart/Get"}, {"rpc.grpc.status_code", 14}}));
@@ -430,11 +434,11 @@ TEST(OtlpTest, BatchesByRoleAndPreservesRemoteParentAndExplicitPath) {
   ASSERT_TRUE(layer.close().await().is_ok());
   EXPECT_TRUE(closed.await().is_ok());
   ASSERT_EQ(requests.len(), 2u);
-  for (size_t i = 0; i < 4; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     const auto resource = decode(requests[i / 3]).message(1);
     EXPECT_EQ(resource.message(1).message(1).message(2).at(1).data, Bytes::from("shop"));
     const auto group = resource.message(2);
-    EXPECT_EQ(group.count(2), i < 3 ? 3u : 1u);
+    EXPECT_EQ(group.count(2), i < 3 ? 3u : count - 3);
     const auto span = group.message(2, i % 3);
     EXPECT_EQ(read_id(span.at(2).data), i + 1);
     EXPECT_EQ(span.at(3).data, Bytes::from("vendor=value"));

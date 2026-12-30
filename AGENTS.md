@@ -89,10 +89,15 @@ algorithms, type traits and types required by an external signature.
 - Use `Pair<A, B>` for two values accessed through `.first` and `.second`.
   Use `Tuple<T...>` and `xpp::get<I>` for indexed results such as those from
   `all()`. Prefer a named struct when the fields have domain-specific meanings.
-- Use `Option<T>` for absence and `Result<T, E>` for recoverable errors. Use
-  `XPP_IF_SOME` or `XPP_IF_OK` to bind a value in a C++11 conditional. Inspect
-  errors before unwrapping. Reserve `XPP_ASSERT` for invariants that must hold in
-  release builds and `XPP_DEBUG_ASSERT` for debug diagnostics.
+- Use `Option<T>` for absence and `Result<T, E>` for recoverable errors. Prefer
+  `XPP_IF_SOME(name, option)` and `XPP_IF_OK(name, result)` when a branch uses
+  the contained value. Apply this across C++ versions, including examples and
+  manual snippets. Access the value through `*name` or `name->member`.
+- Keep a named `Result` when the failure path needs `unwrap_err()`. The macros
+  borrow from lvalues and keep temporary values alive through the branch.
+  Use a direct status check when there is no value to bind, as with `Result<void, E>`.
+- Inspect errors before unwrapping. Reserve `XPP_ASSERT` for invariants that must
+  hold in release builds and `XPP_DEBUG_ASSERT` for debug diagnostics.
 - Keep xpp usable with `-fno-exceptions`. Return domain errors in `Result` and
   propagate runtime failures through the poll context. Call `.into_result()`
   at the boundary that can handle cancellation or submission failure. Reserve

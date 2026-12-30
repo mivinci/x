@@ -63,12 +63,19 @@ cmake -B build && cmake --build build -j
 cd build && ctest
 ```
 
+To run the [SQL example](libxpp/examples/sql.cpp), configure with
+`-DX_SQL_SQLITE=ON` and build `cmake --build build --target xpp_sql_example`.
+See the [SQL guide](docs/libxpp/sql.md) for pool configuration, drivers and transactions.
+
 ## CMake Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `X_BUILD_STATIC` | `OFF` | Build static libraries |
 | `X_BUILD_TESTS` | `ON` | Build tests |
+| `X_SQL_POSTGRES` | `OFF` | PostgreSQL via libpq, linked with `xpp::pg` |
+| `X_SQL_SQLITE` | `OFF` | SQLite 3.37 or later, linked with `xpp::sqlite` |
+| `X_SQL_MYSQL` | `OFF` | MySQL or MariaDB Connector/C, linked with `xpp::mysql` |
 | `X_QUIC` | `OFF` | Build [standalone QUIC](docs/libx/quic.md#build) with OpenSSL 3.5+ and ngtcp2 1.24+ on Linux and macOS |
 | `X_HTTP3` | `OFF` | Enable the [HTTP/3 client](docs/libxpp/http/client.md#http3) and [paired HTTPS and HTTP/3 listener](docs/libxpp/http/server.md#http3) with `X_QUIC=ON`, TCP TLS and nghttp3 1.12+. |
 | `X_WEBTRANSPORT` | `OFF` | Enable [WebTransport](docs/libxpp/webtransport.md) over HTTP/3 with `X_HTTP3=ON` and `X_QUIC=ON`. Includes the draft02 handshake, reliable streams and HTTP Datagrams. |

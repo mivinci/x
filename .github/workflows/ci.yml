@@ -217,6 +217,7 @@ jobs:
             cmake \
             libgtest-dev \
             libnghttp2-dev \
+            libsqlite3-dev \
             libssl-dev \
             libusrsctp-dev
 
@@ -236,6 +237,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           X_TRACING: 'ON'
+          CMAKE_EXTRA_FLAGS: -DX_SQL_SQLITE=ON
         run: |
           rm -f build-tsan/CMakeCache.txt
           bash scripts/test-linux.sh -t openssl -j $(nproc) -B build-tsan --tsan
@@ -258,7 +260,7 @@ jobs:
     name: Symbol visibility (shared build)
     needs: scope
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       X_TEST_TARGET: ${{ needs.scope.outputs.target }}
       CTEST_ARGS: --no-tests=error ${{ needs.scope.outputs.filter }}
@@ -270,16 +272,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             cmake \
+            default-libmysqlclient-dev \
             libgtest-dev \
             libnghttp2-dev \
+            libpq-dev \
+            libsqlite3-dev \
             libssl-dev \
             libusrsctp-dev \
-            ninja-build
+            ninja-build \
+            pkg-config
 
       - name: Build with X_BUILD_SHARED=ON
         run: |
           cmake -B build-shared -G Ninja -DX_BUILD_SHARED=ON -DX_TRACING=ON \
-            -DX_SIMULATION=ON -DX_TLS_BACKEND=openssl
+            -DX_SIMULATION=ON -DX_TLS_BACKEND=openssl \
+            -DX_SQL_POSTGRES=ON -DX_SQL_SQLITE=ON -DX_SQL_MYSQL=ON
           cmake --build build-shared --target "$X_TEST_TARGET" -j $(nproc)
 
       - name: Run tests
@@ -299,6 +306,9 @@ jobs:
             libx/x/dns/libxdns \
             libx/x/fs/libxfs \
             libx/x/log/libxlog \
+            libx/libxpg \
+            libx/libxsqlite \
+            libx/libxmysql \
             libx/x/trace/libxtrace; do
             ./scripts/check-exports.sh "build-shared/${lib}.so" scripts/export-allowlist.txt || FAIL=1
           done
