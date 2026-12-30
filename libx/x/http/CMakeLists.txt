@@ -14,6 +14,11 @@ set_target_properties(xhttp PROPERTIES FOLDER "libx")
 
 target_link_libraries(xhttp PUBLIC xbase xbuf xnet)
 
+# xbase emulates edge-triggered reads on poll and WSAPoll.
+if(WIN32 OR (NOT HAS_SYS_EVENT_H AND NOT HAS_SYS_EPOLL_H))
+  target_compile_definitions(xhttp PRIVATE XHTTP_EMULATED_EDGES)
+endif()
+
 find_package(Llhttp QUIET)
 if(TARGET Llhttp::Llhttp)
   target_link_libraries(xhttp PRIVATE Llhttp::Llhttp)
