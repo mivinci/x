@@ -22,6 +22,14 @@ endfunction()
 # ── Sub - modules ─────────────────────────────────────────────────────
 add_subdirectory(xpp)
 
+if(TARGET xpp_sqlite)
+  add_executable(xpp_sql_example EXCLUDE_FROM_ALL examples/sql.cpp)
+  target_link_libraries(xpp_sql_example PRIVATE xpp::sqlite)
+  if(NOT XPP_ENABLE_EXCEPTIONS)
+    xpp_disable_exceptions(xpp_sql_example)
+  endif()
+endif()
+
 # Build an example explicitly with --target xpp_<name>.
 set(xpp_examples chat file_transfer framed_echo http_batch http_download process runtime service
     stream_proxy tracing)

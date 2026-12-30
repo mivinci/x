@@ -34,18 +34,16 @@
 namespace example {
 namespace _ {
 
-namespace wt = xpp::webtransport;
-
 class WebTransfer {
   using Reply    = xpp::Promise<xpp::String>;
-  using Incoming = wt::Result<wt::RecvStream>;
+  using Incoming = xpp::webtransport::Result<xpp::webtransport::RecvStream>;
   enum : size_t {
     kChunk  = 65536,
     kRanges = 4
   };
 
 public:
-  WebTransfer(wt::Session session, xpp::Arc<Share> share, xpp::Bytes key)
+  WebTransfer(xpp::webtransport::Session session, xpp::Arc<Share> share, xpp::Bytes key)
       : m_session(std::move(session)), m_share(std::move(share)), m_key(std::move(key)),
         m_uploads(m_session.incoming_uni()) {}
 
@@ -75,7 +73,7 @@ private:
 
   xpp::Promise<void> accept_control() {
     return m_session.incoming_bi().next_result().then(
-      [this](wt::Result<xpp::Option<wt::BiStream>> incoming) {
+      [this](xpp::webtransport::Result<xpp::Option<xpp::webtransport::BiStream>> incoming) {
         XPP_IF_OK(stream, incoming) {
           m_control = std::move(*stream);
           if (m_control) return read_line();
@@ -188,16 +186,16 @@ private:
     return reply("error Invalid command");
   }
 
-  static xpp::io::Error stream_error(const wt::Error &error) {
+  static xpp::io::Error stream_error(const xpp::webtransport::Error &error) {
     return xpp::io::Error::from_xerrno(error.status);
   }
 
   // Each lazy operation owns the stream and both borrowed write buffers.
   struct Range {
-    wt::SendStream output;
-    xpp::Bytes     data;
-    uint64_t       offset;
-    char           header[24];
+    xpp::webtransport::SendStream output;
+    xpp::Bytes                    data;
+    uint64_t                      offset;
+    char                          header[24];
 
     xpp::Promise<xpp::io::Result<void>> operator()() {
       auto n =
@@ -215,7 +213,7 @@ private:
       .and_then([this, offset](xpp::Bytes data) {
         return m_session.open_uni()
           .map_err(stream_error)
-          .and_then([offset, data](wt::SendStream output) mutable {
+          .and_then([offset, data](xpp::webtransport::SendStream output) mutable {
             return xpp::lazy(Range{std::move(output), std::move(data), offset, {}});
           });
       })
@@ -237,10 +235,10 @@ private:
   }
 
   struct Upload {
-    WebTransfer      &transfer;
-    wt::RecvStream    input;
-    xpp::Vec<uint8_t> bytes;
-    uint8_t           extra;
+    WebTransfer                  &transfer;
+    xpp::webtransport::RecvStream input;
+    xpp::Vec<uint8_t>             bytes;
+    uint8_t                       extra;
 
     Reply operator()() {
       // Only append after FIN. A short, reset or oversized stream leaves
@@ -298,17 +296,17 @@ private:
     m_session.try_send_datagram(xpp::Bytes::from(marker(prefix, offset)));
   }
 
-  wt::Session               m_session;
-  xpp::Arc<Share>           m_share;
-  xpp::Bytes                m_key;
-  xpp::Stream<Incoming>     m_uploads;
-  xpp::Option<wt::BiStream> m_control;
-  bool                      m_admitted  = false;
-  bool                      m_uploading = false;
-  char                      m_line[128] = {};
-  size_t                    m_used      = 0;
-  xpp::String               m_reply;
-  uint64_t                  m_offsets[kRanges] = {};
+  xpp::webtransport::Session               m_session;
+  xpp::Arc<Share>                          m_share;
+  xpp::Bytes                               m_key;
+  xpp::Stream<Incoming>                    m_uploads;
+  xpp::Option<xpp::webtransport::BiStream> m_control;
+  bool                                     m_admitted  = false;
+  bool                                     m_uploading = false;
+  char                                     m_line[128] = {};
+  size_t                                   m_used      = 0;
+  xpp::String                              m_reply;
+  uint64_t                                 m_offsets[kRanges] = {};
 };
 
 } // namespace _

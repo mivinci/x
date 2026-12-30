@@ -48,6 +48,7 @@
   - [Service](libxpp/service.md)
   - [gRPC and Protobuf](libxpp/grpc.md)
   - [Stream](libxpp/stream.md)
+  - [SQL](libxpp/sql.md)
   - [Timer](libxpp/timer.md)
   - [Filesystem](libxpp/fs.md)
   - [Child processes](libxpp/process.md)

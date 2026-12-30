@@ -35,7 +35,8 @@ enum class SpanRole : uint8_t {
   HttpClient,
   HttpServer,
   GrpcClient,
-  GrpcServer
+  GrpcServer,
+  SqlClient
 };
 
 struct Metadata {

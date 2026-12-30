@@ -32,12 +32,9 @@
 
 namespace {
 
-namespace grpc = xpp::grpc;
-namespace http = xpp::http;
-namespace tr   = xpp::tracing;
-using grpc::test::Message;
 using xpp::Promise;
 using xpp::String;
+using xpp::grpc::test::Message;
 
 constexpr char     kMethod[]  = "/tracing.Probe/Inspect";
 constexpr uint64_t kTimeoutMs = 10000;
@@ -61,15 +58,15 @@ struct Args : xpp::cli::Parser<Args> {
 // Echo the active server span and actual incoming fields in the response body.
 // Only the tracing integration writes outbound propagation headers.
 template <class Headers> String observe(const Headers &headers) {
-  const auto context = tr::current_context();
+  const auto context = xpp::tracing::current_context();
   auto       wire    = context.trace_context();
   char       current[56], parent[56];
-  if (!tr::format_traceparent(wire, current)) return {};
+  if (!xpp::tracing::format_traceparent(wire, current)) return {};
   wire.span_id = context.parent_id;
   auto parents = headers.get_all("traceparent");
   auto states  = headers.get_all("tracestate");
-  if (!tr::format_traceparent(wire, parent) || parents.size() != 1 || *parents.begin() != parent ||
-      states.size() > 1)
+  if (!xpp::tracing::format_traceparent(wire, parent) || parents.size() != 1 ||
+      *parents.begin() != parent || states.size() > 1)
     return {};
   String line;
   line.push_str(current);
@@ -82,12 +79,12 @@ template <class Headers> String observe(const Headers &headers) {
 }
 
 struct Downstream {
-  http::Client client;
-  String       url;
+  xpp::http::Client client;
+  String            url;
 
-  Promise<http::Result<String>> get(String observation) const {
+  Promise<xpp::http::Result<String>> get(String observation) const {
     return client.get(url)
-      .and_then([](http::Response reply) { return reply.text(); })
+      .and_then([](xpp::http::Response reply) { return reply.text(); })
       .map_ok([observation](String body) mutable {
         observation.push_str(body);
         return std::move(observation);
@@ -96,67 +93,68 @@ struct Downstream {
 };
 
 struct Gateway {
-  Downstream    downstream;
-  grpc::Channel channel;
+  Downstream         downstream;
+  xpp::grpc::Channel channel;
 
-  Promise<http::Result<http::Response>> operator()(http::Request request) const {
-    grpc::CallOptions options;
+  Promise<xpp::http::Result<xpp::http::Response>> operator()(xpp::http::Request request) const {
+    xpp::grpc::CallOptions options;
     options.timeout_ms = kTimeoutMs;
     auto get           = downstream.get(observe(request.headers()));
     auto rpc           = channel.unary<Message>(kMethod, Message{}, std::move(options));
     // The handler owns both branches through body EOF and the final RPC status.
     // Dropping it on disconnect cancels both outstanding calls.
-    using Replies = xpp::Tuple<http::Result<String>, grpc::Result<Message>>;
+    using Replies = xpp::Tuple<xpp::http::Result<String>, xpp::grpc::Result<Message>>;
     return xpp::all(std::move(get), std::move(rpc))
-      .then([](Replies replies) -> http::Result<http::Response> {
+      .then([](Replies replies) -> xpp::http::Result<xpp::http::Response> {
         auto &body  = xpp::get<0>(replies);
         auto &reply = xpp::get<1>(replies);
         if (!body) return xpp::err(std::move(body).unwrap_err());
-        if (!reply) return xpp::ok(http::Response::internal_server_error("gRPC call failed"));
+        if (!reply) return xpp::ok(xpp::http::Response::internal_server_error("gRPC call failed"));
         auto text = reply->data.to_string();
-        if (!text) return xpp::ok(http::Response::internal_server_error("Invalid gRPC reply"));
+        if (!text) return xpp::ok(xpp::http::Response::internal_server_error("Invalid gRPC reply"));
         body->push_str(*text);
-        return xpp::ok(http::Response::ok(std::move(*body)));
+        return xpp::ok(xpp::http::Response::ok(std::move(*body)));
       });
   }
 };
 
 Promise<int> serve(const Args &args, xpp::io::Result<xpp::net::TcpListener> listener) {
   if (!listener) return xpp::resolve(example::fail(listener.unwrap_err().message()));
-  auto client = http::Client::builder().http1_only().proxy("").timeout(kTimeoutMs).build();
+  auto client = xpp::http::Client::builder().http1_only().proxy("").timeout(kTimeoutMs).build();
   if (!client) return xpp::resolve(example::fail("Cannot create HTTP client"));
-  Downstream   downstream{std::move(*client), args.http_url};
-  http::Router router;
+  Downstream        downstream{std::move(*client), args.http_url};
+  xpp::http::Router router;
   if (args.service == "gateway") {
-    http::ClientBuilder transport;
+    xpp::http::ClientBuilder transport;
     transport.proxy("");
-    auto channel = grpc::Channel::connect(args.grpc_origin, std::move(transport));
+    auto channel = xpp::grpc::Channel::connect(args.grpc_origin, std::move(transport));
     if (!channel) return xpp::resolve(example::fail("Invalid gRPC origin"));
     router.route("GET /", Gateway{std::move(downstream), std::move(*channel)});
   } else if (args.service == "http") {
-    router.route("GET /", [downstream](http::Request request) {
+    router.route("GET /", [downstream](xpp::http::Request request) {
       return downstream.get(observe(request.headers())).map_ok([](String body) {
-        return http::Response::ok(std::move(body));
+        return xpp::http::Response::ok(std::move(body));
       });
     });
   } else {
-    grpc::Server server;
-    server.method<Message, Message, false, false>(
-      kMethod, [downstream](grpc::Context &ctx, Message) {
-        return downstream.get(observe(ctx.metadata()))
-          .then([](http::Result<String> body) -> grpc::Result<Message> {
-            if (!body)
-              return xpp::err(grpc::Status(grpc::Code::Unavailable, "Peer request failed"));
-            return xpp::ok(Message{xpp::Bytes::from(std::move(*body))});
-          });
-      });
+    xpp::grpc::Server server;
+    server.method<Message, Message, false, false>(kMethod, [downstream](xpp::grpc::Context &ctx,
+                                                                        Message) {
+      return downstream.get(observe(ctx.metadata()))
+        .then([](xpp::http::Result<String> body) -> xpp::grpc::Result<Message> {
+          if (!body)
+            return xpp::err(xpp::grpc::Status(xpp::grpc::Code::Unavailable, "Peer request failed"));
+          return xpp::ok(Message{xpp::Bytes::from(std::move(*body))});
+        });
+    });
     router = server.router();
   }
 
   // Start the blocking read only once serve() has attached its listener.
   auto shutdown = xpp::lazy([] { return xpp::work([] { std::getchar(); }); });
-  return http::serve(std::move(*listener), std::move(router), std::move(shutdown))
-    .then([](http::Result<void> result) { return result ? 0 : example::fail("Server failed"); });
+  return xpp::http::serve(std::move(*listener), std::move(router), std::move(shutdown))
+    .then(
+      [](xpp::http::Result<void> result) { return result ? 0 : example::fail("Server failed"); });
 }
 
 } // namespace
@@ -173,10 +171,10 @@ int main(int argc, char **argv) {
   if ((args->service == "gateway") != !args->grpc_origin.empty())
     return example::fail("Only the gateway requires a gRPC origin");
 
-  auto recorder = tr::flight_recorder().capacity_bytes(4 * 1024 * 1024).history_ms(0);
-  auto registry = tr::registry();
+  auto recorder = xpp::tracing::flight_recorder().capacity_bytes(4 * 1024 * 1024).history_ms(0);
+  auto registry = xpp::tracing::registry();
   registry.distributed(args->service).with(recorder);
-  if (!args->collector.empty()) registry.with(tr::otlp(args->collector));
+  if (!args->collector.empty()) registry.with(xpp::tracing::otlp(args->collector));
   auto built = registry.build();
   if (!built) return example::fail(built.unwrap_err().message());
   auto subscriber = std::move(*built);

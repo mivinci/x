@@ -1,11 +1,28 @@
 # xpp 后续项目
 
-2026-12-29 更新。Service、多核网络与反向代理已合并，
+2026-12-30 更新。Service、多核网络与反向代理已合并，
 [压测记录](../libxpp/bench/http/README.md#多核对照结果)覆盖两套系统和四档 worker 数。
 后续优化见[HTTP 服务与反向代理性能差距](http-performance-gaps.md)。
 确定性并发模拟、Runtime 有界阻塞任务和原生 gRPC 已合并。
 WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距](webtransport-performance-gaps.md)
-已记录。分布式 Tracing 已接入 HTTP、gRPC、Flight Recorder 和 OTLP。
+已记录。分布式 Tracing 已接入 HTTP、gRPC、Flight Recorder 和 OTLP，
+并与 [Runtime Builder](../docs/libxpp/promise/executor.md#start-a-runtime) 一起合并。
+
+## 下一阶段
+
+第 2 项的 [SQL 公共接口与三套驱动](../docs/libxpp/sql.md)已实现，
+通过 macOS 和 Linux ARM64 实测。其他方向按下表跟进。
+
+| 顺序 | 待办 | 第一项验收 |
+| --- | --- | --- |
+| 1 | [模块化与独立发行](component-packaging.md) | 仓库外的 C++11 工程只选 Runtime，在缺少 HTTP 和 P2P 依赖的环境里完成安装、链接和运行。 |
+| 2 | [异步数据库客户端](async-database-clients.md) | PostgreSQL、SQLite 和 MySQL 共用查询、事务、流与追踪接口。[压测记录](../libxpp/bench/sql/README.md)覆盖单行及流式读取。Redis 单独设计。 |
+| 3 | [服务生命周期与无损升级](service-lifecycle.md) | 持续请求期间完成服务切换，已接收的请求正常结束，新进程启动失败时旧进程继续服务。 |
+| 4 | [从 Flight Recorder 快照复现故障](trace-to-simulation.md) | 从一次请求超时提取模拟条件，找到触发同一断言的调度序列，在 CI 中重放。 |
+| 5 | [下一代异步 I/O 后端](native-io-backends.md) | 用相同的文件传输、代理和 UDP 负载验证新旧后端的正确性与成本。 |
+| 6 | [Runtime 资源治理与可观测性](runtime-resource-governance.md) | 在同一 Runtime 上定位后台任务对前台请求的影响，验证限额下的尾延迟和后台进度。 |
+
+## 已实现的七个方向
 
 | 顺序 | 方向 | 要解决的问题 | 第一项验收 |
 | --- | --- | --- | --- |
@@ -26,6 +43,7 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
   手册记录了单次调用、批量提交、挂起与分配次数的基准条件和结果。
 - [Runtime 多线程调度](multithreaded-scheduler.md)支持任务迁移、跨线程唤醒和固定执行器。
   [结构化并发](../docs/libxpp/promise/structured.md)负责子任务、截止时间、取消和清理。
+  [单线程固定任务队列](single-thread-pinned-queue.md)待测本地入队成本、跨线程顺序和公平性。
 - [原生 HTTP 客户端](native-http-client.md)统一 H1/H2/H3 的连接池和背压。
   [客户端测试](../libxpp/xpp/http/client_test.cpp)和[跨 worker 测试](../libxpp/xpp/http/client_runtime_test.cpp)覆盖复用与取消。
 - [Tracing 与 Flight Recorder](../docs/libxpp/tracing.md#flight-recorder)提供进程内事件、慢请求快照和离线任务分析。
