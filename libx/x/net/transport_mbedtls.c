@@ -6,7 +6,7 @@
  * transport_mbedtls.c - mbedTLS per-connection TLS transport
  *
  * Provides both server-side and client-side TLS transport using mbedTLS.
- * TLS context management (xTlsCtxCreate etc.) lives in tls_mbedtls.c.
+ * Each connection retains its mbedTLS configuration until mbedtls_ssl_free.
  */
 
 #ifdef X_HAS_MBEDTLS
@@ -15,16 +15,11 @@
 #include "transport.h"
 #include "transport_private.h"
 
-/* mbedTLS 3.x+ provides build_info.h; mbedTLS 2.x uses version.h */
-#if __has_include(<mbedtls/build_info.h>)
-#include <mbedtls/build_info.h>
-#else
-#include <mbedtls/version.h>
-#endif
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
@@ -61,7 +56,7 @@
 XDEF_STRUCT(xTlsMbedTLS_) {
   mbedtls_ssl_context ssl;
   int                 fd;
-  xTlsCtx             tls_ctx;
+  xTlsConfig         *config;
   int                 wait_direction; /**< Last TLS wait direction (Done when not waiting). */
   unsigned char       peer_ip[16];
   size_t              peer_ip_len;
@@ -216,69 +211,9 @@ static void mbed_destroy(void *ctx) {
 #endif
   mbedtls_ssl_free(&t->ssl);
 
-  xTlsCtxDestroy(t->tls_ctx);
+  xTlsConfigRelease(t->config);
   free(t);
 }
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Server transport init
- * ═══════════════════════════════════════════════════════════════════
- */
-
-void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
-  if (!transport || !tls_ctx) return;
-
-  mbedtls_ssl_config *server_conf = (mbedtls_ssl_config *)xTlsCtxGetNative(tls_ctx);
-  if (!server_conf) return;
-
-  xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)calloc(1, sizeof(xTlsMbedTLS_));
-  if (!t) {
-    transport->read      = NULL;
-    transport->writev    = NULL;
-    transport->handshake = NULL;
-    transport->alpn      = NULL;
-    transport->destroy   = NULL;
-    transport->ctx       = NULL;
-    return;
-  }
-
-  mbedtls_ssl_init(&t->ssl);
-  t->fd = fd;
-
-  int ret = mbedtls_ssl_setup(&t->ssl, server_conf);
-  if (ret != 0) {
-    xLog(false, "xnet: mbedtls_ssl_setup failed: -0x%04x", -ret);
-    mbedtls_ssl_free(&t->ssl);
-    free(t);
-    transport->read      = NULL;
-    transport->writev    = NULL;
-    transport->handshake = NULL;
-    transport->alpn      = NULL;
-    transport->destroy   = NULL;
-    transport->ctx       = NULL;
-    return;
-  }
-
-  /* Set custom I/O callbacks using the raw fd */
-  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
-  t->wait_direction = xTransportResult_Done;
-  mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
-#if X_TRACING
-  xTransportTlsTraceCapture_(&t->trace);
-#endif
-
-  transport->read      = mbed_read;
-  transport->writev    = mbed_writev;
-  transport->handshake = mbed_handshake;
-  transport->alpn      = mbed_alpn;
-  transport->destroy   = mbed_destroy;
-  transport->ctx       = t;
-}
-
-/* ═══════════════════════════════════════════════════════════════════
- *  Client transport init
- * ═══════════════════════════════════════════════════════════════════
- */
 
 /* A numeric origin requires an exact iPAddress SAN on the leaf. Some versions
  * also match its text against dNSName. Preserve all chain verification flags. */
@@ -295,20 +230,16 @@ static int verify_ip(void *arg, mbedtls_x509_crt *cert, int depth, uint32_t *fla
   return 0;
 }
 
-int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *hostname, int fd) {
-  if (!transport || !tls_ctx) return -1;
-
-  mbedtls_ssl_config *client_conf = (mbedtls_ssl_config *)xTlsCtxGetNative(tls_ctx);
-  if (!client_conf) return -1;
-
-  xTlsMbedTLS_ *t = (xTlsMbedTLS_ *)calloc(1, sizeof(xTlsMbedTLS_));
+static int mbed_init(xTransport *transport, xTlsCtx tls_ctx, const char *hostname, int fd) {
+  xTlsMbedTLS_ *t = calloc(1, sizeof(*t));
   if (!t) return -1;
 
-  t->fd = fd;
+  t->fd     = fd;
+  t->config = xTlsCtxAcquireConfig(tls_ctx);
 
   mbedtls_ssl_init(&t->ssl);
 
-  int ret = mbedtls_ssl_setup(&t->ssl, client_conf);
+  int ret = mbedtls_ssl_setup(&t->ssl, t->config->native);
   if (ret != 0) {
     xLog(false, "xnet: mbedtls_ssl_setup failed: -0x%04x", -ret);
     goto fail;
@@ -331,7 +262,6 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
   }
 
   /* Set custom I/O callbacks */
-  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
   t->wait_direction = xTransportResult_Done;
   mbedtls_ssl_set_bio(&t->ssl, t, mbed_send_cb, mbed_recv_cb, NULL);
 #if X_TRACING
@@ -350,8 +280,20 @@ int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *
 
 fail:
   mbedtls_ssl_free(&t->ssl);
+  xTlsConfigRelease(t->config);
   free(t);
   return -1;
+}
+
+void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
+  if (!transport || !tls_ctx) return;
+  *transport = (xTransport){0};
+  mbed_init(transport, tls_ctx, NULL, fd);
+}
+
+int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *hostname, int fd) {
+  if (!transport || !tls_ctx) return -1;
+  return mbed_init(transport, tls_ctx, hostname, fd);
 }
 
 #if X_TRACING

@@ -82,8 +82,8 @@ XCAPI(xTlsCtx) xTlsClientCtxCreate(const xTlsConf *conf);
 /**
  * @brief Destroy a TLS context.
  *
- * Releases the caller's reference. Connectors, listeners and active
- * transports hold their own references until they finish using the context.
+ * Releases the caller's reference. Connectors and listeners retain the
+ * context. Each transport retains the configuration it started with.
  * Safe to call with NULL (no-op).
  *
  * @param ctx  TLS context returned by xTlsCtxCreate(), or NULL.
@@ -93,9 +93,11 @@ XCAPI(void) xTlsCtxDestroy(xTlsCtx ctx);
 /**
  * @brief Hot-reload certificates for an existing TLS context.
  *
- * Atomically replaces the certificate, private key, and optional CA
- * in the given context. Existing connections are not affected; only
- * new connections will use the updated certificates.
+ * Loads files synchronously, validates the certificate and key, then
+ * atomically publishes the configuration for future transports. Pending
+ * handshakes and established sessions retain their original configuration.
+ * A NULL ca or alpn inherits that setting. Supply skip_verify on each call.
+ * The context keeps its client or server role.
  *
  * @param ctx   TLS context to reload (must not be NULL).
  * @param conf  New TLS configuration (must not be NULL, cert and

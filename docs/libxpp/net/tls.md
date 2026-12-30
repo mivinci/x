@@ -137,6 +137,21 @@ int main() {
 | `is_valid()` | `bool` | Construction succeeded |
 | `operator bool()` | `bool` | Same as `is_valid()` |
 
+## Reloading credentials
+
+Call `context.reload(replacement)` on the `TlsContext` shared with a
+listener or connector. It reads and validates the certificate and key
+before publishing the replacement. A return value of `-1` leaves the
+previous configuration active. On success, transports created after
+publication use the new configuration. Established connections and
+handshakes already in progress finish with their original configuration.
+
+Supply the verification mode on every reload. Omitting the CA or ALPN
+list reuses the corresponding settings. The context keeps its original
+client or server role. Reload reads files synchronously, so use
+[`xpp::work`](../promise/executor.md#run-blocking-tasks) for blocking file
+access and keep both the context and the configuration alive until it finishes.
+
 ## Server credentials
 
 libx selects server mode when the configuration contains both a certificate and a private key. For server-side client certificate verification, pass the trusted CA file as the third argument. Supplying both certificate and key through the builder also selects server mode. The example accepts native paths directly. On Windows `wmain` preserves full UTF-16 units. On Unix `main` supplies native bytes.

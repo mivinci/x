@@ -6,7 +6,7 @@
  * transport_openssl.c - OpenSSL per-connection TLS transport
  *
  * Provides both server-side and client-side TLS transport using OpenSSL.
- * TLS context management (xTlsCtxCreate etc.) lives in tls_openssl.c.
+ * Each connection retains the ALPN callback data along with its SSL_CTX.
  */
 
 #ifdef X_HAS_OPENSSL
@@ -37,11 +37,10 @@
  */
 
 XDEF_STRUCT(xTlsOpenSSL_) {
-  SSL    *ssl;
-  xTlsCtx tls_ctx; /**< Keeps the ALPN callback data alive through SSL_free. */
-  int     fd;
-  int     wait_direction; /**< Last TLS wait direction (Done when not waiting). */
-  char    alpn_result[16];
+  SSL        *ssl;
+  xTlsConfig *config;         /**< Keeps the ALPN callback data alive through SSL_free. */
+  int         wait_direction; /**< Last TLS wait direction (Done when not waiting). */
+  char        alpn_result[16];
 #if X_TRACING
   xTransportTlsTrace_ trace;
 #endif
@@ -176,52 +175,24 @@ static void openssl_destroy(void *ctx) {
     ERR_clear_error();
     SSL_free(t->ssl);
   }
-  xTlsCtxDestroy(t->tls_ctx);
+  xTlsConfigRelease(t->config);
   free(t);
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Server transport init
- * ═══════════════════════════════════════════════════════════════════
- */
-
-void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
-  if (!transport || !tls_ctx) return;
-
-  SSL_CTX *ssl_ctx = (SSL_CTX *)xTlsCtxGetNative(tls_ctx);
-  if (!ssl_ctx) return;
-
-  xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)calloc(1, sizeof(xTlsOpenSSL_));
-  if (!t) {
-    transport->read      = NULL;
-    transport->writev    = NULL;
-    transport->handshake = NULL;
-    transport->alpn      = NULL;
-    transport->destroy   = NULL;
-    transport->ctx       = NULL;
-    return;
+static xTlsOpenSSL_ *openssl_create(xTlsCtx tls_ctx, int fd) {
+  xTlsOpenSSL_ *t = calloc(1, sizeof(*t));
+  if (!t) return NULL;
+  t->config = xTlsCtxAcquireConfig(tls_ctx);
+  t->ssl    = SSL_new(t->config->native);
+  if (!t->ssl || SSL_set_fd(t->ssl, fd) != 1) {
+    openssl_destroy(t);
+    return NULL;
   }
+  return t;
+}
 
-  SSL *ssl = SSL_new(ssl_ctx);
-  if (!ssl) {
-    free(t);
-    transport->read      = NULL;
-    transport->writev    = NULL;
-    transport->handshake = NULL;
-    transport->alpn      = NULL;
-    transport->destroy   = NULL;
-    transport->ctx       = NULL;
-    return;
-  }
-
-  SSL_set_fd(ssl, fd);
-  SSL_set_accept_state(ssl);
-
-  t->ssl            = ssl;
-  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
-  t->fd             = fd;
+static void openssl_init_transport(xTransport *transport, xTlsOpenSSL_ *t) {
   t->wait_direction = xTransportResult_Done;
-  t->alpn_result[0] = '\0';
 #if X_TRACING
   xTransportTlsTraceCapture_(&t->trace);
 #endif
@@ -234,66 +205,39 @@ void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
   transport->ctx       = t;
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  Client transport init
- * ═══════════════════════════════════════════════════════════════════
- */
+void xTransportTlsServerInit(xTransport *transport, xTlsCtx tls_ctx, int fd) {
+  if (!transport || !tls_ctx) return;
+  *transport      = (xTransport){0};
+  xTlsOpenSSL_ *t = openssl_create(tls_ctx, fd);
+  if (!t) return;
+  SSL_set_accept_state(t->ssl);
+  openssl_init_transport(transport, t);
+}
 
 int xTransportTlsClientInit(xTransport *transport, xTlsCtx tls_ctx, const char *hostname, int fd) {
   if (!transport || !tls_ctx) return -1;
-
-  SSL_CTX *ssl_ctx = (SSL_CTX *)xTlsCtxGetNative(tls_ctx);
-  if (!ssl_ctx) return -1;
-
-  SSL *ssl = SSL_new(ssl_ctx);
-  if (!ssl) return -1;
-
-  if (SSL_set_fd(ssl, fd) != 1) {
-    SSL_free(ssl);
-    return -1;
-  }
-  SSL_set_connect_state(ssl);
+  xTlsOpenSSL_ *t = openssl_create(tls_ctx, fd);
+  if (!t) return -1;
+  SSL_set_connect_state(t->ssl);
 
   if (hostname) {
     unsigned char address[16];
     int           numeric =
       inet_pton(AF_INET, hostname, address) == 1 || inet_pton(AF_INET6, hostname, address) == 1;
-    int ok = numeric || SSL_set_tlsext_host_name(ssl, hostname) == 1;
-    if (ok && SSL_CTX_get_verify_mode(ssl_ctx) != SSL_VERIFY_NONE) {
-      X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    int ok = numeric || SSL_set_tlsext_host_name(t->ssl, hostname) == 1;
+    if (ok && SSL_get_verify_mode(t->ssl) != SSL_VERIFY_NONE) {
+      X509_VERIFY_PARAM *param = SSL_get0_param(t->ssl);
       X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
       ok = numeric ? X509_VERIFY_PARAM_set1_ip_asc(param, hostname)
                    : X509_VERIFY_PARAM_set1_host(param, hostname, 0);
     }
     if (ok != 1) {
-      SSL_free(ssl);
+      openssl_destroy(t);
       return -1;
     }
   }
 
-  /* Allocate per-connection state */
-  xTlsOpenSSL_ *t = (xTlsOpenSSL_ *)calloc(1, sizeof(xTlsOpenSSL_));
-  if (!t) {
-    SSL_free(ssl);
-    return -1;
-  }
-
-  t->ssl            = ssl;
-  t->tls_ctx        = xTlsCtxRetain(tls_ctx);
-  t->fd             = fd;
-  t->wait_direction = xTransportResult_Done;
-  t->alpn_result[0] = '\0';
-#if X_TRACING
-  xTransportTlsTraceCapture_(&t->trace);
-#endif
-
-  transport->read      = openssl_read;
-  transport->writev    = openssl_writev;
-  transport->handshake = openssl_handshake;
-  transport->alpn      = openssl_alpn;
-  transport->destroy   = openssl_destroy;
-  transport->ctx       = t;
-
+  openssl_init_transport(transport, t);
   return 0;
 }
 

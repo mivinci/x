@@ -3,21 +3,19 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * tls_openssl.c - OpenSSL TLS context management
- *
- * Implements xTlsCtxCreate / xTlsCtxDestroy / xTlsCtxReload /
- * xTlsCtxGetNative for the OpenSSL backend.
+ * tls_openssl.c - Native OpenSSL configuration and credential validation
  */
 
 #ifdef X_HAS_OPENSSL
 
 #include "tls_private.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 
 #include <x/base/atomic.h>
 #include <x/base/log.h>
@@ -32,11 +30,10 @@
  * Internal state that wraps SSL_CTX and the wire-encoded ALPN list.
  */
 XDEF_STRUCT(xTlsCtxOpenSSL_) {
-  unsigned       refs;
-  SSL_CTX       *ssl_ctx;
+  xTlsConfig     base;
+  int            has_ca;
   unsigned char *alpn_wire; /**< Wire-encoded ALPN list, or NULL */
-  size_t         alpn_wire_len;
-  int            is_server; /**< Non-zero if server mode */
+  unsigned int   alpn_wire_len;
 };
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
@@ -44,10 +41,7 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
   (void)ssl;
   xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)arg;
 
-  if (!ctx->alpn_wire || ctx->alpn_wire_len == 0) return SSL_TLSEXT_ERR_NOACK;
-
-  if (SSL_select_next_proto((unsigned char **)out, outlen, ctx->alpn_wire,
-                            (unsigned int)ctx->alpn_wire_len, in,
+  if (SSL_select_next_proto((unsigned char **)out, outlen, ctx->alpn_wire, ctx->alpn_wire_len, in,
                             inlen) != OPENSSL_NPN_NEGOTIATED) {
     return SSL_TLSEXT_ERR_NOACK;
   }
@@ -95,17 +89,60 @@ static int copy_password(char *buf, int size, int writing, void *arg) {
   return (int)len;
 }
 
-static xTlsCtx create_context(const xTlsConf *conf, int is_server) {
-  if (!conf || !!conf->cert != !!conf->key) return NULL;
+static int configure_alpn(xTlsCtxOpenSSL_ *ctx, const char **alpn, int is_server,
+                          const xTlsCtxOpenSSL_ *old) {
+  if (alpn) {
+    for (const char **p = alpn; *p; ++p) {
+      size_t len = strlen(*p);
+      /* The 16-bit extension length includes a two-byte list length. */
+      if (!len || len > UINT8_MAX || ctx->alpn_wire_len + 1 + len > UINT16_MAX - 2) return -1;
+      ctx->alpn_wire_len += 1 + (unsigned int)len;
+    }
+  } else if (old) {
+    ctx->alpn_wire_len = old->alpn_wire_len;
+  }
+  if (!ctx->alpn_wire_len) return 0;
+  ctx->alpn_wire = malloc(ctx->alpn_wire_len);
+  if (!ctx->alpn_wire) return -1;
+  if (alpn) {
+    unsigned char *dst = ctx->alpn_wire;
+    for (const char **p = alpn; *p; ++p) {
+      size_t len = strlen(*p);
+      *dst++     = (unsigned char)len;
+      memcpy(dst, *p, len);
+      dst += len;
+    }
+  } else {
+    memcpy(ctx->alpn_wire, old->alpn_wire, ctx->alpn_wire_len);
+  }
 
+  if (is_server) {
+    SSL_CTX_set_alpn_select_cb(ctx->base.native, alpn_select_cb, ctx);
+    return 0;
+  }
+  return SSL_CTX_set_alpn_protos(ctx->base.native, ctx->alpn_wire, ctx->alpn_wire_len);
+}
+
+void xTlsConfigFree(xTlsConfig *config) {
+  xTlsCtxOpenSSL_ *ctx = xContainerOf(config, xTlsCtxOpenSSL_, base);
+  SSL_CTX_free(config->native);
+  free(ctx->alpn_wire);
+  free(ctx);
+}
+
+xTlsConfig *xTlsConfigCreate(const xTlsConf *conf, int is_server, const xTlsConfig *previous) {
+  const xTlsCtxOpenSSL_ *old = previous ? xContainerOf(previous, xTlsCtxOpenSSL_, base) : NULL;
+  xTlsCtxOpenSSL_       *ctx = calloc(1, sizeof(*ctx));
+  if (!ctx) return NULL;
   SSL_CTX *ssl_ctx = new_ssl_ctx(is_server ? TLS_server_method() : TLS_client_method());
   if (!ssl_ctx) {
     xLog(false, "xnet: SSL_CTX_new failed");
+    free(ctx);
     return NULL;
   }
-
-  /* Set minimum TLS version to 1.2 */
-  SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+  ctx->base.refs   = 1;
+  ctx->base.native = ssl_ctx;
+  if (SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION) != 1) goto fail;
 
   if (conf->cert) {
     if (SSL_CTX_use_certificate_chain_file(ssl_ctx, conf->cert) != 1) goto fail;
@@ -117,164 +154,30 @@ static xTlsCtx create_context(const xTlsConf *conf, int is_server) {
     SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, NULL);
     if (ok != 1 || SSL_CTX_check_private_key(ssl_ctx) != 1) goto fail;
   }
-  if (conf->ca && (is_server || !conf->skip_verify)) {
+  if (conf->ca && (is_server || !conf->skip_verify || previous)) {
     if (SSL_CTX_load_verify_locations(ssl_ctx, conf->ca, NULL) != 1) goto fail;
+    ctx->has_ca = 1;
+  } else if (old && old->has_ca) {
+    /* Share only when the caller omitted a replacement. Loading new roots
+     * into an inherited store would change trust for existing connections. */
+    X509_STORE *store = SSL_CTX_get_cert_store(old->base.native);
+    if (!store || X509_STORE_up_ref(store) != 1) goto fail;
+    SSL_CTX_set_cert_store(ssl_ctx, store);
+    ctx->has_ca = 1;
   } else if (!is_server && !conf->skip_verify) {
     if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) goto fail;
+    ctx->has_ca = 1;
   }
   int verify = SSL_VERIFY_NONE;
   if (!conf->skip_verify)
     verify = SSL_VERIFY_PEER | (is_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
   SSL_CTX_set_verify(ssl_ctx, verify, NULL);
-
-  /* Allocate wrapper */
-  xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)calloc(1, sizeof(xTlsCtxOpenSSL_));
-  if (!ctx) goto fail;
-  ctx->refs          = 1;
-  ctx->ssl_ctx       = ssl_ctx;
-  ctx->alpn_wire     = NULL;
-  ctx->alpn_wire_len = 0;
-  ctx->is_server     = is_server;
-
-  /* Configure ALPN (parameterized) */
-  if (conf->alpn) {
-    /* Calculate wire-encoded length */
-    size_t total = 0;
-    for (const char **p = conf->alpn; *p; p++) {
-      size_t slen = strlen(*p);
-      if (slen > 255) continue; /* Skip invalid entries */
-      total += 1 + slen;
-    }
-    if (total > 0) {
-      ctx->alpn_wire = (unsigned char *)malloc(total);
-      if (ctx->alpn_wire) {
-        ctx->alpn_wire_len = total;
-        unsigned char *dst = ctx->alpn_wire;
-        for (const char **p = conf->alpn; *p; p++) {
-          size_t slen = strlen(*p);
-          if (slen > 255) continue;
-          *dst++ = (unsigned char)slen;
-          memcpy(dst, *p, slen);
-          dst += slen;
-        }
-      }
-    }
-    if (is_server) {
-      /* Server: register ALPN selection callback */
-      SSL_CTX_set_alpn_select_cb(ssl_ctx, alpn_select_cb, ctx);
-    } else {
-      /* Client: advertise ALPN protocols */
-      SSL_CTX_set_alpn_protos(ssl_ctx, ctx->alpn_wire, (unsigned int)ctx->alpn_wire_len);
-    }
-  }
-
-  return (xTlsCtx)ctx;
+  if (configure_alpn(ctx, conf->alpn, is_server, old) != 0) goto fail;
+  return &ctx->base;
 
 fail:
-  SSL_CTX_free(ssl_ctx);
+  xTlsConfigFree(&ctx->base);
   return NULL;
-}
-
-xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
-  return create_context(conf, conf && conf->cert && conf->key);
-}
-
-xTlsCtx xTlsClientCtxCreate(const xTlsConf *conf) {
-  return create_context(conf, 0);
-}
-
-xTlsCtx xTlsCtxRetain(xTlsCtx raw) {
-  if (raw) xAtomicAdd(&((xTlsCtxOpenSSL_ *)raw)->refs, 1, xAtomicRelaxed);
-  return raw;
-}
-
-void xTlsCtxDestroy(xTlsCtx raw) {
-  if (!raw) return;
-  xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)raw;
-  if (xAtomicSub(&ctx->refs, 1, xAtomicAcqRel)) return;
-  if (ctx->ssl_ctx) SSL_CTX_free(ctx->ssl_ctx);
-  free(ctx->alpn_wire);
-  free(ctx);
-}
-
-int xTlsCtxReload(xTlsCtx raw, const xTlsConf *conf) {
-  if (!raw || !conf || !conf->cert || !conf->key) return -1;
-
-  xTlsCtxOpenSSL_ *ctx     = (xTlsCtxOpenSSL_ *)raw;
-  SSL_CTX         *ssl_ctx = ctx->ssl_ctx;
-
-  /* Load new certificate */
-  if (SSL_CTX_use_certificate_chain_file(ssl_ctx, conf->cert) != 1) {
-    xLog(false, "xnet: reload: failed to load certificate: %s", conf->cert);
-    return -1;
-  }
-
-  /* Load new private key */
-  if (SSL_CTX_use_PrivateKey_file(ssl_ctx, conf->key, SSL_FILETYPE_PEM) != 1) {
-    xLog(false, "xnet: reload: failed to load private key: %s", conf->key);
-    return -1;
-  }
-
-  /* Verify private key matches certificate */
-  if (SSL_CTX_check_private_key(ssl_ctx) != 1) {
-    xLog(false, "xnet: reload: private key does not match certificate");
-    return -1;
-  }
-
-  /* Reload CA certificate (optional) */
-  if (conf->ca) {
-    if (SSL_CTX_load_verify_locations(ssl_ctx, conf->ca, NULL) != 1) {
-      xLog(false, "xnet: reload: failed to load CA certificate: %s", conf->ca);
-      return -1;
-    }
-  }
-
-  /* Update verification mode */
-  if (conf->skip_verify) {
-    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
-  } else {
-    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-  }
-
-  /* Update ALPN if provided */
-  if (conf->alpn) {
-    size_t total = 0;
-    for (const char **p = conf->alpn; *p; p++) {
-      size_t slen = strlen(*p);
-      if (slen > 255) continue;
-      total += 1 + slen;
-    }
-    if (total > 0) {
-      unsigned char *new_wire = (unsigned char *)malloc(total);
-      if (new_wire) {
-        unsigned char *dst = new_wire;
-        for (const char **p = conf->alpn; *p; p++) {
-          size_t slen = strlen(*p);
-          if (slen > 255) continue;
-          *dst++ = (unsigned char)slen;
-          memcpy(dst, *p, slen);
-          dst += slen;
-        }
-        free(ctx->alpn_wire);
-        ctx->alpn_wire     = new_wire;
-        ctx->alpn_wire_len = total;
-      }
-    }
-  }
-
-  return 0;
-}
-
-void *xTlsCtxGetNative(xTlsCtx raw) {
-  if (!raw) return NULL;
-  xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)raw;
-  return ctx->ssl_ctx;
-}
-
-int xTlsCtxIsServer(xTlsCtx raw) {
-  if (!raw) return 0;
-  xTlsCtxOpenSSL_ *ctx = (xTlsCtxOpenSSL_ *)raw;
-  return ctx->is_server;
 }
 
 #endif /* X_HAS_OPENSSL */
