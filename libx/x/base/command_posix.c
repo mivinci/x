@@ -21,13 +21,11 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <x/base/pipe_private.h>
 #include <x/base/process_private.h>
 #include <x/base/string.h>
 
@@ -138,35 +136,6 @@ static xErrno submit_pty(struct xCommandExecutor_ *exec, const xCommandConf *con
 #endif
 static xErrno submit_pipe(struct xCommandExecutor_ *exec, const xCommandConf *conf,
                           const char **exec_argv);
-
-/* ───────────────────── Pipe helpers ───────────────────── */
-
-/**
- * Create a pipe with both ends set O_CLOEXEC + O_NONBLOCK.
- * Returns 0 on success, -1 on failure.
- */
-static int pipe_cloexec_nonblock(int fds[2]) {
-#if defined(__linux__) && defined(__NR_pipe2)
-  /* Prefer atomic flags and fall back to fcntl when pipe2 fails. */
-  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) return 0;
-#endif
-
-  if (pipe(fds) != 0) return -1;
-
-  for (int i = 0; i < 2; i++) {
-    int flags = fcntl(fds[i], F_GETFL, 0);
-    if (flags < 0 || fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
-    int fdflags = fcntl(fds[i], F_GETFD, 0);
-    if (fdflags < 0 || fcntl(fds[i], F_SETFD, fdflags | FD_CLOEXEC) < 0) goto fail;
-  }
-  return 0;
-
-fail:
-  close(fds[0]);
-  close(fds[1]);
-  fds[0] = fds[1] = -1;
-  return -1;
-}
 
 /* ───────────────────── PTY helpers ───────────────────── */
 

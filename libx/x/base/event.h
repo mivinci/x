@@ -91,6 +91,9 @@ typedef void (*xTimerFunc)(void *arg);
  */
 typedef void (*xSignalFunc)(int signo, void *arg);
 
+/** Owned by the subscribing loop until unsubscribe or loop destruction. */
+XDEF_HANDLE(xSignalSubscription);
+
 /**
  * @brief Configuration for creating an event loop.
  *
@@ -472,10 +475,12 @@ XCAPI(void) xEventLoopStop(xEventLoop loop);
  *
  * - Register:  pass a non-NULL @p fn.
  * - Replace:   call again with the same @p signo and a new @p fn / @p arg.
- * - Cancel:    pass NULL for @p fn (and NULL for @p arg); the signal
- *              disposition is restored to SIG_DFL.
+ * - Cancel:    pass NULL for @p fn (and NULL for @p arg).
  *
- * @param loop  The event loop (must not be NULL).
+ * This watch observes an active loop. Use xSignalSubscribe() to keep an
+ * otherwise idle loop alive. Removing the last watch or subscription for
+ * a signal restores the previous process signal disposition.
+ *
  * @param signo Signal number to watch (e.g. SIGUSR1). SIGKILL and SIGSTOP
  *              are rejected.
  * @param fn    Callback, or NULL to cancel.
@@ -484,6 +489,22 @@ XCAPI(void) xEventLoopStop(xEventLoop loop);
  *              xErrno_SysError if the underlying OS call fails.
  */
 XCAPI(xErrno) xSignal(int signo, xSignalFunc fn, void *arg);
+
+/**
+ * Subscribe independently of xSignal and other subscribers, including those
+ * on other loops. The current loop delivers the callback outside the signal
+ * handler. Multiple deliveries may coalesce before the loop runs. Each live
+ * subscription keeps its loop active until removal or loop destruction.
+ * Windows and simulated loops return xErrno_NotSupported. On failure a
+ * non-NULL out receives NULL.
+ */
+XCAPI(xErrno) xSignalSubscribe(int signo, xSignalFunc fn, void *arg, xSignalSubscription *out);
+
+/**
+ * Remove a subscription on its owning loop, including from its own callback.
+ * The loop no longer borrows the callback argument when this returns.
+ */
+XCAPI(xErrno) xSignalUnsubscribe(xSignalSubscription subscription);
 
 /**
  * @brief Register an event loop on the current thread.

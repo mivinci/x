@@ -108,7 +108,7 @@ endfunction()
 
 if(TARGET xpp::runtime)
   xpp_install_headers(cli.h cli event.h fiber.h io process.h process promise.h promise
-    runtime.h runtime scheduler.h select.h service.h service stream.h stream sync sys
+    runtime.h runtime scheduler.h select.h service.h service signal.h stream.h stream sync sys
     task.h task timer.h test/runtime.h)
   if(X_SIMULATION)
     xpp_install_headers(test/simulation.h test/simulation)

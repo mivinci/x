@@ -12,7 +12,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <sys/event.h>
 #include <sys/types.h>
 
@@ -69,19 +68,6 @@ struct xEventLoopKqueue_ {
   struct xEventLoop_ base;
   int                kqfd;
 };
-
-/* ───────────────────── Signal helpers ───────────────────── */
-
-__attribute__((unused)) static int signo_valid(int signo) {
-  return signo > 0 && signo < X_SIGNAL_MAX && signo != SIGKILL && signo != SIGSTOP;
-}
-
-/* On macOS/BSD, kqueue's EVFILT_SIGNAL only fires if the signal is actually
- * delivered to the process.  Setting SIG_IGN prevents delivery entirely,
- * so the kqueue filter never triggers.  Use a no-op handler instead. */
-static void signal_noop(int signo) {
-  (void)signo;
-}
 
 /* ───────────────────── Backend vtable implementations ───────────────────── */
 
@@ -170,17 +156,6 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
       continue;
     }
 
-    /* Signal event */
-    if (kevents[i].filter == EVFILT_SIGNAL) {
-      int signo               = (int)kevents[i].ident;
-      events[count].type      = X_POLL_SIGNAL;
-      events[count].fd        = signo;
-      events[count].mask      = 0;
-      events[count].user_data = NULL;
-      count++;
-      continue;
-    }
-
     /* FD event */
     struct xEventSource_ *src = (struct xEventSource_ *)(uintptr_t)kevents[i].udata;
     if (!src || src->deleted) continue;
@@ -192,10 +167,8 @@ static int kq_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int max
     XDEBUGL1("kq: fd=%d %s%s src=%p", src->fd, (mask & xEvent_Read) ? "R" : "",
              (mask & xEvent_Write) ? "W" : "", (void *)src);
 
-    events[count].type      = X_POLL_FD;
-    events[count].fd        = src->fd;
     events[count].mask      = mask;
-    events[count].user_data = src;
+    events[count].source    = src;
     count++;
   }
 
@@ -262,25 +235,6 @@ static xErrno kq_del(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   return xErrno_Ok;
 }
 
-static xErrno kq_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
-  struct xEventLoopKqueue_ *kl = (struct xEventLoopKqueue_ *)loop;
-
-  if (fn) {
-    signal(signo, signal_noop);
-
-    if (kq_change(kl->kqfd, signo, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, NULL) < 0) {
-      signal(signo, SIG_DFL);
-      return xErrno_SysError;
-    }
-  } else {
-    kq_change(kl->kqfd, signo, EVFILT_SIGNAL, EV_DELETE, 0, NULL);
-
-    signal(signo, SIG_DFL);
-  }
-
-  return xErrno_Ok;
-}
-
 /* ───────────────────── Backend vtable ───────────────────── */
 
 const struct xEventBackend_ g_kqueue_backend = {
@@ -293,7 +247,6 @@ const struct xEventBackend_ g_kqueue_backend = {
   .add     = kq_add,
   .mod     = kq_mod,
   .del     = kq_del,
-  .signal  = kq_signal,
 };
 
 #endif /* X_HAS_KQUEUE */
