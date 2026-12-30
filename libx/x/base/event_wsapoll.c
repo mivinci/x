@@ -332,14 +332,6 @@ static xErrno wsapoll_del(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   return xErrno_Ok;
 }
 
-static xErrno wsapoll_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
-  (void)loop;
-  (void)signo;
-  (void)fn;
-  /* POSIX signals are not available on Windows. */
-  return xErrno_InvalidArg;
-}
-
 /* ───────────────────── Backend vtable ───────────────────── */
 
 const struct xEventBackend_ g_wsapoll_backend = {
@@ -353,7 +345,6 @@ const struct xEventBackend_ g_wsapoll_backend = {
   .add          = wsapoll_add,
   .mod          = wsapoll_mod,
   .del          = wsapoll_del,
-  .signal       = wsapoll_signal,
 };
 
 #endif /* _WIN32 */

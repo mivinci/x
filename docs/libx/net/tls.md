@@ -62,7 +62,7 @@ void xTlsCtxDestroy(xTlsCtx ctx);
 
 Release one reference. Passing `NULL` is safe. The final release frees the context.
 
-- TCP connectors and listeners retain a supplied `tls_ctx` during submission. Release your reference after `xTcpConnect()`, `xTcpConnectManaged()` or `xTcpListenerCreate()` returns. Each established TLS transport keeps its own reference. See the [shared context example](tcp.md#tls-client-shared-context).
+- TCP connectors and listeners retain a supplied `tls_ctx` during submission. Keep your own reference for future reloads or release it after `xTcpConnect()`, `xTcpConnectManaged()` or `xTcpListenerCreate()` returns. Each transport retains the configuration selected at initialization. See the [shared context example](tcp.md#tls-client-shared-context).
 - The WebSocket connector borrows `xWsConnectConf.tls_ctx` while it establishes a connection. Keep the supplied context alive through the connection callback.
 
 ### xTlsCtxReload
@@ -71,10 +71,13 @@ Release one reference. Passing `NULL` is safe. The final release frees the conte
 int xTlsCtxReload(xTlsCtx ctx, const xTlsConf *conf);
 ```
 
-Hot-reload certificates for an existing TLS context. Atomically replaces the certificate, private key, and optional CA. Existing connections are **not** affected; only new connections will use the updated certificates.
+The call reads and validates the replacement before publishing it atomically.
+New transports use the replacement. Existing transports, including pending
+handshakes, keep their original configuration until close. A mismatched
+certificate and key fail validation on both TLS backends.
 
 - `ctx` — TLS context to reload (must not be NULL).
-- `conf` — New TLS configuration (must not be NULL, `cert` and `key` must not be NULL).
+- `conf` — Supply `cert`, `key` and the desired `skip_verify` value. A null `ca` or `alpn` inherits the corresponding setting. The context keeps its client or server role.
 - Returns `0` on success, `-1` on failure (context unchanged).
 
 #### Example: Certificate hot-reload

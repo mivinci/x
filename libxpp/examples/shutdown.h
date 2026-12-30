@@ -7,42 +7,28 @@
 #ifndef XPP_EXAMPLES_SHUTDOWN_H
 #define XPP_EXAMPLES_SHUTDOWN_H
 
-#include <csignal>
 #include <cstdio>
 #include <utility>
 
 #include <xpp/io/error.h>
+#include <xpp/option.h>
 #include <xpp/promise.h>
+#include <xpp/signal.h>
 #include <xpp/sync/cancellation_token.h>
-
-#include <x/base/event.h>
 
 namespace example {
 
-// The root task owns the registration. xSignal borrows the token's address
-// until the task unregisters both signals on the same loop.
+// Keep the subscription alive until the example has finished draining.
 class Shutdown {
 public:
-  Shutdown()                            = default;
-  Shutdown(const Shutdown &)            = delete;
-  Shutdown &operator=(const Shutdown &) = delete;
-
   xpp::io::Result<void> install() {
-    auto rc = xSignal(SIGINT, stop, &signal);
-    if (rc != xErrno_Ok) return xpp::err(xpp::io::Error::from_xerrno(rc));
-    rc = xSignal(SIGTERM, stop, &signal);
-    if (rc != xErrno_Ok) {
-      xSignal(SIGINT, nullptr, nullptr);
-      return xpp::err(xpp::io::Error::from_xerrno(rc));
+    auto result = xpp::signal::listen_shutdown();
+    XPP_IF_OK(watch, result) {
+      signal  = watch->token();
+      m_watch = std::move(*watch);
+      return xpp::ok;
     }
-    installed = true;
-    return xpp::ok;
-  }
-
-  ~Shutdown() {
-    if (!installed) return;
-    xSignal(SIGINT, nullptr, nullptr);
-    xSignal(SIGTERM, nullptr, nullptr);
+    return xpp::err(result.unwrap_err());
   }
 
   // Stop admission on the first signal. Start the grace period at that
@@ -59,10 +45,7 @@ public:
   xpp::sync::CancellationToken signal;
 
 private:
-  static void stop(int, void *arg) {
-    static_cast<xpp::sync::CancellationToken *>(arg)->cancel();
-  }
-  bool installed = false;
+  xpp::Option<xpp::signal::Signal> m_watch;
 };
 
 } // namespace example

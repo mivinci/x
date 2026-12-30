@@ -13,13 +13,16 @@
 
 #if !defined(X_HAS_KQUEUE) && !defined(X_HAS_EPOLL)
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "event_private.h"
-#include "event_signal.h"
+#include "pipe_private.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
 #include <sys/ioctl.h>
 
 /* ───────────────────── Helpers ───────────────────── */
@@ -47,10 +50,6 @@ struct xEventLoopPoll_ {
   struct pollfd *pollfds;
   size_t         pfd_len;
   size_t         pfd_cap;
-
-  /* Self-pipe trick for signal delivery */
-  int signal_pipe_r[X_SIGNAL_MAX]; /* read end, -1 = unused */
-  int signal_pipe_w[X_SIGNAL_MAX]; /* write end, -1 = unused */
 };
 
 static int pfd_grow(struct xEventLoopPoll_ *loop) {
@@ -62,15 +61,9 @@ static int pfd_grow(struct xEventLoopPoll_ *loop) {
   return 0;
 }
 
-/* Rebuild pollfds array from sources list + wake pipe + signal pipes */
+/* Rebuild pollfds array from sources list + wake pipe */
 static int pfd_rebuild(struct xEventLoopPoll_ *loop) {
-  /* Count active signal pipes */
-  size_t nsig = 0;
-  for (int i = 1; i < X_SIGNAL_MAX; i++) {
-    if (loop->signal_pipe_r[i] >= 0) nsig++;
-  }
-
-  size_t needed = 1 + loop->base.sources.len + nsig; /* wake + sources + signals */
+  size_t needed = 1 + loop->base.sources.len;
   while (loop->pfd_cap < needed) {
     if (pfd_grow(loop) != 0) return -1;
   }
@@ -87,16 +80,6 @@ static int pfd_rebuild(struct xEventLoopPoll_ *loop) {
     loop->pollfds[1 + i].revents = 0;
   }
 
-  /* Append signal pipe read ends */
-  size_t idx = 1 + loop->base.sources.len;
-  for (int i = 1; i < X_SIGNAL_MAX; i++) {
-    if (loop->signal_pipe_r[i] >= 0) {
-      loop->pollfds[idx].fd      = loop->signal_pipe_r[i];
-      loop->pollfds[idx].events  = POLLIN;
-      loop->pollfds[idx].revents = 0;
-      idx++;
-    }
-  }
   loop->pfd_len = needed;
   return 0;
 }
@@ -104,8 +87,6 @@ static int pfd_rebuild(struct xEventLoopPoll_ *loop) {
 /* ───────────────────── Backend vtable implementations ───────────────────── */
 
 static xErrno poll_init(struct xEventLoop_ *loop) {
-  struct xEventLoopPoll_ *pl = (struct xEventLoopPoll_ *)loop;
-
   loop->wake_rfd   = -1;
   loop->wake_wfd   = -1;
   loop->task_group = NULL;
@@ -119,14 +100,10 @@ static xErrno poll_init(struct xEventLoop_ *loop) {
   loop->timer_heap = xHeapCreate(timer_cmp, timer_set_idx, 0);
   if (!loop->timer_heap) goto fail;
 
-  for (int i = 0; i < X_SIGNAL_MAX; i++) {
-    pl->signal_pipe_r[i] = -1;
-    pl->signal_pipe_w[i] = -1;
-  }
-
-  if (loop_init_wake(loop) != 0) goto fail;
-  if (set_nonblock(loop->wake_rfd) != 0) goto fail;
-  if (set_nonblock(loop->wake_wfd) != 0) goto fail;
+  int fds[2];
+  if (pipe_cloexec_nonblock(fds) != 0) goto fail;
+  loop->wake_rfd = fds[0];
+  loop->wake_wfd = fds[1];
 
   return xErrno_Ok;
 
@@ -150,12 +127,6 @@ static void poll_destroy(struct xEventLoop_ *loop) {
   loop_wait_inflight(loop);
   loop_cleanup_done(loop);
   event_work_pool_destroy(loop);
-
-  /* Close signal pipes */
-  for (int i = 0; i < X_SIGNAL_MAX; i++) {
-    if (pl->signal_pipe_r[i] >= 0) close(pl->signal_pipe_r[i]);
-    if (pl->signal_pipe_w[i] >= 0) close(pl->signal_pipe_w[i]);
-  }
 
   loop_close_wake(loop);
   source_array_free(&loop->sources);
@@ -195,27 +166,6 @@ static int poll_poll(struct xEventLoop_ *loop, struct xPollEvent_ *events, int m
     if (pfd->revents & (POLLERR | POLLHUP | POLLNVAL)) ready |= src->mask;
 
     if (ready) poll_record_fd(&events[count++], src, ready, pfd->revents & (POLLHUP | POLLNVAL));
-  }
-
-  /* Check signal pipes */
-  size_t sig_base = 1 + loop->sources.len;
-  size_t sig_idx  = 0;
-  for (int s = 1; s < X_SIGNAL_MAX && count < max_events; s++) {
-    if (pl->signal_pipe_r[s] < 0) continue;
-    struct pollfd *pfd = &pl->pollfds[sig_base + sig_idx];
-    sig_idx++;
-    if (!(pfd->revents & POLLIN)) continue;
-
-    /* Drain the pipe */
-    char buf[64];
-    while (read(pl->signal_pipe_r[s], buf, sizeof(buf)) > 0)
-      ;
-
-    events[count].type      = X_POLL_SIGNAL;
-    events[count].fd        = s;
-    events[count].mask      = 0;
-    events[count].user_data = NULL;
-    count++;
   }
 
   return count;
@@ -259,55 +209,6 @@ static xErrno poll_del(struct xEventLoop_ *loop, struct xEventSource_ *src) {
   return xErrno_Ok;
 }
 
-static xErrno poll_signal(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
-  struct xEventLoopPoll_ *pl = (struct xEventLoopPoll_ *)loop;
-
-  if (fn) {
-    if (pl->signal_pipe_r[signo] >= 0) {
-      /* Already have a pipe — reuse (callback is set by the caller) */
-      return xErrno_Ok;
-    }
-
-    int fds[2];
-    if (pipe(fds) != 0) return xErrno_SysError;
-    if (set_nonblock(fds[0]) != 0 || set_nonblock(fds[1]) != 0) {
-      close(fds[0]);
-      close(fds[1]);
-      return xErrno_SysError;
-    }
-
-    pl->signal_pipe_r[signo] = fds[0];
-    pl->signal_pipe_w[signo] = fds[1];
-    g_signal_pipe_w[signo]   = fds[1];
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
-    sa.sa_flags   = SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(signo, &sa, NULL) < 0) {
-      close(fds[0]);
-      close(fds[1]);
-      pl->signal_pipe_r[signo] = -1;
-      pl->signal_pipe_w[signo] = -1;
-      g_signal_pipe_w[signo]   = -1;
-      return xErrno_SysError;
-    }
-  } else {
-    if (pl->signal_pipe_r[signo] < 0) return xErrno_Ok; /* nothing to cancel */
-
-    signal(signo, SIG_DFL);
-    g_signal_pipe_w[signo] = -1;
-
-    close(pl->signal_pipe_r[signo]);
-    close(pl->signal_pipe_w[signo]);
-    pl->signal_pipe_r[signo] = -1;
-    pl->signal_pipe_w[signo] = -1;
-  }
-
-  return xErrno_Ok;
-}
-
 /* ───────────────────── Backend vtable ───────────────────── */
 
 const struct xEventBackend_ g_poll_backend = {
@@ -321,7 +222,6 @@ const struct xEventBackend_ g_poll_backend = {
   .add          = poll_add,
   .mod          = poll_mod,
   .del          = poll_del,
-  .signal       = poll_signal,
 };
 
 #endif /* !X_HAS_KQUEUE && !X_HAS_EPOLL */

@@ -531,6 +531,8 @@ xSha256Final
 xSha256Init
 xSha256Update
 xSignal
+xSignalSubscribe
+xSignalUnsubscribe
 xSimAccept
 xSimAddNode
 xSimBind

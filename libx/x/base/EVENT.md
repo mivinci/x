@@ -183,21 +183,40 @@ xTimerStop(t);
 
 ## 信号
 
-将 POSIX 信号接入事件循环，回调在事件循环线程中执行（不在信号上下文中，安全调用任何 API）。
+POSIX 信号回调在注册它的事件循环线程上执行。同一信号可以由多个循环分别订阅，循环处理前的重复通知可能合并。最后一个订阅撤销时会恢复注册前的信号处理方式。
 
 | API | 说明 |
 |---|---|
-| `xSignal(signo, fn, arg)` | 注册信号监听；fn=NULL 则取消监听，恢复 SIG_DFL |
+| `xSignal(signo, fn, arg)` | 为当前循环注册或替换一个回调，传入 `NULL` 撤销。需要其他活动句柄维持循环运行 |
+| `xSignalSubscribe(signo, fn, arg, &watch)` | 创建独立订阅，使循环保持活动，销毁循环时自动撤销 |
+| `xSignalUnsubscribe(watch)` | 在所属循环撤销订阅，可以在回调中执行 |
 
 ```c
-// 优雅处理 SIGINT
-xSignal(SIGINT, [](int signo, void *arg) {
-    xEventLoopStop((xEventLoop)arg);
-}, loop);
-xEventLoopRun(loop, X_RUN_DEFAULT);
+#include <signal.h>
+#include <x/base/event.h>
+
+static void stop(int signo, void *arg) {
+    (void)signo;
+    xEventLoopStop(arg);
+}
+
+int main(void) {
+    xEventLoop loop = xEventLoopCreate();
+    if (!loop) return 1;
+    xEventLoopEnter(loop);
+    xSignalSubscription watch;
+    xErrno status = xSignalSubscribe(SIGINT, stop, loop, &watch);
+    if (status == xErrno_Ok) {
+        xEventLoopRun(loop, X_RUN_DEFAULT);
+        status = xSignalUnsubscribe(watch);
+    }
+    xEventLoopLeave();
+    xEventLoopDestroy(loop);
+    return status != xErrno_Ok;
+}
 ```
 
-信号处理在底层通过信号管道（epoll/poll）或原生 kqueue EVFILT_SIGNAL（kqueue）接入事件循环。
+kqueue、epoll 和 poll 都由信号处理函数写入每个订阅的非阻塞管道，循环在管道可读时分发回调。Windows 和模拟循环的 `xSignalSubscribe` 返回 `xErrno_NotSupported`。
 
 ## 阻塞任务
 

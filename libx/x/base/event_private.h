@@ -43,11 +43,6 @@
 #define X_SIGNAL_MAX 64
 #endif
 
-struct xSignalWatch_ {
-  xSignalFunc fn;
-  void       *arg;
-};
-
 /* ───────────────────── Source ───────────────────── */
 
 struct xEventSource_ {
@@ -325,9 +320,7 @@ struct xEventLoop_ {
   uint8_t             slow_batches;
   uint64_t            wait_start_ns; /* first fast wait since the last I/O poll */
 
-  /* Signal watches (indexed by signal number) */
-  unsigned             signal_count;
-  struct xSignalWatch_ signal_watches[X_SIGNAL_MAX];
+  struct xSignalSubscription_ *signals;
 };
 
 /* A scheduling hint. Peers may attach or detach at any time. */
@@ -365,25 +358,6 @@ static inline struct timespec loop_poll_interval(struct xEventLoop_ *loop, int t
 
 static inline bool loop_closing(struct xEventLoop_ *loop) {
   return xAtomicLoad(&loop->closing, xAtomicAcquire) != 0;
-}
-
-static inline int loop_init_wake(struct xEventLoop_ *loop) {
-#ifdef _WIN32
-  loop->wake_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-  return loop->wake_event ? 0 : -1;
-#else
-  int fds[2];
-  if (pipe(fds) != 0) return -1;
-  /* Set read end to non-blocking so loop_drain_wake never blocks. */
-  if (fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK) < 0) {
-    close(fds[0]);
-    close(fds[1]);
-    return -1;
-  }
-  loop->wake_rfd = fds[0];
-  loop->wake_wfd = fds[1];
-  return 0;
-#endif
 }
 
 static inline void loop_close_wake(struct xEventLoop_ *loop) {
@@ -469,7 +443,7 @@ static inline void timer_heap_destroy(struct xEventLoop_ *loop) {
 /* ── Loop state helpers ── */
 
 static inline bool loop_has_io(const struct xEventLoop_ *loop) {
-  return loop->sources.len || loop->signal_count;
+  return loop->sources.len != 0;
 }
 
 /* The next I/O or signal arrival is unknown. Check more often while
@@ -632,14 +606,9 @@ static inline void event_work_pool_destroy(struct xEventLoop_ *loop) {
 
 /* ───────────────────── Poll event (backend → run-loop bridge) ───────────────────── */
 
-#define X_POLL_FD     0
-#define X_POLL_SIGNAL 1
-
 struct xPollEvent_ {
-  int        type;
-  int        fd;
   xEventMask mask;
-  void      *user_data;
+  struct xEventSource_ *source;
 };
 
 /* poll and WSAPoll emulate edges by suspending interests until the
@@ -652,10 +621,8 @@ static inline void poll_record_fd(struct xPollEvent_ *event, struct xEventSource
     src->rearm_mask = terminal ? 0 : src->mask;
     src->mask       = 0;
   }
-  event->type      = X_POLL_FD;
-  event->fd        = src->fd;
-  event->mask      = mask;
-  event->user_data = src;
+  event->mask   = mask;
+  event->source = src;
 }
 
 /* ───────────────────── Backend vtable ───────────────────── */
@@ -671,7 +638,6 @@ struct xEventBackend_ {
   xErrno (*add)(struct xEventLoop_ *loop, struct xEventSource_ *src);
   xErrno (*mod)(struct xEventLoop_ *loop, struct xEventSource_ *src, xEventMask mask);
   xErrno (*del)(struct xEventLoop_ *loop, struct xEventSource_ *src);
-  xErrno (*signal)(struct xEventLoop_ *loop, int signo, xSignalFunc fn);
 };
 
 /* Declared by each backend (event_kqueue.c, event_epoll.c, etc.).

@@ -210,6 +210,114 @@ See the [reverse proxy](http/proxy.md) for a shared multi-worker policy.
 | `TimedOut` | 504 Gateway Timeout |
 | `Handler` with `http::Error` | Propagates the original `Err` to the router |
 
+## Service lifecycle
+
+Use `xpp::ServiceGroup<E>` to start long-running services together. Each
+factory takes a `ServiceContext` and returns `Result<void, E>` or its promise.
+`add` stores the factory. The first poll of `run` starts the group on the
+polling loop. Each service calls `ready()` once it can accept work. The
+group's `on_ready` runs once after every member is ready.
+
+This C++11 program serves a banner on a single POSIX event loop. Send
+`SIGHUP` to replace the banner from a local file. Each response owns its
+snapshot. A failed read or a size outside 1–1024 bytes keeps the previous
+banner. Send `SIGINT` or `SIGTERM` to stop both services.
+
+```cpp
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <utility>
+
+#include <xpp/bytes.h>
+#include <xpp/event.h>
+#include <xpp/fs/file.h>
+#include <xpp/http/error.h>
+#include <xpp/http/request.h>
+#include <xpp/http/response.h>
+#include <xpp/http/router.h>
+#include <xpp/http/server.h>
+#include <xpp/io/error.h>
+#include <xpp/net/tcp.h>
+#include <xpp/option.h>
+#include <xpp/promise.h>
+#include <xpp/result.h>
+#include <xpp/service.h>
+#include <xpp/signal.h>
+#include <xpp/vec.h>
+
+int main() {
+  xpp::EventLoop loop;
+  xpp::WaitScope wait(loop);
+  auto stop = xpp::signal::listen_shutdown();
+  auto reload = xpp::signal::listen(SIGHUP);
+  auto bound = xpp::net::TcpListener::bind("127.0.0.1:0").await();
+  if (!stop || !reload || !bound) return 1;
+  auto banner = xpp::Bytes::from("Welcome");
+  xpp::ServiceGroup<xpp::http::Error> services;
+  XPP_IF_SOME(address, bound->local_addr()) {
+    unsigned port = address->port();
+    services.startup_timeout(3000).on_ready([port] {
+      std::printf("Ready on port %u\n", port);
+      std::fflush(stdout);
+    });
+  } else {
+    return 1;
+  }
+  services.add([&](xpp::ServiceContext service) {
+    xpp::http::ServeOptions options;
+    options.on_ready = [service] { service.ready(); };
+    options.shutdown = service.shutdown();
+    return xpp::http::serve(std::move(*bound), [&banner] {
+      xpp::http::Router routes;
+      routes.route("GET /", [&banner](xpp::http::Request) {
+        return xpp::http::Response::ok(banner);
+      });
+      return routes;
+    }, std::move(options));
+  });
+  services.add([&](xpp::ServiceContext service) {
+    auto updates = xpp::repeat_while([&] {
+      return reload->recv().then([](int) { return xpp::fs::read("banner.txt"); })
+        .then([&banner](xpp::io::Result<xpp::Vec<uint8_t>> result) {
+          XPP_IF_OK(data, result) {
+            if (!data->empty() && data->len() <= 1024) {
+              banner = xpp::Bytes::from(std::move(*data));
+              return true;
+            }
+          }
+          std::fputs("Rejected banner update\n", stderr);
+          return true;
+        });
+    });
+    service.ready();
+    return xpp::race(service.shutdown(), std::move(updates))
+      .then([] { return xpp::http::Result<void>(xpp::ok); });
+  });
+  auto result = std::move(services).run(stop->token().cancelled(), 2000).await();
+  return result ? 0 : 2;
+}
+```
+
+`listen` and `listen_shutdown` register immediately on the current loop.
+Keep the handles alive through the drain. Multiple signals can coalesce.
+`recv()` returns the signal number and `token()` records the first delivery.
+Closing the handle cancels pending receives. See [POSIX signal delivery](../libx/base/event.md#watching-posix-signals).
+
+If shutdown is already ready, the group skips startup. A failed service,
+an early exit or a startup timeout signals all siblings to stop. The
+second argument to `run` gives them a grace period in milliseconds starting
+at that point or at normal shutdown. When it expires the group aborts
+outstanding work. The [task scope](promise/structured.md#joining-a-subtree)
+waits for cleanup before returning. Dropping a running group requests cancellation.
+
+On error, `result.unwrap_err().kind` identifies `Empty`, `StartupTimeout`,
+`Exited`, `Service` or `DrainTimeout`. For `Service`, `cause` holds the first
+service error even if a sibling later exceeds its grace period.
+For multi-worker handlers, publish validated settings through a
+[watch channel](channels/watch.md). For certificate changes on a shared
+TLS context, use [TlsContext::reload](net/tls.md#reloading-credentials).
+
 ## Tracing and cost
 
 With `X_TRACING=ON`, an active subscriber receives `service.begin`,

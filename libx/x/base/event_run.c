@@ -14,7 +14,6 @@
 
 #ifndef _WIN32
 #include <pthread.h>
-#include <signal.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -268,6 +267,8 @@ void xEventLoopDestroy(xEventLoop loop_) {
     loop->scheduler.destroy(loop->scheduler.context);
     memset(&loop->scheduler, 0, sizeof(loop->scheduler));
   }
+  while (loop->signals)
+    xSignalUnsubscribe(loop->signals);
   loop->backend->destroy(loop);
 #if X_TRACING
   trace_loop_leave(trace_saved);
@@ -364,32 +365,18 @@ static bool loop_poll_and_dispatch(struct xEventLoop_ *loop, int timeout_ms, int
   while (loop->events_left) {
     struct xPollEvent_ event = *loop->next_event++;
     loop->events_left--;
-    switch (event.type) {
-    case X_POLL_SIGNAL: {
-      int signo = event.fd;
-      if (signo > 0 && signo < X_SIGNAL_MAX && loop->signal_watches[signo].fn) {
-        if (loop->worker) xSchedulerRelay(loop->worker);
-        loop->signal_watches[signo].fn(signo, loop->signal_watches[signo].arg);
-      }
-      break;
-    }
-    case X_POLL_FD: {
-      struct xEventSource_ *src = event.user_data;
-      if (src && !src->deleted) {
-        if (loop->worker) xSchedulerRelay(loop->worker);
-        /* Strip LevelTriggered — it's a registration flag, not an event. */
-        src->fn(src->fd, event.mask & ~xEvent_LevelTriggered, src->arg);
-        /* Only the callback can drain a readable fd. A modification made
-         * during dispatch cancels the saved poll/WSAPoll interests. */
-        if (!src->deleted && src->rearm_mask) {
-          src->mask       = src->rearm_mask;
-          src->rearm_mask = 0;
-          if ((event.mask & xEvent_Read) && !loop->backend->read_drained(src->fd))
-            src->mask &= ~xEvent_Read;
-        }
-      }
-      break;
-    }
+    struct xEventSource_ *src = event.source;
+    if (!src || src->deleted) continue;
+    if (loop->worker) xSchedulerRelay(loop->worker);
+    /* Strip LevelTriggered — it's a registration flag, not an event. */
+    src->fn(src->fd, event.mask & ~xEvent_LevelTriggered, src->arg);
+    /* Only the callback can drain a readable fd. A modification made
+     * during dispatch cancels the saved poll/WSAPoll interests. */
+    if (!src->deleted && src->rearm_mask) {
+      src->mask       = src->rearm_mask;
+      src->rearm_mask = 0;
+      if ((event.mask & xEvent_Read) && !loop->backend->read_drained(src->fd))
+        src->mask &= ~xEvent_Read;
     }
   }
   loop->next_event = NULL;
@@ -682,39 +669,4 @@ xErrno xEventDel(xEventSource src_) {
   if (!loop || !src) return xErrno_InvalidArg;
   loop->active_handles--;
   return loop->backend->del(loop, src);
-}
-
-/* ───────────────── Signal watch ───────────────── */
-
-xErrno xSignal(int signo, xSignalFunc fn, void *arg) {
-  struct xEventLoop_ *loop = (struct xEventLoop_ *)xEventLoopCurrent();
-  if (!loop || signo < 1 || signo >= X_SIGNAL_MAX) return xErrno_InvalidArg;
-  if (fn && loop_closing(loop)) return xErrno_InvalidState;
-#ifndef _WIN32
-  if (signo == SIGKILL || signo == SIGSTOP) return xErrno_InvalidArg;
-#endif
-
-  int is_new = (loop->signal_watches[signo].fn == NULL);
-
-  if (fn) {
-    loop->signal_watches[signo].fn  = fn;
-    loop->signal_watches[signo].arg = arg;
-    if (is_new) {
-      xErrno rc = loop->backend->signal(loop, signo, fn);
-      if (rc != xErrno_Ok) {
-        loop->signal_watches[signo].fn  = NULL;
-        loop->signal_watches[signo].arg = NULL;
-        return rc;
-      }
-      ++loop->signal_count;
-    }
-  } else {
-    if (!is_new) {
-      loop->backend->signal(loop, signo, NULL);
-      --loop->signal_count;
-      loop->signal_watches[signo].fn  = NULL;
-      loop->signal_watches[signo].arg = NULL;
-    }
-  }
-  return xErrno_Ok;
 }

@@ -18,7 +18,7 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
 | --- | --- | --- |
 | 1 | [模块化与独立发行](component-packaging.md) | 仓库外的 C++11 工程只选 Runtime，在缺少 HTTP 和 P2P 依赖的环境里完成安装、链接和运行。 |
 | 2 | [异步数据库客户端](async-database-clients.md) | PostgreSQL、SQLite 和 MySQL 共用查询、事务、流与追踪接口。[压测记录](../libxpp/bench/sql/README.md)覆盖单行及流式读取。Redis 单独设计。 |
-| 3 | [服务生命周期与无损升级](service-lifecycle.md) | 持续请求期间完成服务切换，已接收的请求正常结束，新进程启动失败时旧进程继续服务。 |
+| 3 | [服务生命周期](service-lifecycle.md) | HTTP、gRPC 和后台任务全部就绪后对外通知。部分启动失败时回收资源，收到停止信号后限时排空在途请求。 |
 | 4 | [从 Flight Recorder 快照复现故障](trace-to-simulation.md) | 从一次请求超时提取模拟条件，找到触发同一断言的调度序列，在 CI 中重放。 |
 | 5 | [下一代异步 I/O 后端](native-io-backends.md) | 用相同的文件传输、代理和 UDP 负载验证新旧后端的正确性与成本。 |
 | 6 | [Runtime 资源治理与可观测性](runtime-resource-governance.md) | 在同一 Runtime 上定位后台任务对前台请求的影响，验证限额下的尾延迟和后台进度。 |
@@ -36,6 +36,9 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
 | 7 | [分布式 Tracing](../docs/libxpp/tracing.md#distributed-tracing) | 如何从一次跨服务请求定位到下游进程中的任务和 I/O？ | [三进程联测](../libxpp/bench/tracing/test_distributed.py)验证 HTTP 和 gRPC 并发分支的 W3C 上下文、父子关系及本地任务。支持[多进程离线报告](../docs/libxpp/tracing.md#follow-a-request-across-processes)和[异步 OTLP 导出](../docs/libxpp/tracing.md#export-spans-with-otlp)。[压测](../libxpp/bench/http/README.md#分布式-tracing-开销)覆盖五种配置。 |
 
 ## 已有基础
+
+- [进程级无损升级](process-hot-restart.md)暂缓。出现必须在单机同一端口替换服务进程、
+  且部署环境无法代为切流的实际应用时再评估。
 
 - 同步计算使用独立的阻塞线程。等多个可迁移的异步工作负载需要共享同一 Runtime
   且互相干扰时，再评估分组窃取、空闲算力借用和分组内存配额。

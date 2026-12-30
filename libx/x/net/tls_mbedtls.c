@@ -3,33 +3,30 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * tls_mbedtls.c - mbedTLS TLS context management
- *
- * Implements xTlsCtxCreate / xTlsCtxDestroy / xTlsCtxReload /
- * xTlsCtxGetNative for the mbedTLS backend.
+ * tls_mbedtls.c - Native mbedTLS configuration and credential validation
  */
 
 #ifdef X_HAS_MBEDTLS
 
 #include "tls_private.h"
 
-/* mbedTLS 3.x+ provides build_info.h; mbedTLS 2.x uses version.h */
-#if __has_include(<mbedtls/build_info.h>)
-#include <mbedtls/build_info.h>
-#else
-#include <mbedtls/version.h>
-#endif
-#include <mbedtls/error.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/version.h>
 #include <mbedtls/x509_crt.h>
 
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
 /* mbedTLS 2.x/3.x: manual RNG management required */
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
-#else
+#endif
+#if MBEDTLS_VERSION_MAJOR >= 4 || defined(MBEDTLS_USE_PSA_CRYPTO) || \
+  defined(MBEDTLS_SSL_PROTO_TLS1_3)
 #include <psa/crypto.h>
+#define X_MBEDTLS_INIT_PSA 1
 #endif
 
 /* mbedTLS version compatibility */
@@ -43,10 +40,6 @@
   mbedtls_ssl_conf_min_version((conf), MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3)
 #endif
 
-#include <stdlib.h>
-#include <string.h>
-
-#include <x/base/atomic.h>
 #include <x/base/log.h>
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -55,6 +48,7 @@
  */
 
 XDEF_STRUCT(xTlsCtxMbedTLS_) {
+  xTlsConfig         base;
   mbedtls_ssl_config conf;
   mbedtls_x509_crt   cert;
   mbedtls_pk_context pkey;
@@ -63,30 +57,59 @@ XDEF_STRUCT(xTlsCtxMbedTLS_) {
   mbedtls_entropy_context  entropy;
   mbedtls_ctr_drbg_context ctr_drbg;
 #endif
-  int          has_ca;
-  int          is_server;
-  unsigned     refs;
   const char **alpn_list;
 };
 
-static xTlsCtx create_context(const xTlsConf *config, int is_server) {
-  if (!config || !!config->cert != !!config->key) return NULL;
-#if MBEDTLS_VERSION_NUMBER >= 0x04000000
-  /* Certificate parsing also requires PSA when xnet is used on its own. */
+void xTlsConfigFree(xTlsConfig *config) {
+  xTlsCtxMbedTLS_ *ctx = xContainerOf(config, xTlsCtxMbedTLS_, base);
+  mbedtls_ssl_config_free(&ctx->conf);
+  mbedtls_pk_free(&ctx->pkey);
+  mbedtls_x509_crt_free(&ctx->cert);
+  mbedtls_x509_crt_free(&ctx->ca_cert);
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+  mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
+  mbedtls_entropy_free(&ctx->entropy);
+#endif
+  if (ctx->alpn_list) {
+    for (size_t i = 0; ctx->alpn_list[i]; ++i)
+      free((void *)ctx->alpn_list[i]);
+    free(ctx->alpn_list);
+  }
+  free(ctx);
+}
+
+static int load_system_ca(mbedtls_x509_crt *ca) {
+  static const char *ca_paths[] = {
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/usr/local/share/certs/ca-root-nss.crt",
+    "/etc/ssl/cert.pem",
+    NULL,
+  };
+  for (int i = 0; ca_paths[i]; i++) {
+    if (mbedtls_x509_crt_parse_file(ca, ca_paths[i]) >= 0 && ca->raw.p) return 0;
+  }
+  if (mbedtls_x509_crt_parse_path(ca, "/etc/ssl/certs") >= 0 && ca->raw.p) return 0;
+  xLog(false, "xnet: no system CA bundle found for mbedTLS client");
+  return -1;
+}
+
+xTlsConfig *xTlsConfigCreate(const xTlsConf *config, int is_server, const xTlsConfig *previous) {
+#ifdef X_MBEDTLS_INIT_PSA
+  /* Standalone xnet must initialize PSA before parsing or starting TLS 1.3. */
   if (psa_crypto_init() != PSA_SUCCESS) return NULL;
 #endif
 
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)calloc(1, sizeof(xTlsCtxMbedTLS_));
+  const xTlsCtxMbedTLS_ *old = previous ? xContainerOf(previous, xTlsCtxMbedTLS_, base) : NULL;
+  xTlsCtxMbedTLS_       *ctx = calloc(1, sizeof(*ctx));
   if (!ctx) return NULL;
+  ctx->base.refs   = 1;
+  ctx->base.native = &ctx->conf;
 
   mbedtls_ssl_config_init(&ctx->conf);
   mbedtls_x509_crt_init(&ctx->cert);
   mbedtls_pk_init(&ctx->pkey);
   mbedtls_x509_crt_init(&ctx->ca_cert);
-  ctx->refs      = 1;
-  ctx->has_ca    = 0;
-  ctx->is_server = is_server;
-  ctx->alpn_list = NULL;
 
   int ret;
 
@@ -118,7 +141,6 @@ static xTlsCtx create_context(const xTlsConf *config, int is_server) {
   X_MBEDTLS_SET_MIN_TLS12(&ctx->conf);
 
   if (config->cert) {
-
     /* Load certificate */
     ret = mbedtls_x509_crt_parse_file(&ctx->cert, config->cert);
     if (ret != 0) {
@@ -127,9 +149,7 @@ static xTlsCtx create_context(const xTlsConf *config, int is_server) {
     }
 
     /* Load private key */
-#if MBEDTLS_VERSION_NUMBER >= 0x04000000
-    ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, config->key_password);
-#elif MBEDTLS_VERSION_NUMBER >= 0x03000000
+#if MBEDTLS_VERSION_MAJOR == 3
     ret = mbedtls_pk_parse_keyfile(&ctx->pkey, config->key, config->key_password,
                                    mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
 #else
@@ -137,6 +157,18 @@ static xTlsCtx create_context(const xTlsConf *config, int is_server) {
 #endif
     if (ret != 0) {
       xLog(false, "xnet: failed to load private key: %s (ret=-0x%04x)", config->key, -ret);
+      goto fail;
+    }
+
+    /* conf_own_cert stores pointers without checking that the leaf and key
+     * match. Reject a bad pair before a server can announce readiness. */
+#if MBEDTLS_VERSION_MAJOR == 3
+    ret = mbedtls_pk_check_pair(&ctx->cert.pk, &ctx->pkey, mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
+#else
+    ret = mbedtls_pk_check_pair(&ctx->cert.pk, &ctx->pkey);
+#endif
+    if (ret != 0) {
+      xLog(false, "xnet: private key does not match certificate");
       goto fail;
     }
 
@@ -148,80 +180,39 @@ static xTlsCtx create_context(const xTlsConf *config, int is_server) {
     }
   }
 
-  if (is_server) {
-    /* Load CA certificate for client verification (optional) */
-    if (config->ca) {
-      ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, config->ca);
-      if (ret != 0) {
-        xLog(false, "xnet: failed to load CA certificate: %s (ret=-0x%04x)", config->ca, -ret);
-        goto fail;
-      }
-      mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
-      ctx->has_ca = 1;
+  if (config->ca && (is_server || !config->skip_verify || previous)) {
+    ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, config->ca);
+    if (ret != 0) {
+      xLog(false, "xnet: failed to load CA certificate: %s (ret=-0x%04x)", config->ca, -ret);
+      goto fail;
     }
-
-    /* Peer verification mode */
-    if (config->skip_verify) {
-      mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
-    } else {
-      mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+  } else if (old && old->ca_cert.raw.p) {
+    /* Preserve the loaded trust anchors even if their file has gone away. */
+    for (const mbedtls_x509_crt *ca = &old->ca_cert; ca; ca = ca->next) {
+      if (mbedtls_x509_crt_parse_der(&ctx->ca_cert, ca->raw.p, ca->raw.len) != 0) goto fail;
     }
-  } else {
-    /* ── Client mode ── */
-
-    if (!config->skip_verify) {
-      /* Load CA certificates */
-      if (config->ca) {
-        ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, config->ca);
-        if (ret != 0) {
-          xLog(false, "xnet: failed to load CA: %s (ret=-0x%04x)", config->ca, -ret);
-          goto fail;
-        }
-      } else {
-        /* Load system default CA bundle */
-        static const char *ca_paths[] = {
-          "/etc/ssl/certs/ca-certificates.crt",
-          "/etc/pki/tls/certs/ca-bundle.crt",
-          "/usr/local/share/certs/ca-root-nss.crt",
-          "/etc/ssl/cert.pem",
-          NULL,
-        };
-        int loaded = 0;
-        for (int i = 0; ca_paths[i]; i++) {
-          ret = mbedtls_x509_crt_parse_file(&ctx->ca_cert, ca_paths[i]);
-          if (ret >= 0 && ctx->ca_cert.raw.p) {
-            loaded = 1;
-            break;
-          }
-        }
-        if (!loaded) {
-          ret = mbedtls_x509_crt_parse_path(&ctx->ca_cert, "/etc/ssl/certs");
-          if (ret >= 0 && ctx->ca_cert.raw.p) loaded = 1;
-        }
-        if (!loaded) {
-          xLog(false, "xnet: no system CA bundle found for mbedTLS client");
-          goto fail;
-        }
-      }
-      mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
-      ctx->has_ca = 1;
-      mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    } else {
-      mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
-    }
+  } else if (!is_server && !config->skip_verify && load_system_ca(&ctx->ca_cert) != 0) {
+    goto fail;
   }
+  if (ctx->ca_cert.raw.p) mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
+  mbedtls_ssl_conf_authmode(&ctx->conf, config->skip_verify ? MBEDTLS_SSL_VERIFY_NONE
+                                                            : MBEDTLS_SSL_VERIFY_REQUIRED);
 
-  /* mbedTLS stores the list by reference. The caller may release the
-   * configuration as soon as xTlsCtxCreate returns. */
-  if (config->alpn) {
+  /* mbedTLS borrows the table and every protocol through the last handshake. */
+  const char **alpn = config->alpn;
+  if (!alpn && old) alpn = old->alpn_list;
+  if (alpn && *alpn) {
     size_t count = 0;
-    while (config->alpn[count])
+    while (alpn[count])
       ++count;
-    ctx->alpn_list = (const char **)calloc(count + 1, sizeof(char *));
+    ctx->alpn_list = calloc(count + 1, sizeof(*ctx->alpn_list));
     if (!ctx->alpn_list) goto fail;
     for (size_t i = 0; i < count; ++i) {
-      ctx->alpn_list[i] = strdup(config->alpn[i]);
-      if (!ctx->alpn_list[i]) goto fail;
+      size_t len  = strlen(alpn[i]) + 1;
+      char  *name = malloc(len);
+      if (!name) goto fail;
+      memcpy(name, alpn[i], len);
+      ctx->alpn_list[i] = name;
     }
     ret = mbedtls_ssl_conf_alpn_protocols(&ctx->conf, ctx->alpn_list);
     if (ret != 0) {
@@ -230,129 +221,11 @@ static xTlsCtx create_context(const xTlsConf *config, int is_server) {
     }
   }
 
-  return (xTlsCtx)ctx;
+  return &ctx->base;
 
 fail:
-  xTlsCtxDestroy(ctx);
+  xTlsConfigFree(&ctx->base);
   return NULL;
-}
-
-xTlsCtx xTlsCtxCreate(const xTlsConf *conf) {
-  return create_context(conf, conf && conf->cert && conf->key);
-}
-
-xTlsCtx xTlsClientCtxCreate(const xTlsConf *conf) {
-  return create_context(conf, 0);
-}
-
-xTlsCtx xTlsCtxRetain(xTlsCtx raw) {
-  if (raw) xAtomicAdd(&((xTlsCtxMbedTLS_ *)raw)->refs, 1, xAtomicRelaxed);
-  return raw;
-}
-
-void xTlsCtxDestroy(xTlsCtx raw) {
-  if (!raw) return;
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
-  if (xAtomicSub(&ctx->refs, 1, xAtomicAcqRel)) return;
-#if MBEDTLS_VERSION_NUMBER < 0x04000000
-  mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
-  mbedtls_entropy_free(&ctx->entropy);
-#endif
-  mbedtls_pk_free(&ctx->pkey);
-  mbedtls_x509_crt_free(&ctx->cert);
-  mbedtls_x509_crt_free(&ctx->ca_cert);
-  mbedtls_ssl_config_free(&ctx->conf);
-  if (ctx->alpn_list) {
-    for (size_t i = 0; ctx->alpn_list[i]; ++i)
-      free((void *)ctx->alpn_list[i]);
-    free(ctx->alpn_list);
-  }
-  free(ctx);
-}
-
-int xTlsCtxReload(xTlsCtx raw, const xTlsConf *config) {
-  if (!raw || !config || !config->cert || !config->key) return -1;
-
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
-  int              ret;
-
-  /* Reload certificate: free old, parse new */
-  mbedtls_x509_crt new_cert;
-  mbedtls_x509_crt_init(&new_cert);
-  ret = mbedtls_x509_crt_parse_file(&new_cert, config->cert);
-  if (ret != 0) {
-    xLog(false, "xnet: reload: failed to load certificate: %s (ret=-0x%04x)", config->cert, -ret);
-    mbedtls_x509_crt_free(&new_cert);
-    return -1;
-  }
-
-  /* Reload private key: free old, parse new */
-  mbedtls_pk_context new_pkey;
-  mbedtls_pk_init(&new_pkey);
-#if MBEDTLS_VERSION_NUMBER >= 0x04000000
-  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password);
-#elif MBEDTLS_VERSION_NUMBER >= 0x03000000
-  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password,
-                                 mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
-#else
-  ret = mbedtls_pk_parse_keyfile(&new_pkey, config->key, config->key_password);
-#endif
-  if (ret != 0) {
-    xLog(false, "xnet: reload: failed to load private key: %s (ret=-0x%04x)", config->key, -ret);
-    mbedtls_x509_crt_free(&new_cert);
-    mbedtls_pk_free(&new_pkey);
-    return -1;
-  }
-
-  /* Swap in the new cert and key */
-  mbedtls_x509_crt_free(&ctx->cert);
-  mbedtls_pk_free(&ctx->pkey);
-  ctx->cert = new_cert;
-  ctx->pkey = new_pkey;
-
-  /* Re-bind own cert to the config */
-  ret = mbedtls_ssl_conf_own_cert(&ctx->conf, &ctx->cert, &ctx->pkey);
-  if (ret != 0) {
-    xLog(false, "xnet: reload: mbedtls_ssl_conf_own_cert failed: -0x%04x", -ret);
-    return -1;
-  }
-
-  /* Reload CA certificate (optional) */
-  if (config->ca) {
-    mbedtls_x509_crt new_ca;
-    mbedtls_x509_crt_init(&new_ca);
-    ret = mbedtls_x509_crt_parse_file(&new_ca, config->ca);
-    if (ret != 0) {
-      xLog(false, "xnet: reload: failed to load CA: %s (ret=-0x%04x)", config->ca, -ret);
-      mbedtls_x509_crt_free(&new_ca);
-      return -1;
-    }
-    if (ctx->has_ca) mbedtls_x509_crt_free(&ctx->ca_cert);
-    ctx->ca_cert = new_ca;
-    ctx->has_ca  = 1;
-    mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
-  }
-
-  /* Update verification mode */
-  if (config->skip_verify) {
-    mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
-  } else {
-    mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-  }
-
-  return 0;
-}
-
-void *xTlsCtxGetNative(xTlsCtx raw) {
-  if (!raw) return NULL;
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
-  return &ctx->conf;
-}
-
-int xTlsCtxIsServer(xTlsCtx raw) {
-  if (!raw) return 0;
-  xTlsCtxMbedTLS_ *ctx = (xTlsCtxMbedTLS_ *)raw;
-  return ctx->is_server;
 }
 
 #endif /* X_HAS_MBEDTLS */

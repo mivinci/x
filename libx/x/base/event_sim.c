@@ -39,10 +39,8 @@ static int find_ready(SimLoop *loop, struct xPollEvent_ *out, uint64_t *subject)
       found = 1;
       continue;
     }
-    out->type      = X_POLL_FD;
-    out->fd        = src->fd;
     out->mask      = mask;
-    out->user_data = src;
+    out->source    = src;
     if (!src->level_triggered) src->delivered |= mask;
     loop->cursor = (index + 1) % sources->len;
     return 1;
@@ -90,13 +88,6 @@ static xErrno remove_source(struct xEventLoop_ *loop, struct xEventSource_ *src)
   return xErrno_Ok;
 }
 
-static xErrno signal_watch(struct xEventLoop_ *loop, int signo, xSignalFunc fn) {
-  (void)loop;
-  (void)signo;
-  (void)fn;
-  return xErrno_NotSupported;
-}
-
 static const struct xEventBackend_ backend = {
   .size    = sizeof(SimLoop),
   .destroy = destroy,
@@ -106,7 +97,6 @@ static const struct xEventBackend_ backend = {
   .add     = add,
   .mod     = modify,
   .del     = remove_source,
-  .signal  = signal_watch,
 };
 
 SimLoop *sim_create_loop(xSimNode node, uint64_t id) {

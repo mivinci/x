@@ -16,7 +16,7 @@
 
 5. **Direct Cross-Thread Posting** — `xEventLoopPost()` allows any thread to queue a callback for execution on the event loop thread without involving a thread pool. This is the lightest cross-thread communication primitive — ideal for notifying the loop of external events (e.g., ICE/TURN callbacks, inter-module signals) with zero thread-pool overhead.
 
-6. **Self-Pipe Trick for Signals** — On epoll and poll backends, signal delivery uses the self-pipe trick (a `sigaction` handler writes to a pipe) rather than `signalfd`, avoiding the fragile requirement of blocking signals in every thread. On kqueue, `EVFILT_SIGNAL` is used natively.
+6. **POSIX signals** — A process-wide `sigaction` handler writes to a nonblocking pipe for each subscription. The owning loop dispatches the callback as ordinary I/O on kqueue, epoll and poll.
 
 7. **Explicit Per-Thread Binding and Naming** — `xEventLoopEnter()` binds the loop to the calling thread's TLS stack and sets its OS name (via `pthread_setname_np`), making loops visible in `ps`, `htop`, and debuggers. `xEventLoopLeave()` restores the previous binding and name. `xEventLoopRun()` does not enter or leave the loop: call `xEventLoopEnter(loop)` on the loop thread before registration APIs or callbacks that use `xEventLoopCurrent()`, and leave before destroying the loop. Bindings are per-thread, so different threads may enter the same loop independently. The default name is `"xEventLoop"` — override via `xEventLoopConf.name`.
 
@@ -30,7 +30,7 @@ graph TD
         WORK["xWorkSubmit(group, work_fn, done_fn, on_cancel, arg)"]
         GETS["xEventLoopGetScheduler(loop)"]
         POST["xEventLoopPost(loop, fn, arg)"]
-        SIGNAL["xSignal(signo, fn, arg)"]
+        SIGNAL["xSignal / xSignalSubscribe"]
     end
 
     subgraph "Event Loop Thread"
@@ -55,7 +55,7 @@ graph TD
         SOURCES["Source Array<br/>(deferred-deletion)"]
         HEAP["Timer Min-Heap<br/>(O(log n) push/pop)"]
         DONE_Q["Done Queue<br/>(lock-free MPSC)"]
-        SIGNALS["Signal Watches<br/>(per-signo slots, max 64)"]
+        SIGNALS["Signal subscriptions<br/>one pipe per watch"]
         SCHED["Scheduler Slot<br/>(ready / run / destroy)"]
     end
 
@@ -75,7 +75,7 @@ graph TD
     TIMER --> HEAP
     WORK --> POOL
     POST --> DONE_Q
-    SIGNAL --> SIGNALS
+    SIGNAL --> SIGNALS --> SOURCES
     GETS --> SCHED
     SCHED --> READY
 
@@ -245,7 +245,9 @@ can begin before the submitting thread returns. On error the caller retains
 
 | Function | Signature | Thread Safety |
 | --- | --- | --- |
-| `xSignal` | `xErrno xSignal(int signo, xSignalFunc fn, void *arg)` | Not thread-safe |
+| `xSignal` | `xErrno xSignal(int signo, xSignalFunc fn, void *arg)` | Current loop |
+| `xSignalSubscribe` | `xErrno xSignalSubscribe(int signo, xSignalFunc fn, void *arg, xSignalSubscription *out)` | Current loop |
+| `xSignalUnsubscribe` | `xErrno xSignalUnsubscribe(xSignalSubscription subscription)` | Owning loop |
 
 #### Run Modes
 
@@ -745,11 +747,19 @@ int main(void) {
 
 ### Watching POSIX Signals
 
+`xSignalSubscribe` registers immediately and keeps the current loop alive. Several
+loops or callers can subscribe to the same signal. Deliveries may coalesce
+before dispatch. A callback may unsubscribe itself or a peer. Keep its argument
+alive until removal or loop destruction. The last removal for a signal restores
+the process disposition saved by the first registration.
+
+`xSignal` manages one replaceable callback per signal on the current loop.
+Passing `NULL` removes that callback. This form needs other live work to
+keep `X_RUN_DEFAULT` running.
+
 ```c
-#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
-#include <unistd.h>
 
 #include <x/base/event.h>
 
@@ -761,37 +771,17 @@ static void on_signal(int signo, void *arg) {
     xEventLoopStop((xEventLoop)arg);
 }
 
-static void on_timeout(void *arg) {
-    xEventLoopStop((xEventLoop)arg);
-}
-
-static void *send_signal(void *arg) {
-    (void)arg;
-    usleep(100000);
-    kill(getpid(), SIGUSR1);
-    return NULL;
-}
-
 int main(void) {
     xEventLoop loop = xEventLoopCreate();
     if (!loop) return 1;
     xEventLoopEnter(loop);
 
-    // A signal watch alone does not keep X_RUN_DEFAULT alive. Pair it with
-    // a timeout timer so the loop waits for the cross-thread sender.
-    int failed = xSignal(SIGUSR1, on_signal, loop) != xErrno_Ok;
-    if (!failed) failed = xTimerStart(on_timeout, loop, NULL, 1000, 0) == NULL;
-
-    pthread_t th;
-    int started = 0;
-    if (!failed) {
-        failed = pthread_create(&th, NULL, send_signal, NULL) != 0;
-        started = !failed;
-    }
+    xSignalSubscription watch = NULL;
+    int failed = xSignalSubscribe(SIGUSR1, on_signal, loop, &watch) != xErrno_Ok;
+    if (!failed) failed = raise(SIGUSR1) != 0;
     if (!failed) xEventLoopRun(loop, X_RUN_DEFAULT);
-    if (started) pthread_join(th, NULL);
+    if (watch && xSignalUnsubscribe(watch) != xErrno_Ok) failed = 1;
 
-    xSignal(SIGUSR1, NULL, NULL);
     xEventLoopLeave();
     xEventLoopDestroy(loop);
     return failed || !received;
@@ -987,7 +977,7 @@ int main(void) {
 | **Backends** | kqueue, epoll, poll, WSAPoll | kqueue, epoll, poll, select, devpoll, IOCP | kqueue, epoll, poll, select, port | kqueue, epoll, poll, IOCP |
 | **Timer Integration** | Built-in min-heap | Separate timer API | Built-in | Built-in |
 | **Thread Pool** | Built-in (`xWorkSubmit`) | None (external) | None (external) | Built-in (`uv_queue_work`) |
-| **Signal Handling** | Self-pipe / EVFILT_SIGNAL | evsignal | ev_signal | uv_signal |
+| **Signal Handling** | Self-pipe | evsignal | ev_signal | uv_signal |
 | **API Style** | Opaque handles, C99 | Struct-based, C89 | Struct-based, C89 | Handle-based, C99 |
 | **Binary Size** | ~15 KB | ~200 KB | ~50 KB | ~500 KB |
 | **Dependencies** | None | None | None | None |
@@ -1054,7 +1044,7 @@ All backends share a common base structure (`struct xEventLoop_`) defined in `ev
 - A min-heap for builtin timers, a pool of slots and a registry with 256 independently locked buckets. Each ID encodes a generation and a bucket index
 - A lock-free MPSC done-queue for offload completion and posted callbacks
 - A reserved scheduler slot for `ready` / `run` / `destroy` hooks and `external_poll` tracking
-- Signal watch slots (up to `X_SIGNAL_MAX = 64`)
+- A list of subscriptions owned by this loop
 
 ### Deferred Source Deletion
 
@@ -1068,7 +1058,7 @@ Each backend uses the lightest available mechanism for cross-thread wakeup:
 | --- | --- | --- |
 | kqueue | `EVFILT_USER` with `NOTE_TRIGGER` | 0 (kernel event, no fd) |
 | epoll | `eventfd` (`EFD_NONBLOCK \| EFD_CLOEXEC`) | 1 (`wake_rfd`) |
-| poll | Non-blocking pipe (`wake_rfd` / `wake_wfd`) | 2 (POSIX fallback) |
+| poll | Nonblocking pipe with close-on-exec on both ends (`wake_rfd` / `wake_wfd`) | 2 (POSIX fallback) |
 | WSAPoll | Nonblocking loopback TCP connection | 2 sockets |
 
 `xEventLoopWake()` triggers the backend-specific notification; the backend poll records the wake and the event loop prioritizes done-queue callbacks ahead of I/O. Multiple wakes before the loop records a wake are coalesced via an atomic `wake_pending` flag: only the first caller after the flag is cleared performs the actual syscall, while subsequent callers skip it. A producer that coalesced its wake onto a concurrently drained one is acquired by the loop's atomic handoff before the queue is read; later producers see the cleared flag and issue another wake.
@@ -1083,11 +1073,14 @@ Builtin timers are stored in a min-heap inside the event loop. Before each polli
 
 ### Signal Handling
 
-| Backend | Mechanism |
-| --- | --- |
-| kqueue | `EVFILT_SIGNAL` with `EV_CLEAR` — native kernel support |
-| epoll | Self-pipe trick: `sigaction` handler writes to a per-signal pipe |
-| poll | Self-pipe trick: same as epoll |
-| WSAPoll | POSIX signal watches return `xErrno_InvalidArg` |
+On POSIX, `event_signal.c` publishes a notification only after the process
+has entered its handler. This ordering matters on kqueue, where
+`EVFILT_SIGNAL` can report an occurrence while delivery is still pending.
+Each subscription coalesces writes until its loop consumes the notification.
+Removal waits for in-flight handlers to leave before closing the pipe.
+The application callback always runs on the subscribing loop.
 
-The self-pipe approach avoids `signalfd`'s requirement to block signals in all threads, which is fragile in the presence of third-party libraries and test frameworks.
+Windows and virtual simulation loops return `xErrno_NotSupported` from
+`xSignalSubscribe`. The legacy `xSignal` registration on Windows returns
+`xErrno_InvalidArg`. See [Watching POSIX signals](#watching-posix-signals)
+for ownership and a complete example.

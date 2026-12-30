@@ -11,6 +11,7 @@
 #include <xpp/service/balance.h>
 #include <xpp/service/core.h>
 #include <xpp/service/error.h>
+#include <xpp/service/group.h>
 // IWYU pragma: end_exports
 
 #endif // XPP_SERVICE_H

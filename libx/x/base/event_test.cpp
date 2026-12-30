@@ -731,6 +731,26 @@ protected:
   }
 };
 
+#ifndef _WIN32
+TEST_F(EventRunRegression, WakeDescriptorsAreNonblockingAndCloseOnExec) {
+  auto *impl = static_cast<xEventLoop_ *>(loop);
+  // poll has a pipe, epoll uses one eventfd and kqueue has a user event.
+  if (xEventLoopFd(loop) < 0) {
+    ASSERT_GE(impl->wake_rfd, 0);
+    ASSERT_GE(impl->wake_wfd, 0);
+  }
+  for (int fd : {impl->wake_rfd, impl->wake_wfd}) {
+    if (fd < 0) continue;
+    int descriptor = fcntl(fd, F_GETFD);
+    int status     = fcntl(fd, F_GETFL);
+    ASSERT_GE(descriptor, 0);
+    ASSERT_GE(status, 0);
+    EXPECT_NE(descriptor & FD_CLOEXEC, 0);
+    EXPECT_NE(status & O_NONBLOCK, 0);
+  }
+}
+#endif
+
 TEST_F(EventRunRegression, DrainsCoalescedPostsAcrossBatches) {
   // With a batch size of 16, the first iteration drains 48 posts. The
   // next pre-poll drain either empties the queue or leaves one more post.
@@ -1355,14 +1375,27 @@ TEST_F(EventNowait, CountsEachWatchedSignalOnce) {
   auto *impl = static_cast<xEventLoop_ *>(loop);
   for (int i = 0; i < 2; ++i) {
     EXPECT_EQ(xSignal(SIGUSR1, [](int, void *) {}, nullptr), xErrno_Ok);
-    EXPECT_EQ(impl->signal_count, 1u);
+    EXPECT_EQ(impl->sources.len, 1u);
     EXPECT_EQ(run_and_count_polls(), 1);
   }
   for (int i = 0; i < 2; ++i) {
     EXPECT_EQ(xSignal(SIGUSR1, nullptr, nullptr), xErrno_Ok);
-    EXPECT_EQ(impl->signal_count, 0u);
+    EXPECT_EQ(impl->sources.len, 0u);
     EXPECT_EQ(run_and_count_polls(), 0);
   }
+}
+
+TEST_F(EventRunRegression, OnlyIndependentSubscriptionsKeepAnIdleLoopAlive) {
+  auto callback = [](int, void *) {};
+  ASSERT_EQ(xSignal(SIGUSR1, callback, nullptr), xErrno_Ok);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  xSignalSubscription subscription = nullptr;
+  ASSERT_EQ(xSignalSubscribe(SIGUSR1, callback, nullptr, &subscription), xErrno_Ok);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 1);
+  ASSERT_EQ(xSignalUnsubscribe(subscription), xErrno_Ok);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
+  ASSERT_EQ(xSignal(SIGUSR1, nullptr, nullptr), xErrno_Ok);
+  EXPECT_EQ(xEventLoopRun(loop, X_RUN_NOWAIT), 0);
 }
 
 TEST(EventSignal, BasicRegisterAndTrigger) {
@@ -1519,30 +1552,22 @@ TEST(EventSignal, MultipleSignals) {
   xEventLoopDestroy(loop);
 }
 
-TEST(EventSignal, StopLoopFromCallback) {
-  xEventLoop loop = xEventLoopCreate();
-  ASSERT_NE(loop, nullptr);
-  xEventLoopEnter(loop);
-
-  EXPECT_EQ(xSignal(
-              SIGUSR1, [](int, void *arg) { xEventLoopStop(static_cast<xEventLoop>(arg)); }, loop),
-            xErrno_Ok);
-
-  std::thread sender([&]() {
-    sleep_ms(50);
-    kill(getpid(), SIGUSR1);
-  });
-
-  auto start = std::chrono::steady_clock::now();
-  xEventLoopRun(loop, X_RUN_DEFAULT);
-  auto elapsed = std::chrono::duration_cast<ms>(std::chrono::steady_clock::now() - start).count();
-
-  EXPECT_LT(elapsed, 3000);
-
-  sender.join();
-  xSignal(SIGUSR1, NULL, NULL);
-  xEventLoopLeave();
-  xEventLoopDestroy(loop);
+TEST_F(EventRunRegression, StopLoopFromSignalCallback) {
+  int  calls = 0;
+  auto stop  = [](int, void *arg) {
+    ++*static_cast<int *>(arg);
+    xEventLoopStop(xEventLoopCurrent());
+  };
+  ASSERT_EQ(xSignal(SIGUSR1, stop, &calls), xErrno_Ok);
+  // A legacy signal watch observes an active loop. Leave a timer pending so
+  // only the callback (or the watchdog on failure) can end the default run.
+  auto timer = xTimerStart([](void *) {}, nullptr, nullptr, UINT64_MAX, 0);
+  ASSERT_NE(timer, nullptr);
+  ASSERT_EQ(raise(SIGUSR1), 0);
+  run_with_watchdog(X_RUN_DEFAULT);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(xTimerStop(timer), xErrno_Ok);
+  EXPECT_EQ(xSignal(SIGUSR1, nullptr, nullptr), xErrno_Ok);
 }
 #endif /* _WIN32 */
 

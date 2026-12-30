@@ -614,8 +614,14 @@ void xClientDrive(xClientConn *conn) {
   receive_tcp(conn, events);
   if (!conn->dead) send_tcp(conn, events);
   if (conn->dead || conn->client->closing) return;
-  xSocket  sock = xTcpConnSocket(conn->tcp);
-  unsigned mask = conn->tx_want | conn->rx->want;
-  if (mask != (unsigned)xSocketMask(sock) && xSocketSetMask(sock, (xEventMask)mask) != xErrno_Ok)
+  xSocket  sock   = xTcpConnSocket(conn->tcp);
+  unsigned mask   = conn->tx_want | conn->rx->want;
+  int      update = mask != (unsigned)xSocketMask(sock);
+#ifdef XHTTP_EMULATED_EDGES
+  /* New bytes can arrive between EAGAIN and the backend's drain check.
+   * Explicitly rearm a read that is still pending after its notification. */
+  update = update || (events & mask & xEvent_Read);
+#endif
+  if (update && xSocketSetMask(sock, (xEventMask)mask) != xErrno_Ok)
     xClientConnectionFailed(conn, xHttpClientError_Receive, "Cannot update socket readiness");
 }
