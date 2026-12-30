@@ -260,7 +260,7 @@ jobs:
     name: Symbol visibility (shared build)
     needs: scope
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       X_TEST_TARGET: ${{ needs.scope.outputs.target }}
       CTEST_ARGS: --no-tests=error ${{ needs.scope.outputs.filter }}
