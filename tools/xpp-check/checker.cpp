@@ -4,11 +4,10 @@
  * error. See README.md for the rules and their limits.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
-#include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,17 +22,28 @@
 #include <clang/Frontend/FrontendAction.h>
 #include <clang/Tooling/JSONCompilationDatabase.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Support/VirtualFileSystem.h>
+#include <xpp/hash_set.h>
+#include <xpp/option.h>
+#include <xpp/pair.h>
+#include <xpp/result.h>
+#include <xpp/string.h>
+#include <xpp/tree_map.h>
+#include <xpp/tree_set.h>
+#include <xpp/vec.h>
 
 namespace {
 using namespace clang;
 namespace cl = llvm::cl;
 
+// Use LLVM's string parser at the command-line boundary.
 cl::OptionCategory    category("xpp-check options");
 cl::opt<std::string>  buildPath("p", cl::desc("Directory containing compile_commands.json"),
                                 cl::Required, cl::cat(category));
@@ -54,52 +64,123 @@ cl::opt<bool>         noToolchainArgs("no-toolchain-args",
                                       cl::cat(category));
 cl::opt<std::string>
   xppInclude("xpp-include", cl::desc("Directory holding the real xpp/ headers that are trusted"),
-             cl::init(XPP_CHECK_XPP_INCLUDE), cl::cat(category));
+#ifdef XPP_CHECK_XPP_INCLUDE
+             cl::init(XPP_CHECK_XPP_INCLUDE),
+#endif
+             cl::cat(category));
 cl::list<std::string> sources(cl::Positional, cl::desc("<sources>"), cl::OneOrMore,
                               cl::cat(category));
 
 unsigned submissionCount = 0;
 unsigned predicateCount  = 0;
 
+llvm::StringRef view(llvm::StringRef text) {
+  return text;
+}
+
+llvm::StringRef view(const xpp::String &text) {
+  return {reinterpret_cast<const char *>(text.as_bytes().data()), text.len()};
+}
+
+llvm::StringRef view(const xpp::Vec<char> &bytes) {
+  return {bytes.data(), bytes.len()};
+}
+
+void appendText(xpp::String &out, llvm::StringRef part) {
+  XPP_IF_OK(text, xpp::Str::from_utf8(part.data(), part.size())) {
+    return out.push_str(*text);
+  }
+  out.push_str(xpp::String::from_utf8_lossy(part.data(), part.size()));
+}
+
+template <class... Parts> xpp::String message(const Parts &...parts) {
+  xpp::String out((view(parts).size() + ...));
+  (appendText(out, view(parts)), ...);
+  return out;
+}
+
 // Namespaces and classes without template arguments or inline namespaces, so
 // that "std::__1::vector<int>" and "xpp::Promise<void>::then" match by name.
-std::string plainName(const NamedDecl *decl) {
-  std::string name = decl->getNameAsString();
-  for (const DeclContext *dc = decl->getDeclContext(); dc; dc = dc->getParent()) {
+void appendScope(xpp::String &name, const DeclContext *dc, size_t suffixLength) {
+  // Count on the way out, then fill one buffer from the outermost scope in.
+  for (; dc && !dc->isTranslationUnit(); dc = dc->getParent()) {
+    llvm::StringRef scope;
     if (const auto *ns = llvm::dyn_cast<NamespaceDecl>(dc)) {
-      if (!ns->isInline()) name = ns->getNameAsString() + "::" + name;
+      if (ns->isInline()) continue;
+      scope = ns->getName();
     } else if (const auto *record = llvm::dyn_cast<RecordDecl>(dc)) {
-      name = record->getNameAsString() + "::" + name;
+      scope = record->getName();
+    } else {
+      continue;
     }
+    appendScope(name, dc->getParent(), suffixLength + scope.size() + 2);
+    appendText(name, scope);
+    name.push_str("::");
+    return;
   }
+  name.reserve(suffixLength);
+}
+
+xpp::String plainName(const NamedDecl *decl) {
+  xpp::String name;
+  auto        qualify = [&](llvm::StringRef leaf) {
+    appendScope(name, decl->getDeclContext(), leaf.size());
+    appendText(name, leaf);
+  };
+  if (decl->getDeclName().isIdentifier())
+    qualify(decl->getName());
+  else
+    qualify(decl->getNameAsString());
   return name;
+}
+
+// LLVM filesystem and compiler arguments are byte sequences, even when they
+// cannot be decoded as UTF-8. Compare borrowed views without copying on lookup.
+struct ByteLess {
+  template <class A, class B> bool operator()(const A &a, const B &b) const {
+    return view(a) < view(b);
+  }
+};
+
+xpp::Vec<char> copyBytes(llvm::StringRef value) {
+  xpp::Vec<char> bytes(value.size());
+  bytes.extend_from_slice({value.data(), value.size()});
+  return bytes;
 }
 
 // Names select what to check. Trusting a declaration also requires that it was
 // declared by the real header, so that a look-alike is verified or rejected.
-const std::string &realPath(const std::string &path) {
-  static std::map<std::string, std::string> cache;
-  auto                                      found = cache.find(path);
-  if (found != cache.end()) return found->second;
+llvm::StringRef realPath(llvm::StringRef path) {
+  static xpp::TreeMap<xpp::Vec<char>, xpp::Vec<char>, ByteLess> cache;
+  XPP_IF_SOME(found, cache.get(path)) {
+    return view(*found);
+  }
   llvm::SmallString<256> real;
-  return cache[path] = llvm::sys::fs::real_path(path, real) ? std::string() : std::string(real);
+  if (llvm::sys::fs::real_path(path, real)) real.clear();
+  return view(cache.entry(copyBytes(path)).or_insert(copyBytes(real)));
 }
 
-bool declaredUnder(const Decl *decl, llvm::StringRef directory) {
+llvm::StringRef xppDirectory() {
+  static const auto directory = [] {
+    llvm::SmallString<256> path(xppInclude);
+    llvm::sys::path::append(path, "xpp");
+    return realPath(path);
+  }();
+  return directory;
+}
+
+bool declaredUnder(const Decl *decl, llvm::StringRef root) {
   const auto &manager = decl->getASTContext().getSourceManager();
   const auto  loc     = manager.getExpansionLoc(decl->getLocation());
   if (loc.isInvalid()) return false;
   const auto file = manager.getFileEntryRefForID(manager.getFileID(loc));
   if (!file) return false;
-  const auto &path = realPath(std::string(file->getName()));
-  const auto &root = realPath(std::string(directory));
-  if (path.empty() || root.empty()) return false;
-  llvm::StringRef rest(path);
-  return rest.consume_front(root) && rest.starts_with("/");
+  auto path = realPath(file->getName());
+  return !root.empty() && path.consume_front(root) && path.starts_with("/");
 }
 
 bool fromXpp(const Decl *decl) {
-  return declaredUnder(decl, xppInclude + "/xpp");
+  return declaredUnder(decl, xppDirectory());
 }
 
 bool fromToolchain(const Decl *decl) {
@@ -110,7 +191,7 @@ bool fromToolchain(const Decl *decl) {
         XPP_CHECK_SYSROOT, "/Applications/Xcode.app", "/Library/Developer/CommandLineTools",
 #endif
         "/usr/include", "/usr/lib"})
-    if (declaredUnder(decl, root)) return true;
+    if (declaredUnder(decl, realPath(root))) return true;
   return false;
 }
 
@@ -120,12 +201,12 @@ bool genuine(const NamedDecl *decl) {
   if (const auto *function = llvm::dyn_cast<FunctionDecl>(decl))
     if (const auto *definition = function->getDefinition()) decl = definition;
   const auto name = plainName(decl);
-  if (llvm::StringRef(name).starts_with("xpp::")) return fromXpp(decl);
-  if (llvm::StringRef(name).starts_with("std::")) return fromToolchain(decl);
+  if (name.starts_with("xpp::")) return fromXpp(decl);
+  if (name.starts_with("std::")) return fromToolchain(decl);
   return false;
 }
 
-bool libraryType(QualType type, llvm::StringRef name) {
+bool libraryType(QualType type, const char *name) {
   const auto *record = type.isNull() ? nullptr : type->getAsCXXRecordDecl();
   return record && plainName(record) == name && genuine(record);
 }
@@ -177,7 +258,7 @@ enum class Entry {
   HttpDispatch
 };
 
-bool runtimeEntry(llvm::StringRef name) {
+bool runtimeEntry(const xpp::String &name) {
   return name == "xpp::Runtime::spawn" || name == "xpp::Runtime::spawn_blocking" ||
          name == "xpp::Runtime::block_on" || name == "xpp::test::Node::spawn" ||
          name == "xpp::test::Node::spawn_shared" || name == "xpp::Executor::spawn" ||
@@ -186,7 +267,7 @@ bool runtimeEntry(llvm::StringRef name) {
          name == "xpp::task::Scope::spawn_service" || name == "xpp::task::JoinSet::spawn";
 }
 
-bool localEntry(llvm::StringRef name) {
+bool localEntry(const xpp::String &name) {
   return name == "xpp::task::spawn_local" || name == "xpp::task::Scope::spawn_local" ||
          name == "xpp::task::Scope::spawn_local_service" ||
          name == "xpp::task::JoinSet::spawn_local";
@@ -204,7 +285,7 @@ Entry entryKind(const FunctionDecl *function) {
     for (const auto *attr : decl->specific_attrs<AnnotateAttr>())
       if (attr->getAnnotation() == "xpp::migratable_entry") return Entry::Submission;
   for (const auto &entry : entryNames)
-    if (name == entry) return Entry::Submission;
+    if (view(name) == entry) return Entry::Submission;
   return Entry::None;
 }
 
@@ -217,10 +298,9 @@ bool isForwarder(const FunctionDecl *function) {
     const auto name = plainName(outer);
     if (runtimeEntry(name) || localEntry(name) || name == "xpp::task::JoinSet::spawn_on")
       return true;
-    const llvm::StringRef qualified(name);
     // Internal HTTP dispatch helpers pass on the caller's checked handler.
-    if (qualified.starts_with("xpp::_::") || qualified.starts_with("xpp::task::_::") ||
-        qualified == "xpp::http::_::DispatchHandler::operator()")
+    if (name.starts_with("xpp::_::") || name.starts_with("xpp::task::_::") ||
+        name == "xpp::http::_::DispatchHandler::operator()")
       return true;
   }
   return false;
@@ -259,10 +339,16 @@ bool containsAwait(const Stmt *stmt) {
 
 class Reporter {
 protected:
-  ASTContext                                         &ctx;
-  SourceLocation                                      site;
-  const char                                         *siteNote;
-  std::vector<std::pair<SourceLocation, std::string>> stack;
+  // Keep AST references until a diagnostic actually needs the qualified names.
+  struct Frame {
+    SourceLocation   location;
+    const char      *description;
+    const NamedDecl *target = nullptr;
+  };
+  ASTContext     &ctx;
+  SourceLocation  site;
+  const char     *siteNote;
+  xpp::Vec<Frame> stack;
 
   Reporter(ASTContext &context, SourceLocation site, const char *siteNote)
       : ctx(context), site(site), siteNote(siteNote) {}
@@ -274,11 +360,21 @@ protected:
     diag.Report(loc.isValid() ? loc : site, id) << message;
   }
 
-  void error(SourceLocation loc, const std::string &message) {
-    report(loc, DiagnosticsEngine::Error, message);
-    for (auto frame = stack.rbegin(); frame != stack.rend(); ++frame)
-      report(frame->first, DiagnosticsEngine::Note, "reached through " + frame->second + " here");
+  void error(SourceLocation loc, llvm::StringRef text) {
+    report(loc, DiagnosticsEngine::Error, text);
+    for (size_t i = stack.len(); i; --i) {
+      const auto &frame = stack[i - 1];
+      const auto  note  = frame.target ? message("reached through ", frame.description, " '",
+                                                 plainName(frame.target), "' here")
+                                       : message("reached through ", frame.description, " here");
+      report(frame.location, DiagnosticsEngine::Note, view(note));
+    }
     report(site, DiagnosticsEngine::Note, siteNote);
+  }
+
+  template <class... Parts>
+  void error(SourceLocation loc, llvm::StringRef first, const Parts &...rest) {
+    error(loc, view(message(first, rest...)));
   }
 };
 
@@ -338,8 +434,8 @@ public:
       if (param->getType()->isReferenceType())
         error(param->getLocation(), "task parameter is a borrowed reference");
       else if (!sameValue(arguments[i]->IgnoreImplicit()->getType(), param->getType()))
-        error(arguments[i]->getExprLoc(), "task argument needs an unverified conversion to '" +
-                                            param->getType().getAsString() + "'");
+        error(arguments[i]->getExprLoc(), "task argument needs an unverified conversion to '",
+              param->getType().getAsString(), "'");
     }
   }
 
@@ -356,13 +452,13 @@ private:
   // Only HTTP dispatch entries rely on these owned HTTP boundary values.
   // General task submissions stay conservative and reject their internals.
   bool                            httpBoundary;
-  std::set<const FunctionDecl *>  seen;
-  std::set<const CXXRecordDecl *> membersSeen;
-  std::set<const LambdaExpr *>    capturesSeen;
+  xpp::HashSet<const FunctionDecl *>  seen;
+  xpp::HashSet<const CXXRecordDecl *> membersSeen;
+  xpp::HashSet<const LambdaExpr *>    capturesSeen;
   const FunctionDecl             *current     = nullptr;
   const Expr                     *directAwait = nullptr;
   // Locals in scope at the current point whose type may not cross a suspension.
-  std::vector<std::pair<const VarDecl *, std::string>> live;
+  xpp::Vec<xpp::Pair<const VarDecl *, xpp::String>> live;
 
   static bool sameValue(QualType from, QualType to) {
     from = from.getNonReferenceType().getCanonicalType().getUnqualifiedType();
@@ -373,14 +469,14 @@ private:
 
   // ---------------------------------------------------------------- types
 
-  static std::string boundReason(const std::string &name) {
+  static const char *boundReason(const xpp::String &name) {
     if (name == "xpp::Rc" || name == "xpp::Weak" || name == "xpp::io::AsyncFd")
-      return "thread-bound " + name;
-    if (name == "xpp::Arc") return "shared writable handle " + name;
+      return "thread-bound ";
+    if (name == "xpp::Arc") return "shared writable handle ";
     if (name == "xpp::sys::MutexGuard" || name == "std::lock_guard" || name == "std::unique_lock" ||
         name == "std::scoped_lock" || name == "std::shared_lock")
-      return "thread lock guard " + name;
-    return {};
+      return "thread lock guard ";
+    return nullptr;
   }
 
   bool ioResult(const CXXRecordDecl *record) const {
@@ -402,24 +498,26 @@ private:
 
   // Empty when a value of this type may be moved to another thread. With
   // boundOnly, only reports types known to be tied to a thread.
-  std::string why(QualType type, bool boundOnly = false) {
-    std::set<const CXXRecordDecl *> active;
+  xpp::String why(QualType type, bool boundOnly = false) {
+    xpp::HashSet<const CXXRecordDecl *> active;
     return why(type, boundOnly, active);
   }
 
-  std::string why(QualType type, bool boundOnly, std::set<const CXXRecordDecl *> &active) {
-    if (type.isNull() || type->isDependentType()) return "has a dependent type";
+  xpp::String why(QualType type, bool boundOnly, xpp::HashSet<const CXXRecordDecl *> &active) {
+    if (type.isNull() || type->isDependentType()) return message("has a dependent type");
     type = type.getCanonicalType();
-    if (type->isReferenceType()) return boundOnly ? "" : "is a borrowed reference";
+    if (type->isReferenceType())
+      return boundOnly ? xpp::String{} : message("is a borrowed reference");
     if (type->isPointerType() || type->isMemberPointerType())
-      return boundOnly ? "" : "is a raw pointer";
+      return boundOnly ? xpp::String{} : message("is a raw pointer");
     if (const auto *array = ctx.getAsArrayType(type))
       return why(array->getElementType(), boundOnly, active);
     if (type->isArithmeticType() || type->isEnumeralType() || type->isNullPtrType() ||
         type->isVoidType())
       return {};
     const auto *record = type->getAsCXXRecordDecl();
-    if (!record) return boundOnly ? "" : "has unverified type " + type.getAsString();
+    if (!record)
+      return boundOnly ? xpp::String{} : message("has unverified type ", type.getAsString());
 
     const auto name  = plainName(record);
     const auto value = typeArgument(record, 0);
@@ -430,8 +528,7 @@ private:
         libraryType(typeArgument(record, 1), "xpp::GlobalAllocator") &&
         why(value, false, active).empty())
       return {};
-    const auto bound = boundReason(name);
-    if (!bound.empty()) return "contains " + bound;
+    if (const auto *bound = boundReason(name)) return message("contains ", bound, name);
 
     if (genuine(record)) {
       if (httpValue(record)) return {};
@@ -456,11 +553,11 @@ private:
     }
 
     if (isLibrary(record) || !record->hasDefinition() || record->isUnion())
-      return boundOnly ? "" : "has unverified type " + name;
+      return boundOnly ? xpp::String{} : message("has unverified type ", name);
 
     record = record->getDefinition();
-    if (!active.insert(record).second) return {};
-    std::string result;
+    if (!active.insert(record)) return {};
+    xpp::String result;
     for (const auto &base : record->bases()) {
       result = why(base.getType(), boundOnly, active);
       if (!result.empty()) break;
@@ -469,11 +566,11 @@ private:
       for (const auto *field : record->fields()) {
         auto child = why(field->getType(), boundOnly, active);
         if (child.empty()) continue;
-        result = "has field " + name + "::" + field->getNameAsString() + " that " + child;
+        result = message("has field ", name, "::", field->getName(), " that ", child);
         break;
       }
     }
-    active.erase(record);
+    active.remove(record);
     return result;
   }
 
@@ -486,7 +583,7 @@ private:
     const auto *record = type->getAsCXXRecordDecl();
     if (!record || !record->hasDefinition()) return;
     record = record->getDefinition();
-    if (!membersSeen.insert(record).second) return;
+    if (!membersSeen.insert(record)) return;
     if (const auto *spec = llvm::dyn_cast<ClassTemplateSpecializationDecl>(record))
       for (const auto &arg : spec->getTemplateArgs().asArray())
         if (arg.getKind() == TemplateArgument::Type) specialMembers(arg.getAsType());
@@ -508,10 +605,10 @@ private:
                      (ctor && (ctor->isDefaultConstructor() || ctor->isCopyOrMoveConstructor()));
       if (!special || !method->isUserProvided()) continue;
       if (library)
-        error(method->getMostRecentDecl()->getLocation(),
-              "cannot verify user specialization of '" + plainName(method) + "'");
+        error(method->getMostRecentDecl()->getLocation(), "cannot verify user specialization of '",
+              plainName(method), "'");
       else
-        function(method, method->getLocation(), "special member");
+        function(method, {method->getLocation(), "special member"});
     }
   }
 
@@ -542,14 +639,15 @@ private:
     }
     if (!target || isLibrary(target) || !target->getDefinition()) return nullptr;
     result(target->getReturnType(), expr->getExprLoc());
-    function(target, expr->getExprLoc(), "task or callback", retainsClosure);
+    function(target, {expr->getExprLoc(), "task or callback"}, retainsClosure);
     return target;
   }
 
-  void transferred(QualType type, SourceLocation loc, const std::string &description) {
+  template <class... Parts>
+  void transferred(QualType type, SourceLocation loc, const Parts &...description) {
     const auto reason = why(type);
     if (!reason.empty())
-      error(loc, description + " " + reason);
+      error(loc, description..., " ", reason);
     else
       specialMembers(type);
   }
@@ -565,7 +663,7 @@ private:
   }
 
   void captures(const LambdaExpr *lambda) {
-    if (!capturesSeen.insert(lambda).second) return;
+    if (!capturesSeen.insert(lambda)) return;
     for (auto [capture, init] : llvm::zip(lambda->captures(), lambda->capture_inits())) {
       const auto loc = capture.getLocation();
       if (capture.getCaptureKind() == LCK_ByRef || capture.getCaptureKind() == LCK_This) {
@@ -575,27 +673,25 @@ private:
       } else if (capture.capturesVariable()) {
         const auto *variable = capture.getCapturedVar();
         // Capturing a reference by copy stores a value in the closure.
-        transferred(init ? init->getType() : variable->getType(), loc,
-                    "capture '" + variable->getNameAsString() + "'");
+        transferred(init ? init->getType() : variable->getType(), loc, "capture '",
+                    variable->getName(), "'");
       } else {
         error(loc, "unsupported capture");
       }
     }
   }
 
-  void function(const FunctionDecl *decl, SourceLocation from, const std::string &how,
-                bool retainsClosure = false) {
+  void function(const FunctionDecl *decl, Frame from, bool retainsClosure = false) {
     const FunctionDecl *definition = nullptr;
     const Stmt         *body       = decl->getBody(definition);
     if (!body) {
-      error(from, "cannot verify function '" + plainName(decl) + "': no visible definition");
+      error(from.location, "cannot verify function '", plainName(decl), "': no visible definition");
       return;
     }
-    if (!seen.insert(definition->getCanonicalDecl()).second) return;
+    if (!seen.insert(definition->getCanonicalDecl())) return;
     llvm::SaveAndRestore<const FunctionDecl *> frame(current, definition);
-    stack.emplace_back(from, how);
+    stack.push(from);
     auto outer = std::move(live);
-    live.clear();
 
     const auto *method = llvm::dyn_cast<CXXMethodDecl>(definition);
     if (const auto *coroutine = llvm::dyn_cast<CoroutineBodyStmt>(body)) {
@@ -614,8 +710,7 @@ private:
       for (const auto *param : definition->parameters()) {
         const auto reason = why(param->getType());
         if (!reason.empty())
-          error(param->getLocation(),
-                "coroutine parameter '" + param->getNameAsString() + "' " + reason);
+          error(param->getLocation(), "coroutine parameter '", param->getName(), "' ", reason);
       }
       const auto *promise = coroutine->getPromiseDecl()->getType()->getAsCXXRecordDecl();
       if (!promise || !genuine(promise) || plainName(promise) != "xpp::_::CoroutinePromise")
@@ -630,7 +725,7 @@ private:
     walk(body);
 
     live = std::move(outer);
-    stack.pop_back();
+    stack.pop();
   }
 
   bool transferable(const CXXRecordDecl *record) {
@@ -671,7 +766,7 @@ private:
     if (!var || !var->hasLocalStorage() || var->getType()->isReferenceType() ||
         !ctx.hasSameUnqualifiedType(var->getType(), ctx.getRecordType(method->getParent())))
       return error(expr->getExprLoc(), "socket operation requires an owned socket");
-    const auto name = method->getNameAsString();
+    const auto name = method->getIdentifier() ? method->getName() : llvm::StringRef{};
     if (name == "close" || name == "is_open" || name == "readable" || name == "writable") return;
     if (name == "read" || name == "write" || name == "recv" || name == "send") {
       if (!frameBuffer(expr, name == "write" || name == "send"))
@@ -681,7 +776,7 @@ private:
         walk(expr->getArg(1));
       return;
     }
-    error(expr->getExprLoc(), "cannot verify library call '" + plainName(method) + "'");
+    error(expr->getExprLoc(), "cannot verify library call '", plainName(method), "'");
   }
 
   static bool submittedChild(const Expr *expr) {
@@ -737,8 +832,10 @@ private:
     // Only atomic contents make an Arc transferable, so no plain write escapes.
     if (name == "xpp::Arc::operator*" || name == "xpp::Arc::operator->")
       return transferable(method->getParent());
+    // Take the suffix after the declaring class, including the complete
+    // spelling of conversion operators whose type has its own qualifiers.
     const auto owner  = plainName(method->getParent());
-    const auto member = method->getNameAsString();
+    const auto member = view(name).drop_front(owner.len() + 2);
     if (owner == "xpp::task::Scope")
       return member == "cancel" || member == "abort" || member == "is_cancelled";
     if (owner == "xpp::task::JoinSet")
@@ -799,8 +896,8 @@ private:
           element |= arg.getKind() == TemplateArgument::Type &&
                      arg.getAsType().getCanonicalType().getUnqualifiedType() == type;
       if (!element)
-        error(argument->getExprLoc(),
-              "cannot verify what the standard library does with '" + plainName(record) + "'");
+        error(argument->getExprLoc(), "cannot verify what the standard library does with '",
+              plainName(record), "'");
     }
   }
 
@@ -898,9 +995,9 @@ private:
       // finish before its child, so its child must own the submitted state.
       const auto name = plainName(target);
       if (localEntry(name) && genuine(target)) {
-        stack.emplace_back(expr->getExprLoc(), "local task submission");
+        stack.push({expr->getExprLoc(), "local task submission"});
         task({expr->getArgs(), expr->getNumArgs()}, true);
-        stack.pop_back();
+        stack.pop();
         return;
       }
       if (genuine(target)) {
@@ -916,10 +1013,10 @@ private:
           return continuation(expr->getArg(1), ctx.VoidTy);
       }
       if (!trusted(target)) {
-        error(expr->getExprLoc(), "cannot verify library call '" + name + "'");
+        error(expr->getExprLoc(), "cannot verify library call '", name, "'");
       } else if (method && name == "xpp::Promise::then") {
         continuation(expr->getArg(0), typeArgument(method->getParent(), 0));
-      } else if (method && llvm::StringRef(name).starts_with("std::")) {
+      } else if (method && name.starts_with("std::")) {
         llvm::ArrayRef<const Expr *> arguments(expr->getArgs(), expr->getNumArgs());
         if (llvm::isa<CXXOperatorCallExpr>(expr)) arguments = arguments.drop_front();
         standardArguments(method->getParent(), arguments);
@@ -929,7 +1026,7 @@ private:
     if (target->getReturnType()->isReferenceType() && !target->isDefaulted())
       error(expr->getExprLoc(), "cannot verify a borrowed return value");
     if (method && (method->isImplicit() || method->isDefaulted()) && !method->hasBody()) return;
-    function(target, expr->getExprLoc(), "call to '" + plainName(target) + "'");
+    function(target, {expr->getExprLoc(), "call to", target});
   }
 
   void construct(const CXXConstructExpr *expr) {
@@ -975,12 +1072,12 @@ private:
             transferable(record))
           return;
       }
-      error(expr->getExprLoc(), "cannot verify construction of library type '" + name + "'");
+      error(expr->getExprLoc(), "cannot verify construction of library type '", name, "'");
       return;
     }
     if (ctor->isTrivial() || ((ctor->isImplicit() || ctor->isDefaulted()) && !ctor->hasBody()))
       return;
-    function(ctor, expr->getExprLoc(), "constructor of '" + plainName(record) + "'");
+    function(ctor, {expr->getExprLoc(), "constructor of", record});
   }
 
   // ----------------------------------------------------------- statements
@@ -988,7 +1085,7 @@ private:
   void global(const VarDecl *var, SourceLocation loc) {
     const auto  type   = var->getType().getCanonicalType();
     const auto *record = type->getAsCXXRecordDecl();
-    const auto  name   = record ? plainName(record) : std::string();
+    const auto  name   = record ? plainName(record) : xpp::String{};
     if (var->getTLSKind() == VarDecl::TLS_None) {
       // A const Local is an immutable key. Each task owns its bindings.
       const auto *element = ctx.getBaseElementType(type).getTypePtr();
@@ -1003,7 +1100,7 @@ private:
       if ((name == "std::mutex" && genuine(record)) || (name == "std::atomic" && why(type).empty()))
         return;
     }
-    error(loc, "access to unsynchronized global or thread_local '" + var->getNameAsString() + "'");
+    error(loc, "access to unsynchronized global or thread_local '", var->getName(), "'");
   }
 
   void temporaries(const Stmt *stmt) {
@@ -1023,7 +1120,7 @@ private:
     if (const auto *bind = llvm::dyn_cast<CXXBindTemporaryExpr>(stmt)) {
       const auto reason = why(bind->getType(), true);
       if (!reason.empty())
-        error(bind->getExprLoc(), "temporary may survive suspension; it " + reason);
+        error(bind->getExprLoc(), "temporary may survive suspension; it ", reason);
     }
     for (const auto *child : stmt->children())
       temporaries(child);
@@ -1052,8 +1149,7 @@ private:
     const auto *consumed = consumedPromise();
     for (const auto &local : live) {
       if (local.first == consumed) continue;
-      error(loc,
-            "'" + local.first->getNameAsString() + "' may survive suspension; it " + local.second);
+      error(loc, "'", local.first->getName(), "' may survive suspension; it ", local.second);
       report(local.first->getLocation(), DiagnosticsEngine::Note, "declared here");
     }
   }
@@ -1063,9 +1159,9 @@ private:
     specialMembers(var->getType());
     if (localHandle(var)) return;
     if (var->getType()->isPointerType() || var->getType()->isReferenceType())
-      error(var->getLocation(), "cannot verify local borrow '" + var->getNameAsString() + "'");
-    const auto reason = why(var->getType());
-    if (!reason.empty()) live.emplace_back(var, reason);
+      error(var->getLocation(), "cannot verify local borrow '", var->getName(), "'");
+    auto reason = why(var->getType());
+    if (!reason.empty()) live.push({var, std::move(reason)});
   }
 
   void memberBase(const MemberExpr *member) {
@@ -1192,8 +1288,8 @@ private:
         global(var, member->getMemberLoc());
       if (const auto *field = llvm::dyn_cast<FieldDecl>(member->getMemberDecl()))
         if (field->getType()->isReferenceType() || field->getType()->isPointerType())
-          error(member->getMemberLoc(),
-                "cannot verify access through borrowed field '" + field->getNameAsString() + "'");
+          error(member->getMemberLoc(), "cannot verify access through borrowed field '",
+                field->getName(), "'");
       memberBase(member);
     } else if (const auto *trait = llvm::dyn_cast<UnaryExprOrTypeTraitExpr>(stmt)) {
       // Unevaluated, except for the bounds of a variable length array.
@@ -1220,7 +1316,7 @@ private:
       for (const auto *child : stmt->children())
         walk(child);
     }
-    live.resize(mark);
+    live.truncate(mark);
   }
 };
 
@@ -1240,12 +1336,12 @@ public:
       return;
     }
     captures(lambda);
-    function(lambda->getCallOperator(), entry->getExprLoc(), "condvar predicate");
+    function(lambda->getCallOperator(), {entry->getExprLoc(), "condvar predicate"});
   }
 
 private:
-  std::set<const FunctionDecl *>  seen;
-  std::set<const CXXRecordDecl *> destroyed;
+  xpp::HashSet<const FunctionDecl *>  seen;
+  xpp::HashSet<const CXXRecordDecl *> destroyed;
 
   void captures(const LambdaExpr *lambda) {
     for (const auto &capture : lambda->captures()) {
@@ -1256,8 +1352,8 @@ private:
       }
       const auto *variable = capture.getCapturedVar();
       if (!setting(variable->getType()))
-        error(loc, "capture '" + variable->getNameAsString() +
-                     "' is not an immutable value of numbers, enums and plain structs");
+        error(loc, "capture '", variable->getName(),
+              "' is not an immutable value of numbers, enums and plain structs");
     }
   }
 
@@ -1287,23 +1383,23 @@ private:
     return proto->isNothrow();
   }
 
-  void function(const FunctionDecl *decl, SourceLocation from, const std::string &how) {
+  void function(const FunctionDecl *decl, Frame from) {
     const FunctionDecl *definition = nullptr;
     const Stmt         *body       = decl->getBody(definition);
     if (!body) {
-      error(from, "cannot verify function '" + plainName(decl) + "': no visible definition");
+      error(from.location, "cannot verify function '", plainName(decl), "': no visible definition");
       return;
     }
-    if (!seen.insert(definition->getCanonicalDecl()).second) return;
-    stack.emplace_back(from, how);
+    if (!seen.insert(definition->getCanonicalDecl())) return;
+    stack.push(from);
     if (!nothrow(definition))
-      error(definition->getLocation(),
-            "condvar predicate may throw: '" + plainName(definition) + "' is not noexcept");
+      error(definition->getLocation(), "condvar predicate may throw: '", plainName(definition),
+            "' is not noexcept");
     if (const auto *ctor = llvm::dyn_cast<CXXConstructorDecl>(definition))
       for (const auto *init : ctor->inits())
         walk(init->getInit(), definition);
     walk(body, definition);
-    stack.pop_back();
+    stack.pop();
   }
 
   static bool isThis(const Expr *expr) {
@@ -1336,7 +1432,7 @@ private:
         ((var->isConstexpr() && setting(type)) ||
          (type.isConstQualified() && (type->isArithmeticType() || type->isEnumeralType()))))
       return;
-    error(loc, "condvar predicate reads or writes external state '" + var->getNameAsString() + "'");
+    error(loc, "condvar predicate reads or writes external state '", var->getName(), "'");
   }
 
   void destroy(QualType type, SourceLocation loc) {
@@ -1345,13 +1441,13 @@ private:
     const auto *record = type->getAsCXXRecordDecl();
     if (!record || !record->hasDefinition()) return;
     record = record->getDefinition();
-    if (record->hasTrivialDestructor() || !destroyed.insert(record).second) return;
+    if (record->hasTrivialDestructor() || !destroyed.insert(record)) return;
     if (isLibrary(record)) {
-      error(loc, "condvar predicate cannot verify the destructor of '" + plainName(record) + "'");
+      error(loc, "condvar predicate cannot verify the destructor of '", plainName(record), "'");
       return;
     }
     const auto *dtor = record->getDestructor();
-    if (dtor && dtor->isUserProvided()) function(dtor, loc, "destructor");
+    if (dtor && dtor->isUserProvided()) function(dtor, {loc, "destructor"});
     for (const auto &base : record->bases())
       destroy(base.getType(), loc);
     for (const auto *field : record->fields())
@@ -1392,12 +1488,12 @@ private:
       error(expr->getExprLoc(), "condvar predicate writes outside its own locals");
     if (isLibrary(target)) {
       if (!observer(target))
-        error(expr->getExprLoc(),
-              "condvar predicate cannot verify library call '" + plainName(target) + "'");
+        error(expr->getExprLoc(), "condvar predicate cannot verify library call '",
+              plainName(target), "'");
       return;
     }
     if (method && method->isTrivial()) return;
-    function(target, expr->getExprLoc(), "call to '" + plainName(target) + "'");
+    function(target, {expr->getExprLoc(), "call to", target});
   }
 
   void construct(const CXXConstructExpr *expr, const FunctionDecl *current) {
@@ -1409,9 +1505,9 @@ private:
       return error(expr->getExprLoc(), "cannot verify an inherited constructor");
     if (ctor->isTrivial()) return;
     if (isLibrary(ctor->getParent()))
-      return error(expr->getExprLoc(), "condvar predicate cannot verify construction of '" +
-                                         plainName(ctor->getParent()) + "'");
-    function(ctor, expr->getExprLoc(), "constructor of '" + plainName(ctor->getParent()) + "'");
+      return error(expr->getExprLoc(), "condvar predicate cannot verify construction of '",
+                   plainName(ctor->getParent()), "'");
+    function(ctor, {expr->getExprLoc(), "constructor of", ctor->getParent()});
   }
 
   void walk(const Stmt *stmt, const FunctionDecl *current) {
@@ -1459,11 +1555,11 @@ private:
         global(var, member->getMemberLoc());
       else if (const auto *field = llvm::dyn_cast<FieldDecl>(member->getMemberDecl())) {
         if (field->isMutable())
-          error(member->getMemberLoc(),
-                "condvar predicate accesses mutable field '" + field->getNameAsString() + "'");
+          error(member->getMemberLoc(), "condvar predicate accesses mutable field '",
+                field->getName(), "'");
         if (field->getType()->isReferenceType())
-          error(member->getMemberLoc(), "condvar predicate reads through reference member '" +
-                                          field->getNameAsString() + "'");
+          error(member->getMemberLoc(), "condvar predicate reads through reference member '",
+                field->getName(), "'");
         if (member->isArrow() && !isThis(member->getBase()))
           error(member->getMemberLoc(), "condvar predicate reads through a pointer");
       }
@@ -1511,11 +1607,9 @@ public:
   bool TraverseDecl(Decl *decl) {
     const auto *function = llvm::dyn_cast_or_null<FunctionDecl>(decl);
     if (!function) return Base::TraverseDecl(decl);
-    if (!traversed.insert(function).second) return true;
-    enclosing.push_back(function);
-    const bool proceed = Base::TraverseDecl(decl);
-    enclosing.pop_back();
-    return proceed;
+    if (!traversed.insert(function)) return true;
+    llvm::SaveAndRestore<const FunctionDecl *> frame(enclosing, function);
+    return Base::TraverseDecl(decl);
   }
 
   // Unevaluated operands submit nothing.
@@ -1544,7 +1638,7 @@ public:
     }
     // Each instantiation has its own call expression, even when two of them
     // name the same specialization of the entry.
-    if (!checked.insert(call).second) return true;
+    if (!checked.insert(call)) return true;
     // A member operator call passes its object as the first argument.
     unsigned first = llvm::isa<CXXOperatorCallExpr>(call) && llvm::isa<CXXMethodDecl>(target);
     if (kind == Entry::Placed) ++first;
@@ -1583,13 +1677,13 @@ public:
 
 private:
   ASTContext                       &ctx;
-  std::set<const Expr *>            directUses;
-  std::set<const CallExpr *>        checked;
-  std::set<const FunctionDecl *>    traversed;
-  std::vector<const FunctionDecl *> enclosing;
+  xpp::HashSet<const Expr *>         directUses;
+  xpp::HashSet<const CallExpr *>     checked;
+  xpp::HashSet<const FunctionDecl *> traversed;
+  const FunctionDecl                *enclosing = nullptr;
 
   bool forwarding() const {
-    return !enclosing.empty() && isForwarder(enclosing.back());
+    return enclosing && isForwarder(enclosing);
   }
 
   void reject(SourceLocation loc, llvm::StringRef message) {
@@ -1600,21 +1694,21 @@ private:
 
   void indirect(const Expr *expr, const FunctionDecl *target, SourceLocation loc) {
     const auto kind = entryKind(target);
-    if (kind == Entry::None || directUses.count(expr) || forwarding()) return;
+    if (kind == Entry::None || directUses.contains(expr) || forwarding()) return;
     reject(loc, kind == Entry::Predicate ? "cannot verify an indirect use of condvar"
                                          : "cannot verify an indirect use of a migratable entry");
   }
 };
 
 class Consumer : public ASTConsumer {
-  std::vector<FunctionDecl *> instantiated;
+  xpp::Vec<FunctionDecl *> instantiated;
 
   // Also reports instantiations that the AST walk does not reach, such as
   // those of generic lambdas.
   bool HandleTopLevelDecl(DeclGroupRef group) override {
     for (auto *decl : group)
       if (auto *function = llvm::dyn_cast<FunctionDecl>(decl))
-        if (function->isTemplateInstantiation()) instantiated.push_back(function);
+        if (function->isTemplateInstantiation()) instantiated.push(function);
     return true;
   }
 
@@ -1636,13 +1730,13 @@ class Action : public ASTFrontendAction {
 
 class OneCommand : public tooling::CompilationDatabase {
 public:
-  explicit OneCommand(tooling::CompileCommand command) : command(std::move(command)) {}
+  explicit OneCommand(const tooling::CompileCommand &command) : command(command) {}
   std::vector<tooling::CompileCommand> getCompileCommands(llvm::StringRef) const override {
     return {command};
   }
 
 private:
-  tooling::CompileCommand command;
+  const tooling::CompileCommand &command;
 };
 
 bool isCxxSource(llvm::StringRef path) {
@@ -1686,10 +1780,32 @@ bool matchesOutput(const tooling::CompileCommand &command) {
   return false;
 }
 
-tooling::CommandLineArguments toolchain(const tooling::CommandLineArguments &args) {
-  tooling::CommandLineArguments added{"-w"};
+// CompilationDatabase returns temporary command lists. Keep each argument's
+// length and bytes together so even empty arguments retain their boundaries.
+xpp::Vec<char> commandKey(const tooling::CommandLineArguments &args) {
+  size_t size = args.size() * sizeof(size_t);
+  for (const auto &arg : args)
+    size += arg.size();
+  xpp::Vec<char> key(size);
+  for (const auto &arg : args) {
+    const size_t length = arg.size();
+    key.extend_from_slice({reinterpret_cast<const char *>(&length), sizeof(length)});
+    key.extend_from_slice({arg.data(), length});
+  }
+  return key;
+}
+
+tooling::CommandLineArguments toolchain(const tooling::CommandLineArguments &args,
+                                        llvm::StringRef) {
+  // The adjuster returns Clang's argv type. Write the prefix directly into it.
+  constexpr size_t kMaxAddedArgs = 7; // -w, resource dir, sysroot pair and libc++ triple
+  tooling::CommandLineArguments result;
+  result.reserve(args.size() + extraArgs.size() + kMaxAddedArgs);
+  auto remaining = args.begin();
+  if (remaining != args.end()) result.push_back(*remaining++);
+  result.emplace_back("-w");
   if (!noToolchainArgs) {
-    added.push_back("-resource-dir=" XPP_CHECK_RESOURCE_DIR);
+    result.emplace_back("-resource-dir=" XPP_CHECK_RESOURCE_DIR);
 #ifdef __APPLE__
     bool sysroot = false, stdlib = false;
     for (const auto &argument : args) {
@@ -1697,13 +1813,12 @@ tooling::CommandLineArguments toolchain(const tooling::CommandLineArguments &arg
       sysroot |= arg.starts_with("-isysroot") || arg.starts_with("--sysroot");
       stdlib |= arg == "-nostdinc++" || arg.starts_with("-stdlib=");
     }
-    if (!sysroot) added.insert(added.end(), {"-isysroot", XPP_CHECK_SYSROOT});
-    if (!stdlib) added.insert(added.end(), {"-nostdinc++", "-isystem", XPP_CHECK_LIBCXX});
+    if (!sysroot) result.insert(result.end(), {"-isysroot", XPP_CHECK_SYSROOT});
+    if (!stdlib) result.insert(result.end(), {"-nostdinc++", "-isystem", XPP_CHECK_LIBCXX});
 #endif
   }
-  added.insert(added.end(), extraArgs.begin(), extraArgs.end());
-  auto result = args;
-  result.insert(result.begin() + (result.empty() ? 0 : 1), added.begin(), added.end());
+  result.insert(result.end(), extraArgs.begin(), extraArgs.end());
+  result.insert(result.end(), remaining, args.end());
   return result;
 }
 } // namespace
@@ -1724,19 +1839,22 @@ int main(int argc, const char **argv) {
   // No interpolation: a file without its own command is an error, not a guess.
   auto database = tooling::expandResponseFiles(std::move(json), llvm::vfs::getRealFileSystem());
 
-  if (!llvm::sys::fs::is_directory(xppInclude + "/xpp")) {
+  if (xppInclude.empty()) {
+    llvm::errs() << "xpp-check: error: specify the SDK include directory with --xpp-include\n";
+    return 2;
+  }
+  if (!llvm::sys::fs::is_directory(xppDirectory())) {
     llvm::errs() << "xpp-check: error: no xpp headers under " << xppInclude << "\n";
     return 2;
   }
 
-  unsigned                           files  = 0;
-  bool                               failed = false;
-  std::set<std::vector<std::string>> checkedCommands;
+  unsigned                               files  = 0;
+  bool                                   failed = false;
+  xpp::TreeSet<xpp::Vec<char>, ByteLess> checkedCommands;
   auto run = [&](const tooling::CompileCommand &command, const std::string &file) {
     OneCommand         one(command);
-    tooling::ClangTool tool(one, {file});
-    tool.appendArgumentsAdjuster(
-      [](const tooling::CommandLineArguments &args, llvm::StringRef) { return toolchain(args); });
+    tooling::ClangTool tool(one, file);
+    tool.appendArgumentsAdjuster(toolchain);
     failed |= tool.run(tooling::newFrontendActionFactory<Action>().get()) != 0;
   };
   for (const auto &source : sources) {
@@ -1744,12 +1862,14 @@ int main(int argc, const char **argv) {
     llvm::SmallString<256> path(source);
     llvm::sys::fs::make_absolute(path);
     llvm::sys::path::remove_dots(path, true);
-    unsigned used = 0;
-    for (auto &command : database->getCompileCommands(path)) {
+    // ClangTool takes an ArrayRef<std::string>. Reuse the path for all variants.
+    const std::string file(path);
+    unsigned          used = 0;
+    for (const auto &command : database->getCompileCommands(path)) {
       if (!matchesOutput(command) || (!cxx && !selectsCxx(command))) continue;
       ++used;
-      checkedCommands.insert(command.CommandLine);
-      run(command, std::string(path));
+      if (!outputFilter.empty()) checkedCommands.insert(commandKey(command.CommandLine));
+      run(command, file);
     }
     if (!used) {
       if (!cxx) continue;
@@ -1762,8 +1882,9 @@ int main(int argc, const char **argv) {
   // as INTERFACE_SOURCES of the libraries it links.
   if (!outputFilter.empty()) {
     for (const auto &command : database->getAllCompileCommands()) {
-      if (!matchesOutput(command) || checkedCommands.count(command.CommandLine) ||
-          isHeaderCommand(command) || (!isCxxSource(command.Filename) && !selectsCxx(command)))
+      if (!matchesOutput(command) || isHeaderCommand(command) ||
+          (!isCxxSource(command.Filename) && !selectsCxx(command)) ||
+          checkedCommands.contains(commandKey(command.CommandLine)))
         continue;
       run(command, command.Filename);
       ++files;

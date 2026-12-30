@@ -9,7 +9,7 @@
 #ifndef XP2P_ICE_CANDIDATE_H
 #define XP2P_ICE_CANDIDATE_H
 
-#include "ice_private.h"
+#include "ice_types.h"
 
 #include <netinet/in.h>
 

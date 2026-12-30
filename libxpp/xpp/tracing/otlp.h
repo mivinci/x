@@ -21,10 +21,12 @@
 #include <xpp/c_string.h>
 #include <xpp/compiler.h>
 #include <xpp/event.h>
+#include <xpp/hash_map.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/result.h>
 #include <xpp/scheduler.h>
 #include <xpp/sync/notify.h>
 #include <xpp/sys/internal.h>
@@ -35,7 +37,6 @@
 
 #include <x/base/error.h>
 #include <x/base/event.h>
-#include <x/base/map.h>
 #include <x/base/task.h>
 #include <x/base/thread.h>
 #include <x/base/time.h>
@@ -152,12 +153,9 @@ public:
   OtlpQueue(CString endpoint, OtlpOptions options)
       : m_endpoint(std::move(endpoint)), m_options(options) {}
 
-  ~OtlpQueue() {
-    discard_active();
-  }
-
   static io::Result<void> start(const Arc<OtlpQueue> &queue) {
-    if (!queue->m_active || queue->m_batch.try_reserve(queue->m_options.batch).is_err())
+    if (queue->m_active.try_reserve(1).is_err() ||
+        queue->m_batch.try_reserve(queue->m_options.batch).is_err())
       return err(io::Error(io::ErrorKind::OutOfMemory));
     auto *arg = new (std::nothrow) Arc<OtlpQueue>(queue);
     if (!arg) return err(io::Error(io::ErrorKind::OutOfMemory));
@@ -180,8 +178,8 @@ public:
     // queue, and none should allocate a doomed multi-megabyte payload.
     {
       sys::_::Lock lock(m_gate);
-      if (m_closing || !size || !id || xMapLen(m_active) + m_capturing >= m_options.records ||
-          size > m_options.bytes - m_active_bytes || xMapGet(m_active, &id)) {
+      if (m_closing || !size || !id || m_active.len() + m_capturing >= m_options.records ||
+          size > m_options.bytes - m_active_bytes || m_active.contains(id)) {
         ++m_stats.dropped;
         return;
       }
@@ -195,14 +193,18 @@ public:
     XPP_CATCH(...) {}
     sys::_::Lock lock(m_gate);
     --m_capturing;
-    // The map borrows the key from its value. Updating a duplicate would orphan that key.
-    if (!record || m_closing || xMapGet(m_active, &id) ||
-        xMapSet(m_active, &record->context.span_id, record.get()) != xErrno_Ok) {
-      m_active_bytes -= size;
-      ++m_stats.dropped;
-      return;
+    // Capture ran outside the lock. A concurrent producer may already have
+    // published this id. Transfer ownership only after winning the slot.
+    if (record && !m_closing) {
+      XPP_IF_OK(slot, m_active.entry(id).try_or_insert({})) {
+        if (slot->inserted) {
+          slot->value = std::move(record);
+          return;
+        }
+      }
     }
-    record.release();
+    m_active_bytes -= size;
+    ++m_stats.dropped;
   }
 
   void record(SpanId id, Fields fields, uint64_t revision) {
@@ -211,7 +213,7 @@ public:
     bool   fits = otlp_fits(fields, m_options.bytes, size);
     {
       sys::_::Lock lock(m_gate);
-      if (m_closing || !xMapGet(m_active, &id)) return;
+      if (m_closing || !m_active.contains(id)) return;
       fits = fits && size <= m_options.bytes - m_active_bytes;
       if (fits) m_active_bytes += size;
     }
@@ -224,8 +226,9 @@ public:
     sys::_::Lock    lock(m_gate);
     if (fits) m_active_bytes -= size;
     if (m_closing) return;
-    auto *span = static_cast<OtlpRecord *>(xMapGet(m_active, &id));
-    if (!span) return;
+    auto active = m_active.find(id);
+    if (active == m_active.end()) return;
+    auto        &span   = active->second;
     const size_t before = span->updates.capacity();
     if (!revision) revision = span->updates.len() + 1;
     if (update && update.unwrap().valid() &&
@@ -239,7 +242,7 @@ public:
       }
     }
     // A failed update discards the whole span, so stale attributes cannot reach the collector.
-    dropped.reset(static_cast<OtlpRecord *>(xMapDel(m_active, &id)));
+    dropped = m_active.remove(id).unwrap_or({});
     m_active_bytes -= dropped->retained;
     ++m_stats.dropped;
   }
@@ -250,7 +253,7 @@ public:
     {
       sys::_::Lock lock(m_gate);
       if (m_closing) return;
-      record.reset(static_cast<OtlpRecord *>(xMapDel(m_active, &id)));
+      record = m_active.remove(id).unwrap_or({});
       if (!record) return;
       m_active_bytes -= record->retained;
       if (m_stats.pending_records >= m_options.records ||
@@ -315,27 +318,6 @@ public:
   }
 
 private:
-  static uint64_t hash_id(const void *key) noexcept {
-    const auto id = *static_cast<const SpanId *>(key);
-    return id ^ (id >> 32);
-  }
-  static bool same_id(const void *a, const void *b) noexcept {
-    return *static_cast<const SpanId *>(a) == *static_cast<const SpanId *>(b);
-  }
-
-  // Once closing is visible, producer hooks stop touching the map.
-  void discard_active() noexcept {
-    xMapIterate(
-      m_active,
-      [](const void *, void *value, void *) {
-        delete static_cast<OtlpRecord *>(value);
-        return true;
-      },
-      nullptr);
-    xMapDestroy(m_active);
-    m_active = nullptr;
-  }
-
   // Keep outstanding system DNS work off the process-global pool. A
   // resolver may still be in getaddrinfo when an HTTP deadline expires.
   struct ExportLoop {
@@ -476,11 +458,13 @@ private:
         m_stats.dropped += m_stats.pending_records;
         m_stats.pending_records = m_stats.pending_bytes = 0;
       }
-      m_stats.dropped += xMapLen(m_active);
+      m_stats.dropped += m_active.len();
       m_tail = nullptr;
       m_loop = none;
     }
-    discard_active();
+    // Once closing is visible, producers stop touching the map. Release
+    // active payloads and the table outside the gate.
+    m_active = {};
     m_batch.clear();
     while (m_head) {
       Own<OtlpRecord> record(m_head);
@@ -498,7 +482,7 @@ private:
   mutable sys::_::Mutex   m_gate;
   Option<xpp::_::LoopRef> m_loop;
   sync::_::WaitList       m_waiters;
-  xMap                    m_active       = xMapCreate(xMapType_Hash, 0, hash_id, same_id);
+  HashMap<SpanId, Own<OtlpRecord>> m_active;
   size_t                  m_active_bytes = 0;
   size_t                  m_capturing    = 0;
   OtlpRecord             *m_head         = nullptr;

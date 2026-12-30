@@ -8,6 +8,8 @@
 
 #include "stun_attr.h"
 
+#include "ice_private.h"
+
 #include <arpa/inet.h>
 #include <stdlib.h>
 #include <string.h>

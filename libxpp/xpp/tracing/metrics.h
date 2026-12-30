@@ -13,17 +13,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <new>
 
 #include <xpp/arc.h>
-#include <xpp/own.h>
+#include <xpp/hash_map.h>
+#include <xpp/option.h>
+#include <xpp/result.h>
 #include <xpp/sys/internal.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
 #include <xpp/vec.h>
 
-#include <x/base/error.h>
-#include <x/base/map.h>
 #include <x/base/time.h>
 #include <x/base/trace.h>
 
@@ -100,7 +99,7 @@ struct MetricsEntry {
 };
 
 struct MetricsSpanRecord {
-  MetricsSpanRecord(SpanId id, uint64_t started_ns) noexcept : id(id), started_ns(started_ns) {}
+  explicit MetricsSpanRecord(uint64_t started_ns) noexcept : started_ns(started_ns) {}
 
   uint64_t active_ns(uint64_t now) const noexcept {
     uint64_t total = 0;
@@ -109,7 +108,6 @@ struct MetricsSpanRecord {
     return total;
   }
 
-  const SpanId           id;
   uint64_t               started_ns;
   uint64_t               last_enter_thread = 0;
   xpp::Vec<MetricsEntry> entries;
@@ -122,17 +120,6 @@ public:
       m_events[i].store(0, std::memory_order_relaxed);
     for (size_t i = 0; i < static_cast<size_t>(xTraceKind_Count); ++i)
       m_runtime[i].store(0, std::memory_order_relaxed);
-  }
-
-  ~MetricsState() {
-    xMapIterate(
-      m_records,
-      [](const void *, void *value, void *) {
-        delete static_cast<MetricsSpanRecord *>(value);
-        return true;
-      },
-      nullptr);
-    xMapDestroy(m_records);
   }
 
   MetricsState(const MetricsState &)            = delete;
@@ -154,12 +141,10 @@ public:
   void span_new(SpanId id, uint64_t started_ns) {
     if (id == 0) return;
     sys::_::Lock lock(m_mutex);
-    if (auto *record = find_record(id)) {
-      record->started_ns = started_ns;
-    } else if (!insert_record(id, started_ns)) {
-      return;
+    XPP_IF_OK(slot, m_records.entry(id).try_or_insert(MetricsSpanRecord(started_ns))) {
+      slot->value.started_ns = started_ns;
+      ++m_spans_started;
     }
-    ++m_spans_started;
   }
 
   void span_enter(SpanId id) {
@@ -168,18 +153,17 @@ public:
     entry.thread_id = metrics_thread_id();
     entry.start_ns  = xMonoNs();
     sys::_::Lock lock(m_mutex);
-    auto        *record   = find_record(id);
-    const bool   implicit = !record;
-    if (implicit) record = insert_record(id, entry.start_ns);
-    if (!record) return;
-    if (record->entries.try_push(entry).is_err()) {
-      if (implicit) remove_record(id);
+    auto         slot = m_records.entry(id).try_or_insert(MetricsSpanRecord(entry.start_ns));
+    if (!slot) return;
+    auto &record = slot->value;
+    if (record.entries.try_push(entry).is_err()) {
+      if (slot->inserted) m_records.remove(id);
       return;
     }
     ++m_enters;
-    const uint64_t previous_thread = record->last_enter_thread;
+    const uint64_t previous_thread = record.last_enter_thread;
     if (previous_thread != 0 && previous_thread != entry.thread_id) ++m_migrations;
-    record->last_enter_thread = entry.thread_id;
+    record.last_enter_thread = entry.thread_id;
   }
 
   void span_exit(SpanId id) {
@@ -187,29 +171,31 @@ public:
     const uint64_t thread = metrics_thread_id();
     const uint64_t now    = xMonoNs();
     sys::_::Lock   lock(m_mutex);
-    auto          *record = find_record(id);
-    if (!record) return;
-    size_t index = record->entries.len();
-    while (index != 0 && record->entries[index - 1].thread_id != thread)
+    XPP_IF_SOME(record, m_records.get(id)) {
+      size_t index = record->entries.len();
+      while (index != 0 && record->entries[index - 1].thread_id != thread)
+        --index;
+      if (index == 0) return;
       --index;
-    if (index == 0) return;
-    --index;
-    m_span_active_ns += metrics_elapsed(now, record->entries[index].start_ns);
-    record->entries.swap_remove(index);
-    ++m_exits;
+      m_span_active_ns += metrics_elapsed(now, record->entries[index].start_ns);
+      record->entries.swap_remove(index);
+      ++m_exits;
+    }
   }
 
   void span_close(SpanId id) {
     if (id == 0) return;
     const uint64_t now = xMonoNs();
-    sys::_::Lock   lock(m_mutex);
-    auto           record = remove_record(id);
-    if (!record) return;
-    ++m_spans_closed;
-    m_span_active_ns += record->active_ns(now);
-    const uint64_t duration = metrics_elapsed(now, record->started_ns);
-    m_span_total_ns += duration;
-    ++m_span_duration[metrics_duration_bucket(duration)];
+    Option<MetricsSpanRecord> closed;
+    sys::_::Lock              lock(m_mutex);
+    closed = m_records.remove(id);
+    XPP_IF_SOME(record, closed) {
+      ++m_spans_closed;
+      m_span_active_ns += record->active_ns(now);
+      const uint64_t duration = metrics_elapsed(now, record->started_ns);
+      m_span_total_ns += duration;
+      ++m_span_duration[metrics_duration_bucket(duration)];
+    }
   }
 
   MetricsSnapshot snapshot() const {
@@ -222,65 +208,26 @@ public:
     sys::_::Lock lock(m_mutex);
     result.spans_started = m_spans_started;
     result.spans_closed  = m_spans_closed;
-    result.spans_active  = xMapLen(m_records);
+    result.spans_active  = m_records.len();
     result.enters        = m_enters;
     result.exits         = m_exits;
     result.migrations    = m_migrations;
     result.span_total_ns = m_span_total_ns;
 
-    struct ActiveTime {
-      uint64_t now;
-      uint64_t total;
-    } active{xMonoNs(), m_span_active_ns};
-    xMapIterate(
-      m_records,
-      [](const void *, void *value, void *arg) {
-        auto &time = *static_cast<ActiveTime *>(arg);
-        time.total += static_cast<const MetricsSpanRecord *>(value)->active_ns(time.now);
-        return true;
-      },
-      &active);
-    result.span_active_ns = active.total;
+    const uint64_t now    = xMonoNs();
+    result.span_active_ns = m_span_active_ns;
+    for (auto entry : m_records)
+      result.span_active_ns += entry.second.active_ns(now);
     for (size_t i = 0; i < kMetricsDurationBuckets; ++i)
       result.span_duration[i] = m_span_duration[i];
     return result;
   }
 
 private:
-  static uint64_t hash_id(const void *key) noexcept {
-    const SpanId   id   = *static_cast<const SpanId *>(key);
-    const uint64_t hash = (id ^ (id >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
-    return hash ^ (hash >> 32);
-  }
-
-  static bool same_id(const void *a, const void *b) noexcept {
-    return *static_cast<const SpanId *>(a) == *static_cast<const SpanId *>(b);
-  }
-
-  MetricsSpanRecord *find_record(SpanId id) const noexcept {
-    return static_cast<MetricsSpanRecord *>(xMapGet(m_records, &id));
-  }
-
-  // xMap borrows the id from the record until removal. Only publish a new
-  // owner after the lookup misses, since xMapSet retains an existing key.
-  MetricsSpanRecord *insert_record(SpanId id, uint64_t started_ns) {
-    if (!m_records) {
-      m_records = xMapCreate(xMapType_Hash, 0, hash_id, same_id);
-      if (!m_records) return nullptr;
-    }
-    Own<MetricsSpanRecord> record(new (std::nothrow) MetricsSpanRecord(id, started_ns));
-    if (!record || xMapSet(m_records, &record->id, record.get()) != xErrno_Ok) return nullptr;
-    return record.release();
-  }
-
-  Own<MetricsSpanRecord> remove_record(SpanId id) noexcept {
-    return Own<MetricsSpanRecord>(static_cast<MetricsSpanRecord *>(xMapDel(m_records, &id)));
-  }
-
   std::atomic<uint64_t> m_events[5];
   std::atomic<uint64_t> m_runtime[xTraceKind_Count];
   mutable sys::_::Mutex m_mutex;
-  xMap                  m_records = nullptr;
+  HashMap<SpanId, MetricsSpanRecord> m_records;
 
   uint64_t m_spans_started                          = 0;
   uint64_t m_spans_closed                           = 0;

@@ -1,5 +1,19 @@
 cmake_minimum_required(VERSION 3.16)
-project(libx C CXX)
+if(NOT DEFINED X_PACKAGE_VERSION)
+  set(X_PACKAGE_VERSION "0.0.0" CACHE STRING "Version of the x SDK being built")
+endif()
+if(NOT DEFINED X_COMPONENTS)
+  set(X_COMPONENTS "" CACHE STRING "Semicolon-separated components, empty for the default build")
+endif()
+include(cmake/XComponents.cmake)
+set(_x_native_request ${X_COMPONENTS})
+list(REMOVE_ITEM _x_native_request ${_x_portable})
+if(X_COMPONENTS AND NOT _x_native_request)
+  project(libx VERSION ${X_PACKAGE_VERSION} LANGUAGES CXX)
+else()
+  project(libx VERSION ${X_PACKAGE_VERSION} LANGUAGES C CXX)
+endif()
+include(GNUInstallDirs)
 
 # libx — C foundation libraries
 #
@@ -10,13 +24,15 @@ project(libx C CXX)
 # ── CMake helpers ──────────────────────────────────────────────────────
 list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/libx")
 include(cmake/Functions.cmake)
 
 # ── Library-build toggles ─────────────────────────────────────────────
 option(X_BUILD_STATIC     "Build libx as static libraries"           OFF)
-option(X_BUILD_TESTS      "Build libx tests"                          ON)
+set(_x_test_default ON)
+if(X_COMPONENTS OR NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(_x_test_default OFF)
+endif()
+option(X_BUILD_TESTS      "Build libx tests"                        ${_x_test_default})
 option(XPP_BUILD_TESTS    "Build libxpp tests"                      ${X_BUILD_TESTS})
 option(X_QUIC             "Build the standalone QUIC v1 transport"   OFF)
 option(X_HTTP3            "Enable HTTP/3 clients and servers over QUIC" OFF)
@@ -38,7 +54,52 @@ endif()
 # See: openspec/changes/establish-abi-export-conventions/
 option(X_BUILD_SHARED     "Build with explicit symbol export (shared-lib ABI)" OFF)
 
-set(X_TLS_BACKEND "auto" CACHE STRING "TLS backend: auto, openssl, mbedtls, none")
+if(NOT DEFINED X_TLS_BACKEND)
+  set(X_TLS_BACKEND "auto" CACHE STRING "TLS backend: auto, openssl, mbedtls, none")
+endif()
+set(_x_switch_pg X_SQL_POSTGRES)
+set(_x_switch_sqlite X_SQL_SQLITE)
+set(_x_switch_mysql X_SQL_MYSQL)
+set(_x_switch_quic X_QUIC)
+set(_x_switch_http3 X_HTTP3)
+set(_x_switch_webtransport X_WEBTRANSPORT)
+set(_x_optional pg sqlite mysql quic http3 webtransport)
+
+if(NOT X_COMPONENTS STREQUAL "")
+  foreach(name IN LISTS X_COMPONENTS)
+    if(NOT name IN_LIST _x_order)
+      message(FATAL_ERROR "Unknown X_COMPONENTS entry '${name}'. Available: ${_x_order}")
+    endif()
+  endforeach()
+  set(_x_requested ${X_COMPONENTS})
+  if("tracing" IN_LIST X_COMPONENTS OR "otlp" IN_LIST X_COMPONENTS OR "trace" IN_LIST X_COMPONENTS)
+    set(X_TRACING ON)
+  endif()
+  _x_select(_x_selected "${X_TRACING}" OFF ${_x_requested})
+  foreach(name IN LISTS _x_optional)
+    if(name IN_LIST _x_selected)
+      set(${_x_switch_${name}} ON)
+    else()
+      set(${_x_switch_${name}} OFF)
+    endif()
+  endforeach()
+else()
+  set(_x_requested core serde runtime fs dns net crypto json http grpc sql tracing otlp)
+  if(NOT X_TLS_BACKEND STREQUAL "none")
+    list(APPEND _x_requested p2p)
+  endif()
+  foreach(name IN LISTS _x_optional)
+    if(${_x_switch_${name}})
+      list(APPEND _x_requested ${name})
+    endif()
+  endforeach()
+  _x_select(_x_selected "${X_TRACING}" "${X_HTTP3}" ${_x_requested})
+endif()
+message(STATUS "x components: ${_x_selected}")
+
+if("p2p" IN_LIST _x_selected AND X_TLS_BACKEND STREQUAL "none")
+  message(FATAL_ERROR "The p2p component requires DTLS. Select a TLS backend with X_TLS_BACKEND.")
+endif()
 if(X_WEBTRANSPORT AND NOT X_HTTP3)
   message(FATAL_ERROR "X_WEBTRANSPORT requires -DX_HTTP3=ON and -DX_QUIC=ON.")
 endif()
@@ -48,38 +109,14 @@ endif()
 if(X_HTTP3 AND X_TLS_BACKEND STREQUAL "none")
   message(FATAL_ERROR "X_HTTP3 requires an HTTPS listener. Select a TCP TLS backend with X_TLS_BACKEND.")
 endif()
-set(X_DEBUG_LEVEL 0 CACHE STRING "Debug logging level (0-3, higher means more verbose)")
+if(NOT DEFINED X_DEBUG_LEVEL)
+  set(X_DEBUG_LEVEL 0 CACHE STRING "Debug logging level (0-3, higher means more verbose)")
+endif()
 
 if(X_BUILD_STATIC)
   set(X_LIB_TYPE STATIC)
 else()
   set(X_LIB_TYPE SHARED)
-endif()
-
-# Pass debug level to libx C/C++ sources
-add_compile_definitions(X_DEBUG_LEVEL=${X_DEBUG_LEVEL})
-
-# When X_BUILD_SHARED is ON:
-#   1. Define X_BUILD_SHARED so headers see it (controls X_EXPORT/X_LOCAL
-#      macro expansions in base.h).
-#   2. Define X_BUILDING_LIB so headers switch X_EXPORT from dllimport
-#      to dllexport on Windows. On POSIX this is a no-op (visibility is
-#      controlled by -fvisibility=hidden + visibility attributes, not by
-#      X_BUILDING_LIB). Defined globally — on POSIX this is harmless.
-#      NOTE: On Windows with shared builds, X_BUILDING_LIB must only be
-#      defined on library targets (PRIVATE), not on test executables.
-#      Windows shared-build support is deferred until Windows CI is set up.
-#   3. Add -fvisibility=hidden so the default visibility is hidden; only
-#      XCAPI-marked symbols (which carry visibility("default")) become
-#      public. Without this flag, X_LOCAL/visibility("hidden") is a no-op
-#      and all symbols are exported — defeating the purpose of the
-#      XCAPI/XCAPI_LOCAL distinction.
-if(X_BUILD_SHARED)
-  add_compile_definitions(X_BUILD_SHARED X_BUILDING_LIB)
-  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(-fvisibility=hidden)
-    message(STATUS "X_BUILD_SHARED=ON: symbol visibility control enabled (-fvisibility=hidden)")
-  endif()
 endif()
 
 if(X_BUILD_TESTS OR XPP_BUILD_TESTS)
@@ -109,7 +146,9 @@ if(X_BUILD_TESTS OR XPP_BUILD_TESTS)
 endif()
 
 # ── External dependencies ─────────────────────────────────────────────
-find_package(benchmark QUIET)
+if(X_BUILD_BENCHMARKS OR XPP_BUILD_BENCHMARKS OR XBASE_BUILD_BENCHMARKS)
+  find_package(benchmark QUIET)
+endif()
 
 # Promote IMPORTED targets to GLOBAL so sibling subdirs can link against them.
 if(benchmark_FOUND)
@@ -131,15 +170,30 @@ endif()
 
 # ── Modules ───────────────────────────────────────────────────────────
 if(X_SQL_POSTGRES)
-  find_package(PostgreSQL REQUIRED)
+  _x_find_postgres()
+  if(NOT TARGET PostgreSQL::PostgreSQL)
+    message(FATAL_ERROR "The pg component requires the PostgreSQL client library and libpq-fe.h.")
+  endif()
 endif()
-add_subdirectory(libx)
-add_subdirectory(libxpp)
+if("base" IN_LIST _x_selected)
+  add_subdirectory(libx)
+endif()
+if("core" IN_LIST _x_selected)
+  # The umbrella is the manifest for both the standalone install and its tests.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS libxpp/xpp/core.h)
+  file(STRINGS libxpp/xpp/core.h _x_core_headers REGEX "^#include <xpp/.*[.]h>")
+  list(TRANSFORM _x_core_headers REPLACE "^#include <xpp/(.*[.]h)>.*" "\\1")
+  add_subdirectory(libxpp)
+endif()
 
 # Optional migration checker (needs Clang development libraries). Targets opt in
 # with xpp_check_target(); see tools/xpp-check/README.md.
 option(XPP_BUILD_CHECK "Build the xpp-check migration checker" OFF)
 if(XPP_BUILD_CHECK)
   add_subdirectory(tools/xpp-check)
-  xpp_check_target(xpp_runtime)
+  if(TARGET xpp_runtime)
+    xpp_check_target(xpp_runtime)
+  endif()
 endif()
+
+include(cmake/XInstall.cmake)

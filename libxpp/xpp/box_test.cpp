@@ -19,6 +19,8 @@
  *   - copy-construction is deleted (compile-time)
  */
 
+#include "box.h"
+
 #include <atomic>
 #include <string>
 #include <type_traits>
@@ -26,7 +28,7 @@
 
 #include <gtest/gtest.h>
 #include <xpp/allocator.h>
-#include <xpp/box.h>
+#include <xpp/option.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
 
@@ -264,6 +266,53 @@ TEST_F(BoxTrackerTest, AssignNoneClearsAndFrees) {
   o = xpp::none;
   EXPECT_TRUE(o.is_none());
   EXPECT_EQ(Tracker::alive, 0);
+}
+
+TEST_F(BoxTrackerTest, IfSomeBorrowsTheOriginalBox) {
+  using Box        = xpp::Box<Tracker>;
+  auto        opt  = Box::try_from_raw(new Tracker(7));
+  const auto &view = opt;
+  XPP_IF_SOME(box, opt) {
+    static_assert(std::is_same<decltype(*box), Box &>::value, "borrow the box");
+    EXPECT_EQ(box->get(), opt.unwrap());
+    (*box)->value = 42;
+  }
+  else {
+    FAIL();
+  }
+  XPP_IF_SOME(box, view) {
+    static_assert(std::is_same<decltype(*box), const Box &>::value, "borrow a const box");
+    EXPECT_EQ((**box).value, 42);
+  }
+  else {
+    FAIL();
+  }
+  ASSERT_TRUE(opt);
+  EXPECT_EQ(opt.unwrap()->value, 42);
+  opt = xpp::none;
+  XPP_IF_SOME(box, opt) {
+    FAIL();
+  }
+}
+
+TEST_F(BoxTrackerTest, IfSomeTemporaryKeepsBoxAndAllocatorUntilBranchExit) {
+  using Box = xpp::Box<Tracker, StatefulAlloc>;
+  static_assert(sizeof(xpp::Option<Box>) == sizeof(Box), "keep the null pointer niche");
+  std::atomic<int> frees{0};
+  XPP_IF_SOME(box, Box::try_from_raw(new Tracker(9), StatefulAlloc{&frees})) {
+    ASSERT_EQ(Tracker::alive, 1);
+    EXPECT_EQ(box->allocator().call_count, &frees);
+    EXPECT_EQ((*box)->value, 9);
+    EXPECT_EQ(frees.load(), 0);
+  }
+  else {
+    FAIL();
+  }
+  EXPECT_EQ(Tracker::alive, 0);
+  EXPECT_EQ(frees.load(), 1);
+  XPP_IF_SOME(box, Box::try_from_raw(nullptr)) {
+    FAIL();
+  }
 }
 
 /* ── unwrap (asymmetric) ─────────────────────────────────────────────── */

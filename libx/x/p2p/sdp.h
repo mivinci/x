@@ -10,7 +10,7 @@
 #define XP2P_SDP_H
 
 #include "ice_candidate.h"
-#include "ice_private.h"
+#include "ice_types.h"
 
 #include <stdint.h>
 

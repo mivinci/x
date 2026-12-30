@@ -19,8 +19,8 @@
 #include <x/base/base.h>
 #include <x/base/error.h>
 
-/* Forward declaration — full definition in hash_private.h */
-struct xHashVtable;
+/* Callers pass a descriptor supplied by a hash backend. */
+typedef struct xHashVtable xHashVtable;
 
 /* ───────────────────── Streaming API ───────────────────── */
 

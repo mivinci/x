@@ -2,6 +2,7 @@
 
 [Introduction](README.md)
 [设计哲学](README_CN.md)
+[XPP SDK and components](packages.md)
 
 ---
 
@@ -21,6 +22,7 @@
   - [Native strings and paths](libxpp/path.md)
   - [Enum](libxpp/enum.md)
   - [Vec](libxpp/vec.md)
+  - [Maps and sets](libxpp/maps.md)
   - [Command-line arguments](libxpp/cli.md)
   - [Serde](libxpp/serde/README.md)
     - [JSON Backend](libxpp/serde/json.md)

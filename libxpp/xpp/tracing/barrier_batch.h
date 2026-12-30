@@ -21,7 +21,10 @@
 #include <xpp/tracing/layer.h>
 #include <xpp/vec.h>
 
+#include <x/base/trace.h>
+#if X_TRACING
 #include <x/trace/tracer.h>
+#endif
 
 namespace xpp {
 namespace tracing {

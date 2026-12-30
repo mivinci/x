@@ -12,7 +12,7 @@ A partial specialization `Option<Box<T, Allocator>>` enables niche optimization:
 
 2. **EBO via CompressedPair.** `CompressedPair<T, Allocator>` uses private inheritance for empty allocators to achieve zero storage overhead — `sizeof(Box<T, GlobalAllocator>) == sizeof(T*)`.
 
-3. **Niche optimization for Option<Box\<T\>\>.** The `Option<Box<T>>` specialization stores a single `CompressedPair`; `nullptr` means `None`. No bool tag, no wasted bytes — matches Rust exactly.
+3. **Niche optimization for `Option<Box<T>>`** uses the private empty state of a single `Box<T>` to represent `None`.
 
 4. **Covariant construction.** `Box<Derived, A>` implicitly moves into `Box<Base, A>` (and `Option<Box<Base, A>>`) when the pointer and allocator are convertible — matching `std::unique_ptr`'s behavior.
 
@@ -43,7 +43,7 @@ graph TD
 
     BOX --> CP
     CP --> EBO
-    OPT_BOX --> CP
+    OPT_BOX --> BOX
     BOX --> FROM_RAW
     BOX --> TRY_FROM_RAW
     BOX --> INTO_RAW
@@ -175,6 +175,11 @@ allocators use a separate member.
 
 `Option<Box<T>>` uses the same storage as `Box<T>`. A null pointer
 encodes `None`. With the default allocator this takes one pointer.
+
+`XPP_IF_SOME(box, opt)` borrows the original box as `*box` and preserves
+its constness. Use `box->get()` for the pointer or `**box` for the pointee.
+A temporary such as `map.remove(key)` transfers its box and allocator to
+the binding until the branch ends. Pass a named option for a const borrow.
 
 ```cpp
 auto opt = xpp::Box<int>::try_from_raw(new int(21));

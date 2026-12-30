@@ -10,7 +10,7 @@
 #define XP2P_ICE_PAIR_H
 
 #include "ice_candidate.h"
-#include "ice_private.h"
+#include "ice_types.h"
 
 #include <x/base/base.h>
 

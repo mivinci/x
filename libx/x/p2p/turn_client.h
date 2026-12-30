@@ -9,7 +9,7 @@
 #ifndef XP2P_TURN_CLIENT_H
 #define XP2P_TURN_CLIENT_H
 
-#include "ice_private.h"
+#include "ice_types.h"
 #include "stun_txn.h"
 #include "turn_channel.h"
 

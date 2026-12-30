@@ -19,6 +19,9 @@
 #endif
 
 typedef struct xTraceSink_ *xTraceSink;
+/* Subscribers can hold these opaque handles even in a tracing-disabled runtime. */
+typedef struct xTracer_ *xTracer;
+XDEF_HANDLE(xFlightRecorder);
 
 typedef struct xTraceContext {
   xTraceSink sink;

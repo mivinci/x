@@ -14,9 +14,34 @@ set_target_properties(xhttp PROPERTIES FOLDER "libx")
 
 target_link_libraries(xhttp PUBLIC xbase xbuf xnet)
 
-find_package(Llhttp REQUIRED)
+find_package(Llhttp QUIET)
+if(TARGET Llhttp::Llhttp)
+  target_link_libraries(xhttp PRIVATE Llhttp::Llhttp)
+else()
+  # Compile the fallback into xhttp so the installed archive is self-contained.
+  # Only the generated C sources are needed. Avoid llhttp's project-wide options.
+  include(FetchContent)
+  FetchContent_Declare(llhttp
+    GIT_REPOSITORY https://github.com/nodejs/llhttp
+    GIT_TAG release/v9.2.0
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR src)
+  if(CMAKE_VERSION VERSION_LESS 3.18)
+    FetchContent_GetProperties(llhttp)
+    if(NOT llhttp_POPULATED)
+      FetchContent_Populate(llhttp)
+    endif()
+  else()
+    FetchContent_MakeAvailable(llhttp)
+  endif()
+  target_sources(xhttp PRIVATE
+    "${llhttp_SOURCE_DIR}/src/api.c" "${llhttp_SOURCE_DIR}/src/http.c"
+    "${llhttp_SOURCE_DIR}/src/llhttp.c")
+  target_include_directories(xhttp PRIVATE "${llhttp_SOURCE_DIR}/include")
+  install(FILES "${llhttp_SOURCE_DIR}/LICENSE-MIT"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/llhttp" COMPONENT native)
+endif()
 target_compile_definitions(xhttp PUBLIC X_HAS_LLHTTP)
-target_link_libraries(xhttp PRIVATE Llhttp::Llhttp)
 
 message(STATUS "xhttp: llhttp integration enabled")
 

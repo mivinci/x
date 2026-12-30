@@ -12,7 +12,7 @@
 #ifndef XP2P_STUN_TXN_H
 #define XP2P_STUN_TXN_H
 
-#include "ice_private.h"
+#include "ice_types.h"
 #include "stun_msg.h"
 
 #include <netinet/in.h>

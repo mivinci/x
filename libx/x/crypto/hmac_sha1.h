@@ -9,7 +9,7 @@
 #ifndef XCRYPTO_HMAC_SHA1_H
 #define XCRYPTO_HMAC_SHA1_H
 
-#include "hash_private.h"
+#include "hmac.h"
 
 #include <stddef.h>
 #include <stdint.h>

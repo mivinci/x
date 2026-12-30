@@ -10,8 +10,9 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
 
 ## 下一阶段
 
-第 2 项的 [SQL 公共接口与三套驱动](../docs/libxpp/sql.md)已实现，
-通过 macOS 和 Linux ARM64 实测。其他方向按下表跟进。
+第 1 项的[组件化构建与发行包](../docs/packages.md)和第 2 项的
+[SQL 公共接口与三套驱动](../docs/libxpp/sql.md)均已通过 macOS 和 Linux ARM64 实测。
+其他方向按下表跟进。
 
 | 顺序 | 待办 | 第一项验收 |
 | --- | --- | --- |
