@@ -24,7 +24,6 @@
 #include <xpp/tracing/event.h>
 
 #include <x/base/trace.h>
-#include <x/trace/flight_recorder.h>
 
 namespace xpp {
 namespace tracing {

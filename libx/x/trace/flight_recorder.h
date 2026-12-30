@@ -18,7 +18,6 @@
 #include <x/base/trace.h>
 #include <x/trace/tracer.h>
 
-XDEF_HANDLE(xFlightRecorder);
 XDEF_HANDLE(xFlightSnapshot);
 
 #ifdef _WIN32

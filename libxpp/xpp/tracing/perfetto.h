@@ -22,6 +22,7 @@
 #include <xpp/arc.h>
 #include <xpp/c_string.h>
 #include <xpp/compiler.h>
+#include <xpp/hash_map.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/own.h>
@@ -37,7 +38,6 @@
 #include <xpp/vec.h>
 
 #include <x/base/error.h>
-#include <x/base/map.h>
 #include <x/base/time.h>
 #include <x/base/trace.h>
 #include <x/log/writer.h>
@@ -192,37 +192,29 @@ public:
 
 #if X_TRACING
   ~PerfettoState() {
-    xMapIterate(
-      m_spans,
-      [](const void *, void *value, void *) {
-        static_cast<PerfettoSpan *>(value)->release();
-        return true;
-      },
-      nullptr);
-    xMapDestroy(m_spans);
+    for (auto entry : m_spans)
+      entry.second->release();
   }
 
   sys::_::Mutex m_mutex;
 
   // The caller holds m_mutex for the lookup and any changes to entries.
   PerfettoSpan *find_span(SpanId id) const noexcept {
-    return static_cast<PerfettoSpan *>(xMapGet(m_spans, &id));
+    XPP_IF_SOME(span, m_spans.get(id)) {
+      return *span;
+    }
+    return nullptr;
   }
 
   bool insert_span(PerfettoSpan *span) noexcept {
-    if (!m_spans) {
-      m_spans = xMapCreate(xMapType_Hash, 0, hash_id, same_id);
-      if (!m_spans) return false;
-    }
-    // xMapSet on a duplicate would keep the old key and replace its owner.
-    const SpanId *key = &span->context.span_id;
-    if (xMapGet(m_spans, key) || xMapSet(m_spans, key, span) != xErrno_Ok) return false;
+    auto slot = m_spans.entry(span->context.span_id).try_or_insert(span);
+    if (!slot || !slot->inserted) return false;
     span->retain();
     return true;
   }
 
   PerfettoSpan *remove_span(SpanId id) noexcept {
-    return static_cast<PerfettoSpan *>(xMapDel(m_spans, &id));
+    return m_spans.remove(id).unwrap_or(nullptr);
   }
 
   uint64_t next_flow() noexcept {
@@ -232,17 +224,7 @@ public:
   }
 
 private:
-  static uint64_t hash_id(const void *key) noexcept {
-    const SpanId   id   = *static_cast<const SpanId *>(key);
-    const uint64_t hash = (id ^ (id >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
-    return hash ^ (hash >> 32);
-  }
-
-  static bool same_id(const void *a, const void *b) noexcept {
-    return *static_cast<const SpanId *>(a) == *static_cast<const SpanId *>(b);
-  }
-
-  xMap     m_spans     = nullptr;
+  HashMap<SpanId, PerfettoSpan *> m_spans;
   uint64_t m_next_flow = 0;
 #endif
 };

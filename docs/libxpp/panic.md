@@ -28,6 +28,9 @@ XPP_PANIC("idx %zu out of range (size=%zu)", idx, size);
 ```
 
 The default handler prints `panic at <file>:<line>: <message>` and terminates the process.
+Standalone Core writes to standard error. The `xpp::runtime` target enables the native
+`xLog` callback and backtrace through `XPP_USE_XLOG=1`. Keep this setting consistent across
+translation units that share xpp definitions.
 
 ### XPP_ASSERT
 

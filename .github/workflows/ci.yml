@@ -9,6 +9,7 @@ on:
       - '**.cpp'
       - '**/CMakeLists.txt'
       - '**.cmake'
+      - '**.cmake.in'
       - '.clang-format'
       - '.clang-tidy'
       - 'scripts/check-exports.sh'
@@ -16,6 +17,7 @@ on:
       - 'scripts/run-clang-tidy.sh'
       - 'scripts/test-linux.sh'
       - 'scripts/test-mac.sh'
+      - 'scripts/test-packages.sh'
       - '.github/workflows/ci.yml'
       - '!docs/**'
   pull_request:
@@ -26,6 +28,7 @@ on:
       - '**.cpp'
       - '**/CMakeLists.txt'
       - '**.cmake'
+      - '**.cmake.in'
       - '.clang-format'
       - '.clang-tidy'
       - 'scripts/check-exports.sh'
@@ -33,6 +36,7 @@ on:
       - 'scripts/run-clang-tidy.sh'
       - 'scripts/test-linux.sh'
       - 'scripts/test-mac.sh'
+      - 'scripts/test-packages.sh'
       - '.github/workflows/ci.yml'
       - '!docs/**'
 
@@ -313,6 +317,12 @@ jobs:
             ./scripts/check-exports.sh "build-shared/${lib}.so" scripts/export-allowlist.txt || FAIL=1
           done
           exit $FAIL
+
+      - name: Build C and C++ consumers against the relocated SDK
+        if: needs.scope.outputs.target == 'all'
+        run: |
+          cmake --build build-shared --target x_package
+          sh scripts/test-packages.sh build-shared/packages/xpp-*.tar.gz
 
   xpp-check:
     name: Task migration checks

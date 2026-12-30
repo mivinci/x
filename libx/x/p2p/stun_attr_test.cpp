@@ -6,6 +6,7 @@
  * stun_attr_test.cpp - Unit tests for STUN attribute encoding / decoding
  */
 
+#include "ice_private.h"
 #include "stun_attr.h"
 #include "stun_msg.h"
 

@@ -6,6 +6,11 @@ find_package(Clang REQUIRED CONFIG)
 
 add_executable(xpp-check checker.cpp)
 set_target_properties(xpp-check PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(TARGET xpp::core)
+  target_link_libraries(xpp-check PRIVATE xpp::core)
+else()
+  target_include_directories(xpp-check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../libxpp")
+endif()
 target_include_directories(xpp-check SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 separate_arguments(_llvm_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(xpp-check PRIVATE ${_llvm_definitions})
@@ -21,8 +26,13 @@ endif()
 # Parsing uses the headers that belong to this LLVM, not the target compiler's.
 target_compile_definitions(xpp-check PRIVATE
   XPP_CHECK_RESOURCE_DIR="${LLVM_LIBRARY_DIRS}/clang/${LLVM_VERSION_MAJOR}"
-  XPP_CHECK_TOOLCHAIN_INCLUDE="${LLVM_INSTALL_PREFIX}/include/c++"
-  XPP_CHECK_XPP_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../../libxpp")
+  XPP_CHECK_TOOLCHAIN_INCLUDE="${LLVM_INSTALL_PREFIX}/include/c++")
+# Standalone development builds can default to the adjacent checkout. The
+# distributable tool gets its trusted headers from the consumer's SDK.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  target_compile_definitions(xpp-check PRIVATE
+    XPP_CHECK_XPP_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../../libxpp")
+endif()
 if(APPLE)
   set(_sysroot "${CMAKE_OSX_SYSROOT}")
   if(NOT IS_DIRECTORY "${_sysroot}")
@@ -49,7 +59,7 @@ if(XPP_CHECK_BUILD_TESTS)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.cmake)
   set_tests_properties(xpp_check PROPERTIES LABELS "xpp-check")
 
-  if(TARGET xpp AND TARGET GTest::gtest_main AND
+  if(TARGET xpp::net AND TARGET GTest::gtest_main AND
       (NOT DEFINED CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD GREATER_EQUAL 20))
     add_executable(xpp_check_runtime_test tests/runtime_test.cpp)
     target_compile_features(xpp_check_runtime_test PRIVATE cxx_std_20)

@@ -8,6 +8,8 @@
 
 #include "stun_msg.h"
 
+#include "ice_private.h"
+
 #include <string.h>
 
 void xStunMsgInit(xStunMsg *msg, xStunMsgType type, const uint8_t txn_id[XSTUN_TXN_ID_SIZE]) {

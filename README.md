@@ -50,6 +50,25 @@ In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also suppor
 
 ## Quick Start
 
+Each release ships one [XPP SDK](docs/packages.md), `xpp-<version>.tar.gz`.
+Extract it and point `CMAKE_PREFIX_PATH` at the directory containing `include/`
+and `lib/`. Choose the components your program uses.
+
+```cmake
+find_package(x CONFIG REQUIRED COMPONENTS runtime)
+target_link_libraries(app PRIVATE xpp::runtime)
+```
+
+For a standalone C++11 program, use `xpp::core` and `xpp::serde`. To build only
+these components from source, select them at configure time.
+
+```bash
+cmake -S . -B build-core -DX_COMPONENTS="core;serde"
+cmake --build build-core --target x_package
+```
+
+For the default build with tests, install the dependencies for your platform.
+
 ```bash
 # macOS
 brew install googletest llhttp nghttp2 libusrsctp
@@ -67,12 +86,19 @@ To run the [SQL example](libxpp/examples/sql.cpp), configure with
 `-DX_SQL_SQLITE=ON` and build `cmake --build build --target xpp_sql_example`.
 See the [SQL guide](docs/libxpp/sql.md) for pool configuration, drivers and transactions.
 
+To install just the runtime, configure a separate directory with
+`-DX_COMPONENTS=runtime`, build it, then run `cmake --install` on that directory.
+Applications can use the same targets from a [relocated SDK or source checkout](docs/packages.md#use-an-installed-package).
+
 ## CMake Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `X_COMPONENTS` | empty | Select a semicolon-separated list of [components](docs/packages.md#select-components) and their dependencies |
+| `X_PACKAGE_VERSION` | `0.0.0` | Numeric project version used for CMake lookup and the SDK archive |
+| `X_PACKAGE_PREFIXES` | empty | Additional installation prefixes to include in the [same SDK](docs/packages.md#build-the-sdk) |
 | `X_BUILD_STATIC` | `OFF` | Build static libraries |
-| `X_BUILD_TESTS` | `ON` | Build tests |
+| `X_BUILD_TESTS` | `ON` for the default top-level build | Build tests. Explicit component lists and subprojects default to `OFF`. |
 | `X_SQL_POSTGRES` | `OFF` | PostgreSQL via libpq, linked with `xpp::pg` |
 | `X_SQL_SQLITE` | `OFF` | SQLite 3.37 or later, linked with `xpp::sqlite` |
 | `X_SQL_MYSQL` | `OFF` | MySQL or MariaDB Connector/C, linked with `xpp::mysql` |

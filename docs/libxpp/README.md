@@ -2,6 +2,10 @@
 
 libxpp is a header-only C++11 binding for libx. Asynchronous operations return `Promise<T>`. Use `.then()` in C++11 or `co_await` in C++20 to compose the same operations.
 
+The [Core and Serde components](../packages.md) provide containers, strings, smart pointers,
+value types and binary serialization for C++11 programs. Use `<xpp/core.h>` to import the
+foundation types together and `<xpp/serde/protobuf.h>` for the Protobuf codec.
+
 Include a module header such as `<xpp/ws.h>` for its public API, or select just the client with `<xpp/ws/connect.h>` or the server upgrade with `<xpp/ws/upgrade.h>`. For HTTP, I/O and synchronization, include the component you use, such as `<xpp/http/client.h>`, `<xpp/io/buf_reader.h>` or `<xpp/sync/mpsc.h>`.
 
 ## At a Glance
@@ -197,6 +201,7 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
 - [String](string.md) — UTF-8 string (Rust String)
 - [Native strings and paths](path.md) — C strings, native OS strings and `Path`/`PathBuf`
 - [Vec](vec.md) — Contiguous growable array (Rust Vec)
+- [Maps and sets](maps.md) — Hash tables, ordered trees and sorted vectors
 - [Enum](enum.md) — Tagged union and typed dispatch with `xpp::match`
 - [Command-line arguments](cli.md) — Bind options, positional values and subcommands to C++ members
 - [Timer](timer.md) — Callback-based timer with pause/resume

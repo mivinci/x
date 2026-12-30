@@ -15,8 +15,6 @@
 #include <x/base/base.h>
 #include <x/base/trace.h>
 
-typedef struct xTracer_ *xTracer;
-
 typedef void (*xTraceBatchFunc)(void *arg, const xTraceRecord *records, size_t count);
 typedef void (*xTraceDoneFunc)(void *arg, int error);
 /** Release callback-owned resources once after the last consume or done.

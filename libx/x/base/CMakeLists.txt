@@ -19,7 +19,10 @@ if(WIN32)
 else()
   add_library(xbase ${X_LIB_TYPE} ${XBASE_SOURCES} ${XBASE_HEADERS})
 endif()
-target_include_directories(xbase PUBLIC "${PROJECT_SOURCE_DIR}/libx")
+target_include_directories(xbase PUBLIC
+  "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/libx>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_compile_definitions(xbase PUBLIC X_DEBUG_LEVEL=${X_DEBUG_LEVEL})
 if(X_TRACING)
   target_compile_definitions(xbase PUBLIC X_TRACING=1)
 else()

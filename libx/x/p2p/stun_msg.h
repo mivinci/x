@@ -9,7 +9,7 @@
 #ifndef XP2P_STUN_MSG_H
 #define XP2P_STUN_MSG_H
 
-#include "ice_private.h"
+#include "ice_types.h"
 
 #include <stdint.h>
 

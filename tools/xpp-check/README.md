@@ -59,10 +59,16 @@ compile command, and when neither a submission nor a predicate is found. Use
 `ALLOW_NO_ENTRIES` for a target that may have none.
 
 Use Ninja or Unix Makefiles with CMake 3.20 or newer. Building the tool
-requires C++17 and the Clang development libraries. The checked program can
+requires C++17, the Clang development libraries and the header-only XPP Core.
+Standalone builds use the adjacent `libxpp/` headers. The checked program can
 use C++11. Set `CMAKE_PREFIX_PATH` to the LLVM installation. To use a
 prebuilt checker, set `XPP_CHECK_EXECUTABLE` and include
 [XppCheck.cmake](cmake/XppCheck.cmake).
+
+For the [XPP SDK](../../docs/packages.md#development-tools), call
+`find_package(x CONFIG REQUIRED COMPONENTS runtime)` first. The installed CMake helper
+selects the trusted header directory from `xpp::core`. When invoking the packaged
+executable directly, pass `--xpp-include=/path/to/sdk/include`.
 
 ## Test
 

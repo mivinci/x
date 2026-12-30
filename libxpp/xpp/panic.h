@@ -32,7 +32,9 @@
 #include <stdexcept>
 #endif
 
+#if defined(XPP_USE_XLOG) && XPP_USE_XLOG
 #include <x/base/log.h>
+#endif
 
 namespace xpp {
 
@@ -59,7 +61,7 @@ inline void notify_throw(const char *message, const char *file, int line) noexce
  *
  * Pass the file name and stringified condition as data, so even a modulo
  * expression in an assertion cannot become a printf format directive.
- * libx's fatal logger collects a backtrace and aborts.
+ * The runtime target enables libx's fatal logger and backtrace.
  *
  * Prefer the XPP_PANIC / XPP_ASSERT macros over calling this directly.
  * The printf-format attribute (where supported) lets the compiler
@@ -71,16 +73,29 @@ __attribute__((format(printf, 4, 5)))
 #endif
 inline void
 do_panic(const char *file, int line, const char *condition, const char *fmt, ...) {
-  char    message[XLOG_BUF_SIZE] = {};
+#if defined(XPP_USE_XLOG) && XPP_USE_XLOG
+  char message[XLOG_BUF_SIZE] = {};
+#else
+  char message[512] = {};
+#endif
   va_list ap;
   va_start(ap, fmt);
   std::vsnprintf(message, sizeof(message), fmt, ap);
   va_end(ap);
   notify_throw(message, file, line);
+#if defined(XPP_USE_XLOG) && XPP_USE_XLOG
   if (condition)
     xLog(true, "panic at %s:%d: assertion failed: %s — %s", file, line, condition, message);
   else
     xLog(true, "panic at %s:%d: %s", file, line, message);
+#else
+  if (condition)
+    std::fprintf(stderr, "panic at %s:%d: assertion failed: %s — %s\n", file, line, condition,
+                 message);
+  else
+    std::fprintf(stderr, "panic at %s:%d: %s\n", file, line, message);
+  std::fflush(stderr);
+#endif
   std::abort();
 }
 

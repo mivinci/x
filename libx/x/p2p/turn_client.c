@@ -8,6 +8,7 @@
 
 #include "turn_client.h"
 
+#include "ice_private.h"
 #include "stun_attr.h"
 #include "stun_msg.h"
 

@@ -27,8 +27,16 @@ function(xpp_check_target target)
     message(FATAL_ERROR "xpp_check_target: xpp-check is missing; set XPP_CHECK_EXECUTABLE")
   endif()
 
-  # Only declarations from these headers are trusted.
-  get_filename_component(_xpp "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../libxpp" ABSOLUTE)
+  # Resolve trusted headers from the SDK the target actually uses.
+  if(TARGET xpp::core)
+    get_target_property(_imported xpp::core IMPORTED)
+  endif()
+  if(_imported)
+    get_target_property(_xpp xpp::core INTERFACE_INCLUDE_DIRECTORIES)
+    list(GET _xpp 0 _xpp)
+  else()
+    get_filename_component(_xpp "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../libxpp" ABSOLUTE)
+  endif()
   set(_args "--xpp-include=${_xpp}")
   foreach(_entry IN LISTS arg_ENTRIES)
     list(APPEND _args "--entry=${_entry}")

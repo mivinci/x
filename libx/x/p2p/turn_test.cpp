@@ -6,6 +6,7 @@
  * turn_test.cpp - Unit tests for TURN client and ChannelData
  */
 
+#include "ice_private.h"
 #include "stun_attr.h"
 #include "stun_msg.h"
 #include "turn_channel.h"

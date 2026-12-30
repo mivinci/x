@@ -19,7 +19,9 @@
 #include <xpp/tracing/instrument.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/tracing/metrics.h>
+#if defined(XPP_HAS_OTLP) || !defined(XPP_TRACING_ONLY)
 #include <xpp/tracing/otlp.h>
+#endif
 #include <xpp/tracing/output.h>
 #include <xpp/tracing/perfetto.h>
 #include <xpp/tracing/span.h>

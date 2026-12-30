@@ -12,6 +12,8 @@
 #ifndef XCRYPTO_HASH_PRIVATE_H
 #define XCRYPTO_HASH_PRIVATE_H
 
+#include "hmac.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -33,7 +35,7 @@
  *       bytes. The init/update/final functions cast it to their
  *       internal context type.
  */
-XDEF_STRUCT(xHashVtable) {
+struct xHashVtable {
   size_t digest_size; /**< Output digest length in bytes.      */
   size_t block_size;  /**< Internal block size in bytes.       */
   size_t ctx_size;    /**< Size of the opaque context struct.  */

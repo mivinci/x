@@ -58,7 +58,7 @@ endforeach()
 
 # The database must hold the target's own command: no guessing from neighbours.
 file(WRITE "${WORK}/stray.cpp" "int main() {}\n")
-execute_process(COMMAND "${CHECKER}" -p "${WORK}" "${WORK}/stray.cpp"
+execute_process(COMMAND "${CHECKER}" --xpp-include=${ROOT}/libxpp -p "${WORK}" "${WORK}/stray.cpp"
   RESULT_VARIABLE status ERROR_VARIABLE err)
 if(NOT status EQUAL 2 OR NOT err MATCHES "no compile command")
   math(EXPR failures "${failures} + 1")
@@ -69,6 +69,31 @@ execute_process(COMMAND "${CHECKER}" -p "${WORK}/nowhere" "${WORK}/stray.cpp"
 if(NOT status EQUAL 2)
   math(EXPR failures "${failures} + 1")
   message("FAIL missing database: ${status}")
+endif()
+
+# The two commands would be identical if joined with spaces. The target scan
+# must skip the explicit source and still check the second command exactly once.
+set(db "${WORK}/argument boundaries")
+file(WRITE "${db}/first/work.cpp" "int first;\n")
+file(WRITE "${db}/second/work.cpp" [=[
+  template <class F> void submit(F) {}
+  void second() { submit([] {}); }
+]=])
+string(CONFIGURE [=[
+  [
+    {"directory":"@db@/first", "file":"work.cpp",
+     "arguments":["@CXX@", "-DX=1 -DY=2", "-c", "work.cpp", "-o", "checked.o"]},
+    {"directory":"@db@/second", "file":"work.cpp",
+     "arguments":["@CXX@", "-DX=1", "-DY=2", "-c", "work.cpp", "-o", "checked.o"]}
+  ]
+]=] commands @ONLY)
+file(WRITE "${db}/compile_commands.json" "${commands}")
+execute_process(COMMAND "${CHECKER}" --xpp-include=${ROOT}/libxpp -p "${db}"
+  --entry=submit --output-filter=checked.o "${db}/first/work.cpp"
+  RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(NOT status EQUAL 0 OR NOT out MATCHES "1 submission[(]s[)].*in 2 file[(]s[)] passed")
+  math(EXPR failures "${failures} + 1")
+  message("FAIL argument boundaries: ${status} ${out} ${err}")
 endif()
 
 list(LENGTH cases total)

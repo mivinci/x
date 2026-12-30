@@ -6,6 +6,7 @@
  * stun_msg_test.cpp - Unit tests for STUN message encoding / decoding
  */
 
+#include "ice_private.h"
 #include "stun_msg.h"
 
 #include <gtest/gtest.h>
