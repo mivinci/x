@@ -109,7 +109,7 @@ Open the complete printed HTTPS link in a WebTransport browser. The certificate 
 
 Each download batch uses up to four independent 64 KiB ranges. The browser assembles ranges by offset and advances after receiving the exact lengths, FINs and the control acknowledgment. Uploads use one unidirectional stream per chunk. The next chunk waits for the host's committed offset. Pause, cancel, reconnect and final publication use the reliable control stream. Progress datagrams can arrive out of order or disappear.
 
-Omit both TLS arguments to use [WebRTC and optional TURN](p2p.md#share-files-with-a-browser).
+Omit both TLS arguments to use [WebRTC and optional TURN](drop.md#share-files-with-a-browser).
 
 ## C API
 

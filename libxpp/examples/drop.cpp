@@ -31,9 +31,11 @@
 #endif
 #include <xpp/path.h>
 #include <xpp/rc.h>
+#include <xpp/rtc/data_channel.h>
 #include <xpp/runtime.h>
 
 #include <x/base/random.h>
+#include <x/rtc/ice.h>
 
 template <> struct xpp::cli::Value<xpp::net::SocketAddrV4> {
   static bool read(const char *text, xpp::net::SocketAddrV4 &out) {
@@ -71,8 +73,8 @@ struct Args : xpp::cli::Parser<Args> {
 };
 
 struct Config {
-  bool              share_turn = false;
-  xpp::p2p::Options peer;
+  bool                 share_turn = false;
+  example::DropOptions peer;
 #ifdef X_HAS_WEBTRANSPORT
   struct Identity {
     xpp::PathBuf cert;
@@ -94,8 +96,8 @@ struct Config {
       return !share_turn && !peer.relay_only && !peer.turn_username && !peer.turn_password;
     return valid_server(peer.turn_server) && valid_text(peer.turn_username) &&
            valid_text(peer.turn_password) &&
-           std::strlen(peer.turn_username) <= XTURN_MAX_CREDENTIAL_LEN &&
-           std::strlen(peer.turn_password) <= XTURN_MAX_CREDENTIAL_LEN;
+           std::strlen(peer.turn_username) <= XRTC_ICE_CREDENTIAL_MAX &&
+           std::strlen(peer.turn_password) <= XRTC_ICE_CREDENTIAL_MAX;
   }
 
   static bool valid_text(const char *value) {
@@ -153,7 +155,7 @@ xpp::Promise<void> connect_browser(xpp::ws::WebSocket socket, xpp::Arc<example::
       if (share->busy) return socket.close(1013).discard();
       auto session = xpp::Arc<Session>::make(share);
       return example::signal(
-        socket, config.peer, config.share_turn, [session](xpp::p2p::DataChannel channel) {
+        socket, config.peer, config.share_turn, [session](xpp::rtc::DataChannel channel) {
           return example::transfer(session->share, std::move(channel)).then([session]() {});
         });
     });

@@ -80,7 +80,8 @@ TEST(TraceTest, KindValuesAreStable) {
 #else
   EXPECT_EQ(xTraceKind_TraceBind, 43);
 #endif
-  EXPECT_EQ(xTraceKind_Count, xTraceKind_SpanEnd + 1);
+  EXPECT_EQ(xTraceKind_RtcGather, xTraceKind_SpanEnd + 1);
+  EXPECT_EQ(xTraceKind_Count, xTraceKind_RtcClose + 1);
 }
 
 TEST(TraceTest, DisabledMacroDoesNotEvaluateArguments) {
@@ -179,6 +180,17 @@ TEST(TraceTest, KindNamesAreLowerDottedAndSafe) {
   EXPECT_STREQ(xTraceKindName(xTraceKind_TraceBind), "trace.bind");
   EXPECT_STREQ(xTraceKindName(xTraceKind_SpanBegin), "span.begin");
   EXPECT_STREQ(xTraceKindName(xTraceKind_SpanEnd), "span.end");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcGather), "rtc.gather");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcRestart), "rtc.restart");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcCheck), "rtc.check");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcSelected), "rtc.selected");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcConsentLost), "rtc.consent.lost");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcTurnRefresh), "rtc.turn.refresh");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcDtls), "rtc.dtls");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcSctp), "rtc.sctp");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcChannelOpen), "rtc.channel.open");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcChannelClose), "rtc.channel.close");
+  EXPECT_STREQ(xTraceKindName(xTraceKind_RtcClose), "rtc.close");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(-1)), "unknown");
   EXPECT_STREQ(xTraceKindName(xTraceKind_Count), "unknown");
   EXPECT_STREQ(xTraceKindName(static_cast<xTraceKind>(xTraceKind_Count + 100)), "unknown");

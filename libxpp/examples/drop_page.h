@@ -305,7 +305,7 @@ function disconnect(current, reason = '') {
   if (!reason) retryTimer = setTimeout(connect, 1500);
 }
 
-async function answer(current, offer) {
+function createPeer(current, offer) {
   const iceServers = [];
   if (offer.stun) iceServers.push({urls:'stun:' + offer.stun});
   if (offer.turn) iceServers.push({urls:'turn:' + offer.turn + '?transport=udp',
@@ -327,20 +327,33 @@ async function answer(current, offer) {
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'failed') disconnect(current);
   };
-  // The native side learns mDNS-hidden hosts from incoming ICE checks.
+  return pc;
+}
+
+async function answer(current, offer) {
+  const pc = current.peer || createPeer(current, offer);
   const pending = [];
   let sent = false;
-  pc.onicecandidate = event => {
-    const c = event.candidate;
-    if (!c || current !== link || !/^candidate:\S+ 1 udp \d+ [0-9.]+ /i.test(c.candidate)) return;
-    if (sent) current.socket.send(c.candidate);
-    else pending.push(c.candidate);
+  let ufrag = '';
+  current.negotiation = offer.negotiation;
+  const send = data => {
+    if (sent) current.socket.send(data);
+    else pending.push(data);
+  };
+  pc.onicecandidate = ({candidate:c}) => {
+    if (current !== link || current.negotiation !== offer.negotiation) return;
+    if (c && c.usernameFragment && ufrag && c.usernameFragment !== ufrag) return;
+    send(JSON.stringify({type:'candidate', data:c?.candidate || '', mid:c?.sdpMid || '',
+                         index:c?.sdpMLineIndex || 0, ufrag:c?.usernameFragment || ufrag,
+                         negotiation:offer.negotiation}));
   };
   await pc.setRemoteDescription({type:'offer', sdp:offer.sdp});
   const local = await pc.createAnswer();
+  ufrag = /^a=ice-ufrag:(\S+)/m.exec(local.sdp)?.[1] || '';
   await pc.setLocalDescription(local);
   if (current !== link) return;
-  current.socket.send(local.sdp);
+  current.socket.send(JSON.stringify({type:'answer', data:local.sdp, mid:'', index:0, ufrag,
+                                     negotiation:offer.negotiation}));
   sent = true;
   for (const line of pending) current.socket.send(line);
 }
@@ -370,8 +383,11 @@ function connectRtc() {
   socket.onmessage = event => {
     messages = messages.then(() => {
       if (current !== link) return;
-      if (!current.peer) return answer(current, JSON.parse(event.data));
-      return current.peer.addIceCandidate({candidate:event.data, sdpMLineIndex:0});
+      const signal = JSON.parse(event.data);
+      if (signal.sdp) return answer(current, signal);
+      if (!current.peer || signal.negotiation !== current.negotiation) return;
+      return current.peer.addIceCandidate({candidate:signal.data, sdpMid:signal.mid,
+        sdpMLineIndex:signal.index, usernameFragment:signal.ufrag});
     }).catch(error => disconnect(current, error.message));
   };
   socket.onclose = event => {
@@ -620,6 +636,21 @@ function connect() {
 }
 
 el('retry').onclick = connect;
+// Explicitly release the peer's TURN allocations while the page still owns
+// its transport. A restored page needs a new signaling connection.
+addEventListener('pagehide', () => {
+  clearTimeout(retryTimer);
+  clearTimeout(watchdog);
+  const active = link;
+  link = null;
+  if (active) {
+    clearInterval(active.keepalive);
+    active.close();
+  }
+});
+addEventListener('pageshow', event => {
+  if (event.persisted && !link && /^[0-9a-f]{32}$/.test(key)) connect();
+});
 if (!/^[0-9a-f]{32}$/.test(key)) {
   el('status').textContent = 'Disconnected';
   el('notice').textContent = 'Open the complete link from the sender.';

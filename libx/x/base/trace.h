@@ -95,6 +95,19 @@ XDEF_ENUM(xTraceKind){
   xTraceKind_TraceBind, /**< subject/value: high/low halves of the W3C trace ID. */
   xTraceKind_SpanBegin, /**< subject: parent span ID, value: span role. */
   xTraceKind_SpanEnd,   /**< value: HTTP or RPC status, zero for an internal span. */
+  /* RTC events share one subject per driver. Only logical IDs, counters
+   * and protocol status codes are recorded. */
+  xTraceKind_RtcGather,       /**< value: ICE generation. */
+  xTraceKind_RtcRestart,      /**< value: new ICE generation. */
+  xTraceKind_RtcCheck,        /**< value: checks sent this generation. */
+  xTraceKind_RtcSelected,     /**< value: nominated path generation. */
+  xTraceKind_RtcConsentLost,  /**< value: generation losing consent. */
+  xTraceKind_RtcTurnRefresh,  /**< value: successful renewals this generation. */
+  xTraceKind_RtcDtls,         /**< value: authenticated association number. */
+  xTraceKind_RtcSctp,         /**< value: connected association number. */
+  xTraceKind_RtcChannelOpen,  /**< value: logical channel ID. */
+  xTraceKind_RtcChannelClose, /**< value: logical channel ID. */
+  xTraceKind_RtcClose,        /**< value: final xErrno. */
   xTraceKind_Count,
 };
 

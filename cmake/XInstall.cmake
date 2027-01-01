@@ -36,9 +36,15 @@ foreach(name IN LISTS _x_selected)
       string(APPEND _x_dependencies "set(_x_external_${name} \"${external}\")\n")
     endif()
 
-    install(DIRECTORY "libx/x/${name}" DESTINATION "${_x_include}/x" COMPONENT native
-      FILES_MATCHING PATTERN "*.h" PATTERN "*_private.h" EXCLUDE
-      PATTERN "*test*.h" EXCLUDE PATTERN "webtransport.h" EXCLUDE)
+    if(name STREQUAL "ice")
+      install(FILES libx/x/rtc/ice.h DESTINATION "${_x_include}/x/rtc" COMPONENT native)
+    elseif(name STREQUAL "rtc")
+      install(FILES libx/x/rtc/peer_connection.h DESTINATION "${_x_include}/x/rtc" COMPONENT native)
+    else()
+      install(DIRECTORY "libx/x/${name}" DESTINATION "${_x_include}/x" COMPONENT native
+        FILES_MATCHING PATTERN "*.h" PATTERN "*_private.h" EXCLUDE
+        PATTERN "*test*.h" EXCLUDE PATTERN "webtransport.h" EXCLUDE)
+    endif()
   endif()
 
   if(TARGET xpp::${name})
@@ -133,6 +139,13 @@ endif()
 if(TARGET xpp::net)
   xpp_install_headers(net io/length_delimited.h)
 endif()
+if(TARGET xpp::ice)
+  xpp_install_headers(rtc/ice_transport.h rtc/driver.h rtc/driver_io.h rtc/inbox.h rtc/types.h)
+endif()
+if(TARGET xpp::rtc)
+  xpp_install_headers(rtc.h rtc/peer_connection.h rtc/data_channel.h rtc/peer_session.h
+                      rtc/peer_wait.h rtc/message.h rtc/signal.h)
+endif()
 if(TARGET xpp::fs)
   xpp_install_headers(fs)
 endif()
@@ -142,7 +155,7 @@ endif()
 if(TARGET xpp::http)
   xpp_install_headers(http sse sse.h ws ws.h)
 endif()
-foreach(name IN ITEMS grpc p2p quic webtransport)
+foreach(name IN ITEMS grpc quic webtransport)
   if(TARGET xpp::${name})
     xpp_install_headers(${name} ${name}.h)
   endif()
@@ -181,7 +194,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/xConfig.cmake"
         DESTINATION "${_x_config_dir}" COMPONENT metadata)
 if(TARGET x AND X_BUILD_STATIC)
   install(FILES cmake/FindLlhttp.cmake cmake/FindNghttp2.cmake cmake/FindMbedTLS.cmake
-    cmake/FindUsrsctp.cmake DESTINATION "${_x_config_dir}/modules" COMPONENT native)
+    DESTINATION "${_x_config_dir}/modules" COMPONENT native)
 endif()
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/x" COMPONENT metadata)
 

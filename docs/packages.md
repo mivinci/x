@@ -134,7 +134,8 @@ cmake --install build-runtime --prefix "$PWD/runtime-sdk"
 | `json` | `xpp::json` | Serde and the native JSON backend |
 | `http` | `xpp::http` | Networking, HTTP/1.1 and HTTP/2, WebSockets and SSE |
 | `grpc` | `xpp::grpc` | HTTP and Protobuf |
-| `p2p` | `xpp::p2p` | Networking, DTLS and usrsctp |
+| `ice;net` | `xpp::ice` | [Native ICE datagrams](libx/rtc.md#independent-ice), STUN and TURN |
+| `rtc;net` | `xpp::rtc` | [WebRTC DataChannels](libxpp/rtc.md), DTLS and in-tree SCTP |
 | `quic` | `xpp::quic` | Standalone QUIC using ngtcp2 and OpenSSL |
 | `http3` | `xpp::http3` | HTTP, QUIC and nghttp3 |
 | `webtransport` | `xpp::webtransport` | WebTransport sessions on HTTP/3 |
@@ -144,7 +145,9 @@ cmake --install build-runtime --prefix "$PWD/runtime-sdk"
 | `otlp` | `xpp::otlp` | Tracing with HTTP and Protobuf export |
 
 Native components use the `x::` prefix with `base`, `buf`, `log`, `trace`, `fs`,
-`dns`, `net`, `crypto`, `json`, `quic`, `p2p`, `http`, `pg`, `sqlite` and `mysql`.
+`dns`, `net`, `crypto`, `ice`, `rtc`, `json`, `quic`, `http`, `pg`, `sqlite` and `mysql`.
+Select `ice` or `rtc` alone for the C protocol core. Select `net` as well when
+building and finding the C++ drivers, for example `find_package(x CONFIG REQUIRED COMPONENTS rtc net)`.
 The standalone DNS protocol API is in `x::dns`. HTTP/3 and WebTransport extend
 `x::http`.
 
@@ -152,7 +155,10 @@ An empty `X_COMPONENTS` uses the default build and the existing optional feature
 switches. An explicit list selects the SQL drivers, QUIC, HTTP/3 and WebTransport
 by name, including prerequisites. Selecting `tracing`, `trace` or `otlp` enables
 native recording. `X_TRACING=ON` also adds native tracing to a runtime build.
-Set `X_TLS_BACKEND` to `auto`, `openssl`, `mbedtls` or `none`. P2P needs DTLS and
+
+Set `X_TLS_BACKEND` to `auto`, `openssl`, `mbedtls` or `none`. The default build
+includes ICE and WebRTC with both C++ drivers. WebRTC uses OpenSSL or mbedTLS for
+DTLS. With `none`, `x::ice` and `xpp::ice` provide native datagrams using built-in hashes.
 HTTP/3 needs a TCP TLS backend alongside the [QUIC dependencies](libx/quic.md#build).
 
 Link the CMake targets to inherit the producer's tracing, simulation, fiber and

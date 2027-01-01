@@ -95,7 +95,8 @@
     - [Body](libxpp/http/body.md)
     - [WebSockets](libxpp/http/websocket.md)
     - [Server-sent events](libxpp/http/sse.md)
-  - [WebRTC DataChannels](libxpp/p2p.md)
+  - [WebRTC DataChannels](libxpp/rtc.md)
+  - [Drop browser file transfer](libxpp/drop.md)
 
 - [libx](libx/README.md)
   - [base — Core Primitives](libx/base/README.md)
@@ -148,9 +149,7 @@
   - [dns — Async DNS](libx/dns/README.md)
     - [DNS Client](libx/dns/client.md)
     - [DNS Server](libx/dns/server.md)
-  - [p2p — P2P Connectivity](libx/p2p/README.md)
-    - [ICE Agent](libx/p2p/ice.md)
-    - [Peer Connection](libx/p2p/pc.md)
+  - [rtc — WebRTC protocol core](libx/rtc.md)
   - [fs — Async Filesystem I/O](libx/fs/README.md)
 ---
 

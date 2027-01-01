@@ -11,7 +11,7 @@
 [xpp_base](../libxpp/xpp/CMakeLists.txt) 使程序直接链接了 9 个项目动态库。
 将同一个目标文件仅与 `xbase` 重新链接，两次均正确统计了 90,000 个换行。
 禁止查找 nghttp2 时，即使关闭 TLS，[HTTP 配置](../libx/x/http/CMakeLists.txt)仍会失败。
-启用 OpenSSL 时，[P2P](../libx/x/p2p/CMakeLists.txt) 还要求 usrsctp。
+当时的 P2P 模块在启用 OpenSSL 时还要求 usrsctp。后续的 [RTC 实现](rtc-transport.md)内置 SCTP。
 
 ## 验收
 

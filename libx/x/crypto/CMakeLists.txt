@@ -1,7 +1,8 @@
 file(GLOB_RECURSE XCRYPTO_HEADERS "*.h")
 
-# Sources that are always built (no TLS backend dependency)
+# Common sources, including the optional host initialization entry point.
 set(XCRYPTO_SOURCES
+  ${CMAKE_CURRENT_SOURCE_DIR}/provider.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hmac.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hmac_sha1.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hmac_sha256.c
@@ -20,6 +21,7 @@ target_link_libraries(xcrypto PUBLIC xbase)
 # ── Hash backend selection (reuses X_TLS_BACKEND) ───────────────────
 if(X_TLS_BACKEND STREQUAL "openssl")
   find_package(OpenSSL REQUIRED)
+  target_compile_definitions(xcrypto PRIVATE XCRYPTO_OPENSSL)
   target_sources(xcrypto PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sha1_openssl.c
     ${CMAKE_CURRENT_SOURCE_DIR}/sha256_openssl.c)
@@ -27,6 +29,7 @@ if(X_TLS_BACKEND STREQUAL "openssl")
   message(STATUS "xcrypto: hash backend = OpenSSL")
 elseif(X_TLS_BACKEND STREQUAL "mbedtls")
   find_package(MbedTLS REQUIRED)
+  target_compile_definitions(xcrypto PRIVATE XCRYPTO_MBEDTLS)
   target_sources(xcrypto PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sha1_mbedtls.c
     ${CMAKE_CURRENT_SOURCE_DIR}/sha256_mbedtls.c)
@@ -36,6 +39,7 @@ elseif(X_TLS_BACKEND STREQUAL "mbedtls")
 elseif(X_TLS_BACKEND STREQUAL "auto")
   find_package(OpenSSL QUIET)
   if(OpenSSL_FOUND)
+    target_compile_definitions(xcrypto PRIVATE XCRYPTO_OPENSSL)
     target_sources(xcrypto PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/sha1_openssl.c
       ${CMAKE_CURRENT_SOURCE_DIR}/sha256_openssl.c)
@@ -44,6 +48,7 @@ elseif(X_TLS_BACKEND STREQUAL "auto")
   else()
     find_package(MbedTLS QUIET)
     if(MbedTLS_FOUND)
+      target_compile_definitions(xcrypto PRIVATE XCRYPTO_MBEDTLS)
       target_sources(xcrypto PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/sha1_mbedtls.c
         ${CMAKE_CURRENT_SOURCE_DIR}/sha256_mbedtls.c)

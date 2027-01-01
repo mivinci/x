@@ -17,7 +17,7 @@ if(XPP_ENABLE_EXCEPTIONS)
   target_compile_definitions(xpp_core INTERFACE XPP_ENABLE_EXCEPTIONS=1)
 endif()
 
-foreach(lib IN ITEMS xbase xlog xfs xnet xjson xhttp xp2p xquic xtrace)
+foreach(lib IN ITEMS xbase xlog xfs xnet xjson xhttp xice xrtc xquic xtrace)
   if(TARGET ${lib})
     target_link_libraries(xpp_base INTERFACE ${lib})
   endif()
@@ -30,6 +30,9 @@ target_link_libraries(xpp INTERFACE xpp_core)
 # Keep the existing SQL targets and reserve example names for executables.
 foreach(name IN LISTS _x_selected)
   if(name MATCHES "^(core|base|buf|log|trace|crypto|dns)$")
+    continue()
+  endif()
+  if(name MATCHES "^(ice|rtc)$" AND NOT TARGET xpp::net)
     continue()
   endif()
   set(target xpp_${name})
@@ -48,6 +51,9 @@ foreach(name IN LISTS _x_selected)
   endforeach()
   if(TARGET x${name})
     target_link_libraries(${target} INTERFACE x${name})
+  endif()
+  if(name STREQUAL "ice")
+    target_link_libraries(${target} INTERFACE xpp::net)
   endif()
   if(name MATCHES "^(pg|sqlite|mysql)$")
     string(TOUPPER "${name}" driver)
@@ -134,9 +140,6 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
     net/tls_test.cpp
     net/udp_test.cpp
     operation_test.cpp
-    p2p/channel_test.cpp
-    p2p/coroutine_test.cpp
-    p2p/lifetime_test.cpp
     panic_test.cpp
     process/child_test.cpp
     process/command_test.cpp
@@ -209,7 +212,6 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
     io/split_test.cpp
     io/take_test.cpp
     io/utils_test.cpp
-    p2p/coroutine_test.cpp
     process/coroutine_test.cpp
     promise/coroutine_test.cpp
     sql/coroutine_test.cpp
@@ -259,7 +261,8 @@ if(XPP_BUILD_TESTS AND TARGET GTest::gtest_main)
   xpp_tests_require(sqlite "sql/(sqlite|coroutine|tracing)_")
   xpp_tests_require(pg "sql/postgres_")
   xpp_tests_require(quic "quic/")
-  xpp_tests_require(p2p "p2p/|test/drop_files_")
+  xpp_tests_require(ice "rtc/")
+  xpp_tests_require(rtc "rtc/(peer_connection|data_channel|signal|message|peer|rtc)_")
   xpp_tests_require(webtransport "webtransport/")
 
   foreach(test_src IN LISTS XPP_TEST_SOURCES)

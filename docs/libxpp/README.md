@@ -92,13 +92,13 @@ The factories copy lvalues and move rvalues. Use an explicit reference element, 
 
 ## Build the example applications
 
-From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations. The `xpp_drop` target requires `xp2p`. Omit it when building with `-DX_TLS_BACKEND=none`.
+From the repository root, select the C++ standard in a separate build directory. The examples are explicit CMake targets. The chat and file sharing servers and the runtime example use the same C++11 source in both builds. Other examples also provide C++20 `co_await` implementations. The `xpp_rtc_echo` and `xpp_drop` targets use `xpp::rtc` and require a DTLS backend. Omit both when building with `-DX_TLS_BACKEND=none`.
 
 ```sh
 cmake -S . -B build11 -G Ninja -DCMAKE_CXX_STANDARD=11 -DXPP_FIBER=OFF
-cmake --build build11 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build11 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_rtc_echo xpp_drop
 cmake -S . -B build20 -G Ninja -DCMAKE_CXX_STANDARD=20
-cmake --build build20 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_drop
+cmake --build build20 --target xpp_runtime xpp_service xpp_process xpp_tracing xpp_framed_echo xpp_file_transfer xpp_http_batch xpp_http_download xpp_stream_proxy xpp_chat xpp_rtc_echo xpp_drop
 ```
 
 The programs live in `build11/libxpp/` and `build20/libxpp/`. The network examples use `runtime->block_on` to run a root task. `xpp_framed_echo` runs it on the calling thread and `xpp_stream_proxy` runs it on a worker. The servers below default to IPv4 loopback and print their address. Omit the listen port to let the OS choose it. On SIGINT or SIGTERM they stop accepting connections and give active requests up to two seconds to finish.
@@ -111,7 +111,8 @@ The network examples parse [command-line arguments](cli.md) before starting the 
 - `xpp_file_transfer host:port file [file ...]` keeps up to two files in a [task group](promise/tasks.md) and verifies every echoed frame against the input. Each file gets five seconds from the start of its task. The first failure or timeout [cancels](channels/cancellation_token.md) the other active transfer and stops admission. The program reports every path, including skipped files, and exits with a failure status if any transfer failed.
 - `xpp_stream_proxy 8000 8080 --workers 4` runs a [streaming reverse proxy](http/proxy.md) on loopback. Add origins with `--upstream`, configure inbound TLS with `--cert` and `--key`, and use `--http3` to share that port with QUIC. The proxy holds its concurrency permit until a streaming body completes or a client disconnects.
 - `xpp_chat [port]` serves a [chat page and WebSocket rooms](http/websocket.md#chat-rooms) on one port. Each connection drains a bounded broadcast subscription independently.
-- `xpp_drop --send README.md --receive reply.bin` prints a [file sharing link](p2p.md#share-files-with-a-browser). The browser and the host transfer file chunks over a WebRTC DataChannel and resume after a disconnect.
+- [`xpp_rtc_echo`](rtc.md#build-and-run) exchanges SDP over standard input and output and echoes text and binary messages over WebRTC. Add `--answer` to receive the first offer or `--restart` to restart ICE after the first echo.
+- `xpp_drop --send README.md --receive reply.bin` prints a [file sharing link](drop.md#share-files-with-a-browser). The browser and the host transfer file chunks over a WebRTC DataChannel and resume after a disconnect.
 - `xpp_http_batch URL [URL ...]` keeps up to four URLs in [bounded traversal](promise/combinators.md#bounded-traversal). Two permits cover GET requests through the final byte. Each attempt has a 500 ms deadline. It counts complete buffered responses directly and sums [body chunks](http/body.md#reading-chunks) with `fold` for streaming responses. Timeouts and HTTP 502, 503 and 504 trigger up to two retries with delays of 25 and 50 ms. Results print as the batch observes each completion.
 - [`xpp_http_download`](#download-files) streams up to two responses to disk at once, with per-file limits, progress, retries and graceful shutdown.
 - [`xpp_process -- PROGRAM [ARG ...]`](process.md#run-the-example) runs a command with a deadline and a combined output limit, then forwards both output streams and the exit code.
@@ -217,7 +218,8 @@ SIGINT or SIGTERM stops new downloads and retries. Current attempts get up to tw
   - [Reverse proxy](http/proxy.md) — Share a client and admission policy across workers
   - [WebSockets](http/websocket.md) — Upgrade a route, connect over WS or WSS and exchange messages
   - [Server-sent events](http/sse.md) — Stream events, reconnect and resume from a committed ID
-- [WebRTC DataChannels](p2p.md) — Exchange descriptions, open channels, send messages and share files with a browser
+- [WebRTC DataChannels](rtc.md) — Exchange descriptions, open channels, send messages and restart ICE
+- [Drop browser file transfer](drop.md) — Share files with a browser and resume interrupted transfers
 - [Panic](panic.md) — Assertions and the fatal error handler
 - [Compiler Macros](compiler.md) — Attribute/deprecation helpers
 - [Opaque Handle Wrapper](handle.md) — RAII for `XDEF_HANDLE` typedefs

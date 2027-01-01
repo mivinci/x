@@ -140,6 +140,12 @@ static ssize_t mbed_writev(void *ctx, const struct iovec *iov, int iovcnt) {
     if (iov[i].iov_len == 0) continue;
 
     int n = mbedtls_ssl_write(&t->ssl, (const unsigned char *)iov[i].iov_base, iov[i].iov_len);
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+    /* TLS 1.3 may process a post-handshake ticket on the first write.
+     * No application bytes were consumed. Retry the same slice. */
+    while (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+      n = mbedtls_ssl_write(&t->ssl, (const unsigned char *)iov[i].iov_base, iov[i].iov_len);
+#endif
     if (n > 0) {
       total += n;
       if ((size_t)n < iov[i].iov_len) break; /* Partial write */
