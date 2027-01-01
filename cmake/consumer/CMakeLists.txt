@@ -11,7 +11,7 @@ endif()
 get_filename_component(x_DIR "${configs}" DIRECTORY)
 
 # Even a complete static SDK must allow a runtime-only client without these SDKs.
-foreach(dep IN ITEMS OpenSSL MbedTLS Nghttp2 Llhttp Usrsctp PostgreSQL SQLite3 PkgConfig)
+foreach(dep IN ITEMS OpenSSL MbedTLS Nghttp2 Llhttp PostgreSQL SQLite3 PkgConfig)
   set(CMAKE_DISABLE_FIND_PACKAGE_${dep} TRUE)
 endforeach()
 find_package(x CONFIG QUIET COMPONENTS nonexistent NO_DEFAULT_PATH)

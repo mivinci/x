@@ -12,7 +12,7 @@ QUIC 会话可独立承载自定义 ALPN、双向流和单向流。一个只用 
 
 | 模块 | 负责的状态和操作 |
 | --- | --- |
-| `xquic` | 独立 C99 模块，与 `xnet`、`xp2p` 同级。用 ngtcp2 驱动 QUIC v1，用 ngtcp2_crypto_ossl 接入 TLS 1.3，持有端点、连接、流、计时器和重传缓冲。 |
+| `xquic` | 独立 C99 模块，与 `xnet`、`xrtc` 同级。用 ngtcp2 驱动 QUIC v1，用 ngtcp2_crypto_ossl 接入 TLS 1.3，持有端点、连接、流、计时器和重传缓冲。 |
 | `xpp::quic` | 包装 C 句柄，提供连接与流的异步操作、资源所有权和取消语义。 |
 | `xhttp` 服务端 | 在 `xquic` 上用 nghttp3 实现 H3 控制流、SETTINGS、QPACK、请求和响应，复用现有 HTTP 分派。 |
 | `xhttp` 客户端 | 用 nghttp3 管理 HTTP 流，用 xquic 建立连接。重定向、取消、超时和连接池与 H1/H2 共用。 |

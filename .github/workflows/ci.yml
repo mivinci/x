@@ -105,13 +105,12 @@ jobs:
             libgtest-dev \
             libnghttp2-dev \
             libssl-dev \
-            libmbedtls-dev \
-            libusrsctp-dev
+            libmbedtls-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install googletest llhttp nghttp2 openssl mbedtls libusrsctp
+          brew install googletest llhttp nghttp2 openssl mbedtls
           if [[ "${{ matrix.tls }}" == openssl ]]; then
             brew install libngtcp2 libnghttp3 pkgconf
           fi
@@ -167,7 +166,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates git cmake ninja-build g++ pkgconf openssl libssl-dev \
-            libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev libusrsctp-dev \
+            libngtcp2-dev libngtcp2-crypto-ossl-dev libgtest-dev \
             libnghttp2-dev libnghttp3-dev libllhttp-dev zlib1g-dev
       - uses: actions/checkout@v4
       - name: Build and test xpp QUIC, HTTP/3 and WebTransport
@@ -176,7 +175,8 @@ jobs:
             -DX_BUILD_SHARED=ON -DCMAKE_CXX_STANDARD=20
           cmake --build build --target quic_async_test quic_migration_test xpp_quic_echo \
             http_http3_test http_http3_workers_test http_client_runtime_test xpp_http3 \
-            webtransport_session_test webtransport_coroutine_test xpp_webtransport_echo xpp_drop -j 3
+            webtransport_session_test webtransport_coroutine_test xpp_webtransport_echo \
+            xpp_rtc_echo xpp_drop -j 3
           ctest --test-dir build -L '^xpp$' -R 'quic|http_http3(_workers)?_test|http_client_runtime_test|^webtransport_' \
             --output-on-failure --no-tests=error --timeout 120
       - name: Test libx QUIC, HTTP/3 and shared ABI
@@ -222,8 +222,7 @@ jobs:
             libgtest-dev \
             libnghttp2-dev \
             libsqlite3-dev \
-            libssl-dev \
-            libusrsctp-dev
+            libssl-dev
 
       # Use the same sanitizer toolchain family on both platforms.
       - name: Set clang (Linux)
@@ -235,7 +234,7 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install googletest llhttp nghttp2 openssl libusrsctp libngtcp2 libnghttp3 pkgconf
+          brew install googletest llhttp nghttp2 openssl libngtcp2 libnghttp3 pkgconf
 
       - name: Build & Test (Linux, TSan)
         if: runner.os == 'Linux'
@@ -282,7 +281,6 @@ jobs:
             libpq-dev \
             libsqlite3-dev \
             libssl-dev \
-            libusrsctp-dev \
             ninja-build \
             pkg-config
 
@@ -307,6 +305,8 @@ jobs:
             libx/x/net/libxnet \
             libx/x/http/libxhttp \
             libx/x/crypto/libxcrypto \
+            libx/x/rtc/libxice \
+            libx/x/rtc/libxrtc \
             libx/x/dns/libxdns \
             libx/x/fs/libxfs \
             libx/x/log/libxlog \
@@ -334,7 +334,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang-18 llvm-18-dev libclang-18-dev \
-            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev
+            libclang-cpp18-dev libgtest-dev libnghttp2-dev libssl-dev
       - name: Check and build the runtime cases
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_CXX_STANDARD=20 -DX_TLS_BACKEND=openssl \
@@ -366,7 +366,6 @@ jobs:
             libgtest-dev \
             libnghttp2-dev \
             libssl-dev \
-            libusrsctp-dev \
             ninja-build
 
       - name: Generate compile_commands.json

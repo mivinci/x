@@ -1,4 +1,4 @@
-// Run with Node and the optional Playwright package. See docs/libxpp/p2p.md.
+// Run with Node and the optional Playwright package. See docs/libxpp/drop.md.
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
@@ -105,9 +105,40 @@ async function selectedPair() {
   throw new Error('No ICE pair selected');
 }
 
+// Break signaling after admission and before returning the SDP answer. The
+// host must release the slot immediately so the next tab can negotiate.
+async function interruptNegotiation(context, address) {
+  const page = await context.newPage();
+  const [origin, key] = address.split('#');
+  await page.goto(origin);
+  try {
+    await page.evaluate(token => new Promise((resolve, reject) => {
+      const socket = new WebSocket('ws://' + location.host + '/signal');
+      const timer = setTimeout(() => reject(new Error('Offer timed out')), 5000);
+      let received = false;
+      socket.onopen = () => socket.send(token);
+      socket.onmessage = event => {
+        if (received) return;
+        const offer = JSON.parse(event.data);
+        if (!offer.sdp?.includes('m=application')) return reject(new Error('Expected an offer'));
+        received = true;
+        socket.close();
+      };
+      socket.onclose = () => {
+        clearTimeout(timer);
+        if (received) resolve();
+        else reject(new Error('Signaling closed before the offer'));
+      };
+    }), key);
+  } finally {
+    await page.close();
+  }
+}
+
 async function exercise(browser, address, folder, name, input, destination) {
   const context = await browser.newContext({ acceptDownloads: true });
   try {
+    await interruptNegotiation(context, address);
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
     const errors = [];
@@ -207,10 +238,14 @@ async function run() {
     const timer = setTimeout(() => host.kill('SIGKILL'), 5000);
     await closed;
     clearTimeout(timer);
-    fs.rmSync(folder, { recursive: true, force: true });
     // Let the transfer failure propagate even when browser cleanup also fails.
     if (browser) await closeBrowser(browser).catch(error => { shutdownError = error; });
   }
+  // The exercise verified these two fixtures. Unexpected files must be
+  // visible as a test failure, including any partial upload left on shutdown.
+  fs.unlinkSync(source);
+  fs.unlinkSync(destination);
+  fs.rmdirSync(folder);
   if (shutdownError) throw shutdownError;
   assert.equal(host.exitCode, 0, 'xpp_drop did not shut down cleanly');
   console.log('Verified', pair, input.length, 'bytes each way, four reconnects');

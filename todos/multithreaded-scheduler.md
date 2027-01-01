@@ -1991,8 +1991,8 @@ GoogleTest 用例单独统计。
   系统 libcurl 跑通严格 HTTP/3 不可用时的拒绝路径。额外跑完整 HTTP 测试时，系统库
   在新旧版本都出现[双向 TLS 握手失败](../issues/macos-system-curl-mtls.md)。
 - 关闭 TLS 后单独编译纯 TCP 传输层，验证 `xTransportWant` 导出及明文读写。
-  ASan 下五个用例各跑四轮通过。整库的 [P2P 模块](../libx/x/p2p/CMakeLists.txt)
-  依赖 DTLS，配置 `X_TLS_BACKEND=none` 时会在该模块停止。
+  ASan 下五个用例各跑四轮通过。当时的 P2P 模块依赖 DTLS，配置 `X_TLS_BACKEND=none`
+  时会在该模块停止。切换到 [RTC](rtc-transport.md) 后，无 TLS 构建支持原生 ICE。
 - Windows 用 LLVM-MinGW 交叉编译 x86、x64、ARM64，每种架构分别使用默认原子实现
   和强制 Interlocked。ARM64 在 Wine 10 下两组各通过 99 个常规用例、28 个用例
   各重复 64 轮及独立的 Winsock 启动失败用例。两组 C++11 探针各验证 65,536 种

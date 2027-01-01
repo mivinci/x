@@ -5,7 +5,7 @@ RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.li
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates cmake g++ git make \
-        libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev \
+        libgtest-dev libnghttp2-dev libssl-dev \
         libmbedtls-dev \
         python3 \
     && apt-get clean \

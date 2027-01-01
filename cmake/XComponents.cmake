@@ -1,9 +1,9 @@
 # Dependencies precede their consumers. Both the source build and the installed
 # package walk this list so a request can be expanded before looking for SDKs.
 set(_x_portable core serde)
-set(_x_order ${_x_portable} base buf log trace runtime fs dns net crypto json quic p2p
+set(_x_order ${_x_portable} base buf log trace runtime fs dns net crypto ice rtc json quic
              http http3 grpc webtransport sql pg sqlite mysql tracing otlp)
-set(_x_native base buf log trace fs dns net crypto json quic p2p http pg sqlite mysql)
+set(_x_native base buf log trace fs dns net crypto ice rtc json quic http pg sqlite mysql)
 set(_x_requires_serde core)
 set(_x_requires_buf base)
 set(_x_requires_log base)
@@ -13,9 +13,10 @@ set(_x_requires_fs runtime)
 set(_x_requires_dns base)
 set(_x_requires_net runtime buf)
 set(_x_requires_crypto base)
+set(_x_requires_ice crypto)
+set(_x_requires_rtc ice)
 set(_x_requires_json serde base)
 set(_x_requires_quic runtime buf)
-set(_x_requires_p2p net crypto)
 set(_x_requires_http net)
 set(_x_requires_http3 http quic)
 set(_x_requires_grpc http serde)

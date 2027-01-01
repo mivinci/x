@@ -51,6 +51,9 @@ static const char *const kTraceKindNames[xTraceKind_Count] = {
   "sim.step",           "sim.packet",
 #endif
   "trace.bind",         "span.begin",       "span.end",
+  "rtc.gather",         "rtc.restart",      "rtc.check",           "rtc.selected",
+  "rtc.consent.lost",   "rtc.turn.refresh", "rtc.dtls",            "rtc.sctp",
+  "rtc.channel.open",   "rtc.channel.close", "rtc.close",
 };
 
 static uint64_t gTraceNextId;

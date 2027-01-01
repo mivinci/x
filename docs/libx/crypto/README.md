@@ -227,22 +227,22 @@ graph LR
     XCRYPTO["xcrypto"]
     XBASE["xbase"]
     XHTTP["xhttp"]
-    XP2P["xp2p"]
+    XICE["xice"]
     XFER["xfer"]
 
     XCRYPTO -->|"error codes + base types"| XBASE
     XHTTP -.->|"WebSocket handshake SHA-1"| XCRYPTO
-    XP2P -.->|"STUN HMAC-SHA1 + CRC-32"| XCRYPTO
+    XICE -.->|"STUN HMAC-SHA1 + CRC-32"| XCRYPTO
     XFER -.->|"SHA-1 integrity check"| XCRYPTO
 
     style XCRYPTO fill:#4a90d9,color:#fff
     style XBASE fill:#50b86c,color:#fff
     style XHTTP fill:#f5a623,color:#fff
-    style XP2P fill:#e74c3c,color:#fff
+    style XICE fill:#e74c3c,color:#fff
     style XFER fill:#9b59b6,color:#fff
 ```
 
 - **xbase** — xcrypto depends on xbase for `xErrno` error codes, `XDEF_STRUCT`, and `XCAPI` macros.
 - **xhttp** — The WebSocket handshake (RFC 6455) requires SHA-1 to compute the `Sec-WebSocket-Accept` header.
-- **xp2p** — STUN message integrity (RFC 5389) uses HMAC-SHA1 and CRC-32 fingerprint. xp2p uses xcrypto directly.
+- **[xice](../rtc.md#independent-ice)** — STUN uses HMAC-SHA1 for message integrity and CRC-32 for the fingerprint.
 - **xfer** — File transfer integrity verification uses SHA-1 checksums from xcrypto.

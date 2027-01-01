@@ -6,7 +6,7 @@ libx groups core primitives, async networking, filesystem I/O, crypto and DNS in
 ┌─────────────────────────────────────────────────────────┐
 │                    Application Layer                    │
 ├──────────────────────┬──────────────────┬───────────────┤
-│   xhttp              │  xp2p            │   xdns        │
+│   xhttp              │  xice / xrtc     │   xdns        │
 │   HTTP Client/Server │  ICE/STUN/TURN   │   DNS Client  │
 │   WebSocket / SSE    │  Peer Connection │   DNS Server  │
 ├──────────────────────┼──────────────────┼───────────────┤
@@ -33,7 +33,8 @@ libx groups core primitives, async networking, filesystem I/O, crypto and DNS in
 | **[xlog](log/)** | Async logging — MPSC queue, timer/pipe flush, log rotation |
 | **[xhttp](http/)** | Async HTTP client and server with HTTP/1.1, HTTP/2, optional HTTP/3, streaming bodies, SSE and WebSockets |
 | **[xdns](dns/)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |
-| **[xp2p](p2p/)** | P2P connectivity — ICE agent, STUN/TURN client, SDP codec, NAT traversal |
+| **[xice](rtc.md#independent-ice)** | Host-driven ICE, STUN, TURN and native UDP datagrams |
+| **[xrtc](rtc.md)** | WebRTC DataChannels over ICE, DTLS and in-tree SCTP |
 | **[xfs](fs/)** | Async filesystem I/O — open, close, read, write, stat, mkdir, rmdir, unlink, rename via thread pool offload with dual async/sync modes |
 
 ## Dependency Order
@@ -44,6 +45,7 @@ Level 1 (atomic only)  : heap.h, mpsc.h
 Level 2 (Level 0-1)    : memory.h, random.h, log.h, backtrace.h, buf.h, ring.h
 Level 3 (Level 0-2)    : event.h, io.h, url.h, tls.h
 Level 4 (event loop)   : timer.h, task.h, socket.h, fs.h, dns.h (xnet), tcp.h, logger.h, client.h, server.h, ws.h
-Level 5 (xbase+xnet)   : ice_agent.h, stun_msg.h, stun_attr.h, stun_txn.h, turn_client.h, sdp.h, dns.h (xdns)
+Level 5 (xbase+xnet)   : dns.h (xdns)
+Host-driven protocols  : x/rtc/ice.h (xcrypto), x/rtc/peer_connection.h (xice + DTLS)
 Level ∞ (standalone)   : sha1.h, sha256.h, md5.h, crc32.h, hmac.h, uuid.h (xcrypto — depends only on xbase error codes)
 ```

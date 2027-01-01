@@ -45,8 +45,8 @@ In C++11, return a `Promise` or a `.then()` chain from a task. C++20 also suppor
 
 | Library | Language | Description |
 |---------|----------|-------------|
-| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, [Service](docs/libxpp/service.md), channels, I/O, [QUIC streams](docs/libxpp/quic.md), [WebTransport](docs/libxpp/webtransport.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/p2p.md), smart pointers |
-| **libx** | C99 | Event loop, async I/O, [QUIC v1](docs/libx/quic.md), HTTP/1.1, HTTP/2, [HTTP/3](docs/libx/http/server.md#http3), WebSocket, WebRTC, P2P, DNS, filesystem |
+| **libxpp** | C++11 | Fibers, `Promise<T>`, `Stream<T>`, [Service](docs/libxpp/service.md), channels, I/O, [QUIC streams](docs/libxpp/quic.md), [WebTransport](docs/libxpp/webtransport.md), HTTP, [WebSockets](docs/libxpp/http/websocket.md), [server-sent events](docs/libxpp/http/sse.md), [WebRTC DataChannels](docs/libxpp/rtc.md), smart pointers |
+| **libx** | C99 | Event loop, async I/O, [QUIC v1](docs/libx/quic.md), HTTP/1.1, HTTP/2, [HTTP/3](docs/libx/http/server.md#http3), WebSocket, [ICE and WebRTC](docs/libx/rtc.md), DNS, filesystem |
 
 ## Quick Start
 
@@ -71,16 +71,19 @@ For the default build with tests, install the dependencies for your platform.
 
 ```bash
 # macOS
-brew install googletest llhttp nghttp2 libusrsctp
+brew install googletest llhttp nghttp2 openssl
 
 # Linux
-sudo apt install cmake libgtest-dev libnghttp2-dev libssl-dev libusrsctp-dev
+sudo apt install cmake libgtest-dev libnghttp2-dev libssl-dev
 ```
 
 ```bash
 cmake -B build && cmake --build build -j
 cd build && ctest
 ```
+
+The default build includes [WebRTC DataChannels](docs/libxpp/rtc.md) with in-tree SCTP.
+Build `xpp_rtc_echo` for a browser echo session or `xpp_drop` for [file sharing](docs/libxpp/drop.md).
 
 To run the [SQL example](libxpp/examples/sql.cpp), configure with
 `-DX_SQL_SQLITE=ON` and build `cmake --build build --target xpp_sql_example`.
@@ -105,7 +108,7 @@ Applications can use the same targets from a [relocated SDK or source checkout](
 | `X_QUIC` | `OFF` | Build [standalone QUIC](docs/libx/quic.md#build) with OpenSSL 3.5+ and ngtcp2 1.24+ on Linux and macOS |
 | `X_HTTP3` | `OFF` | Enable the [HTTP/3 client](docs/libxpp/http/client.md#http3) and [paired HTTPS and HTTP/3 listener](docs/libxpp/http/server.md#http3) with `X_QUIC=ON`, TCP TLS and nghttp3 1.12+. |
 | `X_WEBTRANSPORT` | `OFF` | Enable [WebTransport](docs/libxpp/webtransport.md) over HTTP/3 with `X_HTTP3=ON` and `X_QUIC=ON`. Includes the draft02 handshake, reliable streams and HTTP Datagrams. |
-| `X_TLS_BACKEND` | `auto` | Select `auto`, `openssl`, `mbedtls` or `none`. The `none` build supports plaintext HTTP/1.1 and h2c and omits DTLS-dependent P2P. |
+| `X_TLS_BACKEND` | `auto` | Select `auto`, `openssl`, `mbedtls` or `none`. WebRTC requires DTLS. The `none` build supports native ICE, plaintext HTTP/1.1 and h2c. |
 | `X_DEBUG_LEVEL` | `0` | Debug log verbosity (0–3) |
 | `XPP_BUILD_CHECK` | `OFF` | Build [xpp-check](tools/xpp-check/README.md) to check supported task submissions with Clang |
 | `XPP_FIBER` | `ON` | Stackful fiber scheduling for `Promise::await()` |

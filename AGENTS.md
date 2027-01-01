@@ -179,7 +179,8 @@ bash scripts/test-linux.sh -B build-tsan -t mbedtls -j 4 --tsan
 
 - `X_BUILD_TESTS` defaults on. Module switches and `XPP_BUILD_TESTS` inherit its
   value at configuration. `X_TLS_BACKEND` selects `auto`, `openssl`, `mbedtls`
-  or `none`. Plaintext builds omit P2P. `X_HTTP3` requires `X_QUIC` and TCP TLS.
+  or `none`. Plaintext builds include native ICE. WebRTC requires DTLS.
+  `X_HTTP3` requires `X_QUIC` and TCP TLS.
   `X_TRACING` adds `xtrace`. See the root CMake file for feature dependencies.
 - `X_BUILD_STATIC` selects static libraries. `X_BUILD_SHARED` enables explicit
   symbol visibility. Declare public C functions and variables with `XCAPI(T)`,

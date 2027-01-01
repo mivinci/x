@@ -7,84 +7,37 @@
 #ifndef XPP_EXAMPLES_DROP_SIGNAL_H
 #define XPP_EXAMPLES_DROP_SIGNAL_H
 
+#include <cstdint>
 #include <cstdio>
 #include <utility>
 
-#include <xpp/arc.h>
-#include <xpp/p2p.h>
+#include <xpp/option.h>
 #include <xpp/promise.h>
+#include <xpp/rtc.h>
 #include <xpp/serde/json.h>
 #include <xpp/serde/macros.h>
-#include <xpp/tuple.h>
+#include <xpp/string.h>
 #include <xpp/ws.h>
 
 namespace example {
 
+struct DropOptions {
+  const char *stun_server   = nullptr;
+  const char *turn_server   = nullptr;
+  const char *turn_username = nullptr;
+  const char *turn_password = nullptr;
+  bool        relay_only    = false;
+};
+
 struct DropOffer {
   xpp::String sdp;
   xpp::String stun, turn, username, credential;
-  bool        relay = false;
+  bool        relay       = false;
+  uint64_t    negotiation = 0;
 };
 
-} // namespace example
-
-XPP_SERDE(example::DropOffer, (sdp), (stun), (turn), (username), (credential), (relay))
-
-namespace example {
-
-// Send one offer, followed only by new candidates. The browser sends its
-// answer before its first candidate. WebSocket closure ends this session.
-inline xpp::Promise<void> receive_signals(xpp::ws::WebSocket       socket,
-                                          xpp::p2p::PeerConnection peer) {
-  return socket.messages()
-    .for_each([peer](xpp::ws::Result<xpp::ws::Message> item) {
-      if (!item || !item.unwrap().is_text())
-        return xpp::resolve(xpp::p2p::Result<void>(xpp::err, xpp::p2p::Error::Closed));
-      auto text = item.unwrap().data().to_string();
-      if (!text)
-        return xpp::resolve(xpp::p2p::Result<void>(xpp::err, xpp::p2p::Error::InvalidText));
-      if (text.unwrap() == "keepalive") return xpp::resolve(xpp::p2p::Result<void>(xpp::ok));
-      return xpp::resolve(text.unwrap().starts_with("candidate:")
-                            ? peer.add_ice_candidate(text.unwrap())
-                            : peer.set_remote_description(text.unwrap()));
-    })
-    .then([](xpp::p2p::Result<void>) {});
-}
-
-inline xpp::Promise<xpp::ws::Result<void>>
-send_offer(xpp::ws::WebSocket socket, xpp::p2p::PeerConnection peer, DropOffer offer) {
-  auto json = xpp::serde::json::to_string(offer);
-  if (!json)
-    return xpp::resolve(
-      xpp::ws::Result<void>(xpp::err, xpp::ws::Error(xpp::ws::Error::Kind::Protocol)));
-  auto sdp = xpp::Arc<xpp::String>::make(std::move(offer.sdp));
-  return socket.send(xpp::ws::Message::text(std::move(json).unwrap()))
-    .and_then([socket, peer, sdp]() {
-      return peer.local_candidates().for_each([socket, sdp](xpp::p2p::Result<xpp::String> line) {
-        if (!line)
-          return xpp::resolve(
-            xpp::ws::Result<void>(xpp::err, xpp::ws::Error(xpp::ws::Error::Kind::Transport)));
-        xpp::String attribute;
-        attribute.push_str("\r\na=");
-        attribute.push_str(line.unwrap());
-        attribute.push_str("\r\n");
-        if (sdp->contains(attribute)) return xpp::resolve(xpp::ws::Result<void>(xpp::ok));
-        return socket.send(xpp::ws::Message::text(std::move(line).unwrap()));
-      });
-    });
-}
-
-template <class Handler>
-xpp::Promise<void> signal(xpp::ws::WebSocket socket, const xpp::p2p::Options &options,
-                          bool share_turn, Handler handler) {
-  auto created = xpp::p2p::PeerConnection::create(options);
-  if (!created) return xpp::resolve();
-  auto peer = std::move(created).unwrap();
-  auto sdp  = peer.create_offer();
-  if (!sdp) return xpp::resolve();
-
+inline DropOffer browser_options(const DropOptions &options, bool share_turn) {
   DropOffer offer;
-  offer.sdp = std::move(sdp).unwrap();
   if (options.stun_server) offer.stun = xpp::String::from_utf8(options.stun_server).unwrap();
   if (share_turn) {
     offer.turn       = xpp::String::from_utf8(options.turn_server).unwrap();
@@ -92,18 +45,141 @@ xpp::Promise<void> signal(xpp::ws::WebSocket socket, const xpp::p2p::Options &op
     offer.credential = xpp::String::from_utf8(options.turn_password).unwrap();
     offer.relay      = options.relay_only;
   }
-  auto sending = send_offer(socket, peer, std::move(offer));
-  auto opening = xpp::all(std::move(sending), peer.open_channel("xpp-drop"));
-  using Open   = xpp::Tuple<xpp::ws::Result<void>, xpp::p2p::Result<xpp::p2p::DataChannel>>;
-  auto transfer =
-    xpp::timeout(30000, std::move(opening)).then([handler](xpp::Option<Open> result) mutable {
-      if (!result || !xpp::get<0>(result.unwrap()) || !xpp::get<1>(result.unwrap())) {
-        std::fprintf(stderr, "Data channel negotiation failed\n");
-        return xpp::resolve();
+  return offer;
+}
+
+// Answers and trickled candidates carry both the negotiation ID and the
+// browser's ICE generation. An empty candidate marks just that generation.
+struct DropSignal {
+  xpp::String type;
+  xpp::String data;
+  xpp::String mid;
+  uint64_t    index = 0;
+  xpp::String ufrag;
+  uint64_t    negotiation = 0;
+};
+
+} // namespace example
+
+XPP_SERDE(example::DropOffer, (sdp), (stun), (turn), (username), (credential), (relay),
+          (negotiation))
+XPP_SERDE(example::DropSignal, (type), (data), (mid), (index), (ufrag), (negotiation))
+
+namespace example {
+
+inline xpp::rtc::IceOptions ice_options(const DropOptions &options) {
+  xpp::rtc::IceOptions ice;
+  ice.include_loopback = true;
+  if (options.relay_only) ice.policy = xpp::rtc::IcePolicy::RelayOnly;
+  if (options.stun_server) {
+    xpp::rtc::IceServer server;
+    xpp::String         url;
+    url.push_str("stun:");
+    url.push_str(options.stun_server);
+    server.urls.push(std::move(url));
+    ice.servers.push(std::move(server));
+  }
+  if (options.turn_server) {
+    xpp::rtc::IceServer server;
+    xpp::String         url;
+    url.push_str("turn:");
+    url.push_str(options.turn_server);
+    server.urls.push(std::move(url));
+    server.username = xpp::String::from_utf8(options.turn_username).unwrap();
+    server.password = xpp::String::from_utf8(options.turn_password).unwrap();
+    ice.servers.push(std::move(server));
+  }
+  return ice;
+}
+
+inline xpp::rtc::Result<void> apply_signal(const xpp::rtc::PeerConnection &peer,
+                                           const xpp::String              &text) {
+  if (text == "keepalive") return xpp::ok;
+  auto invalid = xpp::rtc::error(xpp::rtc::ErrorKind::InvalidArgument);
+  auto json    = xpp::serde::json::Deserializer::from_string(text);
+  if (!json) return xpp::err(invalid);
+  auto frame = xpp::serde::deserialize<DropSignal>(json.unwrap());
+  if (!frame || !frame->negotiation || frame->index != 0) return xpp::err(invalid);
+  using Signal = xpp::rtc::Signal;
+  if (frame->type == "answer")
+    return peer.apply_remote_signal(Signal::answer(std::move(frame->data), frame->negotiation));
+  if (!(frame->type == "candidate")) return xpp::err(invalid);
+  auto result = peer.apply_remote_signal(Signal::candidate(
+    std::move(frame->data), std::move(frame->mid), 0, std::move(frame->ufrag), frame->negotiation));
+  // Browser mDNS host candidates can still produce peer-reflexive checks.
+  if (!result && result.unwrap_err().kind == xpp::rtc::ErrorKind::Unsupported) return xpp::ok;
+  return result;
+}
+
+inline xpp::Promise<void> receive_signals(xpp::ws::WebSocket       socket,
+                                          xpp::rtc::PeerConnection peer) {
+  return socket.messages()
+    .for_each([peer](xpp::ws::Result<xpp::ws::Message> item) {
+      if (item && item->is_text()) {
+        XPP_IF_OK(text, item->data().to_string()) {
+          return xpp::resolve(apply_signal(peer, *text));
+        }
       }
-      return handler(std::move(xpp::get<1>(result.unwrap())).unwrap());
-    });
-  return xpp::race(receive_signals(socket, peer), std::move(transfer));
+      return xpp::resolve(
+        xpp::rtc::Result<void>(xpp::err, xpp::rtc::error(xpp::rtc::ErrorKind::InvalidArgument)));
+    })
+    .discard();
+}
+
+inline xpp::Promise<void> send_signals(xpp::ws::WebSocket socket, xpp::rtc::PeerConnection peer,
+                                       DropOffer offer) {
+  using Signal = xpp::rtc::Signal;
+  return peer.local_signals()
+    .for_each([socket, offer](xpp::rtc::Result<Signal> signal) mutable {
+      using WsError = xpp::ws::Error;
+      if (!signal)
+        return xpp::resolve(xpp::ws::Result<void>(xpp::err, WsError(WsError::Kind::Transport)));
+      bool       description = signal->kind() == Signal::Kind::Offer;
+      DropSignal frame;
+      if (description) {
+        offer.sdp         = signal->sdp();
+        offer.negotiation = signal->negotiation();
+      } else {
+        frame.type.push_str("candidate");
+        frame.data        = signal->candidate();
+        frame.mid         = signal->sdp_mid();
+        frame.index       = signal->sdp_mline_index();
+        frame.ufrag       = signal->username_fragment();
+        frame.negotiation = signal->negotiation();
+      }
+      auto json =
+        description ? xpp::serde::json::to_string(offer) : xpp::serde::json::to_string(frame);
+      if (!json)
+        return xpp::resolve(xpp::ws::Result<void>(xpp::err, WsError(WsError::Kind::Protocol)));
+      return socket.send(xpp::ws::Message::text(std::move(json).unwrap()));
+    })
+    .discard();
+}
+
+template <class Handler>
+xpp::Promise<void> signal(xpp::ws::WebSocket socket, const DropOptions &options, bool share_turn,
+                          Handler handler) {
+  auto created = xpp::rtc::PeerConnection::builder().ice(ice_options(options)).build();
+  if (!created) return xpp::resolve();
+  auto peer = std::move(created).unwrap();
+  auto data = peer.create_data_channel("xpp-drop");
+  if (!data || !peer.set_local_description()) return xpp::resolve();
+  auto channel = std::move(data).unwrap();
+
+  auto offer    = browser_options(options, share_turn);
+  auto transfer = xpp::timeout(30000, channel.opened())
+                    .then([handler, channel](xpp::Option<xpp::rtc::Result<void>> opened) mutable {
+                      if (!opened || !opened.unwrap()) {
+                        std::fprintf(stderr, "Data channel negotiation failed\n");
+                        return xpp::resolve();
+                      }
+                      return handler(channel);
+                    });
+  // The local signal stream spans ICE restarts. Either WebSocket failure
+  // cancels the transfer, and a completed transfer cancels both stream pulls.
+  auto signaling =
+    xpp::race(send_signals(socket, peer, std::move(offer)), receive_signals(socket, peer));
+  return xpp::race(std::move(transfer), std::move(signaling)).then([peer] { peer.close(); });
 }
 
 } // namespace example
