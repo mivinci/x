@@ -307,6 +307,8 @@ jobs:
             libx/x/crypto/libxcrypto \
             libx/x/rtc/libxice \
             libx/x/rtc/libxrtc \
+            libx/x/bt/libxbt \
+            libx/x/utp/libxutp \
             libx/x/dns/libxdns \
             libx/x/fs/libxfs \
             libx/x/log/libxlog \

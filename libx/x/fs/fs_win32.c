@@ -23,7 +23,7 @@
 
 /* ───────────────────── Error helpers ───────────────────── */
 
-static int win32_to_errno(DWORD error) {
+int fs_win32_errno(DWORD error) {
   switch (error) {
   case ERROR_FILE_NOT_FOUND:
   case ERROR_PATH_NOT_FOUND:
@@ -79,7 +79,7 @@ static int fail_errno(xFsReq *r) {
 }
 
 static int fail_win32(xFsReq *r, DWORD error) {
-  return fail_code(r, win32_to_errno(error));
+  return fail_code(r, fs_win32_errno(error));
 }
 
 static int invalid_arg(xFsReq *r) {

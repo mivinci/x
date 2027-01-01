@@ -34,10 +34,11 @@
 #include <windows.h>
 
 /* ConPTY API — available on Windows 10 1809+ (build 17763).
- * We resolve at runtime so the binary still loads on older Windows. */
+ * Resolve at runtime and use the underlying HANDLE type so older SDK
+ * targets can compile this code without the HPCON typedef. */
 typedef HRESULT(WINAPI *pfn_CreatePseudoConsole)(COORD size, HANDLE hInput, HANDLE hOutput,
-                                                 DWORD dwFlags, HPCON *phPC);
-typedef void(WINAPI *pfn_ClosePseudoConsole)(HPCON hPC);
+                                                 DWORD dwFlags, HANDLE *phPC);
+typedef void(WINAPI *pfn_ClosePseudoConsole)(HANDLE hPC);
 
 /* These may not be defined in older SDKs */
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
@@ -94,7 +95,7 @@ struct xCommandExecutor_ {
   HANDLE hWait;
 
   /* ConPTY state (valid only in PTY mode) */
-  HPCON  hConPty;        /* pseudo-console handle            */
+  HANDLE hConPty;        /* pseudo-console handle            */
   HANDLE hPtyConInWrite; /* parent writes to ConPTY input    */
   HANDLE hPtyConOutRead; /* parent reads from ConPTY output  */
   int    pty_fd;         /* CRT fd for hPtyConInWrite (-1=N/A) */
@@ -992,7 +993,7 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
 
   /* ── Create pseudo console ── */
   COORD   conSize = {120, 30};
-  HPCON   hPC     = NULL;
+  HANDLE  hPC     = NULL;
   HRESULT hr      = fn_CreatePseudoConsole(conSize, hConPtyInRead, hConPtyOutWrite, 0, &hPC);
   /* After CreatePseudoConsole, the child-side handles belong to ConPTY.
    * Close our references — ConPTY has its own duplicates. */
@@ -1016,7 +1017,7 @@ static xErrno xCommandExecutorSubmitPty(struct xCommandExecutor_ *exec, const xC
   }
 
   if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hPC,
-                                 sizeof(HPCON), NULL, NULL)) {
+                                 sizeof(hPC), NULL, NULL)) {
     DeleteProcThreadAttributeList(attrList);
     HeapFree(GetProcessHeap(), 0, attrList);
     goto fail_conpty;

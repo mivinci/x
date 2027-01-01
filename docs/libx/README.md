@@ -35,6 +35,8 @@ libx groups core primitives, async networking, filesystem I/O, crypto and DNS in
 | **[xdns](dns/)** | Async DNS client & server — protocol-native resolver over UDP with TTL caching, bitmask queries, authoritative zones, forwarding, and query filtering |
 | **[xice](rtc.md#independent-ice)** | Host-driven ICE, STUN, TURN and native UDP datagrams |
 | **[xrtc](rtc.md)** | WebRTC DataChannels over ICE, DTLS and in-tree SCTP |
+| **[xbt](bt.md)** | BitTorrent v1, v2 and hybrid sessions with host-driven I/O |
+| **[xutp](bt.md#utp)** | Reliable ordered streams over host-supplied UDP datagrams |
 | **[xfs](fs/)** | Async filesystem I/O — open, close, read, write, stat, mkdir, rmdir, unlink, rename via thread pool offload with dual async/sync modes |
 
 ## Dependency Order
@@ -47,5 +49,6 @@ Level 3 (Level 0-2)    : event.h, io.h, url.h, tls.h
 Level 4 (event loop)   : timer.h, task.h, socket.h, fs.h, dns.h (xnet), tcp.h, logger.h, client.h, server.h, ws.h
 Level 5 (xbase+xnet)   : dns.h (xdns)
 Host-driven protocols  : x/rtc/ice.h (xcrypto), x/rtc/peer_connection.h (xice + DTLS)
+                         x/bt/bt.h (xbase + xcrypto), x/utp/utp.h (xbase)
 Level ∞ (standalone)   : sha1.h, sha256.h, md5.h, crc32.h, hmac.h, uuid.h (xcrypto — depends only on xbase error codes)
 ```
