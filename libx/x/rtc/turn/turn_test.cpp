@@ -24,6 +24,7 @@ constexpr uint64_t kTimeout  = XRTC_TURN_TRANSACTION_TIMEOUT_MS * kMs;
 constexpr uint16_t kAllocate = 0x0003, kRefresh = 0x0004, kPermission = 0x0008, kBind = 0x0009;
 constexpr uint16_t kChannel = 0x000c, kLifetime = 0x000d, kPeer = 0x0012, kData = 0x0013;
 constexpr uint16_t kRealm = 0x0014, kNonce = 0x0015, kRelayed = 0x0016;
+constexpr size_t   kPaddingMask = 3;
 
 // MD5 of the synthetic long-term credential string "unit:example.test:fixture".
 constexpr uint8_t kKey[] = {0x25, 0x1a, 0x09, 0x7f, 0x8e, 0xa7, 0x1f, 0x23,
@@ -81,7 +82,7 @@ struct Message {
 
   Message &add(uint16_t type, const Bytes &value) {
     const auto offset = bytes.size();
-    bytes.resize(offset + 4 + ((value.size() + 3) & ~size_t(3)));
+    bytes.resize(offset + 4 + ((value.size() + kPaddingMask) & ~kPaddingMask));
     stunPut16(bytes.data() + offset, type);
     stunPut16(bytes.data() + offset + 2, static_cast<uint16_t>(value.size()));
     if (!value.empty()) std::memcpy(bytes.data() + offset + 4, value.data(), value.size());
@@ -116,7 +117,7 @@ Bytes channel_data(uint16_t channel, const Bytes &payload, bool padded) {
   stunPut16(frame.data(), channel);
   stunPut16(frame.data() + 2, static_cast<uint16_t>(payload.size()));
   append(frame, payload);
-  if (padded) frame.resize((frame.size() + 3) & ~size_t(3));
+  if (padded) frame.resize((frame.size() + kPaddingMask) & ~kPaddingMask);
   return frame;
 }
 
@@ -790,7 +791,7 @@ TEST_F(TurnTest, UdpPayloadLimitIncludesTheSelectedEnvelope) {
   ASSERT_NO_FATAL_FAILURE(allocate());
   ASSERT_NO_FATAL_FAILURE(permit(peer));
   constexpr size_t kUdpLimit  = 65507;
-  constexpr size_t kSendLimit = (kUdpLimit - 44) & ~size_t(3);
+  constexpr size_t kSendLimit = (kUdpLimit - 44) & ~kPaddingMask;
   Bytes            payload(kUdpLimit, 0x80);
   EXPECT_EQ(xErrno_InvalidArg,
             xRtcTurnHandleWrite(turn, now, &peer, payload.data(), kSendLimit + 1));
