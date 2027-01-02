@@ -43,6 +43,16 @@ protected:
     if (!n) return nullptr;
     return reinterpret_cast<TestNode *>(reinterpret_cast<char *>(n) - offsetof(TestNode, mpsc));
   }
+
+  TestNode *pop_until_done(const std::atomic<bool> &done) {
+    for (;;) {
+      if (auto *node = Pop()) return node;
+      // The last push can land between an empty pop and the completion
+      // signal. Only an empty pop after acquiring that signal ends the drain.
+      if (done.load(std::memory_order_acquire)) return Pop();
+      std::this_thread::yield();
+    }
+  }
 };
 
 /* ========== 基本功能测试 ========== */
@@ -205,28 +215,18 @@ TEST_F(MpscTest, ConcurrentMultiProducerSingleConsumer) {
   }
 
   /* 启动消费者线程 */
-  std::vector<int> consumed;
+  std::atomic<bool> producers_done{false};
+  std::vector<int>  consumed;
   consumed.reserve(TOTAL_NODES);
 
   std::thread consumer([&]() {
     while (!start.load(std::memory_order_acquire)) {
       /* spin 等待同时开始 */
     }
-    int empty_spins = 0;
     while (consumed.size() < static_cast<size_t>(TOTAL_NODES)) {
-      xMpsc *n = xMpscPop(&head, &tail);
-      if (n) {
-        TestNode *tn =
-          reinterpret_cast<TestNode *>(reinterpret_cast<char *>(n) - offsetof(TestNode, mpsc));
-        consumed.push_back(tn->value);
-        empty_spins = 0;
-      } else {
-        empty_spins++;
-        if (empty_spins > 1000000) {
-          /* 安全退出：防止死循环 */
-          break;
-        }
-      }
+      auto *node = pop_until_done(producers_done);
+      if (!node) break;
+      consumed.push_back(node->value);
     }
   });
 
@@ -235,10 +235,12 @@ TEST_F(MpscTest, ConcurrentMultiProducerSingleConsumer) {
 
   for (auto &t : producers)
     t.join();
+  producers_done.store(true, std::memory_order_release);
   consumer.join();
 
   /* 验证：所有节点都被消费 */
-  EXPECT_EQ(consumed.size(), static_cast<size_t>(TOTAL_NODES));
+  EXPECT_TRUE(xMpscEmpty(&head));
+  ASSERT_EQ(consumed.size(), static_cast<size_t>(TOTAL_NODES));
 
   /* 验证：没有重复、没有遗漏 */
   std::set<int> consumed_set(consumed.begin(), consumed.end());
@@ -309,7 +311,8 @@ TEST_F(MpscTest, StressTest) {
   }
 
   std::atomic<bool> start{false};
-  std::atomic<int>  total_consumed{0};
+  std::atomic<bool> producers_done{false};
+  int               total_consumed = 0;
 
   std::vector<std::thread> producers;
   for (int p = 0; p < NUM_PRODUCERS; p++) {
@@ -324,26 +327,18 @@ TEST_F(MpscTest, StressTest) {
   /* 消费者线程 */
   std::thread consumer([&]() {
     while (!start.load(std::memory_order_acquire)) {}
-    int empty_spins = 0;
-    while (total_consumed.load(std::memory_order_relaxed) < TOTAL_NODES) {
-      xMpsc *n = xMpscPop(&head, &tail);
-      if (n) {
-        total_consumed.fetch_add(1, std::memory_order_relaxed);
-        empty_spins = 0;
-      } else {
-        empty_spins++;
-        if (empty_spins > 5000000) break;
-      }
-    }
+    while (total_consumed < TOTAL_NODES && pop_until_done(producers_done))
+      ++total_consumed;
   });
 
   start.store(true, std::memory_order_release);
 
   for (auto &t : producers)
     t.join();
+  producers_done.store(true, std::memory_order_release);
   consumer.join();
 
-  EXPECT_EQ(total_consumed.load(), TOTAL_NODES);
+  EXPECT_EQ(total_consumed, TOTAL_NODES);
   EXPECT_TRUE(xMpscEmpty(&head));
 }
 
@@ -372,30 +367,10 @@ TEST_F(MpscTest, SingleProducerSingleConsumer) {
 
   std::thread consumer([&]() {
     while (!start.load(std::memory_order_acquire)) {}
-    while (true) {
-      xMpsc *n = xMpscPop(&head, &tail);
-      if (n) {
-        TestNode *tn =
-          reinterpret_cast<TestNode *>(reinterpret_cast<char *>(n) - offsetof(TestNode, mpsc));
-        consumed.push_back(tn->value);
-      } else if (producer_done.load(std::memory_order_acquire)) {
-        /* producer is done, drain remaining nodes.
-         * there may be a visibility window between the last push's
-         * xAtomicXchg and the next-pointer update, so keep retrying. */
-        int empty_spins = 0;
-        while (empty_spins < 1000) {
-          n = xMpscPop(&head, &tail);
-          if (n) {
-            TestNode *tn =
-              reinterpret_cast<TestNode *>(reinterpret_cast<char *>(n) - offsetof(TestNode, mpsc));
-            consumed.push_back(tn->value);
-            empty_spins = 0;
-          } else {
-            empty_spins++;
-          }
-        }
-        break;
-      }
+    while (consumed.size() < static_cast<size_t>(N)) {
+      auto *node = pop_until_done(producer_done);
+      if (!node) break;
+      consumed.push_back(node->value);
     }
   });
 
@@ -404,6 +379,7 @@ TEST_F(MpscTest, SingleProducerSingleConsumer) {
   consumer.join();
 
   /* 单生产者场景下，pop 顺序应与 push 顺序一致 */
+  EXPECT_TRUE(xMpscEmpty(&head));
   EXPECT_EQ(consumed.size(), static_cast<size_t>(N));
   for (size_t i = 0; i < consumed.size(); i++) {
     EXPECT_EQ(consumed[i], static_cast<int>(i)) << "FIFO 顺序在第 " << i << " 个节点处不一致";
