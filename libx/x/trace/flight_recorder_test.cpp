@@ -669,49 +669,60 @@ TEST_F(FlightRecorderTest, ManyInterleavedProducersUseOneBlockEach) {
 }
 
 TEST_F(FlightRecorderTest, ConcurrentWritersAndSnapshots) {
-  xFlightRecorder recorder = open(2, 1.0);
-  ASSERT_NE(recorder, nullptr);
+  constexpr int      kWriters   = 4;
+  constexpr int      kWrites    = 500;
+  constexpr int      kSnapshots = 20;
+  constexpr uint64_t kMask      = 0xA5A5A5A5A5A5A5A5ull;
+
+  // Start the lazy exporter before any writer can exit. Keep the empty
+  // snapshot frozen until every writer has published its first event.
+  g_state.block_first = true;
+  ASSERT_NE(open(2, 1.0), nullptr);
+  ASSERT_EQ(snapshot(), 0);
+  ASSERT_TRUE(wait_state([] { return g_state.calls == 1; }));
+
+  std::thread snapshotter([&] {
+    ASSERT_TRUE(wait_state([] { return g_state.done_calls == 1; }));
+    EXPECT_EQ(g_state.last_error, 0);
+    EXPECT_TRUE(g_state.records.empty());
+    for (int i = 1; i < kSnapshots; ++i) {
+      ASSERT_EQ(snapshot(), 0);
+      ASSERT_TRUE(wait_state([i] { return g_state.done_calls == i + 1; }));
+      EXPECT_EQ(g_state.last_error, 0);
+      EXPECT_FALSE(g_state.records.empty());
+      EXPECT_EQ(g_state.records.size(), g_state.info.records);
+      for (const auto &record : g_state.records)
+        EXPECT_EQ(record.value, record.subject ^ kMask);
+    }
+  });
+
   xTraceContext base = native_context();
   xTraceRetain(base);
+  std::atomic<int>         started{0};
   std::vector<std::thread> writers;
-  for (int t = 0; t < 4; t++) {
+  for (int t = 0; t < kWriters; ++t) {
     writers.emplace_back([&, t]() {
       xTraceRetain(base);
-      for (uint64_t i = 0; i < 500; i++) {
+      for (uint64_t i = 0; i < kWrites; ++i) {
         const uint64_t subject = static_cast<uint64_t>(t) * 10000 + i;
-        emit(base, subject, subject ^ 0xA5A5A5A5A5A5A5A5ull);
+        emit(base, subject, subject ^ kMask);
+        if (i == 0 && ++started == kWriters) release_encode();
       }
       xTraceRelease(base);
     });
   }
-  std::atomic<int> accepted{0};
-  std::thread      snapshotter([&]() {
-    for (int i = 0; i < 20; i++) {
-      int before = 0;
-      {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        before = g_state.done_calls;
-      }
-      const int rc = snapshot();
-      if (rc == 0) {
-        accepted.fetch_add(1, std::memory_order_relaxed);
-        EXPECT_TRUE(wait_state([before]() { return g_state.done_calls > before; }));
-      } else {
-        EXPECT_EQ(rc, EBUSY);
-      }
-    }
-  });
-  for (size_t i = 0; i < writers.size(); i++)
-    writers[i].join();
+  for (auto &writer : writers)
+    writer.join();
   snapshotter.join();
   xTraceRelease(base);
 
   EXPECT_EQ(flush(true), 0);
-  EXPECT_EQ(g_state.last_error, 0);
-  EXPECT_EQ(g_state.done_calls, accepted.load(std::memory_order_relaxed));
+  const auto stats = xFlightRecorderGetStats(recorder_);
+  EXPECT_EQ(stats.recorded + stats.dropped, kWriters * kWrites);
+  EXPECT_EQ(stats.snapshots, kSnapshots);
+  // A timed-out snapshotter can leave a completion callback in flight.
   std::lock_guard<std::mutex> lock(g_mutex);
-  for (size_t i = 0; i < g_state.records.size(); i++)
-    EXPECT_EQ(g_state.records[i].value, g_state.records[i].subject ^ 0xA5A5A5A5A5A5A5A5ull);
+  EXPECT_EQ(g_state.done_calls, kSnapshots);
 }
 
 #endif // X_TRACING
