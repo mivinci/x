@@ -89,11 +89,22 @@ through `xBtJobGetInfo`. Only a storage read destination is writable by the host
 Run `xBtJobExecute` on a worker for metadata, proof and digest jobs. Return that
 status on the session thread. Network jobs carry their own deadlines.
 
-Report exactly one `xBtHandleJobResult` per accepted job and release the host
-reference with `xBtJobRelease`. A temporary rejection with zero effects can use
-`xErrno_Again`. Withhold that job kind until capacity returns. A `CancelJob` event
-requests cancellation. Report settlement after the last physical operation stops,
-including when cancellation raced completion.
+Settle each polled job once, then release the host reference with `xBtJobRelease`.
+Report completion with `xBtHandleJobResult`. A `CancelJob` event requests
+cancellation. Wait for the last physical operation to stop before reporting its
+result, including when cancellation raced completion.
+
+When a submission is rejected before it has any effect, choose one way to settle it.
+
+- If the host can observe capacity, report `xErrno_Again` and withhold the job
+  kind from the ready mask until capacity returns.
+- For a timed retry, call `xBtDeferJob(session, now_ns, id, retry_ns)`. Supply a
+  future absolute time below `UINT64_MAX`. This returns the slot immediately and
+  holds just that job kind for the affected torrent. Drive `xBtPollTimeout` and
+  `xBtHandleTimeout` through the deadline, including during shutdown.
+
+A retry has a new job ID. After a partial write, finish the suffix or report a
+storage failure. Replaying the original slice could repeat committed work.
 
 A storage transfer covers the entire specified slice. Loop over short transfers.
 Report missing data as `xErrno_NotFound` during recovery. Return a previous opaque

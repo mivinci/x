@@ -304,8 +304,8 @@ XCAPI(xErrno) xBtPollWrite(xBtSession session, uint64_t now_ns, xBtWrite *out);
 XCAPI(xErrno) xBtHandleWriteResult(xBtSession session, uint64_t now_ns, xBtWriteId id,
                                    xErrno status, size_t accepted);
 
-/** Poll transfers one job reference. Report exactly one result after all
- * accesses have ceased, even on rejection or cancellation, then release it.
+/** Poll transfers one job reference. Settle once via xBtHandleJobResult
+ * or xBtDeferJob after all accesses have ceased, then release the reference.
  * ready_classes is a mask of XBT_JOB(kind) bits. */
 XCAPI(xErrno) xBtPollJob(xBtSession session, uint64_t now_ns, uint32_t ready_classes, xBtJob *out);
 XCAPI(xBtJobId)           xBtJobGetId(xBtJob job);
@@ -315,6 +315,12 @@ XCAPI(const xBtJobInfo *) xBtJobGetInfo(xBtJob job);
 XCAPI(xErrno) xBtJobExecute(xBtJob job);
 XCAPI(xErrno) xBtHandleJobResult(xBtSession session, uint64_t now_ns, xBtJobId id,
                                  const xBtJobResult *result);
+/** Settle a rejected job with zero effects in place of xBtHandleJobResult.
+ * Immediately release its slot, withholding only this torrent's job kind
+ * until the absolute deadline now_ns < retry_ns < UINT64_MAX.
+ * Drive the deadline with xBtPollTimeout/xBtHandleTimeout.
+ * The host still releases its job reference. */
+XCAPI(xErrno) xBtDeferJob(xBtSession session, uint64_t now_ns, xBtJobId id, uint64_t retry_ns);
 XCAPI(void)   xBtJobRelease(xBtJob job);
 
 /** Request a bounded, verified file prefix. due_ns is a scheduling hint, zero

@@ -6,6 +6,12 @@ an [xpp runtime](promise/executor.md#start-a-runtime). Its driver stays on the
 loop that created it. Tasks on other workers can submit work and share immutable
 metadata and verified bytes.
 
+`xpp::bt::ClientBuilder::workers(n)` limits the client's dedicated verification
+pool to `n` threads, started on demand. The default is two. Parsing torrent bytes
+before registration and blocking file operations use the shared work pool by
+default. Configure the runtime's event loops and blocking tasks separately.
+See [runtime workers and work pools](promise/executor.md#isolate-synchronous-work).
+
 ## Build and run
 
 ```sh
@@ -172,6 +178,12 @@ snapshot and coalesces changes for slow subscribers. Cancelling a pending
 client alive until you drop it or it delivers `Failed` or `Removed`. A completed
 download can still seed or pause.
 
+`torrent.finished()` and `torrent.metadata()` observe the torrent directly.
+Each wait keeps its first matching result even if the torrent is subsequently
+resumed or removed. Dropping the promise withdraws only that wait. Reads and
+control commands have independent admission limits. A full read queue can
+return `xpp::bt::ErrorKind::Busy` while pause, resume and removal remain available.
+
 `wire_received` counts incoming block bytes, including repeats.
 `available_bytes` counts verified data after all slices have been written.
 `wanted_available_bytes` counts the selected subset.
@@ -188,6 +200,12 @@ client loop and return promises. A read or write may transfer a prefix. The
 driver retries the remainder. Keep borrowed buffers valid through settlement
 and stop using them when the promise is dropped. A persistent store must
 commit the supplied opaque record only after synchronizing the covered data.
+
+When capacity is temporarily unavailable, keep the promise pending and wake it
+when work can start. An immediate `xErrno_Again` or `xpp::AsyncError::WorkPoolFull`
+before any transfer releases the job slot. The driver retries that job kind for
+that torrent with exponential backoff from 1 to 64 ms. After a partial transfer
+the same rejection produces a storage error to prevent replay.
 
 Commands start on their first poll. `pause()` drains pending writes and saves
 a checkpoint on persistent storage. `resume()` also retries recoverable storage

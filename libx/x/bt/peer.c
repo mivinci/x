@@ -194,6 +194,7 @@ xErrno xBtAttach(xBtSession handle, uint64_t now, xBtTorrentId id, xBtHashKind h
   xBtPeer source = {.transport = xBtTransport_WebRtc, .identity = hash};
   BtLink *peer   = btNewLink(s, t, &source);
   if (!peer) return xErrno_NoMemory;
+  peer->tracker_attached = true;
   btConnected(peer);
   *out = peer->id;
   return xErrno_Ok;
@@ -286,7 +287,7 @@ static xErrno handshake(BtLink *peer, const uint8_t *data) {
   if (peer->outgoing) {
     if (v2 != peer->v2 && !(v2 && peer->upgrade)) return xErrno_InvalidArg;
   } else {
-    if (btPrivate(t) && !btAllowed(t, &peer->peer.address)) return xErrno_NotFound;
+    if (btPrivate(t) && !btTrackerAllows(t, peer)) return xErrno_NotFound;
     peer->torrent = t;
     ++t->stats.connections;
     t->dirty = true;

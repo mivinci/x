@@ -196,11 +196,15 @@ void btForgetPeer(BtLink *sender, const xBtAddress *address) {
   }
 }
 
-bool btAllowed(BtTorrent *t, const xBtAddress *address) {
-  BtDiscovery *d = t->discovery;
+bool btTrackerAllows(const BtTorrent *t, const BtLink *peer) {
+  // xBtAttach binds a tracker-negotiated channel directly to its torrent.
+  // There is no IP candidate to look up. xBtAccept can also carry WebRTC.
+  if (peer->tracker_attached) return peer->torrent == t;
+  const BtDiscovery *d = t->discovery;
   for (uint32_t i = 0; i < d->count; ++i) {
     const BtCandidate *item = &d->peers[i];
-    if ((item->sources & BT_TRACKER) && btSameAddress(address, &item->peer.address)) return true;
+    if ((item->sources & BT_TRACKER) && btSameAddress(&peer->peer.address, &item->peer.address))
+      return true;
   }
   return false;
 }
@@ -292,9 +296,9 @@ void btDiscoveryPrivate(BtTorrent *t) {
     return;
   }
   BtLink *peer;
-  xListForEachEntry(peer, &t->session->links,
-                    link) if (peer->torrent == t && !btAllowed(t, &peer->peer.address))
-    btDisconnect(peer);
+  xListForEachEntry(peer, &t->session->links, link) {
+    if (peer->torrent == t && !btTrackerAllows(t, peer)) btDisconnect(peer);
+  }
   for (uint32_t i = 0; i < d->count; ++i) {
     d->peers[i].sources &= BT_TRACKER;
     d->peers[i].via = 0;
@@ -443,6 +447,15 @@ void btNetworkDone(BtTorrent *t, BtWork *job, const xBtJobResult *result) {
   if (job->info.kind == xBtJobKind_Connect) {
     BtLink *peer = btLink(t->session, job->info.conn);
     if (!peer || peer->closing) return;
+    // A locally rejected submission never attempted a dial. Release the
+    // reservation without charging a failed connection to this candidate.
+    if (result->status == xErrno_Again) {
+      for (uint32_t i = 0; i < d->count; ++i) {
+        if (d->peers[i].conn != peer->id) continue;
+        d->peers[i].conn = 0;
+        break;
+      }
+    }
     if (result->status || job->cancel || !btOnline(t))
       btDisconnect(peer);
     else

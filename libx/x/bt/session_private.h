@@ -128,6 +128,7 @@ struct BtLink {
   uint8_t     peer_id[20];
   uint8_t     identity[20];
   bool        outgoing;
+  bool        tracker_attached;
   bool        connected;
   bool        handshake;
   bool        extension;
@@ -213,6 +214,8 @@ struct BtTorrent {
   uint32_t      checking;
   uint32_t      jobs;
   uint32_t      network_jobs;
+  uint32_t      deferred_jobs;
+  uint64_t      retry_at[xBtJobKind_CloseStore + 1];
   bool          dirty;
   bool          lost_source;
   bool          prepared;
@@ -420,7 +423,7 @@ XCAPI_LOCAL(void) btDiscoveryStop(BtTorrent *t);
 XCAPI_LOCAL(void) btDiscoveryStart(BtTorrent *t);
 XCAPI_LOCAL(void) btDiscoveryPrivate(BtTorrent *t);
 XCAPI_LOCAL(bool) btStopping(BtTorrent *t);
-XCAPI_LOCAL(bool) btAllowed(BtTorrent *t, const xBtAddress *address);
+XCAPI_LOCAL(bool) btTrackerAllows(const BtTorrent *t, const BtLink *peer);
 XCAPI_LOCAL(void) btPeerLost(BtLink *peer);
 XCAPI_LOCAL(void) btRetryHybrid(BtLink *peer);
 typedef enum {

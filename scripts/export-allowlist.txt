@@ -50,6 +50,7 @@ xBtCancelRead
 xBtClose
 xBtConfigInit
 xBtCreate
+xBtDeferJob
 xBtDestroy
 xBtFindTorrent
 xBtGetHashes

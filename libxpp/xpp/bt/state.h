@@ -36,6 +36,15 @@ struct StateWait : sync::_::Waiter {
   uint64_t version = 0;
 };
 
+enum class Milestone {
+  Metadata,
+  Finished
+};
+
+struct Observer : sync::_::Waiter {
+  Option<Result<void>> result;
+};
+
 // Only the driver writes the snapshot. Other workers take the gate to
 // observe it or register a wait against the same version.
 struct Record {
@@ -54,6 +63,7 @@ struct Record {
   uint64_t                      version = 1;
   bool                          ended   = false;
   sync::_::WaitQueue<StateWait> waiters;
+  sync::_::WaitQueue<Observer>  metadata, finished;
 
   // The file table and selection are immutable once metadata is available.
   Result<uint64_t> file_length(FileId file, uint64_t offset) const {
@@ -64,18 +74,56 @@ struct Record {
     return ok(info->length);
   }
 
-  void notify(Lock &lock) {
-    // A wake can synchronously cancel other waits or enqueue a wait for
-    // the next version. Never keep a borrowed node across the unlock.
+  sync::_::WaitQueue<Observer> &observers(Milestone goal) {
+    return goal == Milestone::Metadata ? metadata : finished;
+  }
+
+  Option<Result<void>> outcome(Milestone goal, const Option<Error> &closing = none) const {
+    if (closing) return Result<void>(err, closing.unwrap());
+    if (stats.state >= xBtState_Removing)
+      return Result<void>(err, Error(ErrorKind::Removed, xErrno_NotFound));
+    if (goal == Milestone::Metadata && meta) return Result<void>(ok);
+    if (stats.state == xBtState_Failed || stats.state == xBtState_StorageError)
+      return Result<void>(err, Error(stats.error));
+    if (goal == Milestone::Finished) {
+      if (mode == Mode::OnDemand)
+        return Result<void>(err, Error(ErrorKind::InvalidState, xErrno_InvalidState));
+      if (stats.state == xBtState_Completed) return Result<void>(ok);
+    }
+    return none;
+  }
+
+  // A wake can synchronously cancel other waits or enqueue a wait for the
+  // next version. Never carry a borrowed queue node across the unlock.
+  static void wake(Lock &lock, Option<PromiseWaker> waker) {
+    lock.unlock();
+    waker.unwrap().wake();
+    waker = none;
+    lock.lock();
+  }
+
+  // The driver finishes a publication before applying the next snapshot.
+  // Forced shutdown has no further poll and drains without a budget.
+  bool notify(Lock &lock, const PromiseContext *cx, Option<Error> closing = none) {
+    for (auto goal : {Milestone::Metadata, Milestone::Finished}) {
+      auto &queue = observers(goal);
+      if (queue.empty()) continue;
+      auto result = outcome(goal, closing);
+      if (!result) continue;
+      while (auto *wait = queue.front()) {
+        if (cx && (!cx->remaining_budget() || !cx->consume_budget())) return false;
+        // Capture the first matching transition. A later resume or removal
+        // can replace the snapshot before this observer gets another poll.
+        wait->result = result;
+        wake(lock, queue.wake(*wait));
+      }
+    }
     while (auto *wait = waiters.front()) {
       if (!ended && wait->version == version) break;
-      {
-        auto waker = waiters.wake(*wait);
-        lock.unlock();
-        waker.unwrap().wake();
-      }
-      lock.lock();
+      if (cx && (!cx->remaining_budget() || !cx->consume_budget())) return false;
+      wake(lock, waiters.wake(*wait));
     }
+    return true;
   }
 };
 
@@ -93,8 +141,6 @@ enum class Operation {
   Pause,
   Resume,
   Remove,
-  Metadata,
-  Finished,
   Listening
 };
 
@@ -130,18 +176,30 @@ using Inbox = Pair<sync::list::Tx<Arc<Call>>, sync::list::Rx<Arc<Call>>>;
 using Index = TreeMap<InfoHash, Arc<Record>, HashOrder>;
 
 // The gate serializes admission with final shutdown. The driver drains the
-// preallocated FIFO without holding it. Pending includes already drained calls.
+// preallocated FIFO without holding it. Reads and commands each have their
+// own allowance, including requests that have already left the FIFO.
 struct Shared {
   static constexpr size_t kLimit = 1024;
 
   sys::_::Mutex           gate;
   AtomicPromiseWaker      driver;
-  Inbox                   inbox   = sync::list::channel<Arc<Call>>(kLimit);
-  size_t                  pending = 0;
+  Inbox                   inbox = sync::list::channel<Arc<Call>>(2 * kLimit);
+  size_t                  reads = 0, commands = 0;
   Option<Error>           error;
   std::atomic<bool>       closing{false};
+  std::atomic<bool>       withdrawn{false};
   sync::CancellationToken closed;
   sys::Mutex<Index>       index;
+
+  // Admission and release both hold gate. In particular a driver can
+  // consume a just-published request before the producer returns.
+  size_t &pending(Operation op) {
+    return op == Operation::Read ? reads : commands;
+  }
+
+  Error close_error() const {
+    return error.unwrap_or(Error(ErrorKind::Closed, xErrno_Cancelled));
+  }
 
   void close() {
     if (!closing.exchange(true)) driver.wake();
@@ -156,6 +214,43 @@ struct Lease {
   Arc<Shared> state;
 };
 
+class Observe : public xpp::_::PromiseNode<Result<void>> {
+public:
+  Observe(Arc<Lease> lease, Arc<Record> record, Milestone goal)
+      : m_lease(std::move(lease)), m_record(std::move(record)), m_goal(goal) {}
+
+  ~Observe() override {
+    Option<PromiseWaker> old;
+    Lock                 lock(m_record->gate);
+    old = m_record->observers(m_goal).cancel(m_wait);
+  }
+
+  Option<Result<void>> poll(const PromiseContext &cx) override {
+    auto                 waker = cx.waker();
+    Option<PromiseWaker> old;
+    Lock                 lock(m_record->gate);
+    if (m_wait.result) return std::move(m_wait.result);
+    if (!m_wait.waker) {
+      auto &state = *m_lease->state;
+      if (state.closing) {
+        lock.unlock();
+        Lock guard(state.gate);
+        return Result<void>(err, state.close_error());
+      }
+      auto ready = m_record->outcome(m_goal);
+      if (ready) return ready;
+    }
+    old = m_record->observers(m_goal).register_or_update(m_wait, std::move(waker));
+    return none;
+  }
+
+private:
+  Arc<Lease>  m_lease;
+  Arc<Record> m_record;
+  Milestone   m_goal;
+  Observer    m_wait;
+};
+
 class Wait : public xpp::_::PromiseNode<Result<void>> {
 public:
   Wait(Arc<Lease> lease, Arc<Call> request)
@@ -164,6 +259,7 @@ public:
     if (m_sent && !m_call->done.load(std::memory_order_acquire)) {
       m_call->abandoned.store(true, std::memory_order_release);
       m_call->waker.take_waker();
+      m_lease->state->withdrawn.store(true, std::memory_order_release);
       m_lease->state->driver.wake();
     }
   }
@@ -173,13 +269,11 @@ public:
       auto &state   = *m_lease->state;
       auto  request = m_call;
       Lock  lock(state.gate);
-      if (state.closing) {
-        if (state.error) return Result<void>(err, state.error.unwrap());
-        return Result<void>(err, Error(ErrorKind::Closed, xErrno_Cancelled));
-      }
-      if (state.pending >= Shared::kLimit || !state.inbox.first.try_push(request))
+      if (state.closing) return Result<void>(err, state.close_error());
+      auto &pending = state.pending(m_call->op);
+      if (pending >= Shared::kLimit || !state.inbox.first.try_push(request))
         return Result<void>(err, Error(ErrorKind::Busy, xErrno_Busy));
-      ++state.pending;
+      ++pending;
       m_sent = true;
       lock.unlock();
       state.driver.wake();

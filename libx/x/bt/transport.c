@@ -171,6 +171,17 @@ static void timers(BtSession *s, uint64_t *deadline, bool expire) {
   BtTorrent *t;
   xListForEachEntry(t, &s->torrents, link) {
     btDiscoveryTimer(t, deadline, expire);
+    // Checkpoint, stopped announces and CloseStore may still be deferred
+    // while the torrent is draining and no longer online.
+    if (t->deferred_jobs) {
+      for (unsigned i = 0; i <= xBtJobKind_CloseStore; ++i) {
+        if (!(t->deferred_jobs & XBT_JOB(i))) continue;
+        if (expire && t->retry_at[i] <= s->now)
+          t->deferred_jobs &= ~XBT_JOB(i);
+        else
+          btDeadline(deadline, t->retry_at[i]);
+      }
+    }
     if (!btOnline(t)) continue;
     if (t->checkpoint_needed && !t->control_pending && t->stats.state == xBtState_Active &&
         t->checkpoint_at > s->now)

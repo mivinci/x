@@ -4,6 +4,8 @@
 [C99 协议核心](../docs/libx/bt.md)和 [C++ 下载器](../docs/libxpp/bt.md)。
 [纯 C 双端测试](../libx/x/bt/host_test.c)用内存传输和存储完成 v1 下载。
 [下载示例](../libxpp/examples/bt_download.cpp)支持种子文件、磁力链接及可选的 uTP 和 WebTorrent。
+2027-01-02 补充了 [WebTorrent 私有发现策略修复](../issues/webtorrent-tracker-only.md)
+和 [BT 调度与 Runtime 审查](../issues/bittorrent-runtime-scheduling.md)。
 
 macOS 和 Linux 验证了默认驱动。Windows 原生验证使用 MinGW、Winsock 宿主和 C 协议核心。
 Windows 的 C++ 下载器依赖现有网络层移植。待 `xpp::net` 提供原生 Windows 套接字支持后，
@@ -136,7 +138,7 @@ Windows 的 C++ 下载器依赖现有网络层移植。待 `xpp::net` 提供原�
 | `xBtHandleRead` | 输入一条连接上的有序字节和长度，输出 `consumed`。宿主保留未消费的后缀。 |
 | `xBtHandleDatagram` | 一次传入一个带来源地址、本地端点 ID 和用途的完整 Tracker 或 DHT 数据报。uTP 数据报由传输适配器交给 `x::utp`。 |
 | `xBtPollWrite`、`xBtHandleWriteResult` | 取得一次短借用，按写 ID 立即回报状态和实际接纳的字节数。 |
-| `xBtPollJob`、`xBtHandleJobResult`、`xBtJobRelease` | 按宿主当前可接纳的任务类别领取独立工作，异步完成后回报一次并释放。 |
+| `xBtPollJob`、`xBtHandleJobResult`、`xBtDeferJob`、`xBtJobRelease` | 按宿主当前可接纳的任务类别领取独立工作，回报完成或暂缓重试后释放。 |
 | `xBtReadAt`、`xBtCancelRead`、`xBtPollRead`、`xBtReadRelease` | 登记、撤销或领取一份文件范围读取。每个已接纳的读取产生一个带 ID 的终态结果。 |
 | `xBtPollEvent`、`xBtGetStats` | 领取驱动指令、容量恢复及任务状态变更，按任务 ID 读取一致快照。 |
 | `xBtPollTimeout`、`xBtHandleTimeout` | 查询最近绝对期限。到期传入实际时间，按预算处理已到期的操作。 |
@@ -186,6 +188,7 @@ XCAPI(xErrno) xBtPollJob(xBtSession session, uint64_t now_ns, uint32_t ready_cla
 XCAPI(xBtJobId) xBtJobGetId(xBtJob job);
 XCAPI(xErrno)   xBtHandleJobResult(xBtSession session, uint64_t now_ns, xBtJobId id,
                                    const xBtJobResult *result);
+XCAPI(xErrno)   xBtDeferJob(xBtSession session, uint64_t now_ns, xBtJobId id, uint64_t retry_ns);
 XCAPI(void)     xBtJobRelease(xBtJob job);
 ```
 
@@ -222,8 +225,9 @@ XCAPI(void)     xBtJobRelease(xBtJob job);
 | `StoreRead`、`StoreWrite` | 文件 ID、文件偏移、长度，以及任务独占的读目标或只读的写源 | 整段完成或明确错误。短读写由适配器推进，意外 EOF 单独报告。 |
 | `Checkpoint`、`Publish`、`CloseStore` | 快照序号和待同步文件集合、发布或释放请求 | 对应序号及完成状态。 |
 
-- 领取任务时预留返回通道。后端立即拒绝也须回报。零副作用且暂时无法提交时回报
-  `xErrno_Again`，关闭相应领取额度，等容量恢复后用新 ID 重试。部分写入后的错误按存储失败处理。
+- 领取任务时预留返回通道。零副作用的临时拒绝可以回报 `xErrno_Again`，等容量恢复后再开放领取额度。
+  缺少容量信号时用 `xBtDeferJob` 结算，归还全局额度，只为对应种子的该类工作设置重试期限。
+  重试取得新 ID。部分写入后的错误按存储失败处理。
 - 完成记录包含任务 ID、状态和类型匹配的结果。会话接收时复制或保留所需内容。每次成功领取的任务由宿主
   `xBtJobRelease` 一次，涵盖拒绝、取消和过期回报。重复或已退休的 ID 返回 `xErrno_NotFound`。
   例如连接在移除任务后才建好，宿主负责关闭这条迟到的连接。
@@ -382,12 +386,12 @@ XCAPI(void)     xBtJobRelease(xBtJob job);
 所属循环，使用 `xpp::Arc` 持有跨线程数据。网络与文件完成先写入预留的完成槽，
 再通知所属循环。工作线程只访问任务携带的独立数据，所有会话状态变更都在所属循环提交。
 
-1. 先处理关闭、取消、完成记录和到期计时，再按连接轮转处理可读数据、发送、可接纳的异步任务与应用结果。
-   控制事件按对象保留到驱动取走，状态通知按版本合并。读者和进度订阅者各自有唤醒条件。
-2. 每轮同时限制操作数和处理字节数。仍有就绪工作时主动续调度。所有工作受阻时，
-   只等待特定的可写、文件完成、任务容量、应用命令或最近期限。每个 BT 会话最多挂一个协议定时器，
-   独立的 uTP 和 RTC 驱动各自管理内部传输期限。
-3. 常规文件操作接入 `xpp::fs::File`。大块摘要和元数据解析通过有界的 `xpp::WorkPool` 运行。
+1. 读取和控制命令独立限额，共用有序邮箱。`torrent.metadata()` 和 `torrent.finished()` 直接在种子记录上
+   等待并保留第一次命中的结果。进度流按版本合并。驱动按读 ID 投递结果，按容量通知重试被拒绝的读取。
+2. 驱动共享 Runtime 的协作预算。让出时保存阶段和上次处理的 ID，保留续扫期间到达的唤醒。
+   所有工作受阻时，等待就绪通知或最近期限。BT 会话、网络作业和 uTP 都使用所属循环的绝对纳秒期限。
+3. 常规文件操作接入 `xpp::fs::File`。种子文件预解析走 `xpp::work`，磁力元数据、证明和分片校验走
+   客户端独立的 `xpp::WorkPool`。
    提交前登记所有权，处理同步拒绝和提前完成。用 `.into_result()` 在驱动边界处理运行时错误。
    锁只保护邮箱与快照，释放锁后再调用后端、析构数据或唤醒任务。
 4. `xpp::bt::Error` 保留错误种类、阶段、任务 ID、可选连接或文件 ID 以及底层原因。

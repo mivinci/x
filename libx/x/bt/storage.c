@@ -130,8 +130,16 @@ static void controlDone(BtTorrent *t, BtWork *job, const xBtJobResult *result) {
   xBtJobKind kind    = job->info.kind;
   t->control_pending = false;
   bool removing      = t->stats.state >= xBtState_Removing;
+  if (result->status == xErrno_Again) {
+    // The previous checkpoint was already due. A rejected submission must
+    // not postpone it by a fresh checkpoint interval.
+    if (kind == xBtJobKind_Checkpoint) {
+      t->checkpoint_needed = true;
+      t->checkpoint_at     = t->session->now;
+    }
+    return;
+  }
   if (kind == xBtJobKind_Checkpoint && result->status) dirtyStore(t);
-  if (result->status == xErrno_Again) return;
   if (kind == xBtJobKind_CloseStore) t->prepared = false;
   if (result->status) {
     if (!removing || !job->cancel) btStorageError(t, job, result);

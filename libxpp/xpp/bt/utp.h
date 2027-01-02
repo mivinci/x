@@ -141,7 +141,6 @@ public:
 
   Option<Incoming> poll(const PromiseContext &cx) override {
     const auto now = current_time();
-    if (m_timer && m_timer.poll(cx)) m_deadline = UINT64_MAX;
     if (m_writable) m_writable.poll(cx);
     Option<Incoming> incoming;
     auto            &udp = m_socket.unwrap();
@@ -189,17 +188,7 @@ public:
       return true;
     });
     if (sent == 128) cx.reschedule();
-    if (deadline != m_deadline) {
-      m_timer.reset();
-      m_deadline = deadline;
-      if (deadline != UINT64_MAX) {
-        m_timer.start(after(deadline > now ? (deadline - now + 999999) / 1000000 : 0));
-        if (m_timer.poll(cx)) {
-          m_deadline = UINT64_MAX;
-          cx.reschedule();
-        }
-      }
-    }
+    m_alarm.arm(cx, deadline);
     return incoming;
   }
 
@@ -240,8 +229,7 @@ private:
   uint8_t                                            m_input[65536];
   Pending<io::Result<Pair<size_t, net::SocketAddr>>> m_read;
   Pending<io::Result<void>>                          m_writable;
-  Pending<void>                                      m_timer;
-  uint64_t                                           m_deadline = UINT64_MAX;
+  Alarm                                              m_alarm;
 };
 
 } // namespace _

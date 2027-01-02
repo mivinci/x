@@ -29,6 +29,9 @@ struct Prepared {
 /// ranges can be active concurrently. A returned promise borrows its arguments
 /// until settlement or destruction. A worker that survives cancellation must
 /// hold its own storage and must stop accessing borrowed memory before return.
+/// Keep a promise pending while waiting for capacity. An immediate rejection
+/// with xErrno_Again must have zero effects. After any transferred prefix the
+/// driver treats rejection as a storage error to avoid replaying the prefix.
 class Storage {
 public:
   virtual ~Storage()                                                 = default;

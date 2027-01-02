@@ -16,10 +16,43 @@
 #include <xpp/net/udp.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/promise/adapter/timer.h>
 
 namespace xpp {
 namespace bt {
 namespace _ {
+
+// Protocol deadlines already use the owner loop's monotonic nanosecond clock.
+inline Promise<void> timer_at(uint64_t deadline) {
+  return xpp::_::adapt_on_loop<void, TimerAdapter>(xpp::_::TimerDeadline{deadline});
+}
+
+// The protocol owns the deadline. Its pinned driver keeps one stable waker,
+// so a timer only needs to register it when the earliest deadline changes.
+class Alarm {
+public:
+  bool due(uint64_t now) const {
+    return m_deadline <= now;
+  }
+
+  void arm(const PromiseContext &cx, uint64_t deadline) {
+    if (deadline == m_deadline) return;
+    reset();
+    if (deadline == UINT64_MAX) return;
+    m_deadline = deadline;
+    m_timer    = xpp::_::_extract_node(timer_at(deadline));
+    if (m_timer->poll(cx)) cx.reschedule();
+  }
+
+  void reset() {
+    m_timer.reset();
+    m_deadline = UINT64_MAX;
+  }
+
+private:
+  uint64_t                     m_deadline = UINT64_MAX;
+  xpp::_::OwnPromiseNode<void> m_timer;
+};
 
 template <class T> class Pending {
 public:
