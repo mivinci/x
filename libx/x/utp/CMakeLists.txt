@@ -1,0 +1,13 @@
+add_library(xutp ${X_LIB_TYPE} utp.c congestion.c utp.h utp_private.h)
+target_compile_features(xutp PRIVATE c_std_99)
+target_link_libraries(xutp PUBLIC xbase)
+set_target_properties(xutp PROPERTIES FOLDER "libx" C_STANDARD 99 C_EXTENSIONS OFF)
+x_source_group(xutp "${CMAKE_CURRENT_SOURCE_DIR}")
+
+option(XUTP_BUILD_TESTS "Build uTP protocol tests" ${X_BUILD_TESTS})
+if(XUTP_BUILD_TESTS)
+  add_executable(xutp_test utp_test.cpp)
+  target_link_libraries(xutp_test PRIVATE xutp GTest::gtest_main)
+  add_test(NAME xutp_test COMMAND xutp_test)
+  set_tests_properties(xutp_test PROPERTIES LABELS "libx" TIMEOUT 30)
+endif()

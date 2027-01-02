@@ -136,6 +136,8 @@ cmake --install build-runtime --prefix "$PWD/runtime-sdk"
 | `grpc` | `xpp::grpc` | HTTP and Protobuf |
 | `ice;net` | `xpp::ice` | [Native ICE datagrams](libx/rtc.md#independent-ice), STUN and TURN |
 | `rtc;net` | `xpp::rtc` | [WebRTC DataChannels](libxpp/rtc.md), DTLS and in-tree SCTP |
+| `bt;fs;http` | `xpp::bt` | [BitTorrent downloads](libxpp/bt.md), TCP peers, trackers, disk storage and range reads |
+| `bt;fs;http;utp` | `xpp::utp` | Optional uTP adapter for BitTorrent |
 | `quic` | `xpp::quic` | Standalone QUIC using ngtcp2 and OpenSSL |
 | `http3` | `xpp::http3` | HTTP, QUIC and nghttp3 |
 | `webtransport` | `xpp::webtransport` | WebTransport sessions on HTTP/3 |
@@ -145,7 +147,9 @@ cmake --install build-runtime --prefix "$PWD/runtime-sdk"
 | `otlp` | `xpp::otlp` | Tracing with HTTP and Protobuf export |
 
 Native components use the `x::` prefix with `base`, `buf`, `log`, `trace`, `fs`,
-`dns`, `net`, `crypto`, `ice`, `rtc`, `json`, `quic`, `http`, `pg`, `sqlite` and `mysql`.
+`dns`, `net`, `crypto`, `ice`, `rtc`, `json`, `quic`, `http`, `bt`, `utp`, `pg`, `sqlite` and `mysql`.
+Select `bt` or `utp` individually for the [C99 protocol cores](libx/bt.md).
+For WebTorrent, add `rtc` and `json` to the BitTorrent driver and link `xpp::rtc` and `xpp::json`.
 Select `ice` or `rtc` alone for the C protocol core. Select `net` as well when
 building and finding the C++ drivers, for example `find_package(x CONFIG REQUIRED COMPONENTS rtc net)`.
 The standalone DNS protocol API is in `x::dns`. HTTP/3 and WebTransport extend

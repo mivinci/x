@@ -85,6 +85,10 @@ cd build && ctest
 The default build includes [WebRTC DataChannels](docs/libxpp/rtc.md) with in-tree SCTP.
 Build `xpp_rtc_echo` for a browser echo session or `xpp_drop` for [file sharing](docs/libxpp/drop.md).
 
+Build `xpp_bt_download` for [BitTorrent downloads](docs/libxpp/bt.md) from a torrent
+file or magnet link. The [C99 protocol cores](docs/libx/bt.md) expose BitTorrent
+and uTP separately for applications that supply their own I/O.
+
 To run the [SQL example](libxpp/examples/sql.cpp), configure with
 `-DX_SQL_SQLITE=ON` and build `cmake --build build --target xpp_sql_example`.
 See the [SQL guide](docs/libxpp/sql.md) for pool configuration, drivers and transactions.

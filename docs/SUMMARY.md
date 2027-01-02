@@ -96,6 +96,7 @@
     - [WebSockets](libxpp/http/websocket.md)
     - [Server-sent events](libxpp/http/sse.md)
   - [WebRTC DataChannels](libxpp/rtc.md)
+  - [BitTorrent downloads](libxpp/bt.md)
   - [Drop browser file transfer](libxpp/drop.md)
 
 - [libx](libx/README.md)
@@ -150,6 +151,7 @@
     - [DNS Client](libx/dns/client.md)
     - [DNS Server](libx/dns/server.md)
   - [rtc — WebRTC protocol core](libx/rtc.md)
+  - [bt and utp — BitTorrent protocol cores](libx/bt.md)
   - [fs — Async Filesystem I/O](libx/fs/README.md)
 ---
 
