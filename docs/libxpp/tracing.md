@@ -456,6 +456,34 @@ python3 tools/flight-recorder/report.py traces/gateway.json traces/http.json \
   traces/grpc.json --limit 0 -o all.html
 ```
 
+### Reproduce an RPC timeout
+
+Build with `X_TRACING=ON` and `X_SIMULATION=ON`. The driver starts a caller,
+gateway, and inventory service on loopback. It saves their snapshots and
+checks the resulting trace.
+
+```sh
+cmake -S . -B build-flight -G Ninja -DX_TRACING=ON -DX_SIMULATION=ON -DCMAKE_CXX_STANDARD=20
+cmake --build build-flight --target xpp_trace_capture xpp_trace_repro
+python3 -B libxpp/bench/tracing/test_repro.py \
+  --capture build-flight/libxpp/xpp_trace_capture \
+  --repro build-flight/libxpp/xpp_trace_repro --output timeout-repro
+```
+
+Open `timeout-repro/report.html` and select the request. The first reservation
+times out. The gateway waits for inventory to confirm cleanup, then sends a
+second reservation that fails with `RESOURCE_EXHAUSTED`. The example's
+inventory handler retains its permit when the first RPC is cancelled.
+
+The simulation uses the same handlers and the configured 100 ms RPC budget,
+with a 101 ms inventory delay chosen to trigger the timeout. The report
+supplies the observed RPC order and statuses. The fixture supplies inputs,
+initial state, and virtual timing. The driver records `fault.xsim`, replays
+it strictly, and runs the corrected handler with the same inputs. The
+corrected handler releases the permit during request teardown and admits the
+second reservation. Changing the replay budget exercises the distinct
+divergence outcome. See [Explore and replay](promise/simulation.md#explore-and-replay).
+
 ## Metrics
 
 `Metrics metrics = xpp::tracing::metrics()` returns a copyable, thread-safe Layer
