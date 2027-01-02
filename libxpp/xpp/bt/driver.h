@@ -7,6 +7,9 @@
 #ifndef XPP_BT_DRIVER_H
 #define XPP_BT_DRIVER_H
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <utility>
 
 #include <xpp/box.h>
@@ -14,9 +17,10 @@
 #include <xpp/bt/job.h>
 #include <xpp/bt/state.h>
 #include <xpp/c_string.h>
-#include <xpp/hash_set.h>
+#include <xpp/promise/relay.h>
 #include <xpp/scheduler.h>
 #include <xpp/task/spawn.h>
+#include <xpp/task/state.h>
 #include <xpp/tree_map.h>
 #include <xpp/vec.h>
 
@@ -42,6 +46,23 @@ struct Task {
   Arc<Record>  record;
   Own<Storage> storage;
   InfoHash     hashes[2] = {};
+  uint64_t     control_turn                        = 0;
+  uint64_t     removing                            = 0;
+  uint8_t      retry_ms[xBtJobKind_CloseStore + 1] = {};
+
+  xErrno report(xBtSession session, uint64_t now, const xBtJobInfo &job, Outcome &out) {
+    auto &delay = retry_ms[job.kind];
+    if (out.value.status == xErrno_Again && now < UINT64_MAX - 1) {
+      // Pending promises supply their own wake. A synchronous rejection
+      // without a readiness signal gets a bounded, per-resource backoff.
+      delay   = delay ? std::min(64, 2 * delay) : 1;
+      auto at = std::min<uint64_t>(UINT64_MAX - 1, xpp::_::deadline_after(now, delay));
+      return xBtDeferJob(session, now, job.id, at);
+    }
+    delay = 0;
+    if (out.value.status == xErrno_Again) out.value.status = xErrno_SysError;
+    return xBtHandleJobResult(session, now, job.id, out.result());
+  }
 
   void register_hashes(Index &index) const {
     for (const auto &hash : hashes)
@@ -74,49 +95,156 @@ public:
   }
 
   Option<Void> poll(const PromiseContext &cx) override {
+    // A real wake can coincide with a yield between two slices. Remember it
+    // until the sweep ends so a ready prefix is revisited before parking.
+    xpp::_::WaitRelay::Scope route(cx, m_wakes);
     m_state->driver.register_by_ref(cx.waker());
     m_now = m_owner->clock.now();
     if (!m_bound && !bind(cx)) return m_ended ? Option<Void>(Void{}) : Option<Void>(none);
-    bool progress = false;
-    drain_inbox();
+    if (m_phase == Phase::Begin) {
+      m_wakes.destination().notified.store(false, std::memory_order_relaxed);
+      ++m_turn;
+      begin_commands();
+    }
     if (!m_closing && m_state->closing) {
       m_closing = true;
       m_accept.reset();
       m_listener = none;
-      xBtClose(m_session);
-      progress = true;
+      m_status   = xBtClose(m_session);
+      m_progress = m_recheck = true;
     }
-    if (m_timer && m_timer.poll(cx)) {
-      m_deadline = UINT64_MAX;
+    if (!m_status && m_alarm.due(m_now)) {
       m_status   = xBtHandleTimeout(m_session, m_now);
-      progress   = true;
+      m_progress = true;
     }
-    progress |= commands();
-    progress |= completions(cx);
-    progress |= network(cx);
-    progress |= results();
+    advance(cx);
     if (m_ended) return Void{};
-    progress |= jobs();
-    progress |= writes();
-    progress |= results();
-    if (m_ended) return Void{};
+    if (cx.failed()) return none;
+    // A continuously readable connection must not prevent a newly created
+    // protocol deadline from being armed.
+    uint64_t deadline = UINT64_MAX;
+    if (!m_status) {
+      auto rc = xBtPollTimeout(m_session, &deadline);
+      if (rc != xErrno_Again) m_status = rc;
+    }
     if (m_status) {
       finish(from_status(m_status));
       return Void{};
     }
-    // A continuously readable connection must not prevent a newly created
-    // protocol deadline from being armed.
-    arm(cx);
-    if (progress) cx.reschedule();
+    m_alarm.arm(cx, deadline);
+    route.detach();
+    if (m_phase != Phase::Begin || m_progress ||
+        m_wakes.destination().notified.load(std::memory_order_acquire))
+      cx.reschedule();
     return none;
   }
 
 private:
   using Accepted = Pair<net::TcpStream, net::SocketAddr>;
 
-  void drain_inbox() {
-    while (auto call = m_state->inbox.second.try_pop())
-      m_calls.push(call.take());
+  enum class Phase {
+    Begin,
+    Commands,
+    Completions,
+    Sockets,
+    Utp,
+    WebTorrent,
+    Streams,
+    Results,
+    Jobs,
+    Writes,
+    Events
+  };
+
+  // Only advance the phase after consuming its slice. In particular, a busy
+  // storage transfer cannot spend the next turn's credits ahead of its peers.
+  void advance(const PromiseContext &cx) {
+    while (!m_status && !cx.failed() && cx.remaining_budget()) {
+      switch (m_phase) {
+      case Phase::Begin:
+        return;
+      case Phase::Commands:
+        if (!scan(cx, m_calls, &Driver::command)) return;
+        m_retry_reads = false;
+        m_phase       = Phase::Completions;
+        break;
+      case Phase::Completions:
+        if (!scan(cx, m_jobs, &Driver::complete)) return;
+        m_phase = Phase::Sockets;
+        break;
+      case Phase::Sockets:
+        // At most one accept and one datagram from each of tracker and DHT.
+        if (cx.remaining_budget() < 3) return;
+        sockets(cx);
+        m_phase = Phase::Utp;
+        break;
+      case Phase::Utp:
+        adapter(cx, m_options.adapters.utp.get());
+        m_phase = Phase::WebTorrent;
+        break;
+      case Phase::WebTorrent:
+        adapter(cx, m_options.adapters.webtorrent.get());
+        m_phase = Phase::Streams;
+        break;
+      case Phase::Streams:
+        if (!scan(cx, m_connections, &Driver::stream)) return;
+        m_phase = Phase::Results;
+        break;
+      case Phase::Results:
+      case Phase::Events:
+        if (!results(cx)) return;
+        m_phase = m_phase == Phase::Results ? Phase::Jobs : Phase::Begin;
+        break;
+      case Phase::Jobs:
+        jobs(cx);
+        m_phase = Phase::Writes;
+        break;
+      case Phase::Writes:
+        writes(cx);
+        m_phase = Phase::Events;
+        break;
+      }
+    }
+  }
+
+  // Keys are stable across cancellation and removal. Empty polls consume
+  // scan space but leave the runtime's progress budget for ready branches.
+  template <class T>
+  bool scan(const PromiseContext &cx, TreeMap<uint64_t, T> &items,
+            bool (Driver::*visit)(const PromiseContext &, uint64_t, T &)) {
+    auto     it      = m_cursor ? items.upper_bound(m_cursor) : items.begin();
+    unsigned scanned = 0;
+    while (it != items.end()) {
+      if (!cx.remaining_budget() || cx.failed() || scanned == 64) return false;
+      ++scanned;
+      auto entry  = *it++;
+      m_cursor    = entry.first;
+      auto before = cx.remaining_budget();
+      if ((this->*visit)(cx, m_cursor, entry.second)) {
+        cx.completed(before);
+        m_progress = true;
+      }
+      if (m_status) return false;
+    }
+    m_cursor = 0;
+    return true;
+  }
+
+  void begin_commands() {
+    constexpr unsigned batch = 32;
+    const bool revisit = m_state->withdrawn.exchange(false, std::memory_order_acquire) || m_recheck;
+    m_recheck          = false;
+    const auto previous = m_sequence;
+    auto      &inbox    = m_state->inbox.second;
+    for (unsigned i = 0; i < batch; ++i) {
+      auto call = inbox.try_pop();
+      if (!call) break;
+      m_calls.insert(++m_sequence, call.take());
+    }
+    m_progress = m_sequence - previous == batch && !inbox.empty();
+    m_phase    = revisit || previous != m_sequence ? Phase::Commands : Phase::Completions;
+    // New arrivals alone don't require revisiting sleeping reads.
+    if (!revisit && previous != m_sequence) m_cursor = previous;
   }
 
   bool bind(const PromiseContext &cx) {
@@ -182,21 +310,14 @@ private:
     return true;
   }
 
-  void arm(const PromiseContext &cx) {
-    uint64_t deadline;
-    if (xBtPollTimeout(m_session, &deadline)) {
-      m_deadline = UINT64_MAX;
-      m_timer.reset();
-      return;
+  void settle(Call &call, Option<Error> error = none) {
+    {
+      Lock  lock(m_state->gate);
+      auto &pending = m_state->pending(call.op);
+      XPP_DEBUG_ASSERT(pending, "BitTorrent request released twice");
+      --pending;
     }
-    if (m_timer && m_deadline == deadline) return;
-    m_deadline = deadline;
-    m_timer.start(after(delay_ms(m_now, deadline)));
-    if (m_timer.poll(cx)) {
-      m_deadline = UINT64_MAX;
-      m_status   = xBtHandleTimeout(m_session, m_now);
-      cx.reschedule();
-    }
+    call.settle(std::move(error));
   }
 
   void add(Call &call) {
@@ -212,7 +333,7 @@ private:
     Vec<const char *> trackers;
     for (const auto &tracker : options.trackers) {
       auto text = CString::from_string(tracker);
-      if (!text) return call.settle(Error(ErrorKind::InvalidArgument));
+      if (!text) return settle(call, Error(ErrorKind::InvalidArgument));
       urls.push(std::move(*text));
     }
     for (const auto &url : urls)
@@ -242,7 +363,7 @@ private:
       if (rc == xErrno_AlreadyExists) failure.duplicate = call.id;
       if (rc == xErrno_NotFound) failure.kind = ErrorKind::NoDiscoverySource;
       if (rc == xErrno_InvalidArg && call.id) failure.kind = ErrorKind::IdentityMismatch;
-      return call.settle(failure);
+      return settle(call, failure);
     }
     auto entry  = Arc<Record>::make(call.id, options.mode, std::move(options.files));
     entry->meta = std::move(call.meta);
@@ -252,37 +373,54 @@ private:
     xBtGetHashes(m_session, call.id, &task.hashes[0], &task.hashes[1]);
     task.register_hashes(*m_state->index.lock());
     call.record = entry;
-    call.settle();
+    settle(call);
   }
 
-  bool read(Call &call, Record &record) {
-    if (!record.meta) {
-      call.settle(Error(ErrorKind::MetadataPending, xErrno_Again));
-      return true;
-    }
-    auto length = record.file_length(call.file, call.offset);
-    if (!length) {
-      call.settle(length.unwrap_err());
-      return true;
+  bool read(uint64_t ticket, Call &call, Record &record) {
+    if (call.read) return false;
+    // A request can be refused on bytes even when a smaller one fits. Only
+    // the refused request waits for ReadCapacity.
+    if (call.started) {
+      if (!m_retry_reads && record.stats.state < xBtState_Pausing) return false;
+    } else {
+      if (!record.meta) {
+        if (record.stats.state >= xBtState_StorageError)
+          settle(call, Error(record.stats.error));
+        else
+          settle(call, Error(ErrorKind::MetadataPending, xErrno_Again));
+        return true;
+      }
+      auto length = record.file_length(call.file, call.offset);
+      if (!length) {
+        settle(call, length.unwrap_err());
+        return true;
+      }
+      call.started = true;
     }
     auto rc =
       xBtReadAt(m_session, call.id, call.file, call.offset, call.size, call.due, &call.read);
     if (rc == xErrno_Again) return false;
-    if (rc)
-      call.settle(record.stats.error.kind ? Error(record.stats.error) : from_status(rc));
-    else
-      call.started = true;
+    if (rc) {
+      // A preceding pause or resume may still be waiting for its state event.
+      Stats current;
+      if (!xBtGetStats(m_session, call.id, &current) && current.error.kind)
+        settle(call, Error(current.error));
+      else
+        settle(call, from_status(rc));
+    } else {
+      m_reads.insert(call.read, ticket);
+    }
     return true;
   }
 
-  bool start(Call &call) {
+  bool start(uint64_t ticket, Call &call) {
     if (m_closing) {
-      call.settle(Error(ErrorKind::Closed, xErrno_Cancelled));
+      settle(call, Error(ErrorKind::Closed, xErrno_Cancelled));
       return true;
     }
     if (call.op == Operation::Listening) {
       call.address = m_options.listen;
-      call.settle();
+      settle(call);
       return true;
     }
     if (call.op == Operation::Torrent || call.op == Operation::Magnet) {
@@ -291,40 +429,26 @@ private:
     }
     auto task = m_tasks.find(call.id);
     if (task == m_tasks.end()) {
-      if (call.op == Operation::Remove && call.started)
-        call.settle();
-      else
-        call.settle(Error(ErrorKind::Removed, xErrno_NotFound));
+      settle(call, Error(ErrorKind::Removed, xErrno_NotFound));
       return true;
     }
     Record     &record = *task->second.record;
     const auto &stats  = record.stats;
-    if (call.op == Operation::Metadata && record.meta) {
-      call.meta = record.meta;
-      call.settle();
-      return true;
-    }
+    if (call.op == Operation::Read) return read(ticket, call, record);
+    // State events are coalesced. A later control for this torrent must wait
+    // until the earlier one has observed its own terminal snapshot.
+    if (task->second.control_turn == m_turn) return false;
+    task->second.control_turn = m_turn;
     if (call.op != Operation::Remove &&
         (stats.state == xBtState_Failed ||
          (stats.state == xBtState_StorageError && call.op != Operation::Resume))) {
-      call.settle(Error(stats.error));
+      settle(call, Error(stats.error));
       return true;
     }
-    if (call.op == Operation::Finished) {
-      if (record.mode == Mode::OnDemand)
-        call.settle(Error(ErrorKind::InvalidState, xErrno_InvalidState));
-      else if (stats.state == xBtState_Completed)
-        call.settle();
-      else
-        return false;
-      return true;
-    }
-    if (call.op == Operation::Metadata) return false;
-    if (call.op == Operation::Read) return !call.started && read(call, record);
     if (call.started) {
       if (call.op == Operation::Resume ||
           (call.op == Operation::Pause && stats.state == xBtState_Paused)) {
-        call.settle();
+        settle(call);
         return true;
       }
       return false;
@@ -339,43 +463,51 @@ private:
       break;
     case Operation::Remove:
       rc = xBtRemove(m_session, call.id);
+      if (!rc) task->second.removing = ticket;
       break;
     default:
       break;
     }
     if (rc == xErrno_Busy) return false;
     call.started = true;
-    if (rc) call.settle(from_status(rc));
+    if (rc) settle(call, from_status(rc));
     return true;
   }
 
-  bool commands() {
-    bool   progress = false;
-    size_t before   = m_calls.len();
-    // State events are coalesced. A later command for the same torrent must
-    // wait until the earlier one has observed its own terminal snapshot.
-    HashSet<TorrentId> controls;
-    m_calls.retain([&](const Arc<Call> &request) {
-      auto      &call = *request;
-      const bool control =
-        call.op == Operation::Pause || call.op == Operation::Resume || call.op == Operation::Remove;
-      if (call.abandoned.load(std::memory_order_acquire) && !(control && call.started)) {
-        if (call.read && !call.done.load()) xBtCancelRead(m_session, call.read);
-        return false;
+  bool command(const PromiseContext &, uint64_t ticket, Arc<Call> &request) {
+    auto &call = *request;
+    if (call.abandoned.load(std::memory_order_acquire) &&
+        (!call.started || call.op == Operation::Read)) {
+      if (call.read) xBtCancelRead(m_session, call.read);
+      settle(call, Error(ErrorKind::Cancelled, xErrno_Cancelled));
+    } else {
+      bool progress = start(ticket, call);
+      if (!call.done.load()) {
+        if (call.op != Operation::Read) m_recheck = true;
+        return progress;
       }
-      if (call.done.load()) return false;
-      if (!control || controls.insert(call.id)) progress |= start(call);
-      return !call.done.load();
-    });
-    size_t completed = before - m_calls.len();
-    if (completed) {
-      Lock lock(m_state->gate);
-      m_state->pending -= completed;
     }
-    return progress;
+    if (call.read) m_reads.remove(call.read);
+    m_calls.remove(ticket);
+    return true;
   }
 
-  void update(const xBtEvent &event) {
+  struct Publication {
+    Arc<Record>   record;
+    Option<Error> closing;
+  };
+
+  bool notify(const PromiseContext *cx) {
+    if (!m_publication) return true;
+    auto &current = m_publication.unwrap();
+    Lock  lock(current.record->gate);
+    if (!current.record->notify(lock, cx, current.closing)) return false;
+    lock.unlock();
+    m_publication = none;
+    return true;
+  }
+
+  void update(const PromiseContext &cx, const xBtEvent &event) {
     auto task = m_tasks.find(event.torrent);
     if (task == m_tasks.end()) return;
     auto       &entry  = task->second;
@@ -397,47 +529,49 @@ private:
       record.stats = event.stats;
       record.ended = event.stats.state == xBtState_Removed || event.stats.state == xBtState_Failed;
       ++record.version;
-      record.notify(lock);
+      Option<Error> closing;
+      if (m_closing) closing = Error(ErrorKind::Closed, xErrno_Cancelled);
+      if (!record.notify(lock, &cx, closing)) m_publication = Publication{entry.record, closing};
     }
     if (event.stats.state == xBtState_Removed) {
       if (m_options.adapters.webtorrent) m_options.adapters.webtorrent->remove(event.torrent);
+      auto removing = entry.removing;
       m_tasks.remove(event.torrent);
       Option<Error> failure;
       if (event.stats.error.kind == xBtErrorKind_Storage) {
         failure = Error(event.stats.error);
         if (m_closing && !m_close_error) m_close_error = failure;
       }
-      for (auto &call : m_calls) {
-        if (call->id == event.torrent && call->op == Operation::Remove && call->started &&
-            !call->done.load())
-          call->settle(failure);
-      }
+      auto call = m_calls.remove(removing);
+      if (call) settle(*call.as_deref(), failure);
     }
+    if (event.stats.state >= xBtState_Pausing) m_recheck = true;
   }
 
-  bool results() {
-    bool    progress = false;
+  bool results(const PromiseContext &cx) {
+    if (!notify(&cx)) return false;
     xBtRead result;
-    while (!xBtPollRead(m_session, &result)) {
-      for (auto &call : m_calls) {
-        if (!call->read || call->read != result.id) continue;
+    while (cx.remaining_budget() && !xBtPollRead(m_session, &result)) {
+      XPP_IF_SOME(ticket, m_reads.remove(result.id)) {
+        auto call = m_calls.remove(*ticket).unwrap();
+        if (result.len) call->data = Bytes::from(result.data, result.len);
         if (result.error.kind)
-          call->settle(Error(result.error));
-        else {
-          if (result.len) call->data = Bytes::from(result.data, result.len);
-          call->settle();
-        }
-        break;
+          settle(*call, Error(result.error));
+        else
+          settle(*call);
       }
       xBtReadRelease(&result);
-      progress = true;
+      cx.consume_budget();
+      m_progress = true;
     }
     xBtEvent event;
-    while (!xBtPollEvent(m_session, &event)) {
-      progress = true;
+    while (cx.remaining_budget() && !xBtPollEvent(m_session, &event)) {
+      cx.consume_budget();
+      m_progress = true;
       switch (event.kind) {
       case xBtEventKind_State:
-        update(event);
+        update(cx, event);
+        if (m_publication) return false;
         break;
       case xBtEventKind_CloseConnection:
         m_connections.remove(event.conn);
@@ -448,22 +582,23 @@ private:
         break;
       }
       case xBtEventKind_CancelJob:
-        for (auto &job : m_jobs)
-          if (job.info().id == event.job) job.cancelled = true;
+        XPP_IF_SOME(job, m_jobs.get(event.job)) {
+          job->cancelled = true;
+        }
         break;
       case xBtEventKind_ReadCapacity:
-        break; // Retry waiting reads on the next poll.
+        m_retry_reads = m_recheck = true;
+        break;
       case xBtEventKind_Closed:
         finish(m_close_error);
-        return true;
+        return false;
       }
     }
-    return progress;
+    return cx.remaining_budget() != 0;
   }
 
-  bool jobs() {
-    bool progress = false;
-    for (unsigned i = 0; i < 32; ++i) {
+  void jobs(const PromiseContext &cx) {
+    for (unsigned i = 0; i < 32 && cx.remaining_budget(); ++i) {
       xBtJob native = nullptr;
       auto   rc     = xBtPollJob(m_session, m_now, m_capacity.ready(), &native);
       if (rc == xErrno_Again) break;
@@ -471,32 +606,29 @@ private:
         m_status = rc;
         break;
       }
-      m_jobs.push(Job(native));
-      auto &job = m_jobs.last().unwrap();
+      auto &job = m_jobs.entry(xBtJobGetId(native)).or_insert(Job(native));
       --m_capacity.slots(job.info().kind);
       auto task = m_tasks.find(job.info().torrent);
       XPP_ASSERT(task != m_tasks.end(), "missing BitTorrent job owner");
-      job.start(m_now, m_workers, *task->second.storage, m_http, m_options.adapters);
-      progress = true;
+      job.start(m_workers, *task->second.storage, m_http, m_options.adapters);
+      cx.consume_budget();
+      m_progress = true;
     }
-    return progress;
   }
 
-  bool completions(const PromiseContext &cx) {
-    bool progress = false;
-    m_jobs.retain([&](Job &job) {
-      auto ready = job.poll(cx);
-      if (!ready) return true;
-      auto       &out  = ready.unwrap();
-      const auto &info = job.info();
-      ++m_capacity.slots(info.kind);
-      auto rc = xBtHandleJobResult(m_session, m_now, info.id, out.result());
-      if (!rc && out.pipe && !job.cancelled) connect(info.conn, std::move(out.pipe));
-      if (rc) m_status = rc;
-      progress = true;
-      return false;
-    });
-    return progress;
+  bool complete(const PromiseContext &cx, xBtJobId id, Job &job) {
+    auto ready = job.poll(cx);
+    if (!ready) return false;
+    auto       &out  = ready.unwrap();
+    const auto &info = job.info();
+    ++m_capacity.slots(info.kind);
+    auto task = m_tasks.find(info.torrent);
+    XPP_ASSERT(task != m_tasks.end(), "missing BitTorrent job owner");
+    if (out.value.status == xErrno_Again) m_now = m_owner->clock.now();
+    m_status = task->second.report(m_session, m_now, info, out);
+    if (!m_status && out.pipe && !job.cancelled) connect(info.conn, std::move(out.pipe));
+    m_jobs.remove(id);
+    return true;
   }
 
   void connect(xBtConnId id, Own<Pipe> pipe) {
@@ -512,9 +644,9 @@ private:
     if (!rc) connect(id, std::move(incoming.pipe));
   }
 
-  bool network(const PromiseContext &cx) {
-    bool progress = false;
+  void sockets(const PromiseContext &cx) {
     if (m_listener && !m_closing) {
+      auto before = cx.remaining_budget();
       if (!m_accept) m_accept.start(m_listener.unwrap().accept());
       XPP_IF_SOME(ready, m_accept.poll(cx)) {
         if (*ready && ready->unwrap()) {
@@ -524,27 +656,37 @@ private:
           incoming.pipe.reset(new TcpPipe(std::move(pair.first)));
           accept(std::move(incoming));
         }
-        progress = true;
+        cx.completed(before);
+        m_progress = true;
       }
     }
-    for (auto *adapter : {m_options.adapters.utp.get(), m_options.adapters.webtorrent.get()}) {
-      if (!adapter) continue;
-      XPP_IF_SOME(incoming, adapter->poll(cx)) {
-        if (!m_closing) accept(std::move(*incoming));
-        progress = true;
+    for (auto *port : {m_tracker.get(), m_dht.get()}) {
+      if (!port) continue;
+      auto before = cx.remaining_budget();
+      if (port->poll(cx, m_session, m_now)) {
+        cx.completed(before);
+        m_progress = true;
       }
     }
-    for (auto item : m_connections)
-      progress |= item.second->poll(cx, m_session, m_now, item.first);
-    if (m_tracker) progress |= m_tracker->poll(cx, m_session, m_now);
-    if (m_dht) progress |= m_dht->poll(cx, m_session, m_now);
-    return progress;
   }
 
-  bool writes() {
-    bool   progress = false;
+  void adapter(const PromiseContext &cx, Adapter *source) {
+    if (!source) return;
+    auto before = cx.remaining_budget();
+    XPP_IF_SOME(incoming, source->poll(cx)) {
+      if (!m_closing) accept(std::move(*incoming));
+      cx.completed(before);
+      m_progress = true;
+    }
+  }
+
+  bool stream(const PromiseContext &cx, xBtConnId id, Box<Connection> &connection) {
+    return connection->poll(cx, m_session, m_now, id);
+  }
+
+  void writes(const PromiseContext &cx) {
     size_t bytes    = 0;
-    for (unsigned i = 0; i < 64 && bytes < 256 * 1024; ++i) {
+    for (unsigned i = 0; i < 64 && bytes < 256 * 1024 && cx.remaining_budget(); ++i) {
       xBtWrite write;
       auto     rc = xBtPollWrite(m_session, m_now, &write);
       if (rc == xErrno_Again) break;
@@ -566,10 +708,10 @@ private:
         m_status = rc;
         break;
       }
-      progress = true;
+      cx.consume_budget();
+      m_progress = true;
       bytes += accepted;
     }
-    return progress;
   }
 
   void finish(Option<Error> error) {
@@ -578,11 +720,11 @@ private:
       Lock lock(m_state->gate);
       m_state->error   = error;
       m_state->closing = true;
-      m_state->pending = 0;
+      m_state->commands = m_state->reads = 0;
     }
-    drain_inbox();
     m_state->driver.take_waker();
-    m_timer.reset();
+    if (m_wakes.wake) m_wakes.destination().take_waker();
+    m_alarm.reset();
     m_accept.reset();
     m_connections.clear();
     m_jobs.clear();
@@ -595,20 +737,19 @@ private:
     // On forced loop shutdown some torrents never received a removal
     // event. End their streams without manufacturing another snapshot.
     auto retired = std::move(*m_state->index.lock());
+    notify(nullptr);
     for (auto entry : m_tasks) {
       auto &record = *entry.second.record;
       Lock  lock(record.gate);
       record.ended = true;
-      record.notify(lock);
+      record.notify(lock, nullptr, m_state->close_error());
     }
     m_tasks.clear();
-    for (auto &call : m_calls) {
-      if (call->done.load()) continue;
-      if (error)
-        call->settle(error);
-      else
-        call->settle(Error(ErrorKind::Closed, xErrno_Cancelled));
-    }
+    while (auto call = m_state->inbox.second.try_pop())
+      call.as_deref()->settle(m_state->close_error());
+    for (auto call : m_calls)
+      call.second->settle(m_state->close_error());
+    m_reads.clear();
     m_calls.clear();
     // Publish the final error to all present and future close observers.
     m_state->closed.cancel();
@@ -622,21 +763,27 @@ private:
   WorkPool                              m_workers;
   JobCapacity                           m_capacity;
   uint64_t                              m_now      = 0;
-  uint64_t                              m_deadline = UINT64_MAX;
+  Alarm                                 m_alarm;
   bool                                  m_closing = false, m_ended = false, m_bound = false;
+  bool                                  m_retry_reads = false;
   Option<Error>                         m_close_error;
+  Option<Publication>                   m_publication;
   xErrno                                m_status = xErrno_Ok;
-  Vec<Arc<Call>>                        m_calls;
+  xpp::_::WaitRelay                     m_wakes;
+  Phase                                 m_phase    = Phase::Begin;
+  bool                                  m_progress = false, m_recheck = false;
+  uint64_t                              m_turn = 0, m_cursor = 0, m_sequence = 0;
+  TreeMap<uint64_t, Arc<Call>>          m_calls;
+  TreeMap<xBtReadId, uint64_t>          m_reads;
   TreeMap<TorrentId, Task>              m_tasks;
   TreeMap<xBtConnId, Box<Connection>>   m_connections;
-  Vec<Job>                              m_jobs;
+  TreeMap<xBtJobId, Job>                m_jobs;
   Own<DatagramPort>                     m_tracker, m_dht;
   Option<net::TcpListener>              m_listener;
   Pending<io::Result<net::TcpListener>> m_binding;
   Pending<io::Result<net::UdpSocket>>   m_tracker_bind, m_dht_bind;
   Pending<io::Result<void>>             m_utp_bind;
   Pending<io::Result<Accepted>>         m_accept;
-  Pending<void>                         m_timer;
 };
 
 } // namespace _

@@ -102,6 +102,8 @@ public:
   Limits &limits() {
     return m_options.limits;
   }
+  /// Limit the client's dedicated workers for metadata, proof and piece
+  /// verification. Runtime event loops and file I/O have separate pools.
   ClientBuilder &workers(size_t count) {
     m_options.workers = count;
     return *this;

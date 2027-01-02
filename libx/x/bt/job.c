@@ -115,10 +115,12 @@ xErrno xBtPollJob(xBtSession handle, uint64_t now, uint32_t ready, xBtJob *out) 
     btProgress(t);
     // Leave room for another torrent even when this one has many slices.
     if (s->torrent_count > 1 && t->jobs >= btCeilDiv(s->config.max_jobs, 2)) continue;
-    BtWork *job = btStoreJob(t, ready);
-    if (!job && btOnline(t)) job = btMetadataJob(t, ready);
-    if (!job && btOnline(t)) job = btHashJob(t, ready);
-    if (!job) job = btNetworkJob(t, ready);
+    uint32_t available = ready & ~t->deferred_jobs;
+    if (!available) continue;
+    BtWork *job = btStoreJob(t, available);
+    if (!job && btOnline(t)) job = btMetadataJob(t, available);
+    if (!job && btOnline(t)) job = btHashJob(t, available);
+    if (!job) job = btNetworkJob(t, available);
     if (!job) continue;
     xListDel(&t->link);
     xListAddTail(&s->torrents, &t->link);
@@ -128,9 +130,8 @@ xErrno xBtPollJob(xBtSession handle, uint64_t now, uint32_t ready, xBtJob *out) 
   return s->error ? s->error : xErrno_Again;
 }
 
-xErrno xBtHandleJobResult(xBtSession handle, uint64_t now, xBtJobId id,
-                          const xBtJobResult *result) {
-  BtSession *s = handle;
+static xErrno finishJob(BtSession *s, uint64_t now, xBtJobId id, const xBtJobResult *result,
+                        uint64_t retry) {
   if (!result || !id || (result->len && !result->data) ||
       (result->address_count && !result->addresses))
     return xErrno_InvalidArg;
@@ -140,11 +141,17 @@ xErrno xBtHandleJobResult(xBtSession handle, uint64_t now, xBtJobId id,
   xListForEachEntry(job, &s->jobs, link) {
     if (job->info.id != id) continue;
     xBtJobKind kind = job->info.kind;
+    if (retry && job->executed) return xErrno_InvalidState;
     if ((kind == xBtJobKind_HashPiece || kind == xBtJobKind_VerifyMetadata ||
          kind == xBtJobKind_VerifyHashes) &&
         !result->status && (!job->executed || job->execution))
       return xErrno_InvalidState;
     BtTorrent *t = btFind(s, job->info.torrent);
+    if (retry && !job->cancel && job->generation == t->generation) {
+      // Concurrent rejections can only extend an existing hold.
+      t->retry_at[kind] = BT_MAX(t->retry_at[kind], retry);
+      t->deferred_jobs |= XBT_JOB(kind);
+    }
     xListDel(&job->link);
     --s->job_count;
     --t->jobs;
@@ -174,4 +181,15 @@ xErrno xBtHandleJobResult(xBtSession handle, uint64_t now, xBtJobId id,
     return xErrno_Ok;
   }
   return xErrno_NotFound;
+}
+
+xErrno xBtHandleJobResult(xBtSession handle, uint64_t now, xBtJobId id,
+                          const xBtJobResult *result) {
+  return finishJob(handle, now, id, result, 0);
+}
+
+xErrno xBtDeferJob(xBtSession handle, uint64_t now, xBtJobId id, uint64_t retry) {
+  if (retry <= now || retry == UINT64_MAX) return xErrno_InvalidArg;
+  const xBtJobResult rejected = {.status = xErrno_Again};
+  return finishJob(handle, now, id, &rejected, retry);
 }

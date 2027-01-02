@@ -34,7 +34,7 @@ struct StoreState {
   unsigned    prepares      = 0;
 };
 
-class MemoryStore final : public xpp::bt::Storage {
+class MemoryStore : public xpp::bt::Storage {
 public:
   explicit MemoryStore(xpp::Arc<StoreState> state) : m_state(std::move(state)) {}
   xpp::Promise<xpp::io::Result<xpp::bt::Prepared>>

@@ -33,6 +33,9 @@ struct JobRef {
     xBtJobRelease(handle);
   }
   xBtJob handle;
+  // Only the owner loop advances storage transfers. Runtime rejection and
+  // ordinary I/O errors must agree on whether a retry is still safe.
+  size_t transferred = 0;
 };
 
 struct Outcome {
@@ -67,15 +70,21 @@ public:
   Transfer(Storage &store, Arc<JobRef> job) : m_store(store), m_job(std::move(job)) {}
   Option<Outcome> poll(const PromiseContext &cx) override {
     const auto &info = *xBtJobGetInfo(m_job->handle);
-    while (m_done < info.len) {
+    auto       &done = m_job->transferred;
+    // A backend may complete every byte synchronously. Leave credit for the
+    // other transfers sharing this driver's poll.
+    for (unsigned i = 0; done < info.len; ++i) {
+      if (i == 8) {
+        cx.reschedule();
+        return none;
+      }
       if (!cx.has_budget()) return none;
-      size_t left = info.len - m_done;
+      size_t left = info.len - done;
       if (!m_op) {
-        auto offset = info.offset + m_done;
-        auto op =
-          info.dst ? m_store.read(info.file, offset, Span<uint8_t>(info.dst + m_done, left))
-                   : m_store.write(info.file, offset, Span<const uint8_t>(info.src + m_done, left));
-        m_op = xpp::_::_extract_node(std::move(op), "empty storage transfer");
+        auto offset = info.offset + done;
+        auto op     = info.dst ? m_store.read(info.file, offset, {info.dst + done, left})
+                               : m_store.write(info.file, offset, {info.src + done, left});
+        m_op        = xpp::_::_extract_node(std::move(op), "empty storage transfer");
       }
       auto before   = cx.remaining_budget();
       auto received = m_op->poll(cx);
@@ -83,16 +92,10 @@ public:
       m_op.reset();
       cx.completed(before);
       auto &count = received.unwrap();
-      if (!count) {
-        auto result = Outcome(count.unwrap_err());
-        // Again promises that no bytes were transferred. After a short
-        // write, a rejection belongs to this transfer, not a new job.
-        if (m_done && result.value.status == xErrno_Again) result.value.status = xErrno_SysError;
-        return result;
-      }
+      if (!count) return Outcome(count.unwrap_err());
       if (*count > left) return Outcome(xErrno_InvalidArg);
       if (!*count) return Outcome(info.dst ? xErrno_NotFound : xErrno_SysError);
-      m_done += *count;
+      done += *count;
     }
     return Outcome();
   }
@@ -100,7 +103,6 @@ public:
 private:
   Storage                                   &m_store;
   Arc<JobRef>                                m_job;
-  size_t                                     m_done = 0;
   xpp::_::OwnPromiseNode<io::Result<size_t>> m_op;
 };
 
@@ -204,27 +206,18 @@ inline Promise<Outcome> network_job(const xBtJobInfo &info, http::Client &client
   return resolve(Outcome(xErrno_NotSupported));
 }
 
-inline uint64_t delay_ms(uint64_t now, uint64_t deadline) {
-  if (deadline <= now) return 0;
-  uint64_t ns = deadline - now;
-  return ns / 1000000 + (ns % 1000000 != 0);
-}
-
 struct Job {
   explicit Job(xBtJob value) : native(Arc<JobRef>::make(value)) {}
   const xBtJobInfo &info() const {
     return *xBtJobGetInfo(native->handle);
   }
 
-  void start(uint64_t now, WorkPool &pool, Storage &store, http::Client &client,
-             Adapters &adapters) {
+  void start(WorkPool &pool, Storage &store, http::Client &client, Adapters &adapters) {
     if (info().kind <= xBtJobKind_WebSocketAnnounce) {
       auto op = network_job(info(), client, adapters);
-      pending.start(
-        timeout(delay_ms(now, info().deadline_ns), std::move(op)).then([](Option<Outcome> out) {
-          if (!out) return Outcome(xErrno_Timeout);
-          return std::move(out).unwrap();
-        }));
+      auto timeout = timer_at(info().deadline_ns).then([] { return Outcome(xErrno_Timeout); });
+      // Poll the operation first so that an already ready result wins a tie.
+      pending.start(xpp::race(std::move(op), std::move(timeout)));
     } else if (info().kind <= xBtJobKind_HashPiece) {
       auto ref = native;
       pending.start(pool.submit([ref] { return Outcome(xBtJobExecute(ref->handle)); }));
@@ -243,10 +236,12 @@ struct Job {
     auto &value = result.unwrap();
     if (!value) {
       auto failure = value.unwrap_err();
-      if (failure == AsyncError::WorkPoolFull) return Outcome(xErrno_Again);
+      if (failure == AsyncError::WorkPoolFull && !native->transferred) return Outcome(xErrno_Again);
       return Outcome(failure == AsyncError::Cancelled ? xErrno_Cancelled : xErrno_SysError);
     }
-    return std::move(*value);
+    auto &out = *value;
+    if (native->transferred && out.value.status == xErrno_Again) out.value.status = xErrno_SysError;
+    return std::move(out);
   }
 
   Arc<JobRef>      native;

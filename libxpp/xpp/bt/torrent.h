@@ -34,9 +34,11 @@ public:
     return xpp::_::make_stream<Stats, _::States>(m_lease, m_record);
   }
 
+  /// Observe verified metadata without reserving a command slot. The record
+  /// retains the immutable file table through delivery, even after removal.
   Promise<Result<Metainfo>> metadata() const {
-    auto call = Arc<_::Call>::make(_::Operation::Metadata, id());
-    return _::submit(m_lease, call).map_ok([call] { return std::move(call->meta).unwrap(); });
+    auto record = m_record;
+    return observe(_::Milestone::Metadata).map_ok([record] { return record->meta.unwrap(); });
   }
 
   /// Wait for a verified prefix from offset. A successful empty result means
@@ -70,8 +72,9 @@ public:
   Promise<Result<void>> remove() const {
     return command(_::Operation::Remove);
   }
+  /// Wait across pauses. Dropping this promise withdraws just this wait.
   Promise<Result<void>> finished() const {
-    return command(_::Operation::Finished);
+    return observe(_::Milestone::Finished);
   }
 
 private:
@@ -80,6 +83,9 @@ private:
       : m_lease(std::move(lease)), m_record(std::move(record)) {}
   Promise<Result<void>> command(_::Operation op) const {
     return _::submit(m_lease, Arc<_::Call>::make(op, id()));
+  }
+  Promise<Result<void>> observe(_::Milestone goal) const {
+    return xpp::_::make_pending<Result<void>, _::Observe>(nullptr, m_lease, m_record, goal);
   }
   Arc<_::Lease>  m_lease;
   Arc<_::Record> m_record;

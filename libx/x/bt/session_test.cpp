@@ -28,12 +28,14 @@ struct Host {
   bool         again    = false;
   bool         rejected = false;
   bool         closed   = false;
-  explicit Host(bool seeding, size_t piece_bytes = 0) : seed(seeding) {
+  explicit Host(bool seeding, size_t piece_bytes = 0, xBtTransport transport = xBtTransport_Tcp)
+      : seed(seeding) {
     xBtConfig config;
     xBtConfigInit(&config);
-    config.seed[0]        = seed ? 1 : 2;
-    config.listen_port    = seed ? 7001 : 7002;
-    config.request_window = 4;
+    config.seed[0]           = seed ? 1 : 2;
+    config.listen_port       = seed ? 7001 : 7002;
+    config.request_window    = 4;
+    config.enable_webtorrent = transport == xBtTransport_WebRtc;
     if (piece_bytes) config.piece_bytes = piece_bytes;
     EXPECT_EQ(xBtCreate(&config, &session), xErrno_Ok);
   }
@@ -94,6 +96,9 @@ struct Host {
       EXPECT_EQ(xBtAccept(remote.session, remote.now, &from, &remote.conn), xErrno_Ok);
       break;
     }
+    case xBtJobKind_WebSocketAnnounce:
+      result.interval = 60;
+      break;
     case xBtJobKind_StoreRead: {
       auto &file = files[info.file];
       if (info.offset + info.len > file.size()) {
@@ -176,6 +181,16 @@ TestBytes magnetFor(const xBtInfo &info) {
   return TestBytes(info.v2.kind ? "magnet:?xt=urn:btmh:1220" : "magnet:?xt=urn:btih:") + text;
 }
 
+bool step(Host &seed, Host &client, size_t chunk) {
+  bool progress = client.work(seed);
+  progress |= seed.work(client);
+  progress |= client.transfer(seed, chunk);
+  progress |= seed.transfer(client, chunk);
+  progress |= seed.events();
+  progress |= client.events();
+  return progress;
+}
+
 void exchange(bool v1, bool v2, bool magnet, size_t chunk, bool corrupt) {
   Sample   sample;
   Metadata meta(sample.torrent(v1, v2));
@@ -206,13 +221,8 @@ void exchange(bool v1, bool v2, bool magnet, size_t chunk, bool corrupt) {
   xBtReadId first = 0, second = 0;
   int       reads = 0;
   for (int round = 0; round < 180000; ++round) {
-    bool progress = client.work(seed);
-    progress |= seed.work(client);
-    progress |= client.transfer(seed, chunk);
-    progress |= seed.transfer(client, chunk);
-    progress |= seed.events();
-    progress |= client.events();
-    auto stats = client.stats();
+    bool progress = step(seed, client, chunk);
+    auto stats    = client.stats();
     if (!first && stats.state != xBtState_FetchingMetadata) {
       ASSERT_EQ(xBtReadAt(client.session, client.torrent, 1, 0, 4096, 0, &first), xErrno_Ok);
       ASSERT_EQ(xBtReadAt(client.session, client.torrent, 1, 0, 4096, 0, &second), xErrno_Ok);
@@ -262,6 +272,161 @@ TEST(BtSession, V2AndHybridVerifyBeforePublication) {
   for (bool hybrid : {false, true})
     for (bool magnet : {false, true})
       exchange(hybrid, true, magnet, 701, false);
+}
+
+namespace {
+struct WebTorrentMagnet : xpp::test::Fixture {
+  Host seed{true, 0, xBtTransport_WebRtc};
+  Host client{false, 0, xBtTransport_WebRtc};
+
+  void start(xBtDiscovery policy, bool private_flag) {
+    Sample   sample;
+    Metadata meta(sample.torrent(true, false, false, "", private_flag));
+    ASSERT_NE(meta.value, nullptr);
+    seed.files               = {{sample.a, sample.b}};
+    const char   *trackers[] = {"wss://tracker.example"};
+    xBtAddOptions options    = {};
+    options.trackers         = trackers;
+    options.tracker_count    = 1;
+    options.seed             = true;
+    ASSERT_EQ(xBtAddTorrent(seed.session, 0, meta.value, &options, &seed.torrent), xErrno_Ok);
+    for (int i = 0; i < 32 && seed.stats().state != xBtState_Completed; ++i)
+      ASSERT_TRUE(seed.work(client));
+    ASSERT_EQ(seed.stats().state, xBtState_Completed);
+
+    auto uri          = magnetFor(*xBtMetainfoInfo(meta.value));
+    options.seed      = false;
+    options.discovery = policy;
+    ASSERT_EQ(xBtAddMagnet(client.session, 0, uri.data(), uri.size(), &options, &client.torrent),
+              xErrno_Ok);
+    ASSERT_TRUE(client.work(seed));
+    ASSERT_TRUE(seed.work(client));
+    ASSERT_EQ(xBtAttach(seed.session, 0, seed.torrent, xBtHashKind_V1, &seed.conn), xErrno_Ok);
+  }
+
+  void verify_metadata() {
+    ASSERT_EQ(client.stats().state, xBtState_FetchingMetadata);
+    for (int i = 0; i < 64 && client.stats().state == xBtState_FetchingMetadata; ++i)
+      ASSERT_TRUE(step(seed, client, 4096));
+    ASSERT_EQ(client.stats().state, xBtState_PreparingStore);
+  }
+
+  void download() {
+    ASSERT_EQ(xBtAttach(client.session, 0, client.torrent, xBtHashKind_V1, &client.conn),
+              xErrno_Ok);
+    const auto channel = client.conn;
+    ASSERT_NO_FATAL_FAILURE(verify_metadata());
+    ASSERT_EQ(client.conn, channel);
+    ASSERT_EQ(client.stats().connections, 1u);
+    for (int i = 0; i < 128 && client.stats().state != xBtState_Completed; ++i)
+      ASSERT_TRUE(step(seed, client, 4096));
+    ASSERT_EQ(client.stats().state, xBtState_Completed);
+    EXPECT_EQ(client.files, seed.files);
+    EXPECT_EQ(client.stats().wire_received, seed.files[0].size() + seed.files[1].size());
+  }
+};
+} // namespace
+
+TEST_F(WebTorrentMagnet, TrackerOnlyKeepsAttachedChannel) {
+  ASSERT_NO_FATAL_FAILURE(start(xBtDiscovery_TrackerOnly, false));
+  download();
+}
+
+TEST_F(WebTorrentMagnet, PrivateMetadataKeepsAttachedChannel) {
+  ASSERT_NO_FATAL_FAILURE(start(xBtDiscovery_Auto, true));
+  download();
+}
+
+TEST_F(WebTorrentMagnet, PrivateMetadataDropsUnlistedIncomingChannel) {
+  ASSERT_NO_FATAL_FAILURE(start(xBtDiscovery_Auto, true));
+  xBtPeer incoming   = {};
+  incoming.transport = xBtTransport_WebRtc;
+  ASSERT_EQ(xBtAccept(client.session, 0, &incoming, &client.conn), xErrno_Ok);
+  ASSERT_NO_FATAL_FAILURE(verify_metadata());
+  EXPECT_EQ(client.conn, 0u);
+  EXPECT_EQ(client.stats().connections, 0u);
+  EXPECT_EQ(client.stats().wire_received, 0u);
+}
+
+TEST(BtSession, DeferredJobSettlesOnceAndKeepsOtherKindsRunnable) {
+  Sample        sample;
+  Metadata      meta(sample.torrent());
+  Host          host(false);
+  xBtPeer       source  = Host::address(true);
+  xBtAddOptions options = {};
+  options.peers         = &source;
+  options.peer_count    = 1;
+  ASSERT_EQ(xBtAddTorrent(host.session, 0, meta.value, &options, &host.torrent), xErrno_Ok);
+  ASSERT_TRUE(host.work(host));
+  xBtJob job = nullptr;
+  ASSERT_EQ(xBtPollJob(host.session, 0, XBT_ALL_JOBS, &job), xErrno_Ok);
+  auto rejected = xBtJobGetId(job);
+  EXPECT_EQ(xBtJobGetInfo(job)->kind, xBtJobKind_Connect);
+  EXPECT_EQ(xBtDeferJob(host.session, 0, rejected, 0), xErrno_InvalidArg);
+  EXPECT_EQ(xBtDeferJob(host.session, 0, rejected, UINT64_MAX), xErrno_InvalidArg);
+  EXPECT_EQ(xBtDeferJob(host.session, 0, rejected, 19), xErrno_Ok);
+  xBtJobRelease(job);
+  xBtJobResult done = {};
+  EXPECT_EQ(xBtHandleJobResult(host.session, 0, rejected, &done), xErrno_NotFound);
+  EXPECT_EQ(xBtDeferJob(host.session, 0, rejected, 20), xErrno_NotFound);
+  uint64_t due;
+  ASSERT_EQ(xBtPollTimeout(host.session, &due), xErrno_Ok);
+  EXPECT_EQ(due, 19u);
+  EXPECT_EQ(xBtPollJob(host.session, 18, XBT_ALL_JOBS, &job), xErrno_Again);
+  ASSERT_EQ(xBtHandleTimeout(host.session, 19), xErrno_Ok);
+  ASSERT_EQ(xBtPollJob(host.session, 19, XBT_ALL_JOBS, &job), xErrno_Ok);
+  EXPECT_EQ(xBtJobGetInfo(job)->kind, xBtJobKind_Connect);
+  EXPECT_NE(xBtJobGetId(job), rejected);
+  EXPECT_EQ(xBtDeferJob(host.session, 19, xBtJobGetId(job), 25), xErrno_Ok);
+  xBtJobRelease(job);
+
+  // An unrelated deferred dial must not prevent the store from closing.
+  ASSERT_EQ(xBtClose(host.session), xErrno_Ok);
+  ASSERT_EQ(xBtPollJob(host.session, 19, XBT_ALL_JOBS, &job), xErrno_Ok);
+  EXPECT_EQ(xBtJobGetInfo(job)->kind, xBtJobKind_CloseStore);
+  auto close = xBtJobGetId(job);
+  EXPECT_EQ(xBtDeferJob(host.session, 19, close, 31), xErrno_Ok);
+  xBtJobRelease(job);
+  ASSERT_EQ(xBtHandleTimeout(host.session, 25), xErrno_Ok);
+  ASSERT_EQ(xBtPollTimeout(host.session, &due), xErrno_Ok);
+  EXPECT_EQ(due, 31u);
+  ASSERT_EQ(xBtHandleTimeout(host.session, 30), xErrno_Ok);
+  EXPECT_EQ(xBtPollJob(host.session, 30, XBT_ALL_JOBS, &job), xErrno_Again);
+  ASSERT_EQ(xBtHandleTimeout(host.session, 31), xErrno_Ok);
+  ASSERT_EQ(xBtPollJob(host.session, 31, XBT_ALL_JOBS, &job), xErrno_Ok);
+  EXPECT_NE(xBtJobGetId(job), close);
+  EXPECT_EQ(xBtJobGetInfo(job)->kind, xBtJobKind_CloseStore);
+  EXPECT_EQ(xBtHandleJobResult(host.session, 31, xBtJobGetId(job), &done), xErrno_Ok);
+  xBtJobRelease(job);
+  host.events();
+  EXPECT_TRUE(host.closed);
+}
+
+TEST(BtSession, DeferredCheckpointRetriesAtTheHostDeadline) {
+  Sample   sample;
+  Metadata meta(sample.torrent());
+  Host     host(true);
+  host.files[0] = sample.a.slice(0, Sample::kPiece);
+  ASSERT_EQ(xBtAddTorrent(host.session, 0, meta.value, nullptr, &host.torrent), xErrno_Ok);
+  for (int i = 0; i < 32 && host.stats().state != xBtState_Active; ++i)
+    host.work(host);
+  ASSERT_EQ(host.stats().state, xBtState_Active);
+  ASSERT_EQ(host.stats().durable_bytes, 0u);
+  uint64_t due;
+  ASSERT_EQ(xBtPollTimeout(host.session, &due), xErrno_Ok);
+  ASSERT_EQ(xBtHandleTimeout(host.session, due), xErrno_Ok);
+  xBtJob job = nullptr;
+  ASSERT_EQ(xBtPollJob(host.session, due, XBT_ALL_JOBS, &job), xErrno_Ok);
+  EXPECT_EQ(xBtJobGetInfo(job)->kind, xBtJobKind_Checkpoint);
+  const auto retry = due + 123;
+  EXPECT_EQ(xBtDeferJob(host.session, due, xBtJobGetId(job), retry), xErrno_Ok);
+  xBtJobRelease(job);
+  ASSERT_EQ(xBtPollTimeout(host.session, &due), xErrno_Ok);
+  EXPECT_EQ(due, retry);
+  ASSERT_EQ(xBtHandleTimeout(host.session, retry), xErrno_Ok);
+  host.now = retry;
+  ASSERT_TRUE(host.work(host));
+  EXPECT_EQ(host.stats().durable_bytes, host.files[0].size());
 }
 
 TEST(BtSession, RemovedReaderAndLateWorkerSettleOnce) {
