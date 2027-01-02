@@ -9,10 +9,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
-#include <gtest/gtest.h>
+#include <xpp/arc.h>
 #include <xpp/bt/client.h>
-#include <xpp/event.h>
+#include <xpp/option.h>
+#include <xpp/promise.h>
+#include <xpp/test.h>
+#include <xpp/tuple.h>
 
 #include <x/bt/test_helper.h>
 
@@ -108,8 +112,17 @@ inline void close_client(xpp::bt::Client &client) {
   ASSERT_TRUE(closed.unwrap());
 }
 
-inline void download_pair(xpp::bt::Client &seed, xpp::bt::Client &client,
-                          xpp::bt::Transport transport) {
+inline xpp::Promise<xpp::bt::Result<xpp::bt::Torrent>> finished(xpp::bt::Torrent torrent) {
+  return xpp::timeout(5000, torrent.finished())
+    .then([torrent](xpp::Option<xpp::bt::Result<void>> done) -> xpp::bt::Result<xpp::bt::Torrent> {
+      if (!done) return xpp::err(xpp::bt::Error(xpp::bt::ErrorKind::Runtime, xErrno_Timeout));
+      if (!done.unwrap()) return xpp::err(done.unwrap().unwrap_err());
+      return xpp::ok(torrent);
+    });
+}
+
+inline xpp::Promise<void> download_pair(xpp::bt::Client seed, xpp::bt::Client client,
+                                        xpp::bt::Transport transport) {
   Sample sample;
   auto   upload = xpp::Arc<StoreState>::make();
   upload->files = {{sample.a, sample.b}};
@@ -117,31 +130,40 @@ inline void download_pair(xpp::bt::Client &seed, xpp::bt::Client &client,
   auto options  = memory(upload);
   options.seed  = true;
   auto data     = torrent_bytes(sample);
-  auto source   = seed.add_torrent(data, std::move(options)).await();
-  ASSERT_TRUE(source);
-  auto seeded = xpp::timeout(5000, source->finished()).await();
-  ASSERT_TRUE(seeded);
-  ASSERT_TRUE(seeded.unwrap());
-  auto addr = seed.listening().await();
-  ASSERT_TRUE(addr);
-  auto target = xpp::Arc<StoreState>::make();
-  auto get    = memory(target);
-  get.peers.push(xpp::bt::Peer(*addr, transport));
-  auto download = client.add_torrent(data, std::move(get)).await();
-  ASSERT_TRUE(download);
-  auto result = xpp::timeout(5000, download->finished()).await();
-  ASSERT_TRUE(result);
-  ASSERT_TRUE(result.unwrap());
-  EXPECT_EQ(target->files, upload->files);
-  EXPECT_EQ(download->stats().durable_bytes, 62000u);
-  EXPECT_EQ(source->stats().wire_uploaded, 62000u);
-  EXPECT_EQ(target->published, 1u);
-  EXPECT_GT(target->writes, 3u);
-  EXPECT_FALSE(target->checkpoint.empty());
-  close_client(client);
-  close_client(seed);
-  EXPECT_EQ(target->closed, 1u);
-  EXPECT_EQ(upload->closed, 1u);
+  auto target   = xpp::Arc<StoreState>::make();
+  return seed.add_torrent(data, std::move(options))
+    .and_then(finished)
+    .and_then([=](xpp::bt::Torrent source) {
+      return seed.listening()
+        .and_then([=](xpp::net::SocketAddr address) {
+          auto get = memory(target);
+          get.peers.push(xpp::bt::Peer(address, transport));
+          return client.add_torrent(data, std::move(get));
+        })
+        .and_then(finished)
+        .map_ok([=](xpp::bt::Torrent download) {
+          EXPECT_EQ(target->files, upload->files);
+          EXPECT_EQ(download.stats().durable_bytes, 62000u);
+          EXPECT_EQ(source.stats().wire_uploaded, 62000u);
+          EXPECT_EQ(target->published, 1u);
+          EXPECT_GT(target->writes, 3u);
+          EXPECT_FALSE(target->checkpoint.empty());
+        });
+    })
+    .then([=](xpp::bt::Result<void> result) {
+      EXPECT_TRUE(result) << "transfer failed: " << static_cast<int>(result.unwrap_err().kind);
+      client.close();
+      seed.close();
+      return xpp::timeout(5000, xpp::all(client.closed(), seed.closed()));
+    })
+    .then([target,
+           upload](xpp::Option<xpp::Tuple<xpp::bt::Result<void>, xpp::bt::Result<void>>> closed) {
+      ASSERT_TRUE(closed);
+      EXPECT_TRUE(xpp::get<0>(closed.unwrap()));
+      EXPECT_TRUE(xpp::get<1>(closed.unwrap()));
+      EXPECT_EQ(target->closed, 1u);
+      EXPECT_EQ(upload->closed, 1u);
+    });
 }
 
 } // namespace

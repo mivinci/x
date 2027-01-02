@@ -3,7 +3,7 @@
  * Use of this source code is governed by a MIT license that can be
  * found in the LICENSE file.
  *
- * test/runtime.h - Drive a local runtime on a paused timer clock.
+ * test/runtime.h - Drive a local runtime from a synchronous test.
  */
 
 #ifndef XPP_TEST_RUNTIME_H
@@ -19,17 +19,28 @@
 namespace xpp {
 namespace test {
 
+enum class Clock {
+  Paused,
+  Real
+};
+
 /// Binds its loop on the creating thread until shutdown or destruction.
-/// A blocking await skips idle time to the next timer. External producers
-/// and I/O still run in real time. Drive nested runtimes in stack order.
+/// The default paused clock skips idle time to the next timer. Select Real
+/// for blocking tests that race timers against external producers or I/O.
+/// Drive nested runtimes in stack order.
 class Runtime final : private xpp::Runtime {
 public:
-  Runtime() : Runtime(tracing::Subscriber()) {}
+  Runtime() : Runtime(Clock::Paused) {}
 
-  explicit Runtime(const tracing::Subscriber &subscriber)
-      : xpp::Runtime(EventLoop(xEventLoopCreatePaused()), subscriber), m_binding(m_loop.unwrap()) {}
+  explicit Runtime(const tracing::Subscriber &subscriber) : Runtime(Clock::Paused, subscriber) {}
+
+  explicit Runtime(Clock clock, const tracing::Subscriber &subscriber = tracing::Subscriber())
+      : xpp::Runtime(clock == Clock::Paused ? EventLoop(xEventLoopCreatePaused()) : EventLoop{},
+                     subscriber),
+        m_binding(m_loop.unwrap()) {}
 
   using xpp::Runtime::executor;
+  using xpp::Runtime::executors;
   using xpp::Runtime::spawn;
   using xpp::Runtime::spawn_blocking;
 
@@ -39,7 +50,8 @@ public:
     return xpp::Runtime::block_on(std::forward<Func>(fn), std::forward<Args>(args)...);
   }
 
-  /// Time since construction. Reading the clock is safe from any thread.
+  /// The paused clock starts at zero. Real time uses the monotonic clock.
+  /// Reading either clock is safe from any thread.
   uint64_t now_ns() const noexcept {
     return m_state->clock.now();
   }
@@ -65,7 +77,7 @@ public:
   }
 
   void elapse_ns(uint64_t ns) {
-    check_current();
+    check_paused();
     xTestClockAdvanceNs(m_state->clock.handle, ns);
   }
 
@@ -84,8 +96,14 @@ private:
     XPP_THROW_AS(std::logic_error, "test runtime requires its current owner loop");
   }
 
-  void drive(uint64_t target_ns, size_t max_turns) {
+  void check_paused() const {
     check_current();
+    if (!m_state->clock.handle)
+      XPP_THROW_AS(std::logic_error, "manual time control requires a paused test clock");
+  }
+
+  void drive(uint64_t target_ns, size_t max_turns) {
+    check_paused();
     _::AwaitGuard::check_block_on();
     tracing::_::RuntimeDefault runtime_default(default_subscriber());
     auto                       loop = m_loop.unwrap().handle();

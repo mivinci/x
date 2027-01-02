@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/grpc/status.h>
 #include <xpp/http/client.h>
@@ -20,6 +19,7 @@
 #include <xpp/http/version.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace grpc {

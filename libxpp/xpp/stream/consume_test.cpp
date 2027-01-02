@@ -8,12 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 

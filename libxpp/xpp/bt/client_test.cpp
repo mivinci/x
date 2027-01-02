@@ -6,13 +6,20 @@
 
 #include "test_helper.h"
 
+#include <utility>
+
+#include <xpp/arc.h>
 #include <xpp/bt.h>
+#include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/string.h>
 #include <xpp/sync/notify.h>
+#include <xpp/task/scope.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/tuple.h>
+#include <xpp/vec.h>
 
 #include <x/base/hex.h>
 
@@ -31,20 +38,17 @@ xpp::String magnet(const xBtInfoHash &hash) {
 
 } // namespace
 
-TEST(BtClient, TcpDownloadThroughShortStorageTransfers) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           seed   = local().build();
-  auto           client = local().build();
-  ASSERT_TRUE(seed && client);
-  download_pair(*seed, *client, xpp::bt::Transport::Tcp);
+TEST(BtClient, TcpDownloadThroughShortStorageTransfers, async) {
+  auto seed   = local().build();
+  auto client = local().build();
+  REQUIRE(seed && client);
+  return download_pair(*seed, *client, xpp::bt::Transport::Tcp);
 }
 
 TEST(BtClient, HybridMagnetAcquiresProofsAndRetiresPendingAlias) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           seed   = local().build();
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  auto               seed   = local().build();
+  auto               client = local().build();
   ASSERT_TRUE(seed && client);
   Sample sample;
   auto   text = sample.torrent(true, true);
@@ -110,11 +114,10 @@ TEST(BtClient, HybridMagnetAcquiresProofsAndRetiresPendingAlias) {
 }
 
 TEST(BtClient, OnDemandReaderPauseAndRecheck) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  Sample         sample;
-  auto           seed   = local().build();
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  Sample             sample;
+  auto               seed   = local().build();
+  auto               client = local().build();
   ASSERT_TRUE(seed && client);
   auto upload   = xpp::Arc<StoreState>::make();
   upload->files = {{sample.a, sample.b}};
@@ -182,10 +185,9 @@ TEST(BtClient, OnDemandReaderPauseAndRecheck) {
 }
 
 TEST(BtClient, SelectionAndPublicationRetry) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  Sample         sample;
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  Sample             sample;
+  auto               client = local().build();
   ASSERT_TRUE(client);
   auto files           = xpp::Arc<StoreState>::make();
   files->files         = {{sample.a, sample.b}};
@@ -214,9 +216,8 @@ TEST(BtClient, SelectionAndPublicationRetry) {
 }
 
 TEST(BtClient, RecheckIncludesPiecesWrittenAfterCheckpoint) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  auto               client = local().build();
   ASSERT_TRUE(client);
   Sample sample;
   auto   data     = torrent_bytes(sample);
@@ -247,9 +248,8 @@ TEST(BtClient, RecheckIncludesPiecesWrittenAfterCheckpoint) {
 }
 
 TEST(BtClient, PauseAndResumeAreSerializedEvenWhenIdle) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  auto               client = local().build();
   ASSERT_TRUE(client);
   Sample sample;
   auto   files = xpp::Arc<StoreState>::make();
@@ -307,18 +307,140 @@ TEST(BtClient, CancelledStateWaitCanSubscribeAgain) {
   close_client(*client);
 }
 
-TEST(BtClient, WorkersShareOneDriverAndIndependentStateWaits) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           runtime = xpp::Runtime::builder().workers(4).build();
-  ASSERT_TRUE(runtime);
-  auto workers = runtime->executors();
-  auto client  = workers[0].spawn([] { return local().build(); }).join().await();
-  ASSERT_TRUE(client);
-  Sample sample;
-  auto   meta = xpp::bt::Metainfo::parse(torrent_bytes(sample));
-  ASSERT_TRUE(meta);
-  auto files   = xpp::Arc<StoreState>::make();
+namespace {
+
+using Snapshot    = xpp::Option<xpp::bt::Stats>;
+using WatchResult = xpp::Tuple<Snapshot, xpp::Void>;
+using Done        = xpp::Promise<void>;
+
+class BtClient : public xpp::test::AsyncFixture {
+protected:
+  Done set_up_async() override {
+    workers = xpp::test::executors();
+    REQUIRE(workers.len() == 4, return);
+    return workers[0]
+      .spawn([] { return local().build(); })
+      .join()
+      .then([this](xpp::bt::Result<xpp::bt::Client> built) {
+        ASSERT_TRUE(built);
+        client = std::move(*built);
+      });
+  }
+
+  void read_all(xpp::task::Scope group) {
+    for (size_t i = 0; i < 64; ++i) {
+      group
+        .spawn(
+          [](xpp::bt::Client copy, xpp::bt::InfoHash key, size_t offset, uint8_t expected) -> Done {
+            auto found = copy.find(key);
+            REQUIRE(found, return);
+            REQUIRE(found.unwrap().stats().state == xBtState_Completed, return);
+            return found.unwrap()
+              .read_at(1, offset, 1)
+              .then([expected](xpp::bt::Result<xpp::Bytes> r) {
+                ASSERT_TRUE(r);
+                ASSERT_EQ(r->size(), 1u);
+                EXPECT_EQ(r->data()[0], expected);
+              });
+          },
+          client.unwrap(), hash, i, static_cast<uint8_t>(sample.b[i]))
+        .detach();
+    }
+  }
+
+  Done subscribe(const xpp::bt::Torrent &torrent) {
+    first  = torrent.states();
+    second = torrent.states();
+    return xpp::all(first.unwrap().next(), second.unwrap().next())
+      .then([](xpp::Tuple<Snapshot, Snapshot> initial) {
+        ASSERT_TRUE(xpp::get<0>(initial));
+        ASSERT_TRUE(xpp::get<1>(initial));
+      });
+  }
+
+  xpp::task::JoinHandle<WatchResult> watch(unsigned worker, xpp::Stream<xpp::bt::Stats> &stream) {
+    auto signal = ready;
+    return workers[worker].spawn(
+      [signal](xpp::Promise<Snapshot> next) {
+        // Poll next() first so the signal proves that registration is complete.
+        return xpp::all(std::move(next), xpp::lazy([signal] { signal->notify_one(); }));
+      },
+      stream.next());
+  }
+
+  Done check_waits(xpp::bt::Torrent torrent) {
+    watching = watch(1, first.unwrap());
+    dropped  = watch(2, second.unwrap());
+    return xpp::all(ready->notified(), ready->notified())
+      .then([this] {
+        dropped.unwrap().abort();
+        return dropped.unwrap().join().into_result();
+      })
+      .then([this](xpp::Result<WatchResult, xpp::AsyncError> cancelled) -> Done {
+        REQUIRE(!cancelled && cancelled.unwrap_err() == xpp::AsyncError::Cancelled, return);
+        retry = watch(3, second.unwrap());
+        return ready->notified();
+      })
+      .then([this, torrent] {
+        return workers[2].spawn([](xpp::bt::Torrent t) { return t.pause(); }, torrent).join();
+      })
+      .then([this, torrent](xpp::bt::Result<void> paused) -> Done {
+        REQUIRE(paused, return);
+        return xpp::all(watching.unwrap().join(), retry.unwrap().join())
+          .then([torrent](xpp::Tuple<WatchResult, WatchResult> results) {
+            for (auto *result : {&xpp::get<0>(results), &xpp::get<1>(results)}) {
+              const auto &state = xpp::get<0>(*result);
+              ASSERT_TRUE(state);
+              EXPECT_EQ(state.unwrap().id, torrent.id());
+              EXPECT_TRUE(state.unwrap().state == xBtState_Pausing ||
+                          state.unwrap().state == xBtState_Paused);
+            }
+          });
+      });
+  }
+
+  Done check_close() {
+    return workers[3]
+      .spawn(
+        [](xpp::bt::Client copy) {
+          copy.close();
+          return copy.closed();
+        },
+        client.unwrap())
+      .join()
+      .then([this](xpp::bt::Result<void> closed) -> Done {
+        REQUIRE(closed, return);
+        EXPECT_FALSE(client.unwrap().find(hash));
+        EXPECT_EQ(files->closed, 1u);
+        return xpp::all(check_eof(first.unwrap()), check_eof(second.unwrap()));
+      });
+  }
+
+  static Done check_eof(xpp::Stream<xpp::bt::Stats> &stream) {
+    return stream.next().then([&stream](Snapshot last) -> Done {
+      REQUIRE(last && last.unwrap().state == xBtState_Removed, return);
+      return stream.next().then([](Snapshot next) { EXPECT_FALSE(next); });
+    });
+  }
+
+  Sample                       sample;
+  xpp::bt::InfoHash            hash{};
+  xpp::Arc<StoreState>         files = xpp::Arc<StoreState>::make();
+  xpp::Option<xpp::bt::Client> client;
+
+private:
+  xpp::Vec<xpp::Executor>                         workers;
+  xpp::Arc<xpp::sync::Notify>                     ready = xpp::Arc<xpp::sync::Notify>::make();
+  xpp::Option<xpp::Stream<xpp::bt::Stats>>        first, second;
+  xpp::Option<xpp::task::JoinHandle<WatchResult>> watching, dropped, retry;
+};
+
+} // namespace
+
+TEST_F(BtClient, WorkersShareOneDriverAndIndependentStateWaits, workers(4), 5000) {
+  auto meta = xpp::bt::Metainfo::parse(torrent_bytes(sample));
+  REQUIRE(meta);
+  hash         = meta->info().v1;
   files->files = {{sample.a, sample.b}};
   files->scan  = true;
   auto options = memory(files);
@@ -326,80 +448,23 @@ TEST(BtClient, WorkersShareOneDriverAndIndependentStateWaits) {
   options.files.push(1);
   options.files.push(0);
   options.files.push(1);
-  auto task = client->add_torrent(*meta, std::move(options)).await();
-  ASSERT_TRUE(task);
-  ASSERT_TRUE(task->finished().await());
-
-  auto                                  hash = meta->info().v1;
-  xpp::Vec<xpp::task::JoinHandle<bool>> reads;
-  for (size_t i = 0; i < 64; ++i) {
-    reads.push(runtime->spawn(
-      [](xpp::bt::Client copy, xpp::bt::InfoHash key, size_t offset, uint8_t expected) {
-        auto found = copy.find(key);
-        if (!found || found.unwrap().stats().state != xBtState_Completed)
-          return xpp::resolve(false);
-        return found.unwrap().read_at(1, offset, 1).then([expected](xpp::bt::Result<xpp::Bytes> r) {
-          return r && r->size() == 1 && r->data()[0] == expected;
-        });
-      },
-      *client, hash, i, static_cast<uint8_t>(sample.b[i])));
-  }
-  for (auto &read : reads)
-    ASSERT_TRUE(xpp::timeout(5000, read.join()).await().unwrap_or(false));
-
-  auto ready = xpp::Arc<xpp::sync::Notify>::make();
-  auto watch = [ready](xpp::Promise<xpp::Option<xpp::bt::Stats>> next) {
-    // all() polls in argument order. Signal only after next() has registered.
-    return xpp::all(std::move(next), xpp::lazy([ready] { ready->notify_one(); }));
-  };
-  auto first  = task->states();
-  auto second = task->states();
-  ASSERT_TRUE(first.next().await());
-  ASSERT_TRUE(second.next().await());
-  auto watching = workers[1].spawn(watch, first.next());
-  auto dropped  = workers[2].spawn(watch, second.next());
-  ASSERT_TRUE(xpp::timeout(5000, ready->notified()).await());
-  ASSERT_TRUE(xpp::timeout(5000, ready->notified()).await());
-  dropped.abort();
-  auto cancelled = xpp::timeout(5000, dropped.join().into_result()).await();
-  ASSERT_TRUE(cancelled);
-  ASSERT_FALSE(cancelled.unwrap());
-  EXPECT_EQ(cancelled.unwrap().unwrap_err(), xpp::AsyncError::Cancelled);
-  auto retry = workers[3].spawn(watch, second.next());
-  ASSERT_TRUE(xpp::timeout(5000, ready->notified()).await());
-  auto pause = workers[2].spawn([](xpp::bt::Torrent t) { return t.pause(); }, *task);
-  ASSERT_TRUE(pause.join().await());
-  for (auto *observer : {&watching, &retry}) {
-    auto result = xpp::timeout(5000, observer->join()).await();
-    ASSERT_TRUE(result);
-    auto &state = xpp::get<0>(result.unwrap());
-    ASSERT_TRUE(state);
-    EXPECT_EQ(state.unwrap().id, task->id());
-    EXPECT_TRUE(state.unwrap().state == xBtState_Pausing ||
-                state.unwrap().state == xBtState_Paused);
-  }
-  auto closing = workers[3].spawn(
-    [](xpp::bt::Client copy) {
-      copy.close();
-      return copy.closed();
-    },
-    *client);
-  ASSERT_TRUE(closing.join().await());
-  EXPECT_FALSE(client->find(hash));
-  EXPECT_EQ(files->closed, 1u);
-  for (auto *stream : {&first, &second}) {
-    auto last = stream->next().await();
-    ASSERT_TRUE(last);
-    EXPECT_EQ(last.unwrap().state, xBtState_Removed);
-    EXPECT_FALSE(stream->next().await());
-  }
+  return client.unwrap()
+    .add_torrent(*meta, std::move(options))
+    .and_then(finished)
+    .then([this](xpp::bt::Result<xpp::bt::Torrent> source) -> Done {
+      REQUIRE(source);
+      auto torrent = std::move(*source);
+      return xpp::task::scope([this](xpp::task::Scope group) { read_all(group); })
+        .then([this, torrent] { return subscribe(torrent); })
+        .then([this, torrent] { return check_waits(torrent); });
+    })
+    .then([this] { return check_close(); });
 }
 
 TEST(BtClient, StorageCloseFailureReachesRemoveAndClosed) {
   for (bool remove : {true, false}) {
-    xpp::EventLoop loop;
-    xpp::WaitScope scope(loop);
-    auto           client = local().build();
+    xpp::test::Runtime runtime(xpp::test::Clock::Real);
+    auto               client = local().build();
     ASSERT_TRUE(client);
     Sample sample;
     auto   files       = xpp::Arc<StoreState>::make();

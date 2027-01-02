@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/rtc/ice.h>
 
@@ -177,7 +177,7 @@ struct Peer {
 
 // No sockets, sleeps or loop. Forward only routed packets. A successful
 // submit owns a copy and may be delivered later or lost by the wire.
-class IceLink : public testing::Test {
+class IceLink : public xpp::test::Fixture {
 protected:
   Peer                 a{5000};
   Peer                 b{5001};

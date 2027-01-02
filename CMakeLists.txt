@@ -121,29 +121,26 @@ endif()
 
 if(X_BUILD_TESTS OR XPP_BUILD_TESTS)
   enable_testing()
-  if(X_BUILD_TESTS)
-    find_package(GTest REQUIRED)
-  else()
-    # The standalone xpp smoke test also runs without GoogleTest.
-    find_package(GTest QUIET)
-  endif()
-  # Promote IMPORTED targets to GLOBAL so sibling subdirs can
-  # link against them too.
-  foreach(_tgt GTest::gtest GTest::gtest_main)
-    if(TARGET ${_tgt})
-      get_target_property(_aliased ${_tgt} ALIASED_TARGET)
-      if(_aliased)
-        set(_real ${_aliased})
-      else()
-        set(_real ${_tgt})
-      endif()
-      get_target_property(_is_global ${_real} IMPORTED_GLOBAL)
-      if(NOT _is_global)
-        set_target_properties(${_real} PROPERTIES IMPORTED_GLOBAL TRUE)
-      endif()
-    endif()
-  endforeach()
 endif()
+
+# Synchronous suites also run in C-only component builds. Their entry point
+# is compiled with the target's own ABI, exception and sanitizer settings.
+add_library(xpp_test INTERFACE)
+add_library(xpp::test ALIAS xpp_test)
+set_target_properties(xpp_test PROPERTIES EXPORT_NAME test)
+if("core" IN_LIST _x_selected)
+  target_link_libraries(xpp_test INTERFACE xpp::core)
+else()
+  target_compile_features(xpp_test INTERFACE cxx_std_11)
+  target_include_directories(xpp_test INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/libxpp")
+endif()
+add_library(xpp_test_main INTERFACE)
+add_library(xpp::test_main ALIAS xpp_test_main)
+set_target_properties(xpp_test_main PROPERTIES EXPORT_NAME test_main)
+target_link_libraries(xpp_test_main INTERFACE xpp_test)
+target_sources(xpp_test_main INTERFACE
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libxpp/tests/main.cpp>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_DATADIR}/xpp/test_main.cpp>")
 
 # ── External dependencies ─────────────────────────────────────────────
 if(X_BUILD_BENCHMARKS OR XPP_BUILD_BENCHMARKS OR XBASE_BUILD_BENCHMARKS)

@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/base.h>
 #include <x/base/trace.h>

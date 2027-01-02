@@ -10,7 +10,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/fiber.h>
 #include <xpp/own.h>
@@ -20,6 +19,7 @@
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 

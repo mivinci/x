@@ -2,8 +2,8 @@
  * Unit tests for xpp::http::StatusCode.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/http/status.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

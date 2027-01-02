@@ -2,9 +2,9 @@
  * Unit tests for xpp::http::HeaderMap.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/http/header.h>
 #include <xpp/pair.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

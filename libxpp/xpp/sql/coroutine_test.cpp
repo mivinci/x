@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/compiler.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
@@ -15,6 +14,7 @@
 #include <xpp/sql/sqlite.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/budget.h>
+#include <xpp/test.h>
 
 #if XPP_HAS_COROUTINES
 namespace {

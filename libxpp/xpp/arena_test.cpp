@@ -8,8 +8,8 @@
 #include <cstddef>
 #include <string>
 
-#include <gtest/gtest.h>
 #include <xpp/arena.h>
+#include <xpp/test.h>
 
 /* ── Compile-time size guarantees ──────────────────────────────────── */
 

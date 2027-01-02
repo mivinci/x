@@ -8,12 +8,12 @@
 #include <initializer_list>
 #include <stdexcept>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/string.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>

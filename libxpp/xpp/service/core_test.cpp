@@ -8,13 +8,13 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/service.h>
 #include <xpp/string.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 
 #include <x/base/event.h>

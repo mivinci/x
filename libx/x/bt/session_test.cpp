@@ -230,7 +230,7 @@ void exchange(bool v1, bool v2, bool magnet, size_t chunk, bool corrupt) {
       }
       xBtReadRelease(&read);
     }
-    if (stats.state == xBtState_Completed || testing::Test::HasFailure()) break;
+    if (stats.state == xBtState_Completed || xpp::test::has_failure()) break;
     ASSERT_TRUE(progress) << "round " << round << " state " << stats.state << " available "
                           << stats.available_bytes << " requests " << stats.requests;
   }

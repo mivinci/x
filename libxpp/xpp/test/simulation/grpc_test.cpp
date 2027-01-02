@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/grpc.h>
 #include <xpp/grpc/test/message.h>
@@ -22,6 +21,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/join.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>
@@ -36,7 +36,7 @@ constexpr char   kEcho[]  = "/pkg.Echo/Ping";
 constexpr char   kWatch[] = "/pkg.Echo/Watch";
 constexpr size_t kChunks  = 128;
 
-class SimulationGrpc : public ::testing::Test {
+class SimulationGrpc : public xpp::test::Fixture {
 protected:
   bool                    ready    = false;
   size_t                  produced = 0;
@@ -51,7 +51,7 @@ protected:
   Option<Channel>                              channel;
   Option<task::JoinHandle<http::Result<void>>> serving;
 
-  void SetUp() override {
+  void set_up() override {
     Server rpc;
     rpc.policy(policy);
     rpc.method<Message, Message, false, false>(kEcho, [this](Message request) {
@@ -101,7 +101,7 @@ protected:
     EXPECT_EQ(result->unwrap_err().code(), code);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (!serving) return;
     channel = none;
     stop.cancel();
@@ -125,9 +125,9 @@ TEST_F(SimulationGrpc, ClientDeadlineExpiresWhileTheLinkIsHeld) {
 }
 
 class SimulationGrpcDeadline : public SimulationGrpc {
-  void SetUp() override {
+  void set_up() override {
     policy.concurrency_limit(1).load_shed().timeout(100);
-    SimulationGrpc::SetUp();
+    SimulationGrpc::set_up();
   }
 };
 

@@ -10,10 +10,10 @@
 #include <limits>
 #include <stdexcept>
 
-#include <gtest/gtest.h>
 #include <xpp/fiber.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 namespace {
 

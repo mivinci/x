@@ -12,12 +12,12 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 
 #include <x/base/time.h>
 #include <x/http/server_private.h>
@@ -57,7 +57,7 @@ private:
   std::promise<void> resume;
 };
 
-class ClientRuntimeTest : public ::testing::TestWithParam<xHttpVersion> {
+class ClientRuntimeTest : public xpp::test::ParamFixture<xHttpVersion> {
 protected:
   Client         client;
   EventLoop      loop;
@@ -86,12 +86,12 @@ protected:
       .timeout(timeout_ms)
       .no_proxy("*");
 #ifdef X_HAS_HTTP3
-    if (GetParam() == xHttpVersion_H3) {
+    if (param() == xHttpVersion_H3) {
       ASSERT_TRUE(certificate.create());
       builder.http3_only().tls(String::from_utf8(certificate.cert).unwrap());
     }
 #endif
-    if (GetParam() == xHttpVersion_H2) builder.http2_prior_knowledge();
+    if (param() == xHttpVersion_H2) builder.http2_prior_knowledge();
     auto built = builder.build();
     ASSERT_TRUE(built.is_ok()) << built.unwrap_err().to_string();
     client = std::move(built).unwrap();
@@ -102,7 +102,7 @@ protected:
     route.on_request = [](xHttpCtx *ctx, void *arg) {
       auto &test = *static_cast<ClientRuntimeTest *>(arg);
       EXPECT_STREQ(ctx->method, "GET");
-      EXPECT_EQ(ctx->http_version, test.GetParam());
+      EXPECT_EQ(ctx->http_version, test.param());
       test.requests.emplace_back(ctx->url);
       // The first client request stream is 1 on H2 and 0 on H3.
       auto *stream = static_cast<xHttpStream_ *>(ctx->internal_);
@@ -133,7 +133,7 @@ protected:
     conf.resolve = [](void *arg, xHttpCtx *) { return static_cast<const xHttpRouteInfo *>(arg); };
     listener     = xHttpServerCreate(&conf);
     ASSERT_NE(listener, nullptr);
-    if (GetParam() == xHttpVersion_H2) {
+    if (param() == xHttpVersion_H2) {
       ASSERT_EQ(xHttpServerListen(listener, "127.0.0.1", 0), xErrno_Ok);
       address = "http://127.0.0.1:";
     }
@@ -150,7 +150,7 @@ protected:
     address += std::to_string(xHttpServerPort(listener));
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpServerDestroy(other_server);
     xHttpServerDestroy(server);
   }
@@ -184,7 +184,7 @@ protected:
     }
     auto response = std::move(result).unwrap();
     EXPECT_EQ(response.status_code(), 200);
-    EXPECT_EQ(response.version(), GetParam() == xHttpVersion_H3 ? Version::H3 : Version::H2);
+    EXPECT_EQ(response.version(), param() == xHttpVersion_H3 ? Version::H3 : Version::H2);
     return response;
   }
 
@@ -322,7 +322,7 @@ TEST_P(ClientRuntimeTest, StaleSessionHintFallsBackOnceWhileLastStreamIsBusy) {
   auto response = receive(std::move(first), "/hold");
   ASSERT_NE(held, nullptr);
   auto *stream = static_cast<xHttpStream_ *>(held->internal_);
-  EXPECT_EQ(stream->stream_id, GetParam() == xHttpVersion_H3 ? 4 : 3);
+  EXPECT_EQ(stream->stream_id, param() == xHttpVersion_H3 ? 4 : 3);
   expect_reply(std::move(fallback), "/fallback");
   ASSERT_NO_FATAL_FAILURE(finish_hold(response));
   EXPECT_EQ(requests.size(), 3u);
@@ -363,9 +363,9 @@ TEST_P(ClientRuntimeTest, FullSessionReclaimsAnIdleConnectionOnAnotherOrigin) {
   ASSERT_NO_FATAL_FAILURE(finish_hold(response));
 }
 
-INSTANTIATE_TEST_SUITE_P(H2, ClientRuntimeTest, ::testing::Values(xHttpVersion_H2));
+INSTANTIATE_TEST_SUITE_P(H2, ClientRuntimeTest, xpp::test::values(xHttpVersion_H2));
 #ifdef X_HAS_HTTP3
-INSTANTIATE_TEST_SUITE_P(H3, ClientRuntimeTest, ::testing::Values(xHttpVersion_H3));
+INSTANTIATE_TEST_SUITE_P(H3, ClientRuntimeTest, xpp::test::values(xHttpVersion_H3));
 #endif
 
 } // namespace

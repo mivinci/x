@@ -11,13 +11,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/test_helper.h>
 
 // Read through a real socket. Limit each write and stop at a chosen byte
 // so the next writable edge resumes a partially transmitted, masked frame.
-class WsFlowTest : public testing::Test {
+class WsFlowTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop         = nullptr;
   xWsConn    conn         = nullptr;
@@ -74,7 +74,7 @@ protected:
     return static_cast<ssize_t>(copied);
   }
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -122,7 +122,7 @@ protected:
     ASSERT_EQ(xWsSetFlowControl(conn, &flow), xErrno_Ok);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (conn) xWsAbort(conn);
     if (peer >= 0) close(peer);
     xEventLoopLeave();

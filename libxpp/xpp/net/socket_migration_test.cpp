@@ -19,7 +19,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/io/utils.h>
@@ -31,6 +30,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>
@@ -105,9 +105,9 @@ ssize_t send_one(UdpSocket &peer, char byte) {
   return peer.try_send(&byte, 1);
 }
 
-template <class Socket> class SocketMigrationTest : public ::testing::Test {
+template <class Socket> class SocketMigrationTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override;
+  void set_up() override;
 
   // Dispatch the first poll on this loop. Only the socket can queue the next
   // turn. Observe the wake without running the retry or touching its buffer.
@@ -140,7 +140,7 @@ protected:
 using TcpMigrationTest = SocketMigrationTest<TcpStream>;
 using UdpMigrationTest = SocketMigrationTest<UdpSocket>;
 
-template <> void TcpMigrationTest::SetUp() {
+template <> void TcpMigrationTest::set_up() {
   auto bound = wait_for(TcpListener::bind("127.0.0.1:0"));
   ASSERT_TRUE(bound);
   auto address   = bound->local_addr().unwrap();
@@ -153,7 +153,7 @@ template <> void TcpMigrationTest::SetUp() {
   peer = std::move(result).unwrap().first;
 }
 
-template <> void UdpMigrationTest::SetUp() {
+template <> void UdpMigrationTest::set_up() {
   auto bound = wait_for(owner.spawn([] { return UdpSocket::bind("127.0.0.1:0"); }).join());
   ASSERT_TRUE(bound);
   socket     = std::move(bound).unwrap();
@@ -164,7 +164,7 @@ template <> void UdpMigrationTest::SetUp() {
   ASSERT_EQ(peer.connect(socket.local_addr().unwrap()), xErrno_Ok);
 }
 
-using PlainSockets = ::testing::Types<TcpStream, UdpSocket>;
+using PlainSockets = xpp::test::Types<TcpStream, UdpSocket>;
 TYPED_TEST_SUITE(SocketMigrationTest, PlainSockets);
 
 TYPED_TEST(SocketMigrationTest, RemoteContendersCannotTakeTheOwnersReadSlot) {

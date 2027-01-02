@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/bt/bt.h>
 #include <x/bt/test_bytes.h>

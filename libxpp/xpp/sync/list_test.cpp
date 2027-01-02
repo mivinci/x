@@ -1,8 +1,8 @@
 /*
  * list_test.cpp — Tests for xpp::sync::list (lock-free bounded MPSC queue).
  */
-#include <gtest/gtest.h>
 #include <xpp/sync/list.h>
+#include <xpp/test.h>
 
 TEST(ListTest, PushPop) {
   auto [tx, rx] = xpp::sync::list::channel<int>(4);

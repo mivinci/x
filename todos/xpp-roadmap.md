@@ -23,8 +23,8 @@ WebTransport 已完成浏览器和原生客户端联测，剩余的[性能差距
 | 5 | [下一代异步 I/O 后端](native-io-backends.md) | 用相同的文件传输、代理和 UDP 负载验证新旧后端的正确性与成本。 |
 | 6 | [Runtime 资源治理与可观测性](runtime-resource-governance.md) | 在同一 Runtime 上定位后台任务对前台请求的影响，验证限额下的尾延迟和后台进度。 |
 
-2027-01-01 [Runtime 原生测试框架](runtime-native-testing.md)从 BT 的异步和虚拟时间用例开始，
-计划用独立测试运行器逐步替换 libx、libxpp 和 xpp-check 的 GoogleTest 依赖。
+2027-01-02 [Runtime 原生测试框架](runtime-native-testing.md)已覆盖 libx、libxpp 和
+xpp-check。同步、Promise 和协程用例共用 `TEST` 入口，见[测试手册](../docs/libxpp/testing.md)。
 
 2026-12-31 [WebRTC DataChannel](../docs/libxpp/rtc.md) 已进入默认构建，旧 P2P 模块已移除。
 用 `-DX_COMPONENTS='rtc;net'` 单独构建 C++11 驱动，或用 `-DX_COMPONENTS=rtc` 构建 C99 协议栈。

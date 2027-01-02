@@ -8,7 +8,7 @@
 
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/list.h>
 
@@ -25,11 +25,11 @@ static Item *item_of(xList *n) {
 
 /* ── Fixture ── */
 
-class ListTest : public ::testing::Test {
+class ListTest : public xpp::test::Fixture {
 protected:
   xList head;
 
-  void SetUp() override {
+  void set_up() override {
     xListInit(&head);
   }
 };

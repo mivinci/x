@@ -6,34 +6,22 @@
 
 #include "test_helper.h"
 
-#include <cinttypes>
-#include <cstdio>
 #include <filesystem>
-#include <system_error>
 
 #include <xpp/bt/file_store.h>
 #include <xpp/fs/file.h>
-
-#include <x/base/time.h>
+#include <xpp/test.h>
+#include <xpp/test/runtime.h>
 
 namespace {
 
-class BtFiles : public testing::Test {
+class BtFiles : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
-    std::error_code ec;
-    char            name[32];
-    std::snprintf(name, sizeof(name), "xpp-bt-%" PRIu64, xMonoNs());
-    auto root = std::filesystem::path(testing::TempDir()) / name;
-    ASSERT_TRUE(std::filesystem::create_directory(root, ec)) << ec.message();
-    m_root = std::move(root);
-  }
-
-  void TearDown() override {
-    if (m_root.empty()) return;
-    std::error_code ec;
-    std::filesystem::remove_all(m_root, ec);
-    EXPECT_FALSE(ec) << ec.message();
+  void set_up() override {
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    const auto path = scratch->as_native();
+    m_root          = std::filesystem::path(path.begin(), path.end());
   }
 
   xpp::bt::AddOptions options(xpp::net::SocketAddr addr) const {
@@ -47,10 +35,9 @@ protected:
 };
 
 TEST_F(BtFiles, NewSelectionPublishesOnlyRequestedFiles) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           seed   = local().build();
-  auto           client = local().build();
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  auto               seed   = local().build();
+  auto               client = local().build();
   ASSERT_TRUE(seed && client);
   Sample sample;
   auto   files = xpp::Arc<StoreState>::make();
@@ -94,10 +81,9 @@ TEST_F(BtFiles, NewSelectionPublishesOnlyRequestedFiles) {
 }
 
 TEST_F(BtFiles, CompetingTargetSurvivesExclusivePublication) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  Sample         sample;
-  auto           meta = xpp::bt::Metainfo::parse(torrent_bytes(sample));
+  xpp::test::Runtime runtime(xpp::test::Clock::Real);
+  Sample             sample;
+  auto               meta = xpp::bt::Metainfo::parse(torrent_bytes(sample));
   ASSERT_TRUE(meta);
   xpp::bt::_::FileStore store(xpp::PathBuf(m_root.c_str()));
   const uint8_t         selected[] = {1, 1};

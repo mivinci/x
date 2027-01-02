@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/http/body.h>
 #include <xpp/http/callback.h>
@@ -30,6 +29,7 @@
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>

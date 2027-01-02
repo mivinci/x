@@ -6,9 +6,9 @@
 
 #include <type_traits>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/sync/wait_queue.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

@@ -18,17 +18,20 @@
 #include <cstring>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 namespace {
 
 const uint64_t kSeed = UINT64_C(0xfedcba9876543210);
 
-class SimReplay : public testing::Test {
+class SimReplay : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
-    std::string path = testing::TempDir() + "x-sim-journal-XXXXXX";
-    int         fd   = mkstemp(&path[0]);
+  void set_up() override {
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    std::string path =
+      std::string(scratch->to_c_string().unwrap().c_str()) + "/x-sim-journal-XXXXXX";
+    int fd = mkstemp(&path[0]);
     ASSERT_GE(fd, 0);
     m_path = path;
     ASSERT_EQ(close(fd), 0);
@@ -36,7 +39,7 @@ protected:
     ASSERT_NE(m_recording, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xSimJournalDestroy(m_recording);
     xSimJournalDestroy(m_replay);
     if (!m_path.empty()) EXPECT_EQ(std::remove(m_path.c_str()), 0);

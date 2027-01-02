@@ -9,8 +9,8 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/task.h>

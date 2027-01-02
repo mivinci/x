@@ -9,7 +9,7 @@
 #include <chrono>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/time.h>
 

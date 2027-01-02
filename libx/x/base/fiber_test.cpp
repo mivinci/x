@@ -28,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/fiber.h>
 

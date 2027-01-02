@@ -9,12 +9,12 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/task/join_set.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/timer.h>
 

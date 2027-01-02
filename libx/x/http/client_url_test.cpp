@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/test_helper.h>
 #include <x/http/client.h>
@@ -66,7 +66,7 @@ struct Origin {
   }
 };
 
-struct HttpClientUrlTest : testing::Test {
+struct HttpClientUrlTest : xpp::test::Fixture {
   xEventLoop  loop   = nullptr;
   xHttpClient client = nullptr;
   Origin      origin, other;
@@ -75,7 +75,7 @@ struct HttpClientUrlTest : testing::Test {
   long        status      = 0;
   std::string effective;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -89,7 +89,7 @@ struct HttpClientUrlTest : testing::Test {
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpClientDestroy(client);
     xHttpServerDestroy(other.server);
     xHttpServerDestroy(origin.server);

@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
@@ -30,6 +29,7 @@
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/test.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/trace_context.h>
 #include <xpp/tuple.h>
@@ -80,7 +80,7 @@ struct ServerLayer {
   }
 };
 
-class HttpServerPropagation : public ::testing::Test {
+class HttpServerPropagation : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

@@ -15,17 +15,17 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/option.h>
 #include <xpp/pair.h>
 #include <xpp/result.h>
+#include <xpp/test.h>
 
 namespace {
 
 /**
  * @brief Lifecycle-tracking helper for Option storage tests.
  *
- * Counters are reset by TrackerTest::SetUp and verified by TearDown.
+ * Counters are reset by TrackerTest::set_up and verified by tear_down.
  * Tests that don't need lifecycle proof (pure semantic checks) can
  * use plain TEST(...) with int / std::string instead.
  */
@@ -83,14 +83,14 @@ struct MoveOnlyTracker : Tracker {
   void operator&() const = delete;
 };
 
-class TrackerTest : public ::testing::Test {
+class TrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive  = 0;
     Tracker::copies = 0;
     Tracker::moves  = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 
@@ -334,7 +334,6 @@ TEST_F(TrackerTest, UnwrapRvalueOverloadMoves) {
 }
 
 TEST(OptionDeathTest, UnwrapOnNone) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     {
       xpp::Option<int> o;
@@ -352,7 +351,6 @@ TEST(OptionTest, UnwrapUncheckedHappyPath) {
 
 #if XPP_DEBUG
 TEST(OptionDeathTest, UnwrapUncheckedOnNoneInDebug) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     {
       xpp::Option<int> o;

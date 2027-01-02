@@ -10,13 +10,13 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/rtc.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 #if X_TRACING
 #include <x/base/trace_private.h>
@@ -90,7 +90,7 @@ void exchange(PeerConnection &a, PeerConnection &b, Signals &left, Signals &righ
   ASSERT_NO_FATAL_FAILURE(forward(right, a, Signal::Kind::Answer, complete));
 }
 
-struct PeerLoop : testing::Test {
+struct PeerLoop : xpp::test::Fixture {
   xpp::EventLoop loop;
   xpp::WaitScope scope{loop};
 };
@@ -453,7 +453,7 @@ TEST_F(PeerLoop, LiveTurnRelayOnlyInBothDirections) {
   const char *url      = std::getenv("XRTC_TEST_TURN_URL");
   const char *user     = std::getenv("XRTC_TEST_TURN_USERNAME");
   const char *password = std::getenv("XRTC_TEST_TURN_PASSWORD");
-  if (!url || !user || !password) GTEST_SKIP() << "Set XRTC_TEST_TURN_URL and test credentials";
+  if (!url || !user || !password) SKIP() << "Set XRTC_TEST_TURN_URL and test credentials";
   IceServer server;
   server.urls.push(String::from_utf8(url).unwrap());
   server.username = String::from_utf8(user).unwrap();

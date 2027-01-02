@@ -14,7 +14,7 @@
 #include <cerrno>
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
 #include "tls_private.h"
@@ -28,17 +28,17 @@
  * ═══════════════════════════════════════════════════════════════════
  */
 
-class PlainTransportTest : public ::testing::Test {
+class PlainTransportTest : public xpp::test::Fixture {
 protected:
   int        fds[2] = {-1, -1};
   xTransport t;
 
-  void SetUp() override {
+  void set_up() override {
     memset(&t, 0, sizeof(t));
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (t.destroy) t.destroy(t.ctx);
     if (fds[0] >= 0) close(fds[0]);
     if (fds[1] >= 0) close(fds[1]);
@@ -134,8 +134,8 @@ TEST_F(PlainTransportTest, NullTransportIsSafe) {
 // full, a read needs a write to get the ClientHello out first.
 class TlsDirectionTest : public PlainTransportTest {
 protected:
-  void SetUp() override {
-    PlainTransportTest::SetUp();
+  void set_up() override {
+    PlainTransportTest::set_up();
     ASSERT_EQ(fcntl(fds[0], F_SETFL, O_NONBLOCK), 0);
     xTlsConf conf{};
     conf.skip_verify = 1;

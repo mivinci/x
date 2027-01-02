@@ -8,11 +8,11 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 #include <xpp/tracing/metrics.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/subscriber.h>

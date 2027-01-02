@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/utp/utp.h>
 
@@ -61,9 +61,9 @@ struct Socket {
   }
 };
 
-class Utp : public testing::Test {
+class Utp : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     xUtpConfig config;
     xUtpConfigInit(&config);
     config.connection_id    = 65535;

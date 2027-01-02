@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/grpc.h>
@@ -24,6 +23,7 @@
 #include <xpp/sync/mpsc.h>
 #include <xpp/sync/notify.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace grpc {
@@ -43,7 +43,7 @@ Promise<void> expect_end(Messages<Message> &replies) {
   return replies.next().then([](Option<Reply> item) { EXPECT_FALSE(item); });
 }
 
-class GrpcStreaming : public ::testing::Test {
+class GrpcStreaming : public xpp::test::Fixture {
 protected:
   EventLoop        loop;
   WaitScope        wait{loop};
@@ -51,7 +51,7 @@ protected:
   Server           server;
   Option<Channel>  client;
 
-  void SetUp() override {
+  void set_up() override {
     auto bound = net::TcpListener::bind("127.0.0.1:0").await();
     ASSERT_TRUE(bound);
     listener  = std::move(bound).unwrap();

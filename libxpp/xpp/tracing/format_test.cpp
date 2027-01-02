@@ -9,9 +9,9 @@
 #include <locale>
 #include <string>
 
-#include <gtest/gtest.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/trace_context.h>

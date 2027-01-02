@@ -11,7 +11,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/pair.h>
@@ -20,6 +19,7 @@
 #include <xpp/stream/receiver.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sync/notify.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace net {
@@ -36,7 +36,7 @@ template <class T> typename Promise<T>::ValueType wait_for(Promise<T> promise) {
   return std::move(result).unwrap();
 }
 
-class RuntimeServiceTest : public ::testing::Test {
+class RuntimeServiceTest : public xpp::test::Fixture {
 protected:
   void start_listener(Sender sender) {
     auto ready  = async<SocketAddr>();
@@ -71,7 +71,7 @@ protected:
     return read.and_then([this, &peer](size_t count) { return io::write_all(peer, &byte, count); });
   }
 
-  void SetUp() override {
+  void set_up() override {
     auto queue = sync::mpsc::channel<TcpStream>(1);
     start_listener(std::move(queue.first));
     for (auto &client : clients) {
@@ -112,7 +112,7 @@ protected:
     EXPECT_EQ(wait_for(owner.spawn([this] { return sent; }).join()), 2u);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     runtime.shutdown();
   }
 

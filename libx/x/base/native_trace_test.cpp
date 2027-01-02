@@ -17,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/event_private.h>
@@ -615,12 +615,12 @@ TEST(NativeSchedulerTraceTest, FlightDetailsIdentifyBothSidesOfSteal) {
   xSchedulerRelease(scheduler);
 }
 
-class NativeWorkTraceTest : public ::testing::Test {
+class NativeWorkTraceTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop  = nullptr;
   xTaskGroup group = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     xEventLoopEnter(loop = xEventLoopCreate());
     ASSERT_NE(loop, nullptr);
     xTaskGroupConf conf = {1, 0};
@@ -628,7 +628,7 @@ protected:
     ASSERT_NE(group, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (group) {
       xTaskGroupDestroy(group);
       group = nullptr;

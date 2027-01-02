@@ -8,7 +8,7 @@
 
 #include "url.h"
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 /* ───────────────── helpers ───────────────── */
 

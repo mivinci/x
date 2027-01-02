@@ -21,13 +21,13 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/option.h>
 #include <xpp/result.h>
 #include <xpp/serde/bin.h>
 #include <xpp/serde/json.h>
 #include <xpp/serde/macros.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 #include <xpp/void.h>
 

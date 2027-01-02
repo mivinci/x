@@ -8,10 +8,10 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bt/webtorrent.h>
 #include <xpp/rtc/signal.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 #include <x/json/json.h>
 

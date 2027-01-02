@@ -14,11 +14,11 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/notify.h>
+#include <xpp/test.h>
 #include <xpp/ws.h>
 
 #if defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS)
@@ -53,7 +53,7 @@ struct Gate {
   std::promise<void> resume;
 };
 
-class ServeWorkersTest : public ::testing::Test {
+class ServeWorkersTest : public xpp::test::Fixture {
 protected:
   EventLoop               loop;
   WaitScope               scope{loop};

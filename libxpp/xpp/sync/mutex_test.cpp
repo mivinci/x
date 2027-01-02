@@ -8,9 +8,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/mutex.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {

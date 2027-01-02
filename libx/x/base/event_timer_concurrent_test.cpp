@@ -1,6 +1,10 @@
 /* event_timer_concurrent_test.cpp — Concurrent and hybrid tests */
 #include "event_timer_test_helpers.h"
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 /* ───────────────────── Concurrent stress ───────────────────── */
 
 TEST(BuiltinTimerConcurrent, CrossThreadStopStress) {

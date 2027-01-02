@@ -16,13 +16,13 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/fiber.h>
 #include <xpp/own.h>
 #include <xpp/rc.h>
 #include <xpp/runtime.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/test.h>
 #include <xpp/timer.h>
 #include <xpp/tuple.h>
 #include <xpp/vec.h>
@@ -332,7 +332,7 @@ TEST(ExecutorTest, LocalSubmissionSignalsExternalPoller) {
   EventLoop loop;
   WaitScope scope(loop);
   pollfd    fd{xEventLoopFd(loop.handle()), POLLIN, 0};
-  if (fd.fd < 0) GTEST_SKIP() << "backend has no pollable descriptor";
+  if (fd.fd < 0) SKIP() << "backend has no pollable descriptor";
   auto task = Executor::current().spawn([] { return 42; });
   EXPECT_EQ(poll(&fd, 1, 1000), 1);
   EXPECT_NE(fd.revents & POLLIN, 0);

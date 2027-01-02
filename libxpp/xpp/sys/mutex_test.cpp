@@ -4,8 +4,8 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/test.h>
 
 // ── Basic lock/unlock ────────────────────────────────────────────────
 

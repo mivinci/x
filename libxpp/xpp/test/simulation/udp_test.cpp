@@ -7,9 +7,9 @@
 #include <cerrno>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/udp.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>
@@ -18,7 +18,7 @@
 namespace xpp {
 namespace {
 
-class SimulationUdp : public ::testing::Test {
+class SimulationUdp : public xpp::test::Fixture {
 protected:
   char             byte = '?';
   net::UdpSocket   sender, receiver;
@@ -26,7 +26,7 @@ protected:
   test::Node       a = sim.node("a", 1);
   test::Node       b = sim.node("b", 1);
 
-  void SetUp() override {
+  void set_up() override {
     auto source = a.spawn([] { return net::UdpSocket::bind("a:7000"); });
     auto target = b.spawn([] { return net::UdpSocket::bind("b:7000"); });
     ASSERT_TRUE(sim.run_until_idle() && source.is_finished() && target.is_finished())
@@ -39,7 +39,7 @@ protected:
     ASSERT_EQ(sim.network().link(a, b).latency(5).status(), xErrno_Ok);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     a.spawn([&] { sender.close(); });
     b.spawn([&] { receiver.close(); });
     ASSERT_TRUE(sim.run_until_idle()) << sim.message();

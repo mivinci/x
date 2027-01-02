@@ -13,7 +13,7 @@
 #include <future>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/test_helper.h>

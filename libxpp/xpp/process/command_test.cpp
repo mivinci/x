@@ -25,7 +25,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
+#include <xpp/test/runner.h>
 #ifdef _WIN32
 #include <xpp/io/utils.h>
 #include <xpp/promise/combinators.h>
@@ -300,7 +301,6 @@ int wmain(int argc, wchar_t **argv) {
     Sleep(60000);
     return 0;
   }
-  testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
+  return xpp::test::run(argc, argv);
 }
 #endif

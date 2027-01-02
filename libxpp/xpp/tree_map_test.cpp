@@ -14,7 +14,6 @@
 #include <set>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/box.h>
 #include <xpp/compiler.h>
@@ -22,6 +21,7 @@
 #include <xpp/option.h>
 #include <xpp/result.h>
 #include <xpp/span.h>
+#include <xpp/test.h>
 #include <xpp/tree_set.h>
 
 namespace {

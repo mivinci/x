@@ -10,12 +10,12 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/base/event.h>

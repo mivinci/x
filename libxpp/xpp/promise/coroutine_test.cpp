@@ -14,12 +14,12 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/base/event.h>

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/net/udp.h>
 #include <xpp/option.h>
@@ -18,6 +17,7 @@
 #include <xpp/task/join.h>
 #include <xpp/task/join_set.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>

@@ -6,17 +6,17 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
 #include <xpp/http/trailers.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {
 namespace {
 
-class HttpTrailers : public ::testing::Test {
+class HttpTrailers : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

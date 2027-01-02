@@ -10,8 +10,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/sync/list.h>
+#include <xpp/test.h>
 
 namespace {
 

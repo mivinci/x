@@ -19,10 +19,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/arc.h>
 #include <xpp/option.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
@@ -60,12 +60,12 @@ struct Tracker {
 };
 std::atomic<int> Tracker::alive{0};
 
-class ArcTrackerTest : public ::testing::Test {
+class ArcTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive.store(0, std::memory_order_relaxed);
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive.load(), 0) << "leak: Trackers still alive";
   }
 };
@@ -277,7 +277,7 @@ TEST_F(ArcTrackerTest, UpgradeRacesWithLastDropEitherSomeOrNone) {
     for (auto &t : ts)
       t.join();
     // No specific count to assert beyond "no UB and no leak" — both
-    // are checked by ASan/TSan + the TearDown Tracker count.
+    // are checked by ASan/TSan + the tear_down Tracker count.
     (void)observed_some;
   }
   // Tracker count returns to 0 once a falls out of scope on each iteration.

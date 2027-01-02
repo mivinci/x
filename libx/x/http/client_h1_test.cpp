@@ -12,7 +12,7 @@
 #include <cerrno>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/test_helper.h>
 #include <x/base/time.h>
@@ -28,7 +28,7 @@ constexpr char no_content[] = "HTTP/1.1 204 No Content\r\n\r\n";
 
 // Both sockets run on one loop. Keep the raw peer open between requests so
 // the accept count reflects the client's decision to reuse a connection.
-struct HttpClientH1Test : testing::Test {
+struct HttpClientH1Test : xpp::test::Fixture {
   static constexpr int timeout_ms   = 3000;
   xEventLoop           loop         = nullptr;
   xTcpListener         listener     = nullptr;
@@ -48,7 +48,7 @@ struct HttpClientH1Test : testing::Test {
     std::string headers, body, paused;
   } response;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -70,7 +70,7 @@ struct HttpClientH1Test : testing::Test {
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpClientDestroy(client);
     xTcpConnClose(peer);
     xTcpListenerDestroy(listener);
@@ -215,8 +215,8 @@ struct HttpClientH1PoolTest : HttpClientH1Test {
   int            acquisitions = 0;
   Response       queued, replacement;
 
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(HttpClientH1Test::SetUp());
+  void set_up() override {
+    ASSERT_NO_FATAL_FAILURE(HttpClientH1Test::set_up());
     route.arg     = this;
     route.on_done = [](xHttpCtx *ctx, void *arg) {
       ++static_cast<HttpClientH1PoolTest *>(arg)->hits;
@@ -233,9 +233,9 @@ struct HttpClientH1PoolTest : HttpClientH1Test {
     other_url = "http://127.0.0.1:" + std::to_string(xHttpServerPort(other)) + "/other";
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpServerDestroy(other);
-    HttpClientH1Test::TearDown();
+    HttpClientH1Test::tear_down();
   }
 
   xErrno submit(const std::string &target, Response &result) {

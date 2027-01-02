@@ -9,11 +9,11 @@
 #include <stdexcept>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 xpp::Promise<void> do_send_recv() {
   auto [tx, rx] = xpp::sync::mpsc::channel<int>(4);

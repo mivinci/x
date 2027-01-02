@@ -19,12 +19,12 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>
@@ -44,18 +44,20 @@ template <class T> void expect_os_error(const Result<T> &result, ErrorKind kind,
 
 /* ── Test fixture: create temp file ────────────────────────────────── */
 
-class FsFileTest : public ::testing::Test {
+class FsFileTest : public xpp::test::Fixture {
 protected:
   std::string m_path;
 
-  void SetUp() override {
-    m_path = ::testing::TempDir() + "/xpp_fs_test_XXXXXX";
+  void set_up() override {
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    m_path = std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp_fs_test_XXXXXX";
     int fd = mkstemp(&m_path[0]);
     ASSERT_GE(fd, 0);
     close(fd);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     unlink(m_path.c_str());
   }
 
@@ -340,7 +342,9 @@ TEST_F(FsFileTest, DirectoryReadReportsIsDirectoryInsteadOfEOF) {
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
 
-  const auto dir  = ::testing::TempDir();
+  auto scratch = xpp::test::temp_dir();
+  REQUIRE(scratch) << scratch.unwrap_err();
+  const auto dir  = scratch->to_c_string().unwrap();
   auto       file = File::open(dir.c_str()).await();
   ASSERT_TRUE(file.is_ok());
   char byte;

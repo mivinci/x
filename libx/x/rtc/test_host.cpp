@@ -7,7 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
+#include <xpp/test/runner.h>
 
 #include <x/crypto/provider.h>
 
@@ -18,6 +19,5 @@ int main(int argc, char **argv) {
     std::fputs("Cannot initialize the test host's crypto provider\n", stderr);
     return 1;
   }
-  testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
+  return xpp::test::run(argc, argv);
 }

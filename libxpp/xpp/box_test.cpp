@@ -26,9 +26,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/option.h>
+#include <xpp/test.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
 
@@ -81,12 +81,12 @@ struct Tracker {
 };
 int Tracker::alive = 0;
 
-class BoxTrackerTest : public ::testing::Test {
+class BoxTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 };
@@ -157,7 +157,6 @@ TEST_F(BoxTrackerTest, NewUncheckedHappyPath) {
 
 #if XPP_DEBUG
 TEST(BoxDeathTest, NewUncheckedOnNullDebug) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] { (void)xpp::Box<int>::from_raw(nullptr); }()),
                "Box::from_raw: pointer is null");
 }
@@ -345,7 +344,6 @@ TEST_F(BoxTrackerTest, UnwrapRvalueConsumes) {
 }
 
 TEST(OptionBoxDeathTest, UnwrapOnNoneAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Option<xpp::Box<int>> o;
                  (void)o.unwrap();
@@ -366,7 +364,6 @@ TEST_F(BoxTrackerTest, ExpectHappyPathConsumes) {
 }
 
 TEST(OptionBoxDeathTest, ExpectOnNoneAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Option<xpp::Box<int>> o;
                  (void)std::move(o).expect("missing!");

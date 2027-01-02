@@ -13,13 +13,13 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 #include <xpp/tracing/instrument.h>
 
 namespace xpp {

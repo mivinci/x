@@ -71,16 +71,21 @@ For the default build with tests, install the dependencies for your platform.
 
 ```bash
 # macOS
-brew install googletest llhttp nghttp2 openssl
+brew install llhttp nghttp2 openssl
 
 # Linux
-sudo apt install cmake libgtest-dev libnghttp2-dev libssl-dev
+sudo apt install cmake libnghttp2-dev libssl-dev
 ```
 
 ```bash
-cmake -B build && cmake --build build -j
-cd build && ctest
+cmake -S . -B build
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure
 ```
+
+The [test runner](docs/libxpp/testing.md) ships with the C++11 headers.
+Run `build/libx/x/base/xbase_test --list` to discover cases or
+`build/libx/x/base/xbase_test --filter='EventLifecycle.*'` to select a suite.
 
 The default build includes [WebRTC DataChannels](docs/libxpp/rtc.md) with in-tree SCTP.
 Build `xpp_rtc_echo` for a browser echo session or `xpp_drop` for [file sharing](docs/libxpp/drop.md).
@@ -106,6 +111,7 @@ Applications can use the same targets from a [relocated SDK or source checkout](
 | `X_PACKAGE_PREFIXES` | empty | Additional installation prefixes to include in the [same SDK](docs/packages.md#build-the-sdk) |
 | `X_BUILD_STATIC` | `OFF` | Build static libraries |
 | `X_BUILD_TESTS` | `ON` for the default top-level build | Build tests. Explicit component lists and subprojects default to `OFF`. |
+| `XPP_BUILD_TESTS` | `X_BUILD_TESTS` | Build the C++ tests and runner self-tests. |
 | `X_SQL_POSTGRES` | `OFF` | PostgreSQL via libpq, linked with `xpp::pg` |
 | `X_SQL_SQLITE` | `OFF` | SQLite 3.37 or later, linked with `xpp::sqlite` |
 | `X_SQL_MYSQL` | `OFF` | MySQL or MariaDB Connector/C, linked with `xpp::mysql` |

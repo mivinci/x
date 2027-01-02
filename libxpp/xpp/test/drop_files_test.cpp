@@ -15,7 +15,7 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 #include <libxpp/examples/drop_files.h>
 #include <xpp/bytes.h>
 #include <xpp/fs/file.h>
@@ -42,11 +42,11 @@ void expect_range(const Result<Bytes> &read, const Bytes &expected) {
   FAIL() << read.unwrap_err().message();
 }
 
-class DropFilesTest : public testing::Test {
+class DropFilesTest : public xpp::test::Fixture {
 protected:
   static constexpr size_t kWorkers = 2;
 
-  void SetUp() override {
+  void set_up() override {
     xTaskGroupConf conf{kWorkers, 0};
     m_group = xTaskGroupCreate(&conf);
     ASSERT_NE(m_group, nullptr);
@@ -54,7 +54,9 @@ protected:
     ASSERT_NE(m_loop, nullptr);
     xEventLoopEnter(m_loop);
 
-    m_dir = testing::TempDir() + "xpp-drop-XXXXXX";
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    m_dir = std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp-drop-XXXXXX";
     ASSERT_NE(::mkdtemp(&m_dir[0]), nullptr);
     m_source      = m_dir + "/source";
     m_destination = m_dir + "/destination";
@@ -62,7 +64,7 @@ protected:
     ASSERT_TRUE(m_files.open(m_source.c_str(), m_destination.c_str()).is_ok());
   }
 
-  void TearDown() override {
+  void tear_down() override {
     m_files.reset();
     if (m_loop) {
       xEventLoopLeave();

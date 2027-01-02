@@ -8,7 +8,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime/executor.h>
@@ -16,6 +15,7 @@
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 
 #include <x/base/log.h>
 

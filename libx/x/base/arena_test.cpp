@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdlib>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/arena.h>
 

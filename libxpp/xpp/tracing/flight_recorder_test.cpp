@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/server.h>
 #include <xpp/io/utils.h>
@@ -36,6 +35,7 @@
 #include <xpp/service.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/tracing.h>
 #include <xpp/vec.h>
@@ -89,10 +89,12 @@ Json read_json(const std::string &path) {
   return Json(xJsonParseCopy(input.data(), input.size()), xJsonFree);
 }
 
-class FlightOutput : public ::testing::Test {
+class FlightOutput : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
-    std::string name = testing::TempDir() + "xpp-flight-XXXXXX";
+  void set_up() override {
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    std::string name = std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp-flight-XXXXXX";
     ASSERT_NE(mkdtemp(&name[0]), nullptr);
     directory = name;
     path      = name + "/snapshot.json";
@@ -111,7 +113,7 @@ protected:
     return result;
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (directory.empty()) return;
     for (const auto &file : files())
       std::remove(file.c_str());

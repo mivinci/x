@@ -8,10 +8,10 @@
  * no sockets (the "Router is a handler" unit-test form).
  */
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/http/router.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

@@ -14,12 +14,12 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/option.h>
 #include <xpp/span.h>
 #include <xpp/sql/error.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 #include <x/sql/driver.h>
 

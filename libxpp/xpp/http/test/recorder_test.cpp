@@ -6,11 +6,11 @@
  * recorder_test.cpp — Tests for xpp::http::test::Recorder.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/recorder.h>
 #include <xpp/http/test/server.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

@@ -8,10 +8,10 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/tcp.h>
 #include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace net {

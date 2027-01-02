@@ -16,13 +16,13 @@
 #include <stdexcept>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
 #include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/timer.h>
 #include <xpp/tuple.h>
 #include <xpp/vec.h>

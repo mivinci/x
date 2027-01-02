@@ -18,7 +18,7 @@
 #include <cstring>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/test_helper.h>
 #include <x/http/server.h>
@@ -136,14 +136,14 @@ struct ParamHandlerCtx {
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class HttpServerTest : public ::testing::Test {
+class HttpServerTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpServer server = nullptr;
   xHttpMux    mux    = nullptr;
   uint16_t    port   = 0;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -163,7 +163,7 @@ protected:
     ASSERT_NE(port, 0) << "Could not find a free port";
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (server) xHttpServerDestroy(server);
     if (mux) xHttpMuxDestroy(mux);
     xEventLoopLeave();

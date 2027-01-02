@@ -11,7 +11,7 @@
 #include <unistd.h>
 #endif
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/http/server.h>
@@ -21,7 +21,7 @@
 
 namespace {
 
-class HttpServerH3ListenTest : public ::testing::Test {
+class HttpServerH3ListenTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpServer server = nullptr;
@@ -31,7 +31,7 @@ protected:
   quic_test::Certificate certificate;
 #endif
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -47,7 +47,7 @@ protected:
 #endif
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpServerDestroy(server);
     if (loop) {
       xEventLoopLeave();

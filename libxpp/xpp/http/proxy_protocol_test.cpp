@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/proxy.h>
 #include <xpp/http/server.h>
@@ -16,6 +15,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 #if !defined(_WIN32) && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
 #include <xpp/net/tls.h>
@@ -27,7 +27,7 @@ namespace xpp {
 namespace http {
 namespace {
 
-class ProxyProtocol : public ::testing::Test {
+class ProxyProtocol : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

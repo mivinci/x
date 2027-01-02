@@ -9,12 +9,12 @@
 #include <future>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/runtime.h>
 #include <xpp/task/blocking.h>
 #include <xpp/task/local.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #if X_SIMULATION
 #include <xpp/test/simulation.h>

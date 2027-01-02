@@ -8,7 +8,6 @@
 #include <initializer_list>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
@@ -17,6 +16,7 @@
 #include <xpp/sql.h>
 #include <xpp/sql/postgres.h>
 #include <xpp/stream/core.h>
+#include <xpp/test.h>
 
 namespace {
 
@@ -27,17 +27,17 @@ using xpp::sql::query_scalar;
 
 constexpr int kWaitMs = 5000;
 
-class SqlPostgres : public ::testing::Test {
+class SqlPostgres : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
-    if (!url || !*url) GTEST_SKIP() << "Set XPP_SQL_POSTGRES_URL to run this fixture";
+  void set_up() override {
+    if (!url || !*url) SKIP() << "Set XPP_SQL_POSTGRES_URL to run this fixture";
     auto builder = PgPool::builder();
     builder.max_connections(1).statement_cache_capacity(4).acquire_timeout(kWaitMs);
     m_pool = builder.connect(url).await().ok();
     ASSERT_TRUE(m_pool);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (!m_pool) return;
     auto closed = xpp::timeout(kWaitMs, pool().close()).await();
     EXPECT_TRUE(closed && closed.unwrap().is_ok());

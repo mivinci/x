@@ -7,7 +7,6 @@
 #include <initializer_list>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/grpc.h>
@@ -22,6 +21,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/join.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/vec.h>
 
@@ -46,13 +46,13 @@ http::test::Server serve_unary(F handler, ServicePolicy policy = ServicePolicy()
   return http::test::Server([&](http::ServerBuilder &builder) { builder.router(server.router()); });
 }
 
-class GrpcPolicy : public ::testing::Test {
+class GrpcPolicy : public xpp::test::Fixture {
 protected:
   EventLoop           loop;
   WaitScope           wait{loop};
   http::ClientBuilder builder;
 
-  void SetUp() override {
+  void set_up() override {
     builder.proxy("").timeout(5000);
   }
 
@@ -165,14 +165,14 @@ TEST_F(GrpcPolicy, FinishingAReplyStopsRemainingRequestWork) {
   EXPECT_EQ(reply.unwrap()->data, Bytes::from("done"));
 }
 
-class GrpcQueuedCall : public ::testing::Test {
+class GrpcQueuedCall : public xpp::test::Fixture {
 protected:
   xpp::test::Runtime runtime;
   ServicePolicy      policy;
   Result<Channel>    client = Channel::connect(Endpoints{});
   CallOptions        options;
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(client);
     client->policy(policy.concurrency_limit(1).buffer(1));
     runtime.spawn(policy.wrap([] { return after(10); })).detach();

@@ -9,12 +9,12 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/sql.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 namespace {
 
@@ -26,15 +26,15 @@ using xpp::sql::query_scalar;
 using xpp::sql::SqlitePool;
 using Transaction = xpp::sql::Transaction<xpp::sql::Sqlite>;
 
-class Sqlite : public ::testing::Test {
+class Sqlite : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     auto result = SqlitePool::builder().max_connections(1).connect(":memory:").await();
     ASSERT_TRUE(result);
     db = std::move(*result);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (db) EXPECT_TRUE(pool().close().await());
   }
 

@@ -28,7 +28,7 @@
 
 #include "event_private.h"
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/task.h>
 #include <x/base/test_helper.h>
@@ -695,17 +695,17 @@ TEST(EventRunWait, WakesForTimer) {
   xEventLoopDestroy(loop);
 }
 
-class EventRunRegression : public ::testing::Test {
+class EventRunRegression : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     xEventLoopDestroy(loop);
   }
@@ -933,8 +933,8 @@ TEST_F(EventRunRegression, CrossThreadStopInterruptsDefaultRun) {
 
 class EventNowait : public EventRunRegression {
 protected:
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(EventRunRegression::SetUp());
+  void set_up() override {
+    ASSERT_NO_FATAL_FAILURE(EventRunRegression::set_up());
     // Keep NOWAIT alive without a wake, before any call to xEventLoopFd().
     ASSERT_NE(xTimerStartManaged([](void *) {}, nullptr, nullptr, UINT64_MAX, 0), nullptr);
   }

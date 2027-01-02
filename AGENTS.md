@@ -22,7 +22,7 @@ the nearest test. Use the CMake targets to identify which backends the build sel
 
 ## Module boundaries
 
-- `libx/x/<module>/` owns the C API, data structures, backends and C++ Google Tests.
+- `libx/x/<module>/` owns the C API, data structures, backends and C++ tests.
   `xbase` provides the event loop, timers, scheduler, task groups, allocation and OS
   primitives. Networking and HTTP build on that foundation. Link individual targets
   such as `xhttp` or the aggregate `x` target.
@@ -57,7 +57,8 @@ the nearest test. Use the CMake targets to identify which backends the build sel
 - In C++ use PascalCase types, snake_case functions and variables, `m_` for private
   data members, and `kName` for named constants where that convention is used.
   Keep implementation details in the module's `_` namespace. Prefix public macros
-  with `XPP_`. Prefer named casts, `nullptr`, RAII and explicit move-only ownership.
+  with `XPP_`. The test entry point `<xpp/test.h>` also provides short names.
+  Prefer named casts, `nullptr`, RAII and explicit move-only ownership.
 - Write comments in English. Explain invariants, ownership transfers, callback
   reentrancy, locking order and non-obvious memory ordering. Public API comments
   should tell callers when work starts, which thread owns it and what dropping it does.
@@ -146,13 +147,13 @@ ctest --test-dir build -L '^xpp$' --output-on-failure --no-tests=error
   `libxpp/xpp/task/work_pool_test.cpp` is `task_work_pool_test`. Register higher
   standard requirements by relative source path in `libxpp/xpp/CMakeLists.txt`.
   C modules group suites into executables such as `xbase_test`. Use CTest `-R`
-  for target names and Google Test `--gtest_filter` for cases within an executable.
+  for target names and `--filter` for cases within an executable.
 - Examples are explicit targets. Build the example that uses the changed API.
 
 ```sh
 cmake --build build --target task_work_pool_test xbase_test xpp_runtime -j 4
 ctest --test-dir build -R '^(task_work_pool_test|xpp_module_headers)$' --no-tests=error --output-on-failure
-./build/libx/x/base/xbase_test --gtest_filter='EventLifecycle.*'
+./build/libx/x/base/xbase_test --filter='EventLifecycle.*'
 ```
 
 - Use `test::Runtime` for deterministic timers. Call `run_until_idle()` to reach
@@ -160,9 +161,11 @@ ctest --test-dir build -R '^(task_work_pool_test|xpp_module_headers)$' --no-test
   to advance without dispatch. A single `RunMode::NoWait` can leave runnable
   tasks queued. External I/O and threads still use real time. Coordinate them
   with explicit readiness signals. See `issues/task-deadline-test-timing.md`.
-- Verify compiler flags in the compilation database for C++11 coverage. An
-  imported GoogleTest target can raise the language standard. Match its headers
-  and library, including the sanitizer configuration, when diagnosing failures.
+- Use `TEST(Suite, Name)` for synchronous tests, `TEST(Suite, Name, async)` for
+  Promise chains and coroutines, `workers(n)` for a pool and `paused` for virtual
+  deadlines. Use `xpp::test::tasks()` for scoped children. See
+  `docs/libxpp/testing.md` for assertion control flow and custom runners.
+- Verify compiler flags in the compilation database for C++11 coverage.
 - Run ASan for lifetime changes and TSan separately for concurrency changes.
   Both test scripts accept `-B`, `-t`, `-j` and either `--asan` or `--tsan`.
 - `XPP_ENABLE_EXCEPTIONS` defaults off. Set it consistently across translation

@@ -8,12 +8,12 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/option.h>
 #include <xpp/serde/error.h>
 #include <xpp/serde/protobuf.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace {

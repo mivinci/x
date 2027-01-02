@@ -9,11 +9,11 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/compiler.h>
 #include <xpp/event.h>
 #include <xpp/http/router.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {
@@ -89,7 +89,7 @@ TEST(HttpCallbackTest, NullFunctionPointerClearsAndEmptyCallPanics) {
   increment = nullptr;
   fn        = increment;
   EXPECT_EQ(fn, nullptr);
-  EXPECT_DEATH_IF_SUPPORTED(fn(2), "empty HTTP callback");
+  EXPECT_DEATH(fn(2), "empty HTTP callback");
 }
 
 } // namespace

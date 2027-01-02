@@ -4,18 +4,18 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
+#include <xpp/test/runtime.h>
 
 namespace {
 
 constexpr unsigned kTimeoutMs = 5000;
 
-class CheckedSubmission : public ::testing::Test {
+class CheckedSubmission : public xpp::test::Fixture {
 protected:
-  xpp::EventLoop   loop;
-  xpp::WaitScope   scope{loop};
+  xpp::test::Runtime owner{xpp::test::Clock::Real};
   xpp::Runtime     runtime = xpp::Runtime::builder().workers(1).build().expect("runtime setup");
   checked::Counter count = checked::Counter::make(0);
 

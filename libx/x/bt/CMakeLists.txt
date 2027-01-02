@@ -15,7 +15,7 @@ if(XBT_BUILD_TESTS)
   # The internal codecs are deliberately absent from the shared ABI.
   add_executable(xbt_test metainfo_test.cpp layout_test.cpp bencode_test.cpp magnet_test.cpp
     session_test.cpp discovery_test.cpp bencode.c magnet.c)
-  target_link_libraries(xbt_test PRIVATE xbt xcrypto GTest::gtest_main)
+  target_link_libraries(xbt_test PRIVATE xbt xcrypto xpp::test_main)
   add_executable(xbt_host_test host_test.c)
   target_link_libraries(xbt_host_test PRIVATE xbt xcrypto)
   set_target_properties(xbt_host_test PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)

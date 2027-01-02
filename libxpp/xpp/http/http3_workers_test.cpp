@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
@@ -17,6 +16,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #ifdef X_HAS_HTTP3
@@ -31,7 +31,7 @@ template <class T> typename Promise<T>::ValueType wait_for(Promise<T> promise) {
   return timeout(5000, std::move(promise)).await().expect("HTTP/3 worker timeout");
 }
 
-class Http3WorkersTest : public ::testing::Test {
+class Http3WorkersTest : public xpp::test::Fixture {
 protected:
   EventLoop               loop;
   WaitScope               scope{loop};
@@ -43,7 +43,7 @@ protected:
   std::atomic<int>        factories{0};
   int                     notifications = 0;
 
-  void TearDown() override {
+  void tear_down() override {
     stop.cancel();
     release.cancel();
     runtime.shutdown();

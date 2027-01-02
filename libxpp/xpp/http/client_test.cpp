@@ -20,7 +20,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
@@ -29,6 +28,7 @@
 #include <xpp/path.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 
 #if !defined(_WIN32) && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
 #include <x/quic/test_cert.h>

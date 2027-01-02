@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fiber.h>
 #include <xpp/io/buf_reader.h>
 #include <xpp/io/buf_writer.h>
@@ -28,32 +27,33 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime/executor.h>
 #include <xpp/sync/cancellation_token.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 #include <xpp/vec.h>
 
 namespace xpp {
 namespace {
 
-testing::AssertionResult same_bytes(const void *actual, size_t actual_len, const void *expected,
-                                    size_t expected_len) {
+xpp::test::Assertion same_bytes(const void *actual, size_t actual_len, const void *expected,
+                                size_t expected_len) {
   if (actual_len != expected_len)
-    return testing::AssertionFailure()
+    return xpp::test::Assertion(false)
            << "actual length " << actual_len << ", expected length " << expected_len;
   if (actual_len && std::memcmp(actual, expected, actual_len) != 0)
-    return testing::AssertionFailure() << "binary contents differ";
-  return testing::AssertionSuccess();
+    return xpp::test::Assertion(false) << "binary contents differ";
+  return xpp::test::Assertion(true);
 }
 
-testing::AssertionResult same_bytes(const Vec<uint8_t> &actual, const void *expected,
-                                    size_t expected_len) {
+xpp::test::Assertion same_bytes(const Vec<uint8_t> &actual, const void *expected,
+                                size_t expected_len) {
   return same_bytes(actual.data(), actual.len(), expected, expected_len);
 }
 
-testing::AssertionResult transferred(const io::Result<size_t> &result, size_t expected) {
-  if (result.is_err()) return testing::AssertionFailure() << result.unwrap_err().message();
+xpp::test::Assertion transferred(const io::Result<size_t> &result, size_t expected) {
+  if (result.is_err()) return xpp::test::Assertion(false) << result.unwrap_err().message();
   if (*result != expected)
-    return testing::AssertionFailure() << "transferred " << *result << ", expected " << expected;
-  return testing::AssertionSuccess();
+    return xpp::test::Assertion(false) << "transferred " << *result << ", expected " << expected;
+  return xpp::test::Assertion(true);
 }
 
 struct LegacyShortWriter {

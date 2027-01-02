@@ -10,13 +10,13 @@
 #include <cstdint>
 #include <limits>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/option.h>
 #include <xpp/serde/macros.h>
 #include <xpp/sql/decode.h>
 #include <xpp/sql/error.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 #include <x/sql/driver.h>
 

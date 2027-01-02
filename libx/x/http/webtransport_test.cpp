@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/http/webtransport.h>
@@ -21,7 +21,7 @@ void notify(void *arg, unsigned events) {
   *static_cast<unsigned *>(arg) |= events;
 }
 
-struct WebTransportTest : testing::Test {
+struct WebTransportTest : xpp::test::Fixture {
   quic_test::Certificate cert;
   xEventLoop             loop          = nullptr;
   xHttpServer            server        = nullptr;
@@ -48,7 +48,7 @@ struct WebTransportTest : testing::Test {
     return !expired;
   }
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(cert.create());
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
@@ -75,7 +75,7 @@ struct WebTransportTest : testing::Test {
     url = "https://localhost:" + std::to_string(xHttpServerPort(server)) + "/transport";
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xQuicStreamDestroy(local_stream);
     xQuicStreamDestroy(remote_stream);
     xWebTransportDestroy(client);

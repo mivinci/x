@@ -1,8 +1,8 @@
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/io/repeat.h>
 #include <xpp/io/utils.h>
+#include <xpp/test.h>
 
 TEST(RepeatTest, SingleByte) {
   xpp::EventLoop loop;

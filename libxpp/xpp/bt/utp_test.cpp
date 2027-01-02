@@ -7,12 +7,11 @@
 #include "test_helper.h"
 
 #include <xpp/bt/utp.h>
+#include <xpp/test.h>
 
-TEST(BtUtp, TwoClientsShareTheTcpListenPort) {
-  xpp::EventLoop loop;
-  xpp::WaitScope scope(loop);
-  auto           seed   = local().utp(xpp::bt::utp()).build();
-  auto           client = local().utp(xpp::bt::utp()).build();
-  ASSERT_TRUE(seed && client);
-  download_pair(*seed, *client, xpp::bt::Transport::Utp);
+TEST(BtUtp, TwoClientsShareTheTcpListenPort, async) {
+  auto seed   = local().utp(xpp::bt::utp()).build();
+  auto client = local().utp(xpp::bt::utp()).build();
+  REQUIRE(seed && client);
+  return download_pair(*seed, *client, xpp::bt::Transport::Utp);
 }

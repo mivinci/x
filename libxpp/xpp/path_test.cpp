@@ -9,8 +9,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/path.h>
+#include <xpp/test.h>
 
 namespace {
 

@@ -11,7 +11,7 @@
 #include <cstring>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/crypto/hmac_sha1.h>
 #include <x/rtc/stun/stun_private.h>
@@ -436,7 +436,7 @@ TEST(IceRelay, ReachesTheLastCandidateAfterPermissionSlotsFill) {
   }
 }
 
-class TurnTest : public testing::Test {
+class TurnTest : public xpp::test::Fixture {
 protected:
   xRtcTurn    turn    = nullptr;
   uint64_t    now     = 0;
@@ -447,7 +447,7 @@ protected:
   Bytes       wire;
   StunMessage sent = {};
 
-  void TearDown() override {
+  void tear_down() override {
     xRtcTurnDestroy(turn);
   }
 

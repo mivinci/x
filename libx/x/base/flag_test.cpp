@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/error.h>
 #include <x/base/flag.h>

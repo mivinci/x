@@ -10,10 +10,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/runtime/executor.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace sync {

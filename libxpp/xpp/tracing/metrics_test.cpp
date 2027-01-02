@@ -12,9 +12,9 @@
 #include <type_traits>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/option.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
 #include <xpp/tracing/layer.h>

@@ -23,7 +23,7 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/io.h>
 #include <x/base/test_helper.h>
@@ -61,17 +61,17 @@ static void sleep_ms(int n) {
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class TcpTest : public ::testing::Test {
+class TcpTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
   }

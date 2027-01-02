@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/scheduler.h>
 
@@ -99,7 +99,7 @@ struct Task {
   }
 };
 
-class SchedulerTest : public ::testing::Test {
+class SchedulerTest : public xpp::test::Fixture {
 protected:
   xScheduler scheduler = xSchedulerCreate();
 
@@ -224,7 +224,7 @@ TEST_F(SchedulerTest, ExternalPollerDrainsAnEmptyWakeAfterAPeerClaimsTheLastTask
   Worker observer(scheduler);
   ASSERT_EQ(xSchedulerInstall(observer.handle), xErrno_Ok);
   int fd = xEventLoopFd(observer.loop);
-  if (fd < 0) GTEST_SKIP() << "Backend has no pollable descriptor";
+  if (fd < 0) SKIP() << "Backend has no pollable descriptor";
   pollfd backend = {fd, POLLIN, 0};
   for (int mode : {X_RUN_ONCE, X_RUN_NOWAIT}) {
     SCOPED_TRACE(mode);

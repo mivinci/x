@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/base58.h>
 
@@ -19,7 +19,7 @@ struct Base58TestCase {
   std::string          encoded;
 };
 
-class Base58Test : public ::testing::TestWithParam<Base58TestCase> {};
+class Base58Test : public xpp::test::ParamFixture<Base58TestCase> {};
 
 // Test vectors from Bitcoin / well-known Base58 test cases
 static const Base58TestCase kTestCases[] = {
@@ -42,10 +42,10 @@ static const Base58TestCase kTestCases[] = {
    "4f9SaPk6gLfnfemt8vbDoXD93TiuGETfZUdY"},
 };
 
-INSTANTIATE_TEST_SUITE_P(Base58, Base58Test, ::testing::ValuesIn(kTestCases));
+INSTANTIATE_TEST_SUITE_P(Base58, Base58Test, kTestCases);
 
 TEST_P(Base58Test, Encode) {
-  const auto &tc = GetParam();
+  const auto &tc = param();
   char        buf[256];
   size_t      buf_len = sizeof(buf);
 
@@ -56,7 +56,7 @@ TEST_P(Base58Test, Encode) {
 }
 
 TEST_P(Base58Test, Decode) {
-  const auto &tc = GetParam();
+  const auto &tc = param();
   uint8_t     buf[256];
   size_t      buf_len = sizeof(buf);
 

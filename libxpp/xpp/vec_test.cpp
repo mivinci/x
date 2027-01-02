@@ -16,9 +16,9 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 using xpp::AllocError;

@@ -78,6 +78,7 @@ public:
 #if !XPP_HAS_EXCEPTIONS
       if (cx.failed()) {
         auto failure = cx.take_failure();
+        if (failure.origin == Failure::Stop) return cx.fail(failure);
         if (failure.origin == Failure::Contract)
           unhandled_error(failure.message, __FILE__, __LINE__);
         return reject(cx, outer, failure.code);

@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/rtc/peer_connection.h>
 
@@ -119,7 +119,7 @@ struct Event {
   }
 };
 
-class RtcPeer : public testing::Test {
+class RtcPeer : public xpp::test::Fixture {
 protected:
   Side               a{4000}, b{5000};
   uint64_t           now = kMs;
@@ -238,7 +238,7 @@ protected:
         ++from.releases;
         break;
       }
-      if (HasFatalFailure()) return;
+      if (xpp::test::has_fatal_failure()) return;
     }
     FAIL() << "Event poll did not become idle";
   }
@@ -344,7 +344,7 @@ protected:
     for (int n = 0; n < 2500; ++n) {
       if (ready()) return;
       step();
-      if (HasFatalFailure()) return;
+      if (xpp::test::has_fatal_failure()) return;
     }
     FAIL() << "No progress at " << now << ", states " << a.stats().state.connection << " "
            << b.stats().state.connection << ", ICE " << a.stats().state.ice << " "
@@ -360,11 +360,11 @@ protected:
   }
 };
 
-class RtcPeerBehindNat : public RtcPeer, public testing::WithParamInterface<xRtcSignalingMode> {};
+class RtcPeerBehindNat : public RtcPeer, public xpp::test::WithParam<xRtcSignalingMode> {};
 
 TEST_P(RtcPeerBehindNat, ServerReflexiveExtensionsReachAFilteredDataChannel) {
   xRtcPeerConfig config = {};
-  config.signaling      = GetParam();
+  config.signaling      = param();
   initialize(config, config);
   Nat left(1, 41000, Nat::Mapping::PerDestination);
   Nat right(2, 42000, Nat::Mapping::Independent);
@@ -382,7 +382,7 @@ TEST_P(RtcPeerBehindNat, ServerReflexiveExtensionsReachAFilteredDataChannel) {
   EXPECT_EQ(xRtcIceCandidateType_PeerReflexive, b.stats().state.path.remote.type);
   EXPECT_EQ(42000u, a.stats().state.path.remote.address.port);
   EXPECT_EQ(3u, b.stats().ice.remote_candidates);
-  if (GetParam() == xRtcSignalingMode_Complete) {
+  if (param() == xRtcSignalingMode_Complete) {
     ASSERT_EQ(1u, a.signals.size());
     ASSERT_EQ(1u, a.descriptions.size());
     const auto &offer = a.descriptions.front();
@@ -404,7 +404,7 @@ TEST_P(RtcPeerBehindNat, ServerReflexiveExtensionsReachAFilteredDataChannel) {
 
 TEST_P(RtcPeerBehindNat, BirthdaySocketCarriesDtlsAndBidirectionalMessages) {
   xRtcPeerConfig config = {};
-  config.signaling      = GetParam();
+  config.signaling      = param();
   initialize(config, config);
   // The answerer has varying mappings here, reversing the native ICE fixture.
   Nat left(1, 41000, Nat::Mapping::Independent);
@@ -428,7 +428,7 @@ TEST_P(RtcPeerBehindNat, BirthdaySocketCarriesDtlsAndBidirectionalMessages) {
   EXPECT_EQ(a.stats().state.path.remote.address.port, b.stats().state.path.local.address.port);
   EXPECT_EQ(3u, a.stats().ice.remote_candidates);
   EXPECT_EQ(2u, b.stats().ice.remote_candidates);
-  if (GetParam() == xRtcSignalingMode_Complete) {
+  if (param() == xRtcSignalingMode_Complete) {
     ASSERT_EQ(1u, a.signals.size());
     ASSERT_EQ(1u, b.signals.size());
     EXPECT_NE(std::string::npos, a.descriptions.front().find("xpp-birthday stable/32 "
@@ -454,7 +454,7 @@ TEST_P(RtcPeerBehindNat, BirthdaySocketCarriesDtlsAndBidirectionalMessages) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Signaling, RtcPeerBehindNat,
-                         testing::Values(xRtcSignalingMode_Trickle, xRtcSignalingMode_Complete));
+                         xpp::test::values(xRtcSignalingMode_Trickle, xRtcSignalingMode_Complete));
 
 TEST_F(RtcPeer, TrickleDataAndOwnedMessages) {
   initialize();

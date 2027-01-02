@@ -10,9 +10,9 @@
 
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 #include <xpp/ws.h>
 
 #include <x/http/ws_private.h>
@@ -23,7 +23,7 @@ namespace {
 
 // Connect the real parser, writer and loop to a transport which accepts one
 // byte, then reports EAGAIN until the test allows the next writable edge.
-class WsBackpressureTest : public testing::Test {
+class WsBackpressureTest : public xpp::test::Fixture {
 protected:
   EventLoop         loop;
   WaitScope         scope{loop};
@@ -33,7 +33,7 @@ protected:
   uint8_t           wire[64] = {};
   Option<WebSocket> socket;
 
-  void SetUp() override {
+  void set_up() override {
     int pair[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
     peer = pair[1];
@@ -72,7 +72,7 @@ protected:
     socket = _::Connect(std::move(state)).poll(PromiseContext{}).unwrap().unwrap();
   }
 
-  void TearDown() override {
+  void tear_down() override {
     socket = none;
     if (peer >= 0) ::close(peer);
   }

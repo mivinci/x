@@ -12,7 +12,7 @@
 #include <cstring>
 #include <initializer_list>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 namespace {
 

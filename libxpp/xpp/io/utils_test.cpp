@@ -13,32 +13,34 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {
 namespace {
 
-class IoUtilCoroutineTest : public testing::Test {
+class IoUtilCoroutineTest : public xpp::test::Fixture {
 protected:
   EventLoop   loop;
   WaitScope   scope{loop};
   std::string path;
 
   void make_temp_file() {
-    std::string name = testing::TempDir() + "/xpp_io_XXXXXX";
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    std::string name = std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp_io_XXXXXX";
     int         fd   = ::mkstemp(name.data());
     ASSERT_GE(fd, 0);
     path = std::move(name);
     ASSERT_EQ(::close(fd), 0);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (!path.empty()) EXPECT_EQ(::unlink(path.c_str()), 0);
   }
 };

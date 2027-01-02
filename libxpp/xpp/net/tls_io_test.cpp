@@ -10,10 +10,10 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 
 #include <x/quic/test_cert.h>
 
@@ -22,9 +22,9 @@ namespace xpp {
 namespace net {
 namespace {
 
-class TlsIoTest : public ::testing::Test {
+class TlsIoTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     quic_test::Certificate cert;
     ASSERT_TRUE(cert.create());
     TlsContext server(TlsConfig::server(cert.cert, cert.key).with_skip_verify(true));

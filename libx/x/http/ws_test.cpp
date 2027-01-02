@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/buf/io.h>
 #include <x/http/server.h>

@@ -15,20 +15,20 @@
 #include <stdexcept>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/io/async_fd.h>
 #include <xpp/promise.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 
 /* ── Test fixture: socketpair ───────────────────────────────────────── */
 
-class IoAsyncFdTest : public ::testing::Test {
+class IoAsyncFdTest : public xpp::test::Fixture {
 protected:
   int sv[2] = {-1, -1};
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
     // Set non-blocking
     for (int i = 0; i < 2; ++i) {
@@ -37,7 +37,7 @@ protected:
     }
   }
 
-  void TearDown() override {
+  void tear_down() override {
     for (int i = 0; i < 2; ++i) {
       if (sv[i] >= 0) close(sv[i]);
     }

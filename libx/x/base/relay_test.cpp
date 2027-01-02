@@ -11,7 +11,7 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/relay.h>
@@ -19,12 +19,12 @@
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class RelayTest : public ::testing::Test {
+class RelayTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
   xRelay    *r    = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -32,7 +32,7 @@ protected:
     ASSERT_NE(r, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (r) xRelayDestroy(r);
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
@@ -44,7 +44,7 @@ protected:
  * ═══════════════════════════════════════════════════════════════════ */
 
 TEST_F(RelayTest, CreateAndDestroy) {
-  /* Just verifying SetUp / TearDown don't crash. */
+  /* Just verifying set_up / tear_down don't crash. */
   SUCCEED();
 }
 

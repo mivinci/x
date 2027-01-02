@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/log/writer.h>
 
@@ -37,8 +37,13 @@ unsigned next_serial() {
 
 std::string temp_path(const std::string &name, const std::string &suffix = "") {
   std::ostringstream oss;
-  oss << testing::TempDir() << name << "-" << static_cast<long>(getpid()) << "-" << next_serial()
-      << suffix;
+  auto               scratch = xpp::test::temp_dir();
+  if (!scratch) {
+    ADD_FAILURE() << "create scratch directory: " << scratch.unwrap_err();
+    return {};
+  }
+  oss << scratch->to_c_string().unwrap().c_str() << "/" << name << "-"
+      << static_cast<long>(getpid()) << "-" << next_serial() << suffix;
   return oss.str();
 }
 

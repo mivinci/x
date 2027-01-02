@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/span.h>
+#include <xpp/test.h>
 
 using xpp::AllocError;
 using xpp::default_grow;

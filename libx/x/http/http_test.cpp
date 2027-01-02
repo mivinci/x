@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 #include <x/http/server.h>
@@ -131,7 +131,7 @@ static void sse_handler(xHttpCtx *ctx, void *arg) {
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class IntegrationTest : public ::testing::Test {
+class IntegrationTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpServer server = nullptr;
@@ -139,7 +139,7 @@ protected:
   xHttpClient client = nullptr;
   uint16_t    port   = 0;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -162,7 +162,7 @@ protected:
     ASSERT_NE(port, 0) << "Could not find a free port";
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (client) xHttpClientDestroy(client);
     if (server) xHttpServerDestroy(server);
     if (mux) xHttpMuxDestroy(mux);

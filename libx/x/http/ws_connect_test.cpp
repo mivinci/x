@@ -16,7 +16,7 @@
 #include <cstring>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/http/server.h>

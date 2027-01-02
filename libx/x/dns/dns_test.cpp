@@ -11,7 +11,7 @@
 #include <cerrno>
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/socket.h>
@@ -440,7 +440,7 @@ static void capture_and_stop(xErrno err, const xDnsRecord *records, void *arg) {
 }
 
 TEST(DnsClient, ResolveA_8888) {
-  if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
+  if (!can_reach_dns()) SKIP() << "8.8.8.8 unreachable";
 
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);
@@ -473,7 +473,7 @@ TEST(DnsClient, ResolveA_8888) {
 }
 
 TEST(DnsClient, ResolveAAndAAAA_8888) {
-  if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
+  if (!can_reach_dns()) SKIP() << "8.8.8.8 unreachable";
 
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);
@@ -815,7 +815,7 @@ TEST(DnsServer, FilterBlocks) {
 }
 
 TEST(DnsServer, Forwarding) {
-  if (!can_reach_dns()) GTEST_SKIP() << "8.8.8.8 unreachable";
+  if (!can_reach_dns()) SKIP() << "8.8.8.8 unreachable";
 
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);

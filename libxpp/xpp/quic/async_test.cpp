@@ -10,11 +10,11 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/quic.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/quic/test_cert.h>
@@ -37,9 +37,9 @@ Vec<String> protocols() {
   return list;
 }
 
-class QuicAsyncTest : public ::testing::Test {
+class QuicAsyncTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(certificate.create());
   }
 

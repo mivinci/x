@@ -12,7 +12,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/c_string.h>
 #include <xpp/compiler.h>
 #include <xpp/event.h>
@@ -22,6 +21,7 @@
 #include <xpp/net/udp.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>

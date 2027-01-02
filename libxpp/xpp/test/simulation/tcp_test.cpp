@@ -11,11 +11,11 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/error.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/task/join.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>
@@ -27,7 +27,7 @@ namespace {
 constexpr char   kPayload[] = "abcdefghijkl";
 constexpr size_t kCapacity  = 4;
 
-class SimulationTcp : public ::testing::Test {
+class SimulationTcp : public xpp::test::Fixture {
 protected:
   // Pending reads borrow this storage through simulation shutdown.
   char             bytes[sizeof(kPayload) - 1] = {};
@@ -42,7 +42,7 @@ protected:
     return sim.run_until([&] { return left.is_finished() && right.is_finished(); });
   }
 
-  void SetUp() override {
+  void set_up() override {
     auto bind = b.spawn([] { return net::TcpListener::bind("0.0.0.0:9000"); });
     ASSERT_TRUE(sim.run_until_idle() && bind.is_finished()) << sim.message();
     auto bound = sim.run_until(bind);
@@ -69,7 +69,7 @@ protected:
     peer   = std::move(accepted->first);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     b.spawn([&] {
       EXPECT_TRUE(b.executor(0).is_current());
       peer.close();

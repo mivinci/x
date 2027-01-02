@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/box.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
@@ -19,6 +18,7 @@
 #include <xpp/sql/query.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task/join.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/vec.h>
 
@@ -78,9 +78,9 @@ xpp::sys::_::Mutex         Probe::acknowledgement;
 
 using Pool = sql::Pool<Probe>;
 
-class SqlPool : public ::testing::Test {
+class SqlPool : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Probe::attempts = 0;
     Probe::retired  = 0;
     Probe::fail_at  = 0;

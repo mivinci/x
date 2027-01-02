@@ -8,10 +8,10 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/sync/broadcast.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 using xpp::sync::broadcast::channel;
 using xpp::sync::broadcast::RecvError;

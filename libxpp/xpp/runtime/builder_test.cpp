@@ -11,9 +11,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/runtime.h>
 #include <xpp/task/work_group.h>
+#include <xpp/test.h>
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/subscriber.h>
 

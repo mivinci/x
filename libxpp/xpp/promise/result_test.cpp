@@ -11,11 +11,11 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/result.h>
+#include <xpp/test.h>
 
 namespace {
 

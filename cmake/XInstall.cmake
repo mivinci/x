@@ -88,6 +88,14 @@ if(TARGET x)
 endif()
 
 if(TARGET xpp)
+  install(TARGETS xpp_test xpp_test_main EXPORT xpp-core COMPONENT headers)
+  install(FILES libxpp/tests/main.cpp DESTINATION "${CMAKE_INSTALL_DATADIR}/xpp"
+    RENAME test_main.cpp COMPONENT headers)
+  install(FILES libxpp/xpp/test.h libxpp/xpp/random_index.h DESTINATION "${_x_include}/xpp" COMPONENT headers)
+  install(FILES
+    libxpp/xpp/test/assertion.h libxpp/xpp/test/case.h libxpp/xpp/test/platform.h
+    libxpp/xpp/test/prefixed.h libxpp/xpp/test/registration.h libxpp/xpp/test/runner.h
+    libxpp/xpp/test/short.h DESTINATION "${_x_include}/xpp/test" COMPONENT headers)
   install(TARGETS xpp EXPORT xpp-all COMPONENT bindings)
   install(EXPORT xpp-all NAMESPACE xpp:: DESTINATION "${_x_variant_dir}" COMPONENT bindings)
   list(TRANSFORM _x_core_headers PREPEND "libxpp/xpp/" OUTPUT_VARIABLE headers)
@@ -115,7 +123,7 @@ endfunction()
 if(TARGET xpp::runtime)
   xpp_install_headers(cli.h cli event.h fiber.h io process.h process promise.h promise
     runtime.h runtime scheduler.h select.h service.h service stream.h stream sync sys
-    task.h task timer.h test/runtime.h)
+    task.h task timer.h test/async.h test/runtime.h)
   if(X_SIMULATION)
     xpp_install_headers(test/simulation.h test/simulation)
   endif()

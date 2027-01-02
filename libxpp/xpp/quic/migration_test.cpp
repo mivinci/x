@@ -16,7 +16,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
@@ -25,6 +24,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/quic/test_cert.h>
@@ -144,9 +144,9 @@ struct Link {
 
 // The test thread owns a loop without any QUIC state, so everything it
 // awaits crosses threads. Endpoints live on the first Runtime worker.
-class QuicMigrationTest : public ::testing::Test {
+class QuicMigrationTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(certificate.create());
   }
 

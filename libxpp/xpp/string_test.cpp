@@ -5,8 +5,8 @@
 #include <cstring>
 #include <sstream>
 
-#include <gtest/gtest.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 using xpp::Span;
 using xpp::String;

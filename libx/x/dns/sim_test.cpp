@@ -10,7 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/dns/dns.h>

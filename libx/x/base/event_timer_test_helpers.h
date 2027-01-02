@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 using ms = std::chrono::milliseconds;
 

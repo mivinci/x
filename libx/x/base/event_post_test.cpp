@@ -11,24 +11,24 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/test_helper.h>
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class EventPostTest : public ::testing::Test {
+class EventPostTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
   }

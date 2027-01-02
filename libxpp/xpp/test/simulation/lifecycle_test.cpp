@@ -7,7 +7,6 @@
 #include <cerrno>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fiber.h>
 #include <xpp/http/client.h>
 #include <xpp/http/error.h>
@@ -27,6 +26,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/join.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>

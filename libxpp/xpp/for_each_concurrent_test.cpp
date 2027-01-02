@@ -9,11 +9,11 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>

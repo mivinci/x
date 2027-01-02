@@ -8,7 +8,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/core.h>
 #include <xpp/runtime.h>
@@ -16,6 +15,7 @@
 #include <xpp/task/budget.h>
 #include <xpp/task/spawn.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 
 #if XPP_HAS_COROUTINES
 #include <x/base/event_private.h>
@@ -222,7 +222,7 @@ TEST(TaskBudgetTest, MovedCheckpointsSupportThenAndBlockingAwait) {
 }
 
 #if XPP_HAS_COROUTINES
-struct MixedProducerTest : testing::Test {
+struct MixedProducerTest : xpp::test::Fixture {
   struct Worker {
     EventLoop loop;
     WaitScope wait{loop};
@@ -236,7 +236,7 @@ struct MixedProducerTest : testing::Test {
   Worker        peer{runtime};
   Worker        owner{runtime};
 
-  void SetUp() override {
+  void set_up() override {
     // Supply the same samples as a busy loop, then drive one poll at a time.
     auto *native = static_cast<xEventLoop_ *>(owner.loop.handle());
     loop_sample_ready_batch(native, 16, 1000);
@@ -249,7 +249,7 @@ struct MixedProducerTest : testing::Test {
     return hook->run(hook->context, steps);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     runtime->request_stop();
   }
 };

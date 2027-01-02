@@ -8,8 +8,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/os_string.h>
+#include <xpp/test.h>
 
 namespace {
 

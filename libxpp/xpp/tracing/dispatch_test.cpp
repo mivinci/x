@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 #include <xpp/tracing/dispatch.h>
 
 namespace {

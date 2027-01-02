@@ -12,7 +12,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/task.h>
 
@@ -54,18 +54,18 @@ struct TaskGate {
 
 /* ── Fixture ── */
 
-class TaskTest : public ::testing::Test {
+class TaskTest : public xpp::test::Fixture {
 protected:
   xTaskGroup g = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     xTaskGroupConf conf = {};
     conf.nthreads       = 4;
     g                   = xTaskGroupCreate(&conf);
     ASSERT_NE(g, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (g) xTaskGroupDestroy(g);
   }
 };

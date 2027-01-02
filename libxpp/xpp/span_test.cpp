@@ -9,8 +9,8 @@
 #include <array>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/span.h>
+#include <xpp/test.h>
 
 using xpp::Span;
 
@@ -266,7 +266,7 @@ TEST(SpanTest, SizeofGuarantee) {
 
 #if XPP_DEBUG
 
-using SpanDeathTest = ::testing::Test;
+using SpanDeathTest = xpp::test::Fixture;
 
 TEST(SpanDeathTest, SubscriptOutOfBounds) {
   int       arr[] = {1, 2, 3};

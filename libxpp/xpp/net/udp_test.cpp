@@ -11,10 +11,10 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/udp.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 

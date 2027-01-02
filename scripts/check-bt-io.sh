@@ -16,7 +16,7 @@ check() {
   strace -f -qq -s 160 -o "$trace" -e raw=read,getrandom \
     -e trace=%file,%network,read,write,getrandom,timerfd_create,timer_create,epoll_create1,epoll_ctl,io_uring_setup,clone,clone3 \
     "$program" "$@" >/dev/null
-  # The C host initializes its provider before RUN. Google Test repeats
+  # The C host initializes its provider before RUN. The test runner repeats
   # the same exchange so that the second invocation has a warm provider.
   awk -v name="$program" '
     /write\(1, .*RUN +\]/ { active = 1; ++runs; next }
@@ -34,9 +34,9 @@ check() {
 }
 
 check "$1/libx/x/bt/xbt_host_test"
-check "$1/libx/x/bt/xbt_test" --gtest_filter=BtSession.V2AndHybridVerifyBeforePublication \
-  --gtest_color=no --gtest_repeat=2
+check "$1/libx/x/bt/xbt_test" --filter=BtSession.V2AndHybridVerifyBeforePublication \
+  --repeat=2
 if [ -x "$1/libx/x/utp/xutp_test" ]; then
-  check "$1/libx/x/utp/xutp_test" --gtest_filter=Utp.ReorderingSelectiveAckLossAndWrap \
-    --gtest_color=no --gtest_repeat=2
+  check "$1/libx/x/utp/xutp_test" --filter=Utp.ReorderingSelectiveAckLossAndWrap \
+    --repeat=2
 fi
