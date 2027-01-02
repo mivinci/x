@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/task.h>
@@ -18,12 +18,12 @@
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class EventOffloadTest : public ::testing::Test {
+class EventOffloadTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop  = nullptr;
   xTaskGroup group = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -34,7 +34,7 @@ protected:
     ASSERT_NE(group, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     if (group) xTaskGroupDestroy(group);
     if (loop) xEventLoopDestroy(loop);

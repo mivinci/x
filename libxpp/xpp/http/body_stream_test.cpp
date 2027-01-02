@@ -11,7 +11,6 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/http/body.h>
@@ -22,6 +21,7 @@
 #include <xpp/stream/receiver.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

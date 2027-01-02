@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
@@ -18,6 +17,7 @@
 #include <xpp/promise.h>
 #include <xpp/service.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 
 #ifdef X_HAS_HTTP3

@@ -8,10 +8,10 @@
 
 #include <cstdint>
 
-#include <gtest/gtest.h>
 #include <xpp/compiler.h>
 #include <xpp/hash_set.h>
 #include <xpp/own.h>
+#include <xpp/test.h>
 
 namespace {
 

@@ -8,7 +8,7 @@
 
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/crypto/md5.h>
 

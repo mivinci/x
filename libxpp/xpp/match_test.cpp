@@ -11,8 +11,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/enum.h>
+#include <xpp/test.h>
 
 namespace {
 
@@ -89,7 +89,6 @@ TEST(MatchTest, PreservesConstRvalueReferences) {
 }
 
 TEST(MatchDeathTest, PanicsOnValuelessEnum) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   struct ThrowOnMove {
     ThrowOnMove() = default;
     ThrowOnMove(ThrowOnMove &&) {

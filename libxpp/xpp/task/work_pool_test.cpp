@@ -14,9 +14,9 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #if X_TRACING
 #include <xpp/tracing/span.h>
 
@@ -28,7 +28,7 @@ namespace {
 
 constexpr unsigned kTimeoutMs = 5000;
 
-class WorkPoolApiTest : public ::testing::Test {
+class WorkPoolApiTest : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

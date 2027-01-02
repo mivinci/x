@@ -16,7 +16,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/http/server.h>
@@ -33,6 +32,7 @@
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/base/error.h>
@@ -69,9 +69,9 @@ struct Pending {
   sync::CancellationToken dropped;
 };
 
-class WebTransportTest : public ::testing::Test {
+class WebTransportTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(cert.create());
   }
 
@@ -127,7 +127,7 @@ protected:
     ASSERT_EQ(xWebTransportStatus(native_client), xErrno_Ok);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xQuicStreamDestroy(native_stream);
     xWebTransportDestroy(native_client);
     if (running) {

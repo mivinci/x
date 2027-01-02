@@ -71,7 +71,7 @@ if(XNET_BUILD_TESTS)
   file(GLOB_RECURSE XNET_TEST_SOURCES "*_test.cpp")
   if(XNET_TEST_SOURCES)
     add_executable(xnet_test ${XNET_TEST_SOURCES})
-    target_link_libraries(xnet_test PRIVATE xnet GTest::gtest_main)
+    target_link_libraries(xnet_test PRIVATE xnet xpp::test_main)
     x_source_group(xnet_test "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(xnet_test PROPERTIES FOLDER "libx")
     # Link TLS library for integration tests

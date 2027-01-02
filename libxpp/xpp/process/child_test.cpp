@@ -15,12 +15,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/utils.h>
 #include <xpp/process.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 namespace xpp {

@@ -7,11 +7,11 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/utils.h>
 #include <xpp/process.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace process {

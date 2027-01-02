@@ -44,7 +44,7 @@ AllowAllArgumentsOnNextLine: true
 #   1. Corresponding header ("foo.h" in foo.c)
 #   2. C system headers (<stdio.h>)
 #   3. C++ system headers (<vector>)
-#   4. Other library headers (<openssl/ssl.h>, <gtest/gtest.h>, <llhttp.h>)
+#   4. Other library headers (<openssl/ssl.h>, <llhttp.h>)
 #   5. Project headers ("foo_private.h", <x/base/log.h>)
 # Each group separated by a blank line; entries sorted alphabetically
 # within each group (case-insensitive). Project headers go last so
@@ -77,7 +77,7 @@ IncludeCategories:
   - Regex: '^<x/'
     Priority: 5
 
-  # 5. Other library headers — <openssl/...>, <gtest/...>,
+  # 5. Other library headers — <openssl/...>,
   #    <llhttp.h> (catch-all for angle-bracket includes not matched
   #    by rules 2-4).
   - Regex: '^<.+'

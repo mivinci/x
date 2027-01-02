@@ -33,7 +33,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 #include <x/http/server.h>
@@ -242,7 +242,7 @@ static void sse_handler(xHttpCtx *ctx, void *arg) {
 
 /* ── Test fixture ──────────────────────────────────────────────────────── */
 
-class HttpsLoopTest : public ::testing::Test {
+class HttpsLoopTest : public xpp::test::Fixture {
 protected:
   // The openssl executable only creates test material. Both peers use the
   // configured xnet backend. Share files within a suite, never TLS contexts.
@@ -259,7 +259,7 @@ protected:
     return std::system(cmd.c_str());
   }
 
-  static void TearDownTestSuite() {
+  static void tear_down_suite() {
     if (cert_dir.empty()) return;
     for (const char *name : {"server.pem", "server.key", "server.csr", "client.pem", "client.key",
                              "client.csr", "encrypted.key", "ca.pem", "ca.key", "other.pem",
@@ -281,7 +281,7 @@ protected:
   xEventLoop  client_loop = nullptr;
   xHttpClient client      = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     server_loop = xEventLoopCreate();
     ASSERT_NE(server_loop, nullptr);
     mux = xHttpMuxCreate();
@@ -323,7 +323,7 @@ protected:
     });
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (loop_thread.joinable()) {
       xEventLoopStop(server_loop);
       loop_thread.join();
@@ -406,7 +406,7 @@ protected:
   const std::string ca_cert_path = cert_path;
   EchoBodyCtx       echo_ctx;
 
-  static void SetUpTestSuite() {
+  static void set_up_suite() {
     ASSERT_NO_FATAL_FAILURE(make_cert_dir());
     // 127.0.0.1 appears as a DNS name. The IP SAN covers a different address.
     ASSERT_EQ(openssl("req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost "
@@ -794,7 +794,7 @@ protected:
   const std::string encrypted_key = cert_dir + "/encrypted.key";
   xTlsConf          client_tls    = {};
 
-  static void SetUpTestSuite() {
+  static void set_up_suite() {
     ASSERT_NO_FATAL_FAILURE(make_cert_dir());
     ASSERT_EQ(openssl("req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=TestCA "
                       "-addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.pem"),
@@ -831,8 +831,8 @@ protected:
               0);
   }
 
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(HttpsLoopTest::SetUp());
+  void set_up() override {
+    ASSERT_NO_FATAL_FAILURE(HttpsLoopTest::set_up());
     ASSERT_NO_FATAL_FAILURE(route("GET /secure", echo_handler));
     xTlsConf config = {};
     config.cert     = cert_path.c_str();
@@ -991,7 +991,7 @@ TEST_F(HttpsIntegrationTest, DestroyWithInflightHttpsRequest) {
 
   /* Destroy while request may be in flight — must not crash */
   xHttpClientDestroy(client);
-  client = nullptr; /* prevent double-free in TearDown */
+  client = nullptr; /* prevent double-free in tear_down */
 }
 
 /* ── Reset TLS config between requests ─────────────────────────────────── */
@@ -1040,7 +1040,7 @@ TEST_F(HttpsIntegrationTest, ResetTlsConfigBetweenRequests) {
 #else /* No TLS backend */
 
 TEST(HttpsIntegration, SkippedNoTlsBackend) {
-  GTEST_SKIP() << "No TLS backend available, HTTPS tests skipped";
+  SKIP() << "No TLS backend available, HTTPS tests skipped";
 }
 
 #endif /* X_HAS_OPENSSL || X_HAS_MBEDTLS */

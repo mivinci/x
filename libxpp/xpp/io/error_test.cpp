@@ -8,8 +8,8 @@
 #include <cerrno>
 #include <climits>
 
-#include <gtest/gtest.h>
 #include <xpp/io/error.h>
+#include <xpp/test.h>
 
 /* ── Size ──────────────────────────────────────────────────────────── */
 

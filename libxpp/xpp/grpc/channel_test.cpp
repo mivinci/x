@@ -8,7 +8,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/grpc/server.h>
@@ -24,6 +23,7 @@
 #include <xpp/sync/notify.h>
 #include <xpp/task/join.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace grpc {

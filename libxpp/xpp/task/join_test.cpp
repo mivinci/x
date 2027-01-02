@@ -11,7 +11,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/own.h>
@@ -20,6 +19,7 @@
 #include <xpp/runtime.h>
 #include <xpp/task/join.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

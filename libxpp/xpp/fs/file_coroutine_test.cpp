@@ -17,11 +17,11 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 namespace {
 
@@ -32,18 +32,20 @@ using xpp::io::Result;
 
 /* ── Test fixture ──────────────────────────────────────────────────── */
 
-class FsCoroutineTest : public ::testing::Test {
+class FsCoroutineTest : public xpp::test::Fixture {
 protected:
   std::string m_path;
 
-  void SetUp() override {
-    m_path = ::testing::TempDir() + "/xpp_fs_coro_XXXXXX";
+  void set_up() override {
+    auto scratch = xpp::test::temp_dir();
+    REQUIRE(scratch) << scratch.unwrap_err();
+    m_path = std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp_fs_coro_XXXXXX";
     int fd = mkstemp(m_path.data());
     ASSERT_GE(fd, 0);
     close(fd);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     unlink(m_path.c_str());
   }
 
@@ -174,7 +176,9 @@ TEST_F(FsCoroutineTest, DirectoryReadFailurePreservesDestination) {
   write_file("keep");
   xpp::EventLoop loop;
   xpp::WaitScope scope(loop);
-  const auto     dir    = ::testing::TempDir();
+  auto           scratch = xpp::test::temp_dir();
+  REQUIRE(scratch) << scratch.unwrap_err();
+  const auto     dir    = scratch->to_c_string().unwrap();
   auto           copied = coro_copy_uppercase(dir.c_str(), m_path.c_str()).await();
   ASSERT_TRUE(copied.is_err());
   EXPECT_EQ(copied.unwrap_err().kind(), ErrorKind::IsDirectory);

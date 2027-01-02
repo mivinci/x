@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
@@ -21,6 +20,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/test.h>
 #include <xpp/tracing/span.h>
 #include <xpp/vec.h>
 
@@ -125,7 +125,7 @@ struct ClientLayer {
   }
 };
 
-class ClientPropagation : public ::testing::Test {
+class ClientPropagation : public xpp::test::Fixture {
 protected:
   EventLoop                 loop;
   WaitScope                 scope{loop};

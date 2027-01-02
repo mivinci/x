@@ -4,9 +4,9 @@
 
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 using xpp::Bytes;
 using xpp::Span;

@@ -11,11 +11,11 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/result.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/barrier.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {

@@ -5,13 +5,13 @@
  *
  * sink_coroutine_test.cpp — Tests for xpp::io::Sink.
  */
-#include <gtest/gtest.h>
 #include <xpp/io/sink.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/test_helpers.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 using xpp::net::TcpListener;
 using xpp::net::TcpStream;

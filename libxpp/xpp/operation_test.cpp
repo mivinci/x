@@ -11,7 +11,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
@@ -19,6 +18,7 @@
 #include <xpp/promise/combinators.h>
 #include <xpp/promise/operation.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

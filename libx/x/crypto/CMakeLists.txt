@@ -78,7 +78,7 @@ if(XCRYPTO_BUILD_TESTS)
   if(XCRYPTO_TEST_SOURCES)
     add_executable(xcrypto_test ${XCRYPTO_TEST_SOURCES})
     target_link_libraries(xcrypto_test PRIVATE xcrypto xbase
-                          GTest::gtest_main)
+                          xpp::test_main)
     x_source_group(xcrypto_test "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(xcrypto_test PROPERTIES FOLDER "libx")
     add_test(NAME xcrypto_test COMMAND xcrypto_test)

@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/crypto/sha256.h>
 

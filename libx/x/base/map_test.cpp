@@ -10,7 +10,7 @@
 #include <string>
 #include <unordered_set>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/map.h>
 
@@ -18,16 +18,16 @@
  *  Parameterised test fixture — runs every test for both backends
  * ═══════════════════════════════════════════════════════════════════ */
 
-class MapTest : public ::testing::TestWithParam<xMapType> {
+class MapTest : public xpp::test::ParamFixture<xMapType> {
 protected:
   xMap m = nullptr;
 
-  void SetUp() override {
-    m = xMapCreate(GetParam(), 0, xMapStrHash, xMapStrEq);
+  void set_up() override {
+    m = xMapCreate(param(), 0, xMapStrHash, xMapStrEq);
     ASSERT_NE(m, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (m) xMapDestroy(m);
   }
 };
@@ -126,7 +126,7 @@ TEST_P(MapTest, IterateEarlyExit) {
 
 TEST_P(MapTest, ManyInserts) {
   /* Use integer keys cast to reinterpret_cast<void *>(for) this test */
-  xMap im = xMapCreate(GetParam(), 4, xMapIntHash, xMapIntEq);
+  xMap im = xMapCreate(param(), 4, xMapIntHash, xMapIntEq);
   ASSERT_NE(im, nullptr);
 
   const int N = 1000;
@@ -197,19 +197,9 @@ TEST_P(MapTest, NullHandleSafety) {
  *  Instantiate for both backends
  * ═══════════════════════════════════════════════════════════════════ */
 
-#ifdef _MSC_VER
-/* MSVC + GTest FlatTuple workaround: use ValuesIn with an explicit array */
-static const xMapType kHashType[] = {xMapType_Hash};
-static const xMapType kFlatType[] = {xMapType_Flat};
-static const xMapType kTreeType[] = {xMapType_Tree};
-INSTANTIATE_TEST_SUITE_P(Hash, MapTest, ::testing::ValuesIn(kHashType));
-INSTANTIATE_TEST_SUITE_P(Flat, MapTest, ::testing::ValuesIn(kFlatType));
-INSTANTIATE_TEST_SUITE_P(Tree, MapTest, ::testing::ValuesIn(kTreeType));
-#else
-INSTANTIATE_TEST_SUITE_P(Hash, MapTest, ::testing::Values(xMapType_Hash));
-INSTANTIATE_TEST_SUITE_P(Flat, MapTest, ::testing::Values(xMapType_Flat));
-INSTANTIATE_TEST_SUITE_P(Tree, MapTest, ::testing::Values(xMapType_Tree));
-#endif
+INSTANTIATE_TEST_SUITE_P(Hash, MapTest, xpp::test::values(xMapType_Hash));
+INSTANTIATE_TEST_SUITE_P(Flat, MapTest, xpp::test::values(xMapType_Flat));
+INSTANTIATE_TEST_SUITE_P(Tree, MapTest, xpp::test::values(xMapType_Tree));
 
 /* ═══════════════════════════════════════════════════════════════════
  *  Non-parameterised tests

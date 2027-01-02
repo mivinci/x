@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/socket.h>
@@ -28,7 +28,7 @@ void notify(void *arg, unsigned events) {
   *static_cast<unsigned *>(arg) |= events;
 }
 
-class QuicTest : public ::testing::Test {
+class QuicTest : public xpp::test::Fixture {
 protected:
   struct Pair {
     xQuicConn client        = nullptr;
@@ -57,14 +57,14 @@ protected:
   xQuicEndpoint          client = nullptr;
   const char            *host   = "127.0.0.1";
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(certificate.create());
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (client) xQuicEndpointDestroy(client);
     if (server) xQuicEndpointDestroy(server);
     if (loop) {
@@ -580,13 +580,13 @@ TEST_F(QuicTest, MissingClientCertificateIsNotAccepted) {
 
 TEST_F(QuicTest, MutualTlsVerifiesNumericIpv6Address) {
   int fd = socket(AF_INET6, SOCK_DGRAM, 0);
-  if (fd < 0) GTEST_SKIP() << "IPv6 is unavailable";
+  if (fd < 0) SKIP() << "IPv6 is unavailable";
   sockaddr_in6 address = {};
   address.sin6_family  = AF_INET6;
   address.sin6_addr    = in6addr_loopback;
   int result           = bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address));
   close(fd);
-  if (result) GTEST_SKIP() << "IPv6 loopback is unavailable";
+  if (result) SKIP() << "IPv6 loopback is unavailable";
   host = "::1";
   mutual_tls(true);
 }
@@ -1307,7 +1307,7 @@ protected:
   int             sender     = -1;
   int             alternate  = -1;
 
-  void TearDown() override {
+  void tear_down() override {
     if (sender >= 0) close(sender);
     if (alternate >= 0) close(alternate);
     xQuicEndpointDestroy(other);
@@ -1315,7 +1315,7 @@ protected:
     server = nullptr;
     if (paused) xEventLoopDestroy(paused);
     xQuicDispatcherDestroy(dispatcher);
-    QuicTest::TearDown();
+    QuicTest::tear_down();
   }
 
   xErrno join(size_t index, xQuicEndpoint *endpoint, const xQuicOptions *options = nullptr) {

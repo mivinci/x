@@ -7,13 +7,13 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/proxy.h>
 #include <xpp/http/service.h>
 #include <xpp/http/test/server.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

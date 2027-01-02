@@ -7,10 +7,10 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/sse/sender.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace sse {

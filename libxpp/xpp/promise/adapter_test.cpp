@@ -11,10 +11,10 @@
 #include <thread>
 #include <type_traits>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/promise/test_helper.h>
 #include <xpp/result.h>
+#include <xpp/test.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>

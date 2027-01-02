@@ -7,13 +7,13 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/local.h>
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 #include <xpp/vec.h>
 

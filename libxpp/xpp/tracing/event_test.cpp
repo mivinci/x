@@ -6,9 +6,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 
 namespace {

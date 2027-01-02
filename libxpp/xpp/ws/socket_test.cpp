@@ -8,12 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
 #include <xpp/own.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 #include <xpp/ws.h>
 
 namespace xpp {
@@ -41,7 +41,7 @@ Promise<Result<void>> echo(WebSocket socket) {
   });
 }
 
-class WsSocketTest : public testing::Test {
+class WsSocketTest : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

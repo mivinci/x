@@ -16,12 +16,12 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/fiber.h>
 #include <xpp/runtime.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/scope.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/tracing/dispatch.h>
 #include <xpp/tracing/span.h>
 

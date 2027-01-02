@@ -6,9 +6,11 @@
  * uuid_test.cpp - Tests for UUID generation, formatting, and parsing
  */
 
+#include <chrono>
 #include <cstring>
+#include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/random.h>
 #include <x/crypto/uuid.h>
@@ -69,7 +71,7 @@ TEST(Uuid, V7Version) {
 TEST(Uuid, V7Sortable) {
   xUuid a = xUuidV7();
   /* Small delay to ensure different timestamp */
-  usleep(2000);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
   xUuid b = xUuidV7();
   /* b was generated after a, so a < b */
   EXPECT_LT(xUuidCompare(a, b), 0);

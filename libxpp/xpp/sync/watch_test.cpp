@@ -7,10 +7,10 @@
  */
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/sync/watch.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 using xpp::sync::watch::channel;
 using xpp::sync::watch::RecvError;

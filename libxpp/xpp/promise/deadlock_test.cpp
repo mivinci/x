@@ -9,9 +9,9 @@
 #include <chrono>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/promise/test_helper.h>
+#include <xpp/test.h>
 
 #if XPP_FIBER
 #include <xpp/fiber.h>

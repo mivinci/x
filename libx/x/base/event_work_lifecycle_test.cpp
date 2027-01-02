@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/task.h>
@@ -44,14 +44,14 @@ struct WorkProbe {
   }
 };
 
-class EventWorkLifecycleTest : public ::testing::Test {
+class EventWorkLifecycleTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop  = nullptr;
   xTaskGroup group = nullptr;
   WorkProbe  first;
   WorkProbe  second;
 
-  void SetUp() override {
+  void set_up() override {
     xTaskGroupConf conf = {1, 0};
     group               = xTaskGroupCreate(&conf);
     ASSERT_NE(group, nullptr);
@@ -71,7 +71,7 @@ protected:
     group = nullptr;
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (loop) destroy_loop();
     if (group) destroy_group();
   }

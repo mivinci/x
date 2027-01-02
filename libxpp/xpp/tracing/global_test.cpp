@@ -18,8 +18,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/runtime.h>
+#include <xpp/test.h>
 #include <xpp/tracing.h>
 
 namespace xpp {

@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/slab.h>
 

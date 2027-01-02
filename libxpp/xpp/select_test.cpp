@@ -12,11 +12,11 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/pair.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

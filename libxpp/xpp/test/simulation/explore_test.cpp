@@ -12,12 +12,12 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/udp.h>
 #include <xpp/promise.h>
 #include <xpp/select.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 #include <xpp/vec.h>
 
@@ -28,15 +28,15 @@
 namespace xpp {
 namespace {
 
-class SimulationReplay : public testing::Test {
+class SimulationReplay : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     ASSERT_NE(mkdtemp(directory), nullptr);
     std::snprintf(journal, sizeof(journal), "%s/test.xsim", directory);
     std::snprintf(trace, sizeof(trace), "%s/test.json", directory);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (!*journal) return;
     std::remove(journal);
     std::remove(trace);
@@ -304,7 +304,7 @@ TEST_F(SimulationReplay, ControllerNotificationsStayWithinTheVirtualSnapshot) {
   };
   for (bool shared : {false, true}) {
     for (auto action : {Resolve, Abort, Stop, Crash, OtherWorld}) {
-      SCOPED_TRACE(testing::Message() << "shared=" << shared << " action=" << action);
+      SCOPED_TRACE(xpp::test::Message() << "shared=" << shared << " action=" << action);
       auto recorder = tracing::flight_recorder();
       recorder.history_ms(0);
       auto built = tracing::registry().with(recorder).build();

@@ -7,8 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

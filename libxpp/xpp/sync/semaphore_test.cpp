@@ -10,10 +10,10 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/runtime.h>
 #include <xpp/sync/semaphore.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/vec.h>
 

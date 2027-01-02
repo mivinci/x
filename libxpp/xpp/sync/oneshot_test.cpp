@@ -7,11 +7,11 @@
  */
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
 #include <xpp/sync/oneshot.h>
+#include <xpp/test.h>
 
 xpp::Promise<void> do_send_recv() {
   auto [tx, rx] = xpp::sync::oneshot::channel<int>();

@@ -10,9 +10,9 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

@@ -6,10 +6,10 @@
  * server_test.cpp — Tests for xpp::http::test::Server (Layer 1 fixture).
  */
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

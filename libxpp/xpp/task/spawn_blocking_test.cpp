@@ -10,12 +10,12 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
 #include <xpp/runtime.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {
@@ -23,7 +23,7 @@ namespace {
 constexpr unsigned                  kTimeoutMs = 5000;
 constexpr std::chrono::milliseconds kTimeout(kTimeoutMs);
 
-class SpawnBlockingTest : public ::testing::Test {
+class SpawnBlockingTest : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

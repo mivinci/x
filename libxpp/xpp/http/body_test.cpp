@@ -13,12 +13,12 @@
 #include <cstdint>
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/http/body.h>
 #include <xpp/io/sink.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

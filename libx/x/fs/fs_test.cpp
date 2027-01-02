@@ -28,21 +28,34 @@
 #define XFS_TMPDIR    "."
 #endif
 
-#include <gtest/gtest.h>
+#include <xpp/c_string.h>
+#include <xpp/path.h>
+#include <xpp/string.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/task.h>
 #include <x/fs/fs.h>
 
-class FsTest : public ::testing::Test {
+static xpp::CString scratch_path(const char *name) {
+  auto leaf    = xpp::PathBuf::from_string(xpp::String::from_utf8(name).unwrap());
+  auto scratch = xpp::test::temp_dir();
+  if (!scratch) {
+    ADD_FAILURE() << "create scratch directory: " << scratch.unwrap_err();
+    return {};
+  }
+  return scratch->join(leaf).to_c_string().unwrap();
+}
+
+class FsTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     xEventLoopEnter(loop);
   }
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     xEventLoopDestroy(loop);
   }
@@ -51,16 +64,17 @@ protected:
 /* ───────────────────── Open / Close ───────────────────── */
 
 TEST_F(FsTest, OpenCloseAsync) {
-  xFsReq r = {};
-  r.op     = xFsOpOpen;
-  r.path   = XFS_TMPDIR "/__xfs_test_open.tmp";
-  r.flags  = O_CREAT | O_RDWR | O_TRUNC;
-  r.mode   = 0644;
-  r.cb     = [](xFsReq *r) {
+  const auto path = scratch_path("test_open.tmp");
+  xFsReq     r    = {};
+  r.op            = xFsOpOpen;
+  r.path          = path.c_str();
+  r.flags         = O_CREAT | O_RDWR | O_TRUNC;
+  r.mode          = 0644;
+  r.cb            = [](xFsReq *r) {
     EXPECT_EQ(r->result, xErrno_Ok);
     EXPECT_NE(r->out_file, nullptr);
     XFS_CLOSE(xFsFileFd(r->out_file));
-    XFS_UNLINK(XFS_TMPDIR "/__xfs_test_open.tmp");
+    XFS_UNLINK(r->path);
     xEventLoopStop(xEventLoopCurrent());
   };
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Pending);
@@ -152,26 +166,28 @@ TEST(FsLifecycleTest, CancellingQueuedRequestSkipsWorkerAndCanRunOnAnotherThread
 }
 
 TEST_F(FsTest, OpenCloseSync) {
-  xFsReq r = {};
-  r.op     = xFsOpOpen;
-  r.path   = XFS_TMPDIR "/__xfs_test_sync.tmp";
-  r.flags  = O_CREAT | O_RDWR | O_TRUNC;
-  r.mode   = 0644;
+  const auto path = scratch_path("test_sync.tmp");
+  xFsReq     r    = {};
+  r.op            = xFsOpOpen;
+  r.path          = path.c_str();
+  r.flags         = O_CREAT | O_RDWR | O_TRUNC;
+  r.mode          = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
   ASSERT_NE(r.out_file, nullptr);
   XFS_CLOSE(xFsFileFd(r.out_file));
-  XFS_UNLINK(XFS_TMPDIR "/__xfs_test_sync.tmp");
+  XFS_UNLINK(path.c_str());
 }
 
 /* ───────────────────── Read / Write ───────────────────── */
 
 TEST_F(FsTest, WriteRead) {
+  const auto  path    = scratch_path("test_rw.tmp");
   const char *msg     = "hello async fs!";
   char        buf[64] = {0};
 
   xFsReq r = {};
   r.op     = xFsOpOpen;
-  r.path   = XFS_TMPDIR "/__xfs_test_rw.tmp";
+  r.path   = path.c_str();
   r.flags  = O_CREAT | O_RDWR | O_TRUNC;
   r.mode   = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
@@ -197,7 +213,7 @@ TEST_F(FsTest, WriteRead) {
     EXPECT_EQ(r->result, xErrno_Ok);
     EXPECT_EQ(memcmp(r->buf, "hello async fs!", r->retval), 0);
     XFS_CLOSE(xFsFileFd(r->file));
-    XFS_UNLINK(XFS_TMPDIR "/__xfs_test_rw.tmp");
+    XFS_UNLINK(r->path);
     xEventLoopStop(xEventLoopCurrent());
   };
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Pending);
@@ -223,20 +239,22 @@ TEST_F(FsTest, Stat) {
 /* ───────────────────── Mkdir / Unlink ───────────────────── */
 
 TEST_F(FsTest, MkdirAndCleanup) {
-  xFsReq r = {};
-  r.op     = xFsOpMkdir;
-  r.path   = XFS_TMPDIR "/__xfs_test_dir";
-  r.mode   = 0755;
+  const auto path = scratch_path("test_dir");
+  xFsReq     r    = {};
+  r.op            = xFsOpMkdir;
+  r.path          = path.c_str();
+  r.mode          = 0755;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
-  XFS_RMDIR(XFS_TMPDIR "/__xfs_test_dir");
+  EXPECT_EQ(XFS_RMDIR(path.c_str()), 0);
 }
 
 TEST_F(FsTest, UnlinkFile) {
-  xFsReq r = {};
-  r.op     = xFsOpOpen;
-  r.path   = XFS_TMPDIR "/__xfs_test_rm.tmp";
-  r.flags  = O_CREAT | O_RDWR;
-  r.mode   = 0644;
+  const auto path = scratch_path("test_rm.tmp");
+  xFsReq     r    = {};
+  r.op            = xFsOpOpen;
+  r.path          = path.c_str();
+  r.flags         = O_CREAT | O_RDWR;
+  r.mode          = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
   XFS_CLOSE(xFsFileFd(r.out_file));
 
@@ -333,48 +351,52 @@ TEST_F(FsTest, WorkerErrnoIsDeliveredAndClearedOnReuse) {
 }
 
 TEST_F(FsTest, OpenNonexistent) {
-  xFsReq r = {};
-  r.op     = xFsOpOpen;
-  r.path   = XFS_TMPDIR "/__xfs_nonexistent_XXXXXX";
-  r.flags  = O_RDONLY;
+  const auto path = scratch_path("nonexistent_XXXXXX");
+  xFsReq     r    = {};
+  r.op            = xFsOpOpen;
+  r.path          = path.c_str();
+  r.flags         = O_RDONLY;
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 }
 
 /* ───────────────────── Rmdir ───────────────────── */
 
 TEST_F(FsTest, RmdirEmptyDir) {
-  xFsReq r = {};
+  const auto path = scratch_path("test_rmdir");
+  xFsReq     r    = {};
 
   /* Create a dir first */
   r.op   = xFsOpMkdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir";
+  r.path = path.c_str();
   r.mode = 0755;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Remove it */
   r      = {};
   r.op   = xFsOpRmdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir";
+  r.path = path.c_str();
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Verify it's gone */
   struct stat st;
-  EXPECT_NE(stat(XFS_TMPDIR "/__xfs_test_rmdir", &st), 0);
+  EXPECT_NE(stat(path.c_str(), &st), 0);
 }
 
 TEST_F(FsTest, RmdirNonEmptyDirFails) {
-  xFsReq r = {};
+  const auto path  = scratch_path("test_rmdir_ne");
+  const auto child = scratch_path("test_rmdir_ne/child.tmp");
+  xFsReq     r     = {};
 
   /* Create a dir */
   r.op   = xFsOpMkdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne";
+  r.path = path.c_str();
   r.mode = 0755;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Create a file inside it */
   r       = {};
   r.op    = xFsOpOpen;
-  r.path  = XFS_TMPDIR "/__xfs_test_rmdir_ne/child.tmp";
+  r.path  = child.c_str();
   r.flags = O_CREAT | O_RDWR;
   r.mode  = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
@@ -383,34 +405,36 @@ TEST_F(FsTest, RmdirNonEmptyDirFails) {
   /* Rmdir should fail — directory not empty */
   r      = {};
   r.op   = xFsOpRmdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne";
+  r.path = path.c_str();
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Cleanup: remove child then dir */
   r      = {};
   r.op   = xFsOpUnlink;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne/child.tmp";
+  r.path = child.c_str();
   xFsReqSubmit(&r);
 
   r      = {};
   r.op   = xFsOpRmdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_ne";
+  r.path = path.c_str();
   xFsReqSubmit(&r);
 }
 
 TEST_F(FsTest, RmdirNonexistentFails) {
-  xFsReq r = {};
-  r.op     = xFsOpRmdir;
-  r.path   = XFS_TMPDIR "/__xfs_no_such_dir_XXXXXX";
+  const auto path = scratch_path("no_such_dir_XXXXXX");
+  xFsReq     r    = {};
+  r.op            = xFsOpRmdir;
+  r.path          = path.c_str();
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 }
 
 TEST_F(FsTest, RmdirOnFileFails) {
-  xFsReq r = {};
+  const auto path = scratch_path("test_rmdir_file.tmp");
+  xFsReq     r    = {};
 
   /* Create a regular file */
   r.op    = xFsOpOpen;
-  r.path  = XFS_TMPDIR "/__xfs_test_rmdir_file.tmp";
+  r.path  = path.c_str();
   r.flags = O_CREAT | O_RDWR;
   r.mode  = 0644;
   ASSERT_EQ(xFsReqSubmit(&r), xErrno_Ok);
@@ -419,12 +443,12 @@ TEST_F(FsTest, RmdirOnFileFails) {
   /* Rmdir on a file should fail */
   r      = {};
   r.op   = xFsOpRmdir;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_file.tmp";
+  r.path = path.c_str();
   ASSERT_NE(xFsReqSubmit(&r), xErrno_Ok);
 
   /* Cleanup */
   r      = {};
   r.op   = xFsOpUnlink;
-  r.path = XFS_TMPDIR "/__xfs_test_rmdir_file.tmp";
+  r.path = path.c_str();
   xFsReqSubmit(&r);
 }

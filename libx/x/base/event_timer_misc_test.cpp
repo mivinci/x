@@ -1,6 +1,11 @@
 /* event_timer_misc_test.cpp — Miscellaneous timer tests */
 #include "event_timer_test_helpers.h"
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include <x/base/test_helper.h>
 
 /* ───────────────────── Multiple timers ordering ───────────────────── */

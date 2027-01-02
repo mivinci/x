@@ -6,11 +6,11 @@
  * io_test.cpp - xReader / xWriter / xSeeker / xCloser unit tests (POSIX)
  */
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #ifdef _WIN32
 TEST(Io, SkipOnWindows) {
-  GTEST_SKIP() << "IO tests are POSIX-only";
+  SKIP() << "IO tests are POSIX-only";
 }
 #else
 

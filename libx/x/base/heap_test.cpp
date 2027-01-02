@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/heap.h>
 
@@ -32,16 +32,16 @@ static void elem_setidx(void *e, size_t idx) {
 
 /* ── Fixture ── */
 
-class HeapTest : public ::testing::Test {
+class HeapTest : public xpp::test::Fixture {
 protected:
   xHeap h = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     h = xHeapCreate(elem_cmp, elem_setidx, 0);
     ASSERT_NE(h, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (h) xHeapDestroy(h);
   }
 };

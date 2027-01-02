@@ -9,12 +9,12 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/box.h>
 #include <xpp/own.h>
 #include <xpp/stream/core.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

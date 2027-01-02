@@ -11,8 +11,8 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {

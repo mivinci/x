@@ -15,7 +15,6 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
@@ -25,6 +24,7 @@
 #include <xpp/promise.h>
 #include <xpp/rtc/types.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #if X_SIMULATION
 #include <xpp/test/simulation.h>
 #endif
@@ -137,7 +137,7 @@ TEST(IceTransportTest, PortStrategyIsOffByDefaultAndValidatedByTheBuilder) {
   EXPECT_FALSE(IceTransport::builder().ice(options).build());
 }
 
-struct IceLoop : testing::Test {
+struct IceLoop : xpp::test::Fixture {
   xpp::EventLoop loop;
   xpp::WaitScope scope{loop};
 };

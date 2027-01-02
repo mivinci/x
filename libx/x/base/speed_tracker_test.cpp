@@ -10,7 +10,7 @@
 #include <cstring>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/speed_tracker.h>
 

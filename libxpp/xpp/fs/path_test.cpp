@@ -25,13 +25,13 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/fs/file.h>
 #include <xpp/io/error.h>
 #include <xpp/os_string.h>
 #include <xpp/path.h>
 #include <xpp/promise.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 namespace {
 
@@ -50,7 +50,13 @@ std::string temp_root(const std::string &name) {
 #else
   const int pid = ::getpid();
 #endif
-  return ::testing::TempDir() + "/xpp_path_" + name + "_" + std::to_string(pid);
+  auto scratch = xpp::test::temp_dir();
+  if (!scratch) {
+    ADD_FAILURE() << "create scratch directory: " << scratch.unwrap_err();
+    return {};
+  }
+  return std::string(scratch->to_c_string().unwrap().c_str()) + "/xpp_path_" + name + "_" +
+         std::to_string(pid);
 }
 
 PathBuf make_path(const std::string &text) {

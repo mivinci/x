@@ -1,13 +1,13 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/split.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/test_helpers.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 using xpp::net::TcpListener;
 using xpp::net::TcpStream;

@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/option.h>
@@ -16,6 +15,7 @@
 #include <xpp/serde/macros.h>
 #include <xpp/sql.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 #if XPP_SQL_MYSQL
 #include <xpp/sql/mysql.h>
@@ -60,11 +60,11 @@ struct DriverConfig {
 
 template <class Pool> DriverConfig driver_config();
 
-template <class Pool> class SqlDriver : public ::testing::Test {
+template <class Pool> class SqlDriver : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     const char *url = driver.url_env ? std::getenv(driver.url_env) : ":memory:";
-    if (!url || !*url) GTEST_SKIP() << "Set " << driver.url_env << " to run this fixture";
+    if (!url || !*url) SKIP() << "Set " << driver.url_env << " to run this fixture";
 
     auto opened = Pool::builder()
                     .max_connections(1)
@@ -76,7 +76,7 @@ protected:
     m_pool = std::move(*opened);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (m_pool) EXPECT_TRUE(pool().close().await().is_ok());
   }
 
@@ -102,9 +102,41 @@ template <class T> void expect_error(const sql::Result<T> &result, ErrorKind kin
   EXPECT_EQ(result.unwrap_err().kind(), kind);
 }
 
-TYPED_TEST_SUITE_P(SqlDriver);
+#if XPP_SQL_SQLITE
+template <> DriverConfig driver_config<sql::SqlitePool>() {
+  return {nullptr, "BLOB", "?2 < ?1 AND ?2 = 4", 1555, ""}; // SQLITE_CONSTRAINT_PRIMARYKEY
+}
+#endif
 
-TYPED_TEST_P(SqlDriver, BoundValuesMapBySerdeName) {
+#if XPP_SQL_PG
+template <> DriverConfig driver_config<sql::PgPool>() {
+  return {"XPP_SQL_POSTGRES_URL", "BYTEA", "$2 < $1 AND $2 = 4", 7, "23505"}; // PGRES_FATAL_ERROR
+}
+#endif
+
+#if XPP_SQL_MYSQL
+template <> DriverConfig driver_config<sql::MySqlPool>() {
+  return {"XPP_SQL_MYSQL_URL", "BLOB", "? = 9 AND ? = 4", 1062, "23000"}; // ER_DUP_ENTRY
+}
+#endif
+
+struct Drivers {
+  template <class Registration> static void each(Registration &tests) {
+#if XPP_SQL_SQLITE
+    tests.template add<sql::SqlitePool>("Sqlite");
+#endif
+#if XPP_SQL_PG
+    tests.template add<sql::PgPool>("Postgres");
+#endif
+#if XPP_SQL_MYSQL
+    tests.template add<sql::MySqlPool>("MySql");
+#endif
+  }
+};
+
+TYPED_TEST_SUITE(SqlDriver, Drivers);
+
+TYPED_TEST(SqlDriver, BoundValuesMapBySerdeName) {
   auto conn = this->pool().acquire().await();
   ASSERT_TRUE(conn.is_ok());
   auto created = query("CREATE TEMPORARY TABLE xpp_records (id BIGINT, quantity BIGINT, "
@@ -151,7 +183,7 @@ TYPED_TEST_P(SqlDriver, BoundValuesMapBySerdeName) {
   EXPECT_TRUE(record->note.is_none());
 }
 
-TYPED_TEST_P(SqlDriver, NativeAndGeneratedSlotsRespectBindOrder) {
+TYPED_TEST(SqlDriver, NativeAndGeneratedSlotsRespectBindOrder) {
   auto pool   = this->pool();
   auto native = query_scalar<int>("SELECT 42, 99 WHERE ")
                   .push(this->driver.native_predicate)
@@ -172,7 +204,7 @@ TYPED_TEST_P(SqlDriver, NativeAndGeneratedSlotsRespectBindOrder) {
   expect_error(query("SELECT ").push_bind("\xff").fetch_one(pool).await(), ErrorKind::Encode);
 }
 
-TYPED_TEST_P(SqlDriver, NullEmptyAndAbsentAreDistinct) {
+TYPED_TEST(SqlDriver, NullEmptyAndAbsentAreDistinct) {
   auto &pool = this->pool();
   auto  null = query_scalar<Option<String>>("SELECT NULL").fetch_optional(pool).await();
   ASSERT_TRUE(null.is_ok() && null->is_some());
@@ -192,7 +224,7 @@ TYPED_TEST_P(SqlDriver, NullEmptyAndAbsentAreDistinct) {
   EXPECT_TRUE(all->empty());
 }
 
-TYPED_TEST_P(SqlDriver, AffectedRowsAndNativeConstraintError) {
+TYPED_TEST(SqlDriver, AffectedRowsAndNativeConstraintError) {
   auto conn = this->pool().acquire().await();
   ASSERT_TRUE(conn.is_ok());
   ASSERT_TRUE(query("CREATE TEMPORARY TABLE xpp_ids (id INTEGER PRIMARY KEY)")
@@ -225,7 +257,7 @@ TYPED_TEST_P(SqlDriver, AffectedRowsAndNativeConstraintError) {
   EXPECT_FALSE(error.message().empty());
 }
 
-TYPED_TEST_P(SqlDriver, RebindsCachedAndEvictedStatements) {
+TYPED_TEST(SqlDriver, RebindsCachedAndEvictedStatements) {
   auto conn = this->pool().acquire().await();
   ASSERT_TRUE(conn.is_ok());
   ASSERT_TRUE(
@@ -252,7 +284,7 @@ TYPED_TEST_P(SqlDriver, RebindsCachedAndEvictedStatements) {
   expect_value(query_scalar<int>("SELECT id FROM xpp_cache").fetch_one(*conn).await(), 102);
 }
 
-TYPED_TEST_P(SqlDriver, CommitRollbackAndDrop) {
+TYPED_TEST(SqlDriver, CommitRollbackAndDrop) {
   auto       &pool   = this->pool();
   const char *create = "CREATE TEMPORARY TABLE IF NOT EXISTS xpp_tx (id INTEGER)";
   ASSERT_TRUE(query(create).execute(pool).await().is_ok());
@@ -290,7 +322,7 @@ TYPED_TEST_P(SqlDriver, CommitRollbackAndDrop) {
     query_scalar<int>("SELECT COUNT(*) FROM xpp_tx WHERE id = 3").fetch_one(*conn).await(), 0);
 }
 
-TYPED_TEST_P(SqlDriver, StreamedRowsSurviveTheNextStepAndEof) {
+TYPED_TEST(SqlDriver, StreamedRowsSurviveTheNextStepAndEof) {
   auto rows = query("SELECT 1 AS id, 'first' AS label UNION ALL SELECT 2, 'second' ORDER BY id")
                 .fetch(this->pool());
   auto first = rows.next_result().await();
@@ -309,7 +341,7 @@ TYPED_TEST_P(SqlDriver, StreamedRowsSurviveTheNextStepAndEof) {
   expect_error(one.get<Option<String>>("missing"), ErrorKind::Decode);
 }
 
-TYPED_TEST_P(SqlDriver, LaterDecodeErrorReachesCollectorAndStream) {
+TYPED_TEST(SqlDriver, LaterDecodeErrorReachesCollectorAndStream) {
   auto       &pool = this->pool();
   const char *sql  = "SELECT 42 AS n UNION ALL SELECT 256 ORDER BY n";
   expect_value(query_scalar<uint8_t>(sql).fetch_one(pool).await(), 42);
@@ -323,7 +355,7 @@ TYPED_TEST_P(SqlDriver, LaterDecodeErrorReachesCollectorAndStream) {
   ASSERT_TRUE(end.is_ok() && end->is_none());
 }
 
-TYPED_TEST_P(SqlDriver, RowByteLimitCountsColumnsTogether) {
+TYPED_TEST(SqlDriver, RowByteLimitCountsColumnsTogether) {
   auto       &pool = this->pool();
   const char *sql  = "SELECT 1 AS id, '12345678', 'abcdefgh' "
                      "UNION ALL SELECT 2, '12345678', 'abcdefghi' ORDER BY id";
@@ -334,33 +366,7 @@ TYPED_TEST_P(SqlDriver, RowByteLimitCountsColumnsTogether) {
   expect_error(stream.next_result().await(), ErrorKind::RowTooLarge);
 }
 
-REGISTER_TYPED_TEST_SUITE_P(SqlDriver, BoundValuesMapBySerdeName,
-                            NativeAndGeneratedSlotsRespectBindOrder, NullEmptyAndAbsentAreDistinct,
-                            AffectedRowsAndNativeConstraintError, RebindsCachedAndEvictedStatements,
-                            CommitRollbackAndDrop, StreamedRowsSurviveTheNextStepAndEof,
-                            LaterDecodeErrorReachesCollectorAndStream,
-                            RowByteLimitCountsColumnsTogether);
-
-#if XPP_SQL_SQLITE
-template <> DriverConfig driver_config<sql::SqlitePool>() {
-  return {nullptr, "BLOB", "?2 < ?1 AND ?2 = 4", 1555, ""}; // SQLITE_CONSTRAINT_PRIMARYKEY
-}
-INSTANTIATE_TYPED_TEST_SUITE_P(Sqlite, SqlDriver, sql::SqlitePool);
-#endif
-
-#if XPP_SQL_PG
-template <> DriverConfig driver_config<sql::PgPool>() {
-  return {"XPP_SQL_POSTGRES_URL", "BYTEA", "$2 < $1 AND $2 = 4", 7, "23505"}; // PGRES_FATAL_ERROR
-}
-INSTANTIATE_TYPED_TEST_SUITE_P(Postgres, SqlDriver, sql::PgPool);
-#endif
-
 #if XPP_SQL_MYSQL
-template <> DriverConfig driver_config<sql::MySqlPool>() {
-  return {"XPP_SQL_MYSQL_URL", "BLOB", "? = 9 AND ? = 4", 1062, "23000"}; // ER_DUP_ENTRY
-}
-INSTANTIATE_TYPED_TEST_SUITE_P(MySql, SqlDriver, sql::MySqlPool);
-
 using SqlMySql = SqlDriver<sql::MySqlPool>;
 
 TEST_F(SqlMySql, AutocommitChangesCannotLeakIntoTheNextBorrow) {

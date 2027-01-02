@@ -20,13 +20,13 @@
 #include <string>
 #include <type_traits>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tracing/context.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
@@ -72,8 +72,13 @@ unsigned next_serial() {
 
 std::string temp_path(const char *name) {
   std::ostringstream out;
-  out << testing::TempDir() << "xpp_perfetto_" << name << "_" << static_cast<long>(getpid()) << "_"
-      << next_serial() << ".json";
+  auto               scratch = xpp::test::temp_dir();
+  if (!scratch) {
+    ADD_FAILURE() << "create scratch directory: " << scratch.unwrap_err();
+    return {};
+  }
+  out << scratch->to_c_string().unwrap().c_str() << "/xpp_perfetto_" << name << "_"
+      << static_cast<long>(getpid()) << "_" << next_serial() << ".json";
   return out.str();
 }
 

@@ -19,7 +19,7 @@
 #include <set>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 #include <x/http/client_pool.h>
@@ -112,7 +112,7 @@ struct HttpClientH3Test : HttpServerTest {
   Response    response, other;
   std::string upload;
 
-  void SetUp() override {
+  void set_up() override {
     start(xHttpServerListenHttp3, 0);
   }
 
@@ -125,7 +125,7 @@ struct HttpClientH3Test : HttpServerTest {
   }
 
   void start(decltype(&xHttpServerListenHttp3) listen, size_t limit) {
-    ASSERT_NO_FATAL_FAILURE(HttpServerTest::SetUp());
+    ASSERT_NO_FATAL_FAILURE(HttpServerTest::set_up());
     ASSERT_TRUE(xHttpClientSupportsHttp3());
     ASSERT_TRUE(certificate.create());
     auto tls = server_tls();
@@ -150,9 +150,9 @@ struct HttpClientH3Test : HttpServerTest {
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpClientDestroy(client);
-    HttpServerTest::TearDown();
+    HttpServerTest::tear_down();
   }
 
   void serve(const char *path, Endpoint &endpoint, xHttpMux routes = nullptr) {
@@ -284,8 +284,8 @@ struct HttpClientH3PortsTest : HttpClientH3Test {
   xHttpServer        second = nullptr;
   std::set<uint64_t> released;
 
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(HttpClientH3Test::SetUp());
+  void set_up() override {
+    ASSERT_NO_FATAL_FAILURE(HttpClientH3Test::set_up());
     peers[0].routes = mux;
     peers[0].base   = origin;
     peers[1].routes = xHttpMuxCreate();
@@ -310,10 +310,10 @@ struct HttpClientH3PortsTest : HttpClientH3Test {
     xHttpClientSetPoolHooks(client, &hooks);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpServerDestroy(second);
     xHttpMuxDestroy(peers[1].routes);
-    HttpClientH3Test::TearDown();
+    HttpClientH3Test::tear_down();
   }
 
   void submit(Peer &peer, const char *path, Exchange &exchange, bool pause = false) {
@@ -385,11 +385,11 @@ struct HttpClientH3IPv6Test : HttpClientH3Test {
   xQuicStream   control  = nullptr;
   xQuicStream   stream   = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     addrinfo hints = {}, *addresses = nullptr;
     hints.ai_socktype = SOCK_DGRAM;
     int rc            = getaddrinfo("localhost", nullptr, &hints, &addresses);
-    if (rc == EAI_NONAME) GTEST_SKIP() << "localhost does not resolve";
+    if (rc == EAI_NONAME) SKIP() << "localhost does not resolve";
     ASSERT_EQ(rc, 0) << gai_strerror(rc);
     int error = EADDRNOTAVAIL;
     for (auto *addr = addresses; addr; addr = addr->ai_next) {
@@ -403,7 +403,7 @@ struct HttpClientH3IPv6Test : HttpClientH3Test {
     }
     freeaddrinfo(addresses);
     if (error == EAFNOSUPPORT || error == EPROTONOSUPPORT || error == EADDRNOTAVAIL)
-      GTEST_SKIP() << "localhost requires a usable ::1 address";
+      SKIP() << "localhost requires a usable ::1 address";
     ASSERT_EQ(error, 0);
 
     loop = xEventLoopCreate();
@@ -421,12 +421,12 @@ struct HttpClientH3IPv6Test : HttpClientH3Test {
     create_client(0);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xQuicStreamDestroy(stream);
     xQuicStreamDestroy(control);
     xQuicConnDestroy(conn);
     xQuicEndpointDestroy(endpoint);
-    HttpClientH3Test::TearDown();
+    HttpClientH3Test::tear_down();
   }
 
   static void respond(void *arg, unsigned) {
@@ -474,7 +474,7 @@ struct HttpClientH3FallbackTest : HttpClientH3Test {
   int      slots = 0;
   Response strict;
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_NO_FATAL_FAILURE(start(xHttpServerListenTls, 1));
     // A silent bound UDP socket avoids an immediate ICMP refusal.
     udp = socket(AF_INET, SOCK_DGRAM, 0);
@@ -500,8 +500,8 @@ struct HttpClientH3FallbackTest : HttpClientH3Test {
     xHttpClientSetPoolHooks(client, &hooks);
   }
 
-  void TearDown() override {
-    HttpClientH3Test::TearDown();
+  void tear_down() override {
+    HttpClientH3Test::tear_down();
     if (udp >= 0) close(udp);
   }
 

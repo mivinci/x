@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/http/client.h>
 #include <xpp/http/dispatch.h>
 #include <xpp/http/server.h>
@@ -17,6 +16,7 @@
 #include <xpp/sync/mpsc.h>
 #include <xpp/sync/notify.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 
 #include <x/base/time.h>
 
@@ -24,7 +24,7 @@ namespace xpp {
 namespace http {
 namespace {
 
-class HttpDispatch : public ::testing::Test {
+class HttpDispatch : public xpp::test::Fixture {
 protected:
   EventLoop               loop;
   WaitScope               scope{loop};

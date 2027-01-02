@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/grpc/protocol.h>
@@ -33,6 +32,7 @@
 #include <xpp/stream/source.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {
@@ -59,7 +59,7 @@ template <size_t N> Bytes wire(const char (&data)[N]) {
   return Bytes::from(data, N - 1);
 }
 
-class GrpcFraming : public ::testing::Test {
+class GrpcFraming : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope scope{loop};

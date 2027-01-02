@@ -33,7 +33,7 @@ build-sql/libxpp/xpp_sql_example
 The program prints `1 Ada`. Each SQLite `:memory:` connection has its own
 database. The example makes the single-connection default explicit.
 
-With GoogleTest and `XPP_BUILD_TESTS=ON`, build `sql_driver_test` and run
+With `XPP_BUILD_TESTS=ON`, build `sql_driver_test` and run
 `ctest --test-dir build-sql -R '^sql_driver_test$' --output-on-failure`.
 SQLite runs in memory. Set `XPP_SQL_POSTGRES_URL` or `XPP_SQL_MYSQL_URL`
 to run the corresponding cases against a test database.

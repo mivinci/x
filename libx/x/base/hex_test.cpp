@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/hex.h>
 
@@ -20,7 +20,7 @@ struct HexTestCase {
   std::string          encoded;
 };
 
-class HexTest : public ::testing::TestWithParam<HexTestCase> {};
+class HexTest : public xpp::test::ParamFixture<HexTestCase> {};
 
 static const HexTestCase kTestCases[] = {
   /* Empty */
@@ -40,10 +40,10 @@ static const HexTestCase kTestCases[] = {
    "00112233445566778899aabbccddeeff"},
 };
 
-INSTANTIATE_TEST_SUITE_P(Hex, HexTest, ::testing::ValuesIn(kTestCases));
+INSTANTIATE_TEST_SUITE_P(Hex, HexTest, kTestCases);
 
 TEST_P(HexTest, Encode) {
-  const auto &tc = GetParam();
+  const auto &tc = param();
   char        buf[512];
   size_t      buf_len = sizeof(buf);
 
@@ -54,7 +54,7 @@ TEST_P(HexTest, Encode) {
 }
 
 TEST_P(HexTest, Decode) {
-  const auto &tc = GetParam();
+  const auto &tc = param();
   if (tc.encoded.empty()) {
     /* Decode of "" should succeed with 0 bytes. */
     uint8_t buf[8];

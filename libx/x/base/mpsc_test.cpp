@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/mpsc.h>
 
@@ -22,12 +22,12 @@ struct TestNode {
 };
 
 /* 测试夹具：每个测试用例自动初始化 head/tail */
-class MpscTest : public ::testing::Test {
+class MpscTest : public xpp::test::Fixture {
 protected:
   xMpsc *head = nullptr;
   xMpsc *tail = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     head = nullptr;
     tail = nullptr;
   }

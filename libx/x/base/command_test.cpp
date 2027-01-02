@@ -12,9 +12,10 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/command.h>
 #include <x/base/event.h>
@@ -1641,7 +1642,7 @@ TEST(Command, PipeStdinIsBlocking) {
       break;
     }
   }
-  if (!python) GTEST_SKIP() << "python3 not found";
+  if (!python) SKIP() << "python3 not found";
 
   xEventLoop loop = xEventLoopCreate();
   ASSERT_NE(loop, nullptr);

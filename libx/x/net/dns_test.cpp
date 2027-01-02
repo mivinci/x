@@ -13,7 +13,7 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/test_helper.h>
 #include <x/net/dns.h>
@@ -28,17 +28,17 @@ static void sleep_ms(int n) {
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class DnsTest : public ::testing::Test {
+class DnsTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
   }

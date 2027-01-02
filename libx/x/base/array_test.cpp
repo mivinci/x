@@ -8,7 +8,7 @@
 
 #include <cstdlib>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/array.h>
 
@@ -58,18 +58,18 @@ static const xArrayCallbacks kNoCbs   = {nullptr, nullptr, nullptr};
 
 /* ── Fixture ── */
 
-class ArrayTest : public ::testing::Test {
+class ArrayTest : public xpp::test::Fixture {
 protected:
   xArray arr = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     g_retain_count  = 0;
     g_release_count = 0;
     arr             = xArrayCreate(sizeof(Pod), 4, &kPodCbs);
     ASSERT_NE(arr, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (arr) xArrayDestroy(arr);
   }
 };

@@ -9,7 +9,6 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/evil_server.h>
@@ -17,6 +16,7 @@
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

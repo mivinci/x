@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/endian_private.h>
 #include <x/bt/bt.h>

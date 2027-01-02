@@ -9,7 +9,9 @@
 #include "server_test_helper.h"
 
 #include <atomic>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <x/base/error.h>
 
@@ -58,11 +60,11 @@ TEST_F(HttpServerTest, ListenTLS_NullKeyFileReturnsError) {
 /**
  * @brief Test fixture for TLS integration tests.
  *
- * Generates a self-signed certificate in SetUp() and cleans up in TearDown().
+ * Generates a self-signed certificate in set_up() and cleans up in tear_down().
  * Runs the event loop in a background thread so that blocking SSL_connect()
  * on the client side can complete while the server processes events.
  */
-class HttpServerTlsTest : public ::testing::Test {
+class HttpServerTlsTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop     = nullptr;
   xHttpServer server   = nullptr;
@@ -75,7 +77,7 @@ protected:
   std::atomic<bool> loop_running{false};
   std::thread       loop_thread;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -94,7 +96,7 @@ protected:
     ASSERT_TRUE(certificate.create());
   }
 
-  void TearDown() override {
+  void tear_down() override {
     stop_loop();
     if (server) xHttpServerDestroy(server);
     if (mux) xHttpMuxDestroy(mux);

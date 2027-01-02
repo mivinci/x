@@ -353,14 +353,14 @@ private:
 
 /* ── H2 Test Fixture ───────────────────────────────────────────────────── */
 
-class HttpServerH2Test : public ::testing::Test {
+class HttpServerH2Test : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpServer server = nullptr;
   xHttpMux    mux    = nullptr;
   uint16_t    port   = 0;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -380,7 +380,7 @@ protected:
     ASSERT_NE(port, 0) << "Could not find a free port";
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (server) xHttpServerDestroy(server);
     if (mux) xHttpMuxDestroy(mux);
     xEventLoopLeave();

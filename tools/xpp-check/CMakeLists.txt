@@ -59,11 +59,11 @@ if(XPP_CHECK_BUILD_TESTS)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.cmake)
   set_tests_properties(xpp_check PROPERTIES LABELS "xpp-check")
 
-  if(TARGET xpp::net AND TARGET GTest::gtest_main AND
+  if(TARGET xpp::net AND TARGET xpp::test_main AND
       (NOT DEFINED CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD GREATER_EQUAL 20))
     add_executable(xpp_check_runtime_test tests/runtime_test.cpp)
     target_compile_features(xpp_check_runtime_test PRIVATE cxx_std_20)
-    target_link_libraries(xpp_check_runtime_test PRIVATE xpp GTest::gtest_main)
+    target_link_libraries(xpp_check_runtime_test PRIVATE xpp xpp::test_main)
     xpp_check_target(xpp_check_runtime_test)
     add_test(NAME xpp_check_runtime COMMAND xpp_check_runtime_test)
     set_tests_properties(xpp_check_runtime PROPERTIES LABELS "xpp-check;xpp;needs-cxx20")

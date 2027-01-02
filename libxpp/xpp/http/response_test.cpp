@@ -4,8 +4,8 @@
  * found in the LICENSE file.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/http/response.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

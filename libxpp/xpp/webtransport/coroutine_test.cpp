@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/http/server.h>
@@ -25,6 +24,7 @@
 #include <xpp/quic/stream.h>
 #include <xpp/result.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/quic/test_cert.h>

@@ -16,6 +16,7 @@
 
 #include <xpp/pair.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/random_index.h>
 
 #include <x/base/time.h>
 #if X_SIMULATION
@@ -81,21 +82,6 @@ inline uint64_t &select_seed() {
   static std::atomic<uint64_t> sequence{0};
   static thread_local uint64_t seed = xMonoNs() + sequence.fetch_add(1, std::memory_order_relaxed);
   return seed;
-}
-
-// SplitMix64 for branch ordering. Discard the short initial range so that
-// every index has exactly the same number of possible draws.
-inline size_t select_index(uint64_t &seed, size_t count) {
-  const uint64_t threshold = (uint64_t{0} - count) % count;
-  uint64_t       draw;
-  do {
-    seed += UINT64_C(0x9e3779b97f4a7c15);
-    draw = seed;
-    draw = (draw ^ (draw >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-    draw = (draw ^ (draw >> 27)) * UINT64_C(0x94d049bb133111eb);
-    draw ^= draw >> 31;
-  } while (draw < threshold);
-  return static_cast<size_t>(draw % count);
 }
 
 template <class P, size_t N> class SelectNode final : public RacePromiseNode<Selected<P>, N> {

@@ -34,10 +34,10 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/format.h>
 #include <xpp/tracing/output.h>
@@ -69,8 +69,13 @@ unsigned next_output_serial() {
 
 std::string temp_path(const char *name) {
   std::ostringstream out;
-  out << testing::TempDir() << "xpp_output_" << name << "_" << static_cast<long>(getpid()) << "_"
-      << next_output_serial() << ".log";
+  auto               scratch = xpp::test::temp_dir();
+  if (!scratch) {
+    ADD_FAILURE() << "create scratch directory: " << scratch.unwrap_err();
+    return {};
+  }
+  out << scratch->to_c_string().unwrap().c_str() << "/xpp_output_" << name << "_"
+      << static_cast<long>(getpid()) << "_" << next_output_serial() << ".log";
   return out.str();
 }
 
@@ -585,23 +590,14 @@ TEST(OutputTest, DestroyDrainsWhileCloseWaiterIsCancelled) {
 }
 
 TEST(OutputTest, InitWinsExactlyOnceAndRejectsSecondCall) {
-#if !defined(_WIN32)
-  const pid_t pid = fork();
-  ASSERT_GE(pid, 0);
-  if (pid == 0) {
-    const xpp::io::Result<void> first  = xpp::tracing::init();
-    const xpp::io::Result<void> second = xpp::tracing::init();
-    _exit(first.is_ok() && second.is_err() && second.unwrap_err().kind() == ErrorKind::AlreadyExists
-            ? 0
-            : 1);
-  }
-  int status = 0;
-  ASSERT_EQ(waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
-#else
-  SUCCEED();
-#endif
+  EXPECT_EXIT(
+    {
+      const auto first    = xpp::tracing::init();
+      const auto second   = xpp::tracing::init();
+      const bool rejected = !second && second.unwrap_err().kind() == ErrorKind::AlreadyExists;
+      std::_Exit(first && rejected ? 0 : 1);
+    },
+    xpp::test::exited_with_code(0), "");
 }
 
 } // namespace

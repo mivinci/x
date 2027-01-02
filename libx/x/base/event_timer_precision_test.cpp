@@ -2,6 +2,8 @@
 #include "event_private.h"
 #include "event_timer_test_helpers.h"
 
+#include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <vector>

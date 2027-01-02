@@ -10,8 +10,8 @@
 #include <cstdint>
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tracing/field.h>
 
 namespace {

@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/base.h>
 #include <x/base/time.h>
@@ -131,13 +131,13 @@ static void emit(xTraceContext context, uint64_t subject, uint64_t value) {
   xTraceRecordAt(context, xTraceKind_WorkSubmit, subject, value);
 }
 
-class FlightRecorderTest : public ::testing::Test {
+class FlightRecorderTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     reset_state();
   }
 
-  void TearDown() override {
+  void tear_down() override {
     release_encode();
     if (recorder_) {
       flush(true);

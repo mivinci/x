@@ -8,12 +8,12 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/promise.h>
 #include <xpp/promise/error.h>
 #include <xpp/task/budget.h>
 #include <xpp/task/state.h>
+#include <xpp/test.h>
 #include <xpp/test/runtime.h>
 #include <xpp/test/simulation.h>
 #include <xpp/vec.h>

@@ -12,11 +12,11 @@
 #include <cstring>
 #include <initializer_list>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/test/server.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
+#include <xpp/test.h>
 #include <xpp/tracing/field.h>
 #include <xpp/tracing/otlp.h>
 #include <xpp/vec.h>
@@ -70,7 +70,7 @@ TEST(OtlpEndpointTest, PreservesEscapedPathsAndQueries) {
 
 // The peer runs on the post's own loop. A full second request always gets a valid
 // success, so an unwanted retry is visible in both the result and the POST count.
-struct OtlpHttpTest : testing::Test {
+struct OtlpHttpTest : xpp::test::Fixture {
   xpp::EventLoop     loop;
   xpp::WaitScope     scope{loop};
   xTcpListener       listener = nullptr;
@@ -81,12 +81,12 @@ struct OtlpHttpTest : testing::Test {
   size_t             used = 0;
   size_t             sent = 0;
 
-  void SetUp() override {
+  void set_up() override {
     listener = xTcpListenerCreate("127.0.0.1", 0, nullptr, accept_peer, this);
     ASSERT_TRUE(listener);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xTcpConnClose(peer);
     xTcpListenerDestroy(listener);
   }

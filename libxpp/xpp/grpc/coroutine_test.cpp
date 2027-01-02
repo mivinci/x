@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/compiler.h>
 #include <xpp/grpc.h>
@@ -21,6 +20,7 @@
 #include <xpp/task/budget.h>
 #include <xpp/task/join.h>
 #include <xpp/task/scope.h>
+#include <xpp/test.h>
 
 #if XPP_HAS_COROUTINES
 namespace xpp {

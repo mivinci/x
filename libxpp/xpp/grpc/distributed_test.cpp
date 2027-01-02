@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/grpc.h>
 #include <xpp/grpc/test/message.h>
@@ -22,6 +21,7 @@
 #include <xpp/stream.h>
 #include <xpp/string.h>
 #include <xpp/sync/mpsc.h>
+#include <xpp/test.h>
 #include <xpp/tracing.h>
 #include <xpp/vec.h>
 
@@ -117,7 +117,7 @@ Stream<Message> two_messages() {
   return stream::from_receiver(std::move(queue.second));
 }
 
-class GrpcDistributed : public ::testing::Test {
+class GrpcDistributed : public xpp::test::Fixture {
 protected:
   // The caller-driven runtime runs both endpoints and all span callbacks on this thread.
   Vec<RpcSpan>       spans;
@@ -125,7 +125,7 @@ protected:
   http::test::Server h2;
   tr::Span           caller;
 
-  void SetUp() override {
+  void set_up() override {
     caller = runtime.block_on([] { return tr::span("caller"); });
     ASSERT_EQ(caller.context().trace_context().valid(), X_TRACING != 0);
   }

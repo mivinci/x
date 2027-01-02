@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
@@ -21,6 +20,7 @@
 #include <xpp/sql/sqlite.h>
 #include <xpp/sync/cancellation_token.h>
 #include <xpp/sys/mutex.h>
+#include <xpp/test.h>
 #include <xpp/tracing/span.h>
 #include <xpp/tracing/trace_context.h>
 
@@ -102,7 +102,7 @@ struct Layer {
   }
 };
 
-class SqlTracing : public ::testing::Test {
+class SqlTracing : public xpp::test::Fixture {
 protected:
   xpp::EventLoop loop;
   xpp::WaitScope scope{loop};

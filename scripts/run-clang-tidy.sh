@@ -71,7 +71,7 @@ echo
 # it finds errors with -Werror (set via WarningsAsErrors in .clang-tidy).
 #
 # On macOS with Homebrew LLVM, clang-tidy needs both LLVM's libc++ and
-# the macOS SDK to parse test files (which include gtest, OpenSSL, etc.
+# the macOS SDK to parse test files (which include OpenSSL, etc.
 # via system paths). The --extra-arg below makes the bundled clang
 # driver look up the right headers.
 EXTRA_ARGS=()

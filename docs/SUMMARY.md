@@ -31,6 +31,7 @@
   - [Compiler Macros](libxpp/compiler.md)
   - [Panic](libxpp/panic.md)
   - [EventLoop & WaitScope](libxpp/event.md)
+  - [Testing with xpp](libxpp/testing.md)
   - [Promise](libxpp/promise/README.md)
     - [Chaining with then()](libxpp/promise/then.md)
     - [C++20 Coroutines](libxpp/promise/coroutine.md)

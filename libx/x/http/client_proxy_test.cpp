@@ -18,7 +18,7 @@
 #include <cstdlib>
 #include <string>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 #include <x/net/tcp.h>
@@ -56,8 +56,8 @@ struct HttpClientProxyTest : HttpServerTest {
   int          error  = -1;
   long         status = 0;
 
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(HttpServerTest::SetUp());
+  void set_up() override {
+    ASSERT_NO_FATAL_FAILURE(HttpServerTest::set_up());
     route(
       "GET /check",
       [](xHttpCtx *ctx, void *arg) {
@@ -77,11 +77,11 @@ struct HttpClientProxyTest : HttpServerTest {
     endpoint = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpClientDestroy(client);
     xTcpListenerDestroy(listener);
     if (peer >= 0) close(peer);
-    HttpServerTest::TearDown();
+    HttpServerTest::tear_down();
   }
 
   static void accept_peer(xTcpListener, int fd, const sockaddr *, socklen_t, void *arg) {

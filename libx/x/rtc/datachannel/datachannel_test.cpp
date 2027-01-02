@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 namespace {
 

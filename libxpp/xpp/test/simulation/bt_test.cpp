@@ -4,20 +4,19 @@
  * found in the LICENSE file.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/bt.h>
 #include <xpp/bt/test_helper.h>
-#include <xpp/test/simulation.h>
+#include <xpp/test.h>
+#include <xpp/test/simulation/check.h>
 
 namespace {
 
-TEST(SimulationBt, ReconnectAfterDisconnectAndDrainPendingReader) {
+void reconnect(xpp::test::Simulation &sim) {
   Sample sample;
   auto   meta = xpp::bt::Metainfo::parse(torrent_bytes(sample));
   ASSERT_TRUE(meta);
-  xpp::test::Simulation sim(42);
-  auto                  a = sim.node("client", 2);
-  auto                  b = sim.node("peer", 1);
+  auto a = sim.node("client", 2);
+  auto b = sim.node("peer", 1);
   ASSERT_EQ(sim.network().link(a, b).latency(2).buffer_size(13).status(), xErrno_Ok);
   auto client = sim.run_until(a.spawn([] { return xpp::bt::Client::builder().build(); }));
   auto remote = sim.run_until(b.spawn([] { return xpp::bt::Client::builder().build(); }));
@@ -57,6 +56,10 @@ TEST(SimulationBt, ReconnectAfterDisconnectAndDrainPendingReader) {
   EXPECT_TRUE(sim.run_until(b.spawn([&] { return remote->closed(); })));
   ASSERT_TRUE(sim.run_until_idle()) << sim.message();
   EXPECT_EQ(sim.network().stats().sockets, 0u);
+}
+
+TEST(SimulationBt, ReconnectAfterDisconnectAndDrainPendingReader) {
+  xpp::test::simulate(42, reconnect);
 }
 
 } // namespace

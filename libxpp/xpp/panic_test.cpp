@@ -5,8 +5,7 @@
  *
  * panic_test.cpp - Tests for XPP_PANIC / XPP_ASSERT / XPP_DEBUG_ASSERT.
  *
- * Panics terminate the process, so we rely on gtest's death tests with
- * "threadsafe" style (re-exec rather than fork, ASan-safe).
+ * Each panic runs in a fresh copy of the test executable.
  */
 
 #include <csignal>
@@ -16,10 +15,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/enum.h>
 #include <xpp/panic.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 extern "C" {
 #include <x/base/log.h>
@@ -28,18 +27,15 @@ extern "C" {
 /* ── XPP_PANIC ── */
 
 TEST(PanicDeathTest, UnconditionalPanicAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH({ XPP_PANIC("boom"); }, "boom");
 }
 
 TEST(PanicDeathTest, PanicMessageIncludesFileAndLine) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   // The default xLog fallback prints "panic at <file>:<line>: <msg>".
   EXPECT_DEATH({ XPP_PANIC("custom message"); }, "panic at .*panic_test\\.cpp:.*custom message");
 }
 
 TEST(PanicDeathTest, PanicFormatsArguments) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     { XPP_PANIC("idx %d out of range (size=%d)", 7, 4); }, "idx 7 out of range \\(size=4\\)");
 }
@@ -53,19 +49,16 @@ TEST(PanicTest, AssertPassesWhenTrue) {
 }
 
 TEST(PanicDeathTest, AssertAbortsWhenFalse) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH({ XPP_ASSERT(false, "should fail"); }, "assertion failed: false .* should fail");
 }
 
 TEST(PanicDeathTest, AssertIncludesStringifiedCondition) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   int x = 0;
   EXPECT_DEATH({ XPP_ASSERT(x > 0, "x must be positive"); }, "x > 0");
   EXPECT_DEATH({ XPP_ASSERT(x % 2 == 1, "odd: %d", x); }, "x % 2 == 1 .* odd: 0");
 }
 
 TEST(PanicDeathTest, AssertFormatsArguments) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   std::size_t idx = 7, size = 4;
   EXPECT_DEATH(
     { XPP_ASSERT(idx < size, "idx=%zu size=%zu", idx, size); },
@@ -76,7 +69,6 @@ TEST(PanicDeathTest, AssertFormatsArguments) {
 
 #if XPP_DEBUG
 TEST(PanicDeathTest, DebugAssertAbortsInDebugBuild) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH({ XPP_DEBUG_ASSERT(false, "debug check"); }, "debug check");
 }
 #else
@@ -94,7 +86,6 @@ TEST(PanicTest, EmptyPromiseThrowsLogicErrorByDefault) {
 }
 
 TEST(PanicDeathTest, RestoredThrowHandlerReceivesMessageAndLocation) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(
     {
       xpp::ThrowHandler handler = [](const char *message, const char *file, int line) {
@@ -107,19 +98,18 @@ TEST(PanicDeathTest, RestoredThrowHandlerReceivesMessageAndLocation) {
       if (previous || saved != handler || restored != previous) std::_Exit(2);
       xpp::Promise<int>().await();
     },
-    ::testing::ExitedWithCode(42), "");
+    xpp::test::exited_with_code(42), "");
 }
 
 TEST(PanicDeathTest, ReturningThrowHandlerAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   auto run = [] {
     xpp::set_throw_handler([](const char *, const char *, int) {});
     xpp::Promise<int>().await();
   };
-#if defined(GTEST_OS_WINDOWS) || defined(GTEST_OS_FUCHSIA)
+#if defined(_WIN32) || defined(__Fuchsia__)
   EXPECT_DEATH(run(), "");
 #else
-  EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGABRT), "");
+  EXPECT_EXIT(run(), xpp::test::killed_by_signal(SIGABRT), "");
 #endif
 }
 
@@ -144,7 +134,6 @@ void capture_panic(const char *msg, const char *backtrace, void *ud) {
 } // namespace
 
 TEST(PanicDeathTest, RoutesThroughXLogCallback) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     {
       static CapturedPanic cap;
@@ -157,7 +146,6 @@ TEST(PanicDeathTest, RoutesThroughXLogCallback) {
 /* ── Enum panic paths ── */
 
 TEST(PanicDeathTest, EnumGetWrongType) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Enum<int, double> v(3.14);
                  (void)v.get<int>();
@@ -201,7 +189,6 @@ TEST(EnumTest, FailedReplacementLeavesNoActiveAlternativeAndAllowsReassignment) 
 }
 
 TEST(PanicDeathTest, EnumGetWrongIndex) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Enum<int, double> v(xpp::InPlaceIndex<1>{}, 3.14);
                  (void)v.get<0>();

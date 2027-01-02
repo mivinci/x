@@ -7,10 +7,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/enum.h>
 #include <xpp/own.h>
 #include <xpp/pair.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 namespace {

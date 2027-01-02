@@ -12,7 +12,7 @@
  * affects the calling thread; any thread that has not blocked the signal
  * will receive it with the default disposition — typically process
  * termination.  In practice this is fragile: third-party libraries, test
- * frameworks (e.g. gtest death-tests), or thread-pools may spawn threads
+ * frameworks, or thread pools may spawn threads
  * that never call pthread_sigmask, so the signal races to an unblocked
  * thread and kills the process.
  *

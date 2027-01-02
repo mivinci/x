@@ -7,11 +7,11 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/server.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 #ifdef X_HAS_HTTP3
 #include <x/quic/test_cert.h>

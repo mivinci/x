@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 
@@ -125,12 +125,12 @@ private:
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class SseClientTest : public ::testing::Test {
+class SseClientTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpClient client = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -138,7 +138,7 @@ protected:
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (client) xHttpClientDestroy(client);
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);

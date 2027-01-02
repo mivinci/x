@@ -10,9 +10,9 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/task/work_pool.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

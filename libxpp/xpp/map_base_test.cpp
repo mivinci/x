@@ -11,11 +11,11 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/box.h>
 #include <xpp/flat_map.h>
 #include <xpp/hash_map.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/tree_map.h>
 
 namespace {

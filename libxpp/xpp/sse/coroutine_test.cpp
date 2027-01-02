@@ -8,12 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
 #include <xpp/http/test/server.h>
 #include <xpp/promise/combinators.h>
 #include <xpp/sse.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 #include <xpp/ws.h>
 
 namespace xpp {

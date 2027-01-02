@@ -7,12 +7,12 @@
  * top-level xpp::http::get/post/... against the local test::Server.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/c_string.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
 #include <xpp/http/test/server.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

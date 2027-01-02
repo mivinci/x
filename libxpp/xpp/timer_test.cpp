@@ -11,8 +11,8 @@
 #include <cstdint>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/own.h>
+#include <xpp/test.h>
 #include <xpp/timer.h>
 
 #include <x/base/event.h>

@@ -13,11 +13,11 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/c_string.h>
 #include <xpp/net/tls.h>
 #include <xpp/path.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 using xpp::CString;

@@ -123,6 +123,9 @@ struct Failure {
     Async,
     Join,
     Deadline,
+    // Only the enclosing operation that requested termination may consume
+    // this failure. A checked child must not resume its continuation.
+    Stop,
     Contract
   };
 

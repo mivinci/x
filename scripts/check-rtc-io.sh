@@ -21,7 +21,7 @@ probe() {
     fi
     strace -f -qq -o "$trace_file" -s 160 -e raw=read,getrandom \
       -e trace=%file,%network,read,write,getrandom,timerfd_create,timer_create,epoll_create1,epoll_ctl,io_uring_setup,clone,clone3 \
-      "$rtc_dir/$suite" --gtest_filter="$scenario" --gtest_color=no --gtest_repeat=2 >/dev/null
+      "$rtc_dir/$suite" --filter="$scenario" --repeat=2 >/dev/null
     # Each run includes construction and destruction of both peers. Exclude
     # program loading, the host startup hook and the test runner's output.
     awk -v suite="$suite" -v mode="$mode" '

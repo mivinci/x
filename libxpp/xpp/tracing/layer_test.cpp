@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/io/error.h>
 #include <xpp/option.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/layer.h>
 #include <xpp/vec.h>

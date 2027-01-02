@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/test_helper.h>
@@ -238,7 +238,7 @@ int ok_handler(xHttpCtx *ctx, void *arg) {
   return 0;
 }
 
-class TracingHttpTest : public ::testing::Test {
+class TracingHttpTest : public xpp::test::Fixture {
 protected:
   xEventLoop      loop = nullptr;
   HttpTraceTracer tracing;
@@ -249,7 +249,7 @@ protected:
   xHttpClient     client = nullptr;
   uint16_t        port   = 0;
 
-  void SetUp() override {
+  void set_up() override {
     ASSERT_TRUE(tracing.valid());
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
@@ -258,7 +258,7 @@ protected:
     bound    = true;
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (client) xHttpClientDestroy(client);
     if (server) xHttpServerDestroy(server);
     if (bound) tracing.restore(previous);

@@ -10,12 +10,12 @@
 
 #include <cstdint>
 
-#include <gtest/gtest.h>
 #include <xpp/io/error.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/dns.h>
 #include <xpp/option.h>
 #include <xpp/promise/error.h>
+#include <xpp/test.h>
 #include <xpp/test/simulation.h>
 
 #include <x/base/error.h>

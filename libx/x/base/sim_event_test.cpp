@@ -13,7 +13,7 @@
 
 #include <cerrno>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/net_io.h>
@@ -21,9 +21,9 @@
 
 namespace {
 
-class SimEvent : public testing::Test {
+class SimEvent : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     world = xSimCreate(10);
     ASSERT_NE(world, nullptr);
     ASSERT_EQ(xSimConfigure(world, xSimPolicy_RoundRobin, 0, 32), xErrno_Ok);
@@ -34,7 +34,7 @@ protected:
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (loop) xEventLoopLeave();
     xSimDestroy(world);
   }

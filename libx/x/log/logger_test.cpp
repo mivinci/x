@@ -23,7 +23,7 @@
 #include <process.h>
 #endif
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/atomic.h>
 #include <x/base/event.h>
@@ -75,19 +75,19 @@ static std::string unique_test_path(const char *label) {
 
 /* ───────────────────── Fixture ───────────────────── */
 
-class LoggerTest : public ::testing::Test {
+class LoggerTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop      = nullptr;
   const char *test_path = "/tmp/xlog_test.log";
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
     cleanup_files(test_path);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     cleanup_files(test_path);
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
@@ -549,7 +549,7 @@ static off_t log_file_size(const char *path) {
 
 TEST_F(LoggerTest, ConcurrentExternalFlushWaitsForActualStdioFlush) {
 #ifdef _WIN32
-  GTEST_SKIP() << "The stdio lock probe uses the POSIX flockfile/stat interfaces";
+  SKIP() << "The stdio lock probe uses the POSIX flockfile/stat interfaces";
 #else
   const std::string path = unique_test_path("external_flush");
   cleanup_files(path.c_str());
@@ -623,7 +623,7 @@ TEST_F(LoggerTest, ConcurrentExternalFlushWaitsForActualStdioFlush) {
 
     EXPECT_EQ(completed.load(), readers);
     EXPECT_EQ(early.load(), 0);
-    if (completed.load() != readers) GTEST_SKIP() << "Watchdog stopped the loop while flushing";
+    if (completed.load() != readers) SKIP() << "Watchdog stopped the loop while flushing";
     EXPECT_GT(log_file_size(path.c_str()), before);
     xLoggerFlush(logger);
   }

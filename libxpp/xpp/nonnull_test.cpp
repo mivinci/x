@@ -13,8 +13,8 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/nonnull.h>
+#include <xpp/test.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
 
@@ -58,7 +58,6 @@ TEST(NonNullTest, NewUncheckedHappyPath) {
 
 #if XPP_DEBUG
 TEST(NonNullDeathTest, NewUncheckedOnNullDebug) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] { (void)xpp::NonNull<int>::new_unchecked(nullptr); }()),
                "NonNull::new_unchecked: pointer is null");
 }
@@ -158,7 +157,6 @@ TEST(OptionNonNullTest, UnwrapRvalueClears) {
 }
 
 TEST(OptionNonNullDeathTest, UnwrapOnNoneAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Option<xpp::NonNull<int>> o;
                  (void)o.unwrap();
@@ -198,7 +196,6 @@ TEST(OptionNonNullTest, ExpectHappyPath) {
 }
 
 TEST(OptionNonNullDeathTest, ExpectOnNoneAborts) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Option<xpp::NonNull<int>> o;
                  (void)o.expect("missing!");

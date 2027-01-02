@@ -21,10 +21,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/option.h>
 #include <xpp/rc.h>
+#include <xpp/test.h>
 #include <xpp/weak.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
@@ -62,12 +62,12 @@ struct Tracker {
 };
 int Tracker::alive = 0;
 
-class WeakTrackerTest : public ::testing::Test {
+class WeakTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 };
@@ -80,7 +80,7 @@ TEST_F(WeakTrackerTest, DefaultIsNullAndUpgradesToNone) {
   EXPECT_EQ(w.strong_count(), 0u);
   EXPECT_EQ(w.weak_count(), 0u);
   EXPECT_TRUE(w.upgrade().is_none());
-  // no Trackers ever allocated; TearDown verifies alive == 0
+  // no Trackers ever allocated; tear_down verifies alive == 0
 }
 
 /* ── Construct from Rc: weak += 1, strong unchanged ──────────────────── */
@@ -219,12 +219,12 @@ struct CycleNode {
 };
 int CycleNode::alive = 0;
 
-class CycleTest : public ::testing::Test {
+class CycleTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     CycleNode::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(CycleNode::alive, 0) << "leak: " << CycleNode::alive << " CycleNodes alive";
   }
 };

@@ -10,10 +10,10 @@
 
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/c_string.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 using xpp::net::Url;
 using xpp::net::UrlParseError;

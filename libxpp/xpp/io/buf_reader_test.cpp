@@ -10,13 +10,13 @@
 #include <cstring>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/io/buf_reader.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/net/tcp.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 namespace xpp {

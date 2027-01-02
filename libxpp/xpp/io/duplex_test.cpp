@@ -7,11 +7,11 @@
  */
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/io/duplex.h>
 #include <xpp/io/utils.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 
 /* ── Write a→b, read b ─────────────────────────────────────────────── */
 

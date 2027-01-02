@@ -18,11 +18,11 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
 #include <xpp/sync/mutex.h>
 #include <xpp/sync/semaphore.h>
 #include <xpp/sync/wait_queue.h>
+#include <xpp/test.h>
 
 #include <x/trace/tracer.h>
 

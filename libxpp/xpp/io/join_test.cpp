@@ -1,9 +1,9 @@
 #include <cstring>
 
-#include <gtest/gtest.h>
 #include <xpp/io/join.h>
 #include <xpp/io/simplex.h>
 #include <xpp/io/utils.h>
+#include <xpp/test.h>
 
 TEST(JoinTest, CombineSimplex) {
   xpp::EventLoop loop;

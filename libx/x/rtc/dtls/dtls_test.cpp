@@ -13,7 +13,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 namespace {
 constexpr uint64_t kMs = 1000000;
@@ -79,7 +79,7 @@ struct Peer {
   }
 };
 
-class RtcDtls : public testing::Test {
+class RtcDtls : public xpp::test::Fixture {
 protected:
   Peer     client;
   Peer     server;

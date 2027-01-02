@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/grpc.h>
@@ -21,6 +20,7 @@
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 
 #if !defined(_WIN32) && (defined(X_HAS_OPENSSL) || defined(X_HAS_MBEDTLS))
 #include <x/quic/test_cert.h>
@@ -34,7 +34,7 @@ using test::Message;
 using Reply              = Result<Message>;
 constexpr char kMethod[] = "/example.Lookup/Get";
 
-class GrpcUnary : public ::testing::Test {
+class GrpcUnary : public xpp::test::Fixture {
 protected:
   EventLoop loop;
   WaitScope wait{loop};

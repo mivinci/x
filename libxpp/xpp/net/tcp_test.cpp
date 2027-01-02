@@ -17,13 +17,13 @@
 #include <stdexcept>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/net/addr.h>
 #include <xpp/net/tcp.h>
 #include <xpp/net/test_helpers.h>
 #include <xpp/pair.h>
 #include <xpp/promise.h>
 #include <xpp/promise/combinators.h>
+#include <xpp/test.h>
 #include <xpp/tuple.h>
 
 #include <x/base/event.h>
@@ -241,7 +241,7 @@ TEST(TcpConnTest, PeerAndLocalAddr) {
 
 TEST(TcpConnTest, ConnectsIpv6SocketAddrOverLoopback) {
   int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
-  if (fd < 0) GTEST_SKIP() << "IPv6 is unavailable";
+  if (fd < 0) SKIP() << "IPv6 is unavailable";
   struct sockaddr_in6 addr = {};
   addr.sin6_family         = AF_INET6;
   addr.sin6_addr           = in6addr_loopback;
@@ -249,7 +249,7 @@ TEST(TcpConnTest, ConnectsIpv6SocketAddrOverLoopback) {
   if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0 ||
       ::listen(fd, 1) < 0) {
     ::close(fd);
-    GTEST_SKIP() << "IPv6 loopback is unavailable";
+    SKIP() << "IPv6 loopback is unavailable";
   }
   socklen_t len = sizeof(addr);
   ASSERT_EQ(::getsockname(fd, reinterpret_cast<struct sockaddr *>(&addr), &len), 0);

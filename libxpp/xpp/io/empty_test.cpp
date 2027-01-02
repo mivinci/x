@@ -5,9 +5,9 @@
  *
  * empty_test.cpp — Tests for xpp::io::Empty.
  */
-#include <gtest/gtest.h>
 #include <xpp/io/empty.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 TEST(EmptyTest, ReadReturnsZero) {
   xpp::EventLoop loop;

@@ -20,10 +20,10 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/io/error.h>
 #include <xpp/promise.h>
 #include <xpp/promise/context.h>
+#include <xpp/test.h>
 #include <xpp/tracing/dispatch.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/subscriber.h>

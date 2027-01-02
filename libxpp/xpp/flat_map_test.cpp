@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <gtest/gtest.h>
 #include <xpp/compiler.h>
 #include <xpp/flat_set.h>
+#include <xpp/test.h>
 
 namespace {
 

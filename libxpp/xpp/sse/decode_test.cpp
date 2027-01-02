@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
@@ -22,6 +21,7 @@
 #include <xpp/stream.h>
 #include <xpp/sync/mpsc.h>
 #include <xpp/task/spawn.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace sse {

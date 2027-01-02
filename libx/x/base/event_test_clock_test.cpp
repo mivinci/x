@@ -12,7 +12,7 @@
 #include <future>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/memory.h>
@@ -22,13 +22,13 @@ namespace {
 
 constexpr uint64_t kNsPerMs = 1000000;
 
-class PausedLoopTest : public ::testing::Test {
+class PausedLoopTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop     = nullptr;
   xTestClock clock    = nullptr;
   uint64_t   fired_at = UINT64_MAX;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreatePaused();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -43,7 +43,7 @@ protected:
     loop = nullptr;
   }
 
-  void TearDown() override {
+  void tear_down() override {
     close_loop();
   }
 

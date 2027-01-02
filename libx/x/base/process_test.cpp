@@ -10,22 +10,22 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/process.h>
 
 namespace {
 
-class ProcessTest : public testing::Test {
+class ProcessTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xProcessDestroy(process);
     xEventLoopLeave();
     xEventLoopDestroy(loop);

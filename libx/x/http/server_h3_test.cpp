@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/http/server.h>
@@ -49,7 +49,7 @@ bool read_integer(const std::string &wire, size_t &pos, uint64_t &value) {
   return true;
 }
 
-struct HttpServerH3Test : ::testing::Test {
+struct HttpServerH3Test : xpp::test::Fixture {
   quic_test::Certificate   certificate;
   xEventLoop               loop   = nullptr;
   xHttpServer              server = nullptr;
@@ -142,9 +142,9 @@ struct HttpServerH3Test : ::testing::Test {
     EXPECT_EQ(xHttpCtxEndStream(ctx), xErrno_Ok);
   }
 
-  void SetUp() override {
+  void set_up() override {
     start(nullptr, 64);
-    if (HasFatalFailure()) return;
+    if (xpp::test::has_fatal_failure()) return;
     send(open(xQuicDirection_Uni), std::string("\x00\x04\x00", 3), false); // SETTINGS
     encoder = open(xQuicDirection_Uni);
     send(encoder, "\x02", false);
@@ -186,7 +186,7 @@ struct HttpServerH3Test : ::testing::Test {
     ASSERT_STREQ(xQuicConnAlpn(conn), "h3");
   }
 
-  void TearDown() override {
+  void tear_down() override {
     for (auto stream : streams)
       xQuicStreamDestroy(stream);
     xQuicConnDestroy(conn);
@@ -579,11 +579,11 @@ struct WebTransportH3Test : HttpServerH3Test {
   xWebTransport session   = nullptr;
   xErrno        admission = xErrno_Again;
 
-  void SetUp() override {
+  void set_up() override {
     xQuicOptions options   = {};
     options.datagram_queue = 8;
     start(&options, 1024);
-    if (HasFatalFailure()) return;
+    if (xpp::test::has_fatal_failure()) return;
     route.on_done = [](xHttpCtx *ctx, void *arg) {
       auto &test = static_cast<WebTransportH3Test &>(self(arg));
       if (std::strcmp(ctx->method, "CONNECT")) return reply(ctx, arg);
@@ -596,9 +596,9 @@ struct WebTransportH3Test : HttpServerH3Test {
     };
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xWebTransportDestroy(session);
-    HttpServerH3Test::TearDown();
+    HttpServerH3Test::tear_down();
   }
 
   // ACK barriers force a separate receive block even on loopback.

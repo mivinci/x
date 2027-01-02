@@ -10,7 +10,6 @@
 #include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/bytes.h>
 #include <xpp/fs/file.h>
@@ -27,6 +26,7 @@
 #include <xpp/span.h>
 #include <xpp/string.h>
 #include <xpp/task/budget.h>
+#include <xpp/test.h>
 #include <xpp/tracing.h>
 
 #include <x/base/error.h>
@@ -93,7 +93,10 @@ struct FreeJson {
 };
 
 void check_snapshot(Runtime &runtime, const tracing::FlightRecorder &recorder, Span<Rpc> calls) {
-  const auto name      = ::testing::TempDir() + "grpc-" + std::to_string(xMonoNs()) + ".json";
+  auto scratch = xpp::test::temp_dir();
+  REQUIRE(scratch) << scratch.unwrap_err();
+  const auto name = std::string(scratch->to_c_string().unwrap().c_str()) + "/grpc-" +
+                    std::to_string(xMonoNs()) + ".json";
   const auto path_text = String::from_utf8(name.c_str());
   ASSERT_TRUE(path_text) << "Invalid UTF-8 in trace snapshot path";
   const auto path = PathBuf::from_string(*path_text);

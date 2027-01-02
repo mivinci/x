@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/memory.h>
 
@@ -74,9 +74,9 @@ static xVTable NullVTable = {0, 0, 0, 0, 0, 0};
 
 /* ── Fixture ── */
 
-class MemoryTest : public ::testing::Test {
+class MemoryTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     g_calls.reset();
   }
 };

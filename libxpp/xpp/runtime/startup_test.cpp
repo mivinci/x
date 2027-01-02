@@ -10,8 +10,6 @@
 
 #include <atomic>
 
-#include <gtest/gtest.h>
-
 #include <x/base/error.h>
 #include <x/base/event.h>
 #include <x/base/scheduler.h>
@@ -66,6 +64,7 @@ xErrno attach_worker(xScheduler scheduler, xEventLoop loop, xSchedulerWorker *wo
 #undef xThreadJoin
 #undef xThreadCreate
 
+#include <xpp/test.h>
 #include <xpp/tracing/subscriber.h>
 
 namespace {

@@ -14,7 +14,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/bytes.h>
 #include <xpp/event.h>
 #include <xpp/http/client.h>
@@ -26,6 +25,7 @@
 #include <xpp/promise.h>
 #include <xpp/serde/protobuf.h>
 #include <xpp/span.h>
+#include <xpp/test.h>
 #include <xpp/tracing/event.h>
 #include <xpp/tracing/field.h>
 #include <xpp/tracing/span.h>

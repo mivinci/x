@@ -33,7 +33,7 @@ Checks:
   - 'google-readability-casting'
 
 # Limit diagnostics to project headers — system/library headers
-# (OpenSSL, nghttp2, gtest, etc.) are out of our control.
+# (OpenSSL, nghttp2, etc.) are out of our control.
 HeaderFilterRegex: '^(libx|examples)/'
 
 # Treat all enabled checks' warnings as errors so CI fails on any

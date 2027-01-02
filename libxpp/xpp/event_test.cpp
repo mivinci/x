@@ -6,8 +6,8 @@
  * event_test.cpp - Tests for xpp::EventLoop and xpp::WaitScope
  */
 
-#include <gtest/gtest.h>
 #include <xpp/event.h>
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 

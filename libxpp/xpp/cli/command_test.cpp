@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/cli.h>
 #include <xpp/pair.h>
+#include <xpp/test.h>
 
 namespace {
 

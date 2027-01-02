@@ -2,8 +2,8 @@
  * Unit tests for xpp::http::Method.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/http/method.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

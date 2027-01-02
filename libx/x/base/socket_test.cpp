@@ -6,11 +6,11 @@
  * socket_test.cpp - Unit tests for xSocket (POSIX)
  */
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #ifdef _WIN32
 TEST(Socket, SkipOnWindows) {
-  GTEST_SKIP() << "Socket tests need POSIX adapter";
+  SKIP() << "Socket tests need POSIX adapter";
 }
 #else
 #include <fcntl.h>
@@ -20,7 +20,7 @@ TEST(Socket, SkipOnWindows) {
 
 #include <chrono>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/socket.h>
 

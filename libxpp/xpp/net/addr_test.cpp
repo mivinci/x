@@ -8,9 +8,9 @@
 
 #include "addr.h"
 
-#include <gtest/gtest.h>
 #include <xpp/span.h>
 #include <xpp/string.h>
+#include <xpp/test.h>
 
 using xpp::net::IpAddr;
 using xpp::net::Ipv4Addr;

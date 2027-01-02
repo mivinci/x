@@ -6,8 +6,8 @@
  * error_test.cpp — Tests for xpp::http::Error and http::Result<T>.
  */
 
-#include <gtest/gtest.h>
 #include <xpp/http/error.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace http {

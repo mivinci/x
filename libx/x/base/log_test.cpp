@@ -11,7 +11,7 @@
 #include <string>
 #include <thread>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/log.h>
 
@@ -33,16 +33,16 @@ static void capture_callback(const char *msg, const char *backtrace, void *userd
 
 /* ── Fixture ── */
 
-class LogTest : public ::testing::Test {
+class LogTest : public xpp::test::Fixture {
 protected:
   CapturedLog captured{};
 
-  void SetUp() override {
+  void set_up() override {
     captured = {"", nullptr, 0};
     xLogSetCallback(capture_callback, &captured);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     /* Clear callback to avoid dangling pointers */
     xLogSetCallback(nullptr, nullptr);
   }
@@ -207,14 +207,12 @@ TEST(LogThreadTest, NoCallbackInNewThread) {
  */
 
 TEST(LogDeathTest, FatalAbortsProcess) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH({ xLog(true, "fatal error %d", 42); }, "");
 }
 
 /* ========== Fatal with callback captures backtrace ========== */
 
 TEST(LogDeathTest, FatalCallbackReceivesBacktrace) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     {
       xLogSetCallback(
@@ -243,7 +241,6 @@ TEST_F(LogTest, NonFatalBacktraceIsNull) {
 /* ========== Stderr fallback with fatal (death test) ========== */
 
 TEST(LogDeathTest, StderrFallbackFatal) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
     {
       xLogSetCallback(nullptr, nullptr);

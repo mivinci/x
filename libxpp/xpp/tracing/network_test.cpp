@@ -31,7 +31,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/base/error.h>
 #include <x/base/event.h>
@@ -123,17 +123,17 @@ private:
   xTracer     m_tracer = nullptr;
 };
 
-class NetworkTraceTest : public ::testing::Test {
+class NetworkTraceTest : public xpp::test::Fixture {
 protected:
   xEventLoop loop = nullptr;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xEventLoopLeave();
     if (loop) xEventLoopDestroy(loop);
   }
@@ -415,7 +415,7 @@ TEST_F(NetworkTraceTest, CapturedContextSurvivesEventLoopAndIo) {
 
 TEST_F(NetworkTraceTest, TlsLoopbackEmitsPairedHandshakes) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());
@@ -489,7 +489,7 @@ TEST_F(NetworkTraceTest, TlsLoopbackEmitsPairedHandshakes) {
 
 TEST_F(NetworkTraceTest, TlsUpgradeRetainsConnectionSubject) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());
@@ -574,7 +574,7 @@ TEST_F(NetworkTraceTest, TlsUpgradeRetainsConnectionSubject) {
 
 TEST_F(NetworkTraceTest, TlsRejectedHandshakeEndsWithFailure) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());
@@ -641,7 +641,7 @@ TEST_F(NetworkTraceTest, TlsRejectedHandshakeEndsWithFailure) {
 
 TEST_F(NetworkTraceTest, TlsListenerDestroyRecordsCancellation) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());
@@ -695,7 +695,7 @@ TEST_F(NetworkTraceTest, TlsListenerDestroyRecordsCancellation) {
 
 TEST_F(NetworkTraceTest, HttpServerAcceptFdDirectTlsHandshakeIsTraced) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());
@@ -777,7 +777,7 @@ TEST_F(NetworkTraceTest, HttpServerAcceptFdDirectTlsHandshakeIsTraced) {
 
 TEST_F(NetworkTraceTest, TlsClientCancelEndsHandshake) {
 #if !defined(X_HAS_OPENSSL) && !defined(X_HAS_MBEDTLS)
-  GTEST_SKIP() << "no TLS backend";
+  SKIP() << "no TLS backend";
 #else
   TraceTracer tracing;
   ASSERT_TRUE(tracing.valid());

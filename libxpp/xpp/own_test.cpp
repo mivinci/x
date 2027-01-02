@@ -19,9 +19,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/own.h>
+#include <xpp/test.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
 
@@ -69,12 +69,12 @@ struct Tracker {
 };
 int Tracker::alive = 0;
 
-class OwnTrackerTest : public ::testing::Test {
+class OwnTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 };
@@ -273,7 +273,6 @@ TEST_F(OwnTrackerTest, ReleaseEquivalentToTake) {
 
 #if XPP_DEBUG
 TEST(OwnDeathTest, DerefStarOnEmpty) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(([] {
                  xpp::Own<int> o;
                  (void)*o;
@@ -282,7 +281,6 @@ TEST(OwnDeathTest, DerefStarOnEmpty) {
 }
 
 TEST(OwnDeathTest, DerefArrowOnEmpty) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   struct S {
     int v;
   };
@@ -381,12 +379,12 @@ struct Derived : Base {
   }
 };
 
-class CovarianceTest : public ::testing::Test {
+class CovarianceTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Base::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Base::alive, 0) << "leak: " << Base::alive << " Bases still alive";
   }
 };

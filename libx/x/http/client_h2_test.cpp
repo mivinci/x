@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 #include <nghttp2/nghttp2.h>
 
 #include <x/base/base64.h>
@@ -214,7 +214,7 @@ struct Result {
   size_t            pause_after = std::string::npos;
 };
 
-struct HttpClientH2Test : testing::Test {
+struct HttpClientH2Test : xpp::test::Fixture {
   xEventLoop   loop       = nullptr;
   xTcpListener listener   = nullptr;
   xHttpClient  client     = nullptr;
@@ -224,7 +224,7 @@ struct HttpClientH2Test : testing::Test {
   int          connections = 0;
   Result       first, second, third, fast;
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -248,7 +248,7 @@ struct HttpClientH2Test : testing::Test {
     origin = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
   }
 
-  void TearDown() override {
+  void tear_down() override {
     xHttpClientDestroy(client);
     xTcpListenerDestroy(listener);
     for (auto &peer : peers) {

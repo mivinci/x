@@ -22,7 +22,7 @@
  *
  * Tracker counts live objects via a static; every TEST_F asserts the
  * count returned to zero at end of scope, so any missed dec or extra
- * delete fails the test on TearDown.
+ * delete fails the test on tear_down.
  */
 
 #include <atomic>
@@ -30,10 +30,10 @@
 #include <type_traits>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/allocator.h>
 #include <xpp/option.h>
 #include <xpp/rc.h>
+#include <xpp/test.h>
 #include <xpp/weak.h>
 
 /* ── Compile-time guarantees ─────────────────────────────────────────── */
@@ -81,12 +81,12 @@ struct Tracker {
 };
 int Tracker::alive = 0;
 
-class RcTrackerTest : public ::testing::Test {
+class RcTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 };
@@ -251,12 +251,12 @@ struct Derived : Base {
   explicit Derived(int t, int e) : Base(t), extra(e) {}
 };
 
-class RcCovariantTest : public ::testing::Test {
+class RcCovariantTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Base::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Base::alive, 0) << "leak: " << Base::alive << " Base/Derived still alive";
   }
 };
@@ -289,12 +289,12 @@ TEST_F(RcCovariantTest, MoveConvertDerivedToBase) {
 
 /* ── Option<Rc<T>>: niche optimisation and Some/None semantics ───────── */
 
-class OptionRcTrackerTest : public ::testing::Test {
+class OptionRcTrackerTest : public xpp::test::Fixture {
 protected:
-  void SetUp() override {
+  void set_up() override {
     Tracker::alive = 0;
   }
-  void TearDown() override {
+  void tear_down() override {
     EXPECT_EQ(Tracker::alive, 0) << "leak: " << Tracker::alive << " Trackers still alive";
   }
 };

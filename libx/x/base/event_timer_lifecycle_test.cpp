@@ -1,4 +1,6 @@
-#include <gtest/gtest.h>
+#include <atomic>
+
+#include <xpp/test.h>
 
 #include <x/base/event.h>
 #include <x/base/test_helper.h>

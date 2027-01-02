@@ -19,8 +19,8 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
 #include <xpp/pair.h>
+#include <xpp/test.h>
 #include <xpp/tracing/dispatch.h>
 
 #include <x/base/trace.h>

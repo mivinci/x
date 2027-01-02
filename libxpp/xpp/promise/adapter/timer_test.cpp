@@ -9,8 +9,8 @@
 #include <stdexcept>
 #include <thread>
 
-#include <gtest/gtest.h>
 #include <xpp/promise.h>
+#include <xpp/test.h>
 
 namespace xpp {
 namespace {

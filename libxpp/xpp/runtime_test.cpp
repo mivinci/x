@@ -13,7 +13,6 @@
 #include <thread>
 #include <utility>
 
-#include <gtest/gtest.h>
 #include <xpp/arc.h>
 #include <xpp/own.h>
 #include <xpp/promise.h>
@@ -23,6 +22,7 @@
 #include <xpp/runtime.h>
 #include <xpp/sys/internal.h>
 #include <xpp/task.h>
+#include <xpp/test.h>
 #include <xpp/vec.h>
 
 #include <x/base/event.h>
@@ -115,7 +115,7 @@ struct Probe {
   std::atomic<int>     polls{0}, active{0}, drops{0};
 };
 
-class RuntimeTest : public ::testing::Test {
+class RuntimeTest : public xpp::test::Fixture {
 protected:
   // Only the test thread drives the fallback timers for bounded joins.
   EventLoop loop;

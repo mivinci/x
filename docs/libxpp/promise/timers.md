@@ -66,7 +66,9 @@ The second timer starts when the first continuation runs. To start two timers to
 
 ## Test with a paused clock
 
-`xpp::test::Runtime` binds its loop to the creating thread until shutdown or destruction. Its clock starts at zero. Drive and destroy nested runtimes in stack order, innermost first. Other threads can read `rt.now_ns()` or `rt.now_ms()` and submit work through `rt.executor()`.
+`xpp::test::Runtime` binds its loop to the creating thread until shutdown or destruction. Its default paused clock starts at zero. Drive and destroy nested runtimes in stack order, innermost first. Other threads can read `rt.now_ns()` or `rt.now_ms()` and submit work through `rt.executor()`.
+
+Use `xpp::test::Runtime rt(xpp::test::Clock::Real)` for a blocking test that races a timeout against a socket or disk operation. Manual clock controls require a paused clock. The [test runner](../testing.md) can also drive an entire Promise chain or coroutine.
 
 `rt.run_until_idle()` drains ready work and due timers at the current time. `rt.advance(ms)` moves forward by the given duration, running continuations at each intermediate deadline. Here the first timer fires at 2 ms, so the next delay ends at 5 ms.
 

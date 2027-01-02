@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include <xpp/test.h>
 
 #include <x/http/client.h>
 #include <x/http/server.h>
@@ -93,7 +93,7 @@ static void echo_send_handler(xHttpCtx *ctx, void *arg) {
 
 /* ──────────���────────── Fixture ───────────────────── */
 
-class HttpClientTest : public ::testing::Test {
+class HttpClientTest : public xpp::test::Fixture {
 protected:
   xEventLoop  loop   = nullptr;
   xHttpServer server = nullptr;
@@ -109,7 +109,7 @@ protected:
     return "http://127.0.0.1:" + std::to_string(port) + path;
   }
 
-  void SetUp() override {
+  void set_up() override {
     loop = xEventLoopCreate();
     ASSERT_NE(loop, nullptr);
     xEventLoopEnter(loop);
@@ -180,7 +180,7 @@ protected:
     ASSERT_NE(client, nullptr);
   }
 
-  void TearDown() override {
+  void tear_down() override {
     if (client) xHttpClientDestroy(client);
     if (server) xHttpServerDestroy(server);
     if (mux) xHttpMuxDestroy(mux);
@@ -288,7 +288,7 @@ TEST_F(HttpClientTest, StrictHttp3RejectsPlaintextForRegularAndSseRequests) {
 }
 
 TEST_F(HttpClientTest, UnavailableStrictHttp3RejectsHttpsBeforeReadingUpload) {
-  if (xHttpClientSupportsHttp3()) GTEST_SKIP() << "HTTP/3 enabled in this build";
+  if (xHttpClientSupportsHttp3()) SKIP() << "HTTP/3 enabled in this build";
   xHttpRequestConf conf = {};
   conf.url              = "https://127.0.0.1/";
   conf.http_version     = xHttpVersion_H3Only;
